@@ -526,8 +526,9 @@ fn positive_milliseconds(duration: chrono::Duration) -> Result<i64, AuthError> {
     }
 }
 
+/// `host` as `Url::host_str` gives it: IPv6 comes in brackets.
 fn is_loopback(host: Option<&str>) -> bool {
-    host.is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1"))
+    host.is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
 }
 
 #[cfg(test)]
@@ -553,12 +554,17 @@ mod tests {
         );
         assert!(remote.validate().is_err());
 
-        let mut local = RedisRateLimitConfig::new(
-            SecretString::new("redis://127.0.0.1/0"),
-            SecretBytes::new(vec![1_u8; 32]),
-        );
-        local.allow_insecure_localhost = true;
-        assert!(local.validate().is_ok());
+        for url in [
+            "redis://127.0.0.1/0",
+            "redis://localhost:6379/0",
+            "redis://[::1]:6379/0",
+        ] {
+            let mut local =
+                RedisRateLimitConfig::new(SecretString::new(url), SecretBytes::new(vec![1_u8; 32]));
+            assert!(local.validate().is_err(), "{url} needs the flag");
+            local.allow_insecure_localhost = true;
+            assert!(local.validate().is_ok(), "{url}");
+        }
     }
 
     #[test]
