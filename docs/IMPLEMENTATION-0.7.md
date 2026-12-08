@@ -55,7 +55,7 @@
 ## Fase 5 — debug pós-mudanças
 
 - Rust: fmt, Clippy `-D warnings`, testes portáteis e contratos aprovados.
-- TypeScript: BFF 20, browser 11 e UI 11 testes; typecheck e build aprovados.
+- TypeScript: BFF 39, browser 16 e UI 14 testes; typecheck e build aprovados.
 - Supply chain: npm sem vulnerabilidades; cargo-deny aprovado; RUSTSEC-2023-0071
   é a única exceção, restrita e revisável (RISK-001).
 - Scan de secrets e artefatos publicáveis sem ocorrências; dist sem `.map`.
@@ -100,3 +100,49 @@
 
 Esses itens não invalidam o alpha implementado, mas impedem chamar a release de
 “perfeita”, certificada ou pronta para produção crítica.
+
+## Adendo de integração GoLive — 2026-08-22
+
+O consumo real pelo GoLive revelou e corrigiu fronteiras que os adapters genéricos não exercitavam integralmente:
+
+- `import_legacy_user` preserva UUID fornecido, nunca recebe/copia bcrypt, cria senha aleatória desconhecida, deixa email não verificado e exige reset; retry só é idempotente quando UUID e email normalizado são exatamente os mesmos;
+- o binding Node expõe somente `status`, `userId` e `email` do import; o secret inicial de verificação não atravessa essa API operacional;
+- `reconcileApplicationRoleForUsers` aplica a mesma role a até 1.000 principals após uma única prova administrativa; lista vazia, duplicatas e excesso são recusados;
+- link federado pode usar `current_mfa_session` apenas em sessão fresca criada por senha+TOTP ou senha+recovery code, evitando pedir novamente o fator recém-consumido sem transformar uma sessão AAL1 em proof;
+- BFF/browser rejeitam campos suplementares em proofs de sessão e suportam cancelamento/continuidade do link;
+- o contrato OpenAPI 3.1 é copiado da fonte canônica durante o build, validado por versão/tamanho, incluído no `.tgz` e exportado como `@sdk-auth/bff/openapi.yaml`;
+- discovery passkey não bloqueia contas por tráfego anônimo: o Core não registra
+  tentativa no start; o BFF normaliza status/tempo/RP/TTL, omite
+  `allowCredentials` e usa cerimônia decoy para email ausente; o host injeta
+  fingerprint de rede HMAC e aplica bucket por IP;
+- novas passkeys usam formato de credencial 2, exigem `residentKey=required` e
+  rejeitam o registro quando o cliente não reporta `credProps.rk=true`; essa
+  extensão é client-reported/unsigned e não deve ser descrita como attestation
+  criptográfica autônoma; credenciais legadas formato 1 continuam
+  gerenciáveis, mas precisam ser recadastradas antes do login por discovery;
+- BFF tem 39 testes, browser 16, UI 14, pentest 9, federation 3 e IAM 4 verdes
+  nesta integração;
+- o adapter PostgreSQL v8 implementa email OTP atomicamente, serializando por
+  realm/email, preservando tentativas entre resends, consumindo challenge,
+  criação opcional de usuário e sessão numa única transação;
+- o binding Node mantém a referência tipada do store PostgreSQL, expõe somente
+  métricas não secretas `size/idle/max/closed` e fornece `close()` idempotente;
+  o host GoLive agrega cleanup do SDK e Redis sem abandonar um recurso quando o
+  outro falha;
+- o workspace completo passou `fmt`, `clippy -D warnings` e 132 execuções de
+  teste; WebAuthn passou teste release em Linux/OpenSSL; Node e OAuth nativos
+  foram compilados e importados pelo build staging Linux.
+
+Em 26/08/2026, a integração GoLive concluiu 1.000/1.000 fluxos HTTP públicos e
+1.000/1.000 operações internas de refresh+authorize com PostgreSQL 18 e Redis 8,
+sem falhas. O pool atingiu seu máximo configurado de 16, recuperou idle após o
+pico e terminou `closed=true`, `size=0`. O cenário público teve p95 259,08 ms e
+147,17 fluxos/s. O relatório não contém credenciais e não reivindica passkey.
+
+O build staging Linux verificou SHA-256, instalou os três `.tgz` em `/app`,
+passou smoke Node/BFF no runner `node` e produziu a imagem local
+`sha256:45db36504373a0d9a5b90e696266cf3ad9139fa1e12e264cec13a460d6013329`.
+Redis real e PostgreSQL 18 real também passaram seus contratos controlados.
+Isso aprova a integração staging exercitada, não o artefato de produção:
+publicação continua bloqueada por assinatura/provenance/SBOM, repetição da carga
+com soak no staging, conformance remota, matriz de instalação e auditoria externa.

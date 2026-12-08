@@ -31,8 +31,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo doc --workspace --no-deps
-cargo audit --deny warnings --ignore RUSTSEC-2023-0071
-cargo deny check
+cargo deny check   # advisories (exceptions only in deny.toml), licenses, bans, sources
 npm run bff:test && npm run browser:test && npm run ui:test
 npm run pentest && npm audit --audit-level=high
 ```

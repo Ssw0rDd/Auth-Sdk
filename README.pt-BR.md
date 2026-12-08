@@ -17,7 +17,7 @@
 
 SDK de autenticação modular com **Core em Rust** e adapters para Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API), WebAssembly, além de **BFF token-blind em TypeScript**, cliente browser e UI Lit/React.
 
-Linha estável privada: `0.6.0`. Desenvolvimento ativo: `0.7.0-alpha`. Os crates seguem com `publish = false` até revisão independente da API e da segurança. Os pacotes TypeScript são alphas de workspace e **ainda não** estão aprovados para uso crítico em produção.
+Linha atual: `0.8.0`, a mesma versão para todo crate e pacote npm (ainda não publicados). Os crates seguem com `publish = false` até revisão independente da API e da segurança. Os pacotes TypeScript são alphas de workspace e **ainda não** estão aprovados para uso crítico em produção.
 
 ## Por que SDK-Auth
 
@@ -68,7 +68,34 @@ npm run bff:test && npm run browser:test && npm run ui:test
 
 Guia completo: **[Getting started](docs/GETTING_STARTED.md)** · variáveis: **[Configuration](docs/CONFIGURATION.md)** · dia a dia: **[Local development](docs/LOCAL_DEVELOPMENT.md)**
 
-### Compose mínimo em Rust (memória)
+### Adicionar ao seu app Rust (escolha os logins por feature)
+
+```toml
+[dependencies]
+sdk-auth = { git = "https://github.com/Ssw0rDd/Auth-Sdk", default-features = false,
+             features = ["postgres", "google", "github", "email-otp", "tokio"] }
+```
+
+```rust,ignore
+use sdk_auth::prelude::*;
+use sdk_auth::{keys, storage};
+
+let auth = AuthKit::builder()
+    .vault_key(keys::vault_key_from_env()?)          // SDK_AUTH_VAULT_KEY_B64
+    .store(storage::postgres(database_url).await?)
+    .google(client_id, client_secret, "https://app.example.com/auth/oauth/google/callback")
+    .build()
+    .await?;
+auth.methods(); // o que a tela de login pode oferecer
+```
+
+Features: `email-otp`, `passkey` (OpenSSL), `oauth`, `google`, `microsoft`,
+`github`, `apple`, `linkedin`, `social`, `memory`, `sqlite`, `postgres`,
+`redis`, `tokio`, `portable-full`, `full`. Senha, logout, sessões,
+recuperação, TOTP e IAM vêm sempre. Detalhes em
+[`crates/sdk-auth/README.md`](crates/sdk-auth/README.md).
+
+### Compose manual mínimo em Rust (memória)
 
 ```rust,no_run
 use std::sync::Arc;

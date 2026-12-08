@@ -62,22 +62,50 @@ cargo doc --workspace --no-deps
 Supply chain:
 
 ```bash
-cargo audit --deny warnings --ignore RUSTSEC-2023-0071
-cargo deny check
+cargo deny check   # advisories (exceptions only in deny.toml), licenses, bans, sources
 ```
 
 ## Postgres and Redis for local contract tests
 
-Start services, then export:
+`docker-compose.test.yml` runs disposable services on non-default ports, so a
+local PostgreSQL on 5432 or Redis on 6379 is never touched:
+
+| Service | Address | Image |
+|---|---|---|
+| PostgreSQL 18 | `127.0.0.1:5433` | same digest as the CI `distributed` job |
+| Redis 8 | `127.0.0.1:6380` | same digest as the CI `distributed` job |
+
+Data lives in tmpfs, and `down` erases it. PostgreSQL runs with `fsync=off`
+and `pg_stat_statements` enabled, which the load harness uses to count queries.
 
 ```bash
-export SDK_AUTH_TEST_POSTGRES_URL=postgres://sdk_auth:sdk_auth_test@127.0.0.1:5432/sdk_auth
-export SDK_AUTH_TEST_REDIS_URL=redis://127.0.0.1:6379/0
-cargo test -p sdk-auth-postgres --all-features
-cargo test -p sdk-auth-redis --all-features
+scripts/test-services.sh up
+eval "$(scripts/test-services.sh env)"
+cargo test --locked -p sdk-auth-postgres -p sdk-auth-redis -p sdk-auth-migrate
+scripts/test-services.sh down
 ```
 
-Without these variables, distributed contract tests skip cleanly.
+PowerShell:
+
+```powershell
+scripts	est-services.ps1 up
+. scripts	est-services.ps1 env
+cargo test --locked -j 2 -p sdk-auth-postgres -p sdk-auth-redis -p sdk-auth-migrate
+scripts	est-services.ps1 down
+```
+
+`env` sets `SDK_AUTH_TEST_POSTGRES_URL`, `SDK_AUTH_TEST_REDIS_URL` and
+`SDK_AUTH_REQUIRE_SERVICES=1`.
+
+- **Skips:** without the URLs, the service tests skip.
+- **Required services:** with `SDK_AUTH_REQUIRE_SERVICES=1`, as in CI, a missing
+  URL fails the test instead.
+- **Isolation:** every PostgreSQL test creates and drops its own database on the
+  server (`crates/sdk-auth-postgres/tests/support`). Tests run in parallel even
+  when one installs a trigger or drains the outbox.
+- **Cleanup:** a failed test can leave its database behind; `reset` clears it.
+- **Windows:** use `-j 2` for test builds. Linking several large test binaries at
+  once is disk-bound.
 
 ## SQLite developer loop
 
