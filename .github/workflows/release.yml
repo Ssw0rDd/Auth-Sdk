@@ -8,6 +8,10 @@ name: release
 # - the crate packages, verified against each other;
 # - SHA-256 checksums and CycloneDX SBOMs.
 #
+# The native binaries are built with cargo-auditable: the dependency list is
+# embedded in each .node file, so `cargo audit bin`, Trivy and Syft can read
+# it from the artifact itself.
+#
 # Nothing is published by default. The `publish` job runs only when a
 # maintainer starts the workflow by hand with `publish` checked AND the
 # repository variable SDK_AUTH_RELEASE_ENABLED is `true`; it then waits for the
@@ -73,6 +77,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        if: ${{ !matrix.image }}
+        with:
+          tool: cargo-auditable@0.7.8
       - name: Build with the runner's toolchain
         if: ${{ !matrix.image }}
         shell: bash
@@ -85,8 +93,8 @@ jobs:
             export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
           fi
           rustup target add "$TARGET"
-          cargo build --locked --release --target "$TARGET" -p sdk-auth-oauth-node
-          cargo build --locked --release --target "$TARGET" -p sdk-auth-node --features vendored-openssl
+          cargo auditable build --locked --release --target "$TARGET" -p sdk-auth-oauth-node
+          cargo auditable build --locked --release --target "$TARGET" -p sdk-auth-node --features vendored-openssl
       - name: Build in ${{ matrix.image }}
         if: ${{ matrix.image }}
         env:
@@ -100,8 +108,9 @@ jobs:
                 # musl links statically by default, which cannot produce a cdylib.
                 export RUSTFLAGS="-C target-feature=-crt-static"
               fi
-              cargo build --locked --release --target "$TARGET" -p sdk-auth-oauth-node
-              cargo build --locked --release --target "$TARGET" -p sdk-auth-node --features vendored-openssl
+              cargo install --locked --version 0.7.8 cargo-auditable
+              cargo auditable build --locked --release --target "$TARGET" -p sdk-auth-oauth-node
+              cargo auditable build --locked --release --target "$TARGET" -p sdk-auth-node --features vendored-openssl
             '
       - name: Collect binaries
         shell: bash
@@ -111,6 +120,10 @@ jobs:
           set -euo pipefail
           for crate in crates/sdk-auth-node crates/sdk-auth-oauth-node; do
             node scripts/release/collect-native.mjs "$crate" "$TARGET" target dist/native
+          done
+          # cargo-auditable stores the dependency list in a `.dep-v0` section.
+          for file in dist/native/*.node; do
+            grep -qa 'dep-v0' "$file" || { echo "no embedded dependency list in $file" >&2; exit 1; }
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -168,6 +181,7 @@ jobs:
           done
           (cd dist/tarballs && sha256sum -- *.tgz > SHA256SUMS)
           (cd dist/native && sha256sum -- *.node > SHA256SUMS)
+          (cd dist/sbom && sha256sum -- *.json > SHA256SUMS)
           {
             echo '| file | bytes |'
             echo '|---|---:|'
@@ -277,11 +291,17 @@ jobs:
           cargo semver-checks --workspace --exclude sdk-auth-node --exclude sdk-auth-oauth-node \
             --exclude sdk-auth-wasm --exclude sdk-auth-testing --exclude sdk-auth-migrate \
             --baseline-rev "origin/${GITHUB_BASE_REF}"
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          (cd target/package && sha256sum -- *.crate > SHA256SUMS)
+          (cd dist/sbom && sha256sum -- *.json > SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: crates
           path: |
             target/package/*.crate
+            target/package/SHA256SUMS
             dist/sbom
           if-no-files-found: error
           retention-days: 7
