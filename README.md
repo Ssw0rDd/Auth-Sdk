@@ -12,12 +12,12 @@
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License" /></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-MSRV%201.94+-orange?logo=rust" alt="Rust MSRV" /></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D22-brightgreen?logo=node.js" alt="Node.js" /></a>
-  <img src="https://img.shields.io/badge/status-0.8.0--alpha-red" alt="Alpha status" />
+  <img src="https://img.shields.io/badge/status-0.9.0--alpha-red" alt="Alpha status" />
 </p>
 
 Modular authentication SDK with a **Rust core** and adapters for Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API), WebAssembly, plus a **token-blind TypeScript BFF**, browser client, and Lit/React login UI.
 
-Current line: `0.8.0`, one version for every crate and npm package (not published yet). Crates remain `publish = false` until independent API and security review. TypeScript packages ship as workspace alphas and are **not** approved for production-critical use yet.
+Current line: `0.9.0`, one version for every crate and npm package (not published yet). Crates remain `publish = false` until independent API and security review. TypeScript packages ship as workspace alphas and are **not** approved for production-critical use yet.
 
 ## Choose your path
 

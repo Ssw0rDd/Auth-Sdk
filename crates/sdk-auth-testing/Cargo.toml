@@ -20,13 +20,13 @@ contracts = ["dep:hmac", "dep:proptest", "dep:sha1"]
 chrono.workspace = true
 hmac = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
-sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.8.0" }
-sdk-auth-core = { path = "../sdk-auth-core", version = "=0.8.0" }
-sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.8.0" }
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.8.0" }
-sdk-auth-memory = { path = "../sdk-auth-memory", version = "=0.8.0" }
-sdk-auth-sqlite = { path = "../sdk-auth-sqlite", version = "=0.8.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.8.0" }
+sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.9.0" }
+sdk-auth-core = { path = "../sdk-auth-core", version = "=0.9.0" }
+sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.9.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
+sdk-auth-memory = { path = "../sdk-auth-memory", version = "=0.9.0" }
+sdk-auth-sqlite = { path = "../sdk-auth-sqlite", version = "=0.9.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 sha1 = { workspace = true, optional = true }
 tempfile.workspace = true
 tokio.workspace = true

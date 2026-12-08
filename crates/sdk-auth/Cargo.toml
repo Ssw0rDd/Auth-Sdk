@@ -69,19 +69,19 @@ full = ["portable-full", "passkey"]
 base64.workspace = true
 chrono.workspace = true
 rand_core.workspace = true
-sdk-auth-core = { path = "../sdk-auth-core", version = "=0.8.0" }
-sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.8.0" }
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.8.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.8.0" }
+sdk-auth-core = { path = "../sdk-auth-core", version = "=0.9.0" }
+sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.9.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 serde.workspace = true
 zeroize.workspace = true
 
-sdk-auth-memory = { path = "../sdk-auth-memory", version = "=0.8.0", optional = true }
-sdk-auth-oauth = { path = "../sdk-auth-oauth", version = "=0.8.0", optional = true }
-sdk-auth-postgres = { path = "../sdk-auth-postgres", version = "=0.8.0", optional = true }
-sdk-auth-redis = { path = "../sdk-auth-redis", version = "=0.8.0", optional = true }
-sdk-auth-sqlite = { path = "../sdk-auth-sqlite", version = "=0.8.0", optional = true }
-sdk-auth-webauthn = { path = "../sdk-auth-webauthn", version = "=0.8.0", optional = true }
+sdk-auth-memory = { path = "../sdk-auth-memory", version = "=0.9.0", optional = true }
+sdk-auth-oauth = { path = "../sdk-auth-oauth", version = "=0.9.0", optional = true }
+sdk-auth-postgres = { path = "../sdk-auth-postgres", version = "=0.9.0", optional = true }
+sdk-auth-redis = { path = "../sdk-auth-redis", version = "=0.9.0", optional = true }
+sdk-auth-sqlite = { path = "../sdk-auth-sqlite", version = "=0.9.0", optional = true }
+sdk-auth-webauthn = { path = "../sdk-auth-webauthn", version = "=0.9.0", optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
 hmac = { workspace = true, optional = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"], optional = true }

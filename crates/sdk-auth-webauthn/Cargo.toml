@@ -17,9 +17,9 @@ vendored-openssl = ["dep:openssl", "openssl/vendored"]
 
 [dependencies]
 openssl = { workspace = true, optional = true }
-sdk-auth-core = { path = "../sdk-auth-core", version = "=0.8.0" }
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.8.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.8.0" }
+sdk-auth-core = { path = "../sdk-auth-core", version = "=0.9.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 serde_json.workspace = true
 url.workspace = true
 webauthn-rs.workspace = true

@@ -2935,7 +2935,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sdk-auth"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-authorization"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-axum"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-crypto"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3039,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-error"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "insta",
  "serde",
@@ -3049,7 +3049,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-memory"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3063,7 +3063,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-mfa"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "hmac 0.13.0",
  "rand_core 0.6.4",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-migrate"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-node"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "napi",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-oauth"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "openidconnect",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-oauth-node"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "napi",
  "napi-build",
@@ -3147,7 +3147,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-postgres"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-redis"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3186,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-server"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3208,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-sqlite"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-testing"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "hmac 0.13.0",
@@ -3244,7 +3244,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-types"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "email_address",
@@ -3256,7 +3256,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-validation"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "proptest",
@@ -3271,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-wasm"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "sdk-auth-authorization",
  "sdk-auth-validation",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-webauthn"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "criterion",
  "openssl",

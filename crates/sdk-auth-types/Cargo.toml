@@ -13,7 +13,7 @@ publish.workspace = true
 [dependencies]
 chrono.workspace = true
 email_address.workspace = true
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.8.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
 serde.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 zeroize.workspace = true

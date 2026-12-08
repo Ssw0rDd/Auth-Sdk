@@ -1,6 +1,6 @@
 {
   "name": "@sdk-auth/oauth-node",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Portable native OAuth/OIDC providers for SDK-Auth Node hosts",
   "keywords": [
     "oauth",
