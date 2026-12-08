@@ -1,0 +1,355 @@
+//! The two listeners and what they serve.
+//!
+//! - **Public:** the browser routes under the base path, `GET /healthz`
+//!   (the process answers) and `GET /readyz` (the store and Redis answer).
+//! - **Administration:** loopback only; empty until the admin API lands, so
+//!   every request gets `404`.
+//!
+//! Every response carries the security headers of `sdk_auth_axum::response`.
+//! Requests run at most 30 s. The access log has method, route template,
+//! status and duration: never a query string, header, cookie or address.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{MethodRouter, get};
+use sdk_auth::env::EnvSource;
+use sdk_auth::{AuthError, AuthKit, AuthKitBuilder, ErrorCode};
+use sdk_auth_axum::response::{json, problem};
+use sdk_auth_axum::{AtomicBlobStore, BrowserConfig, MemoryBlobStore, browser};
+use serde_json::json as body;
+use tokio::net::TcpListener;
+use tokio::time::Instant;
+
+use crate::config::ServerConfig;
+use crate::delivery::WebhookDelivery;
+use crate::device::{self, NetworkFingerprint};
+use crate::probe::{Probe, Readiness};
+
+/// Longest a request may run before it answers `503`.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long in-flight requests get after a shutdown signal.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+/// Browser records kept by the in-process store (single replica only).
+pub const MEMORY_RECORDS: usize = 100_000;
+/// Interval of the expired-session purge.
+pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(900);
+
+fn not_found() -> Response {
+    problem(StatusCode::NOT_FOUND, "not_found")
+}
+
+fn get_only(route: MethodRouter<Arc<Readiness>>) -> MethodRouter<Arc<Readiness>> {
+    route.fallback(|| async {
+        let mut response = problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        response.headers_mut().insert(
+            axum::http::header::ALLOW,
+            axum::http::HeaderValue::from_static("GET"),
+        );
+        response
+    })
+}
+
+async fn healthz() -> Response {
+    json(StatusCode::OK, &body!({ "status": "ok" }))
+}
+
+async fn readyz(State(readiness): State<Arc<Readiness>>) -> Response {
+    if readiness.ready().await {
+        json(StatusCode::OK, &body!({ "status": "ready" }))
+    } else {
+        json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &body!({ "status": "unavailable" }),
+        )
+    }
+}
+
+/// Bounds the request time and writes one access-log line.
+async fn guard(request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = request.method().clone();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| "unmatched".to_owned(), |path| path.as_str().to_owned());
+    let response = tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
+        .await
+        .unwrap_or_else(|_| problem(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"));
+    let status = response.status().as_u16();
+    let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if status >= 500 {
+        tracing::warn!(%method, route, status, millis, "request");
+    } else {
+        tracing::info!(%method, route, status, millis, "request");
+    }
+    response
+}
+
+/// The public router: health endpoints next to the browser routes.
+pub fn public_router(browser: Router, readiness: Arc<Readiness>) -> Router {
+    let health = Router::new()
+        .route("/healthz", get_only(get(healthz)))
+        .route("/readyz", get_only(get(readyz)))
+        .with_state(readiness);
+    health
+        .merge(browser)
+        .fallback(|| async { not_found() })
+        .layer(middleware::from_fn(guard))
+}
+
+/// The administration router: nothing yet.
+pub fn admin_router() -> Router {
+    Router::new()
+        .fallback(|| async { not_found() })
+        .layer(middleware::from_fn(guard))
+}
+
+/// The browser settings `config` describes, with its delivery and device
+/// hooks.
+pub fn browser_config(config: &ServerConfig) -> Result<BrowserConfig, AuthError> {
+    let mut browser = if config.allow_insecure_origin {
+        BrowserConfig::insecure_loopback(&config.public_origin, config.realm_id)
+    } else {
+        BrowserConfig::new(&config.public_origin, config.realm_id)
+    }
+    .map_err(|_| {
+        AuthError::new(
+            ErrorCode::Misconfigured,
+            "SDK_AUTH_PUBLIC_ORIGIN must be an https origin (http only on loopback with SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1)",
+            false,
+        )
+    })?;
+    if let Some(path) = &config.base_path {
+        browser = browser.base_path(path).map_err(|_| {
+            AuthError::new(
+                ErrorCode::Misconfigured,
+                "SDK_AUTH_BASE_PATH must start with / and use only a-z, 0-9, /, _ and -",
+                false,
+            )
+        })?;
+    }
+    if let Some(issuer) = &config.totp_issuer {
+        browser = browser.totp_issuer(issuer)?;
+    }
+    let network = match &config.network {
+        Some(network) => Some(Arc::new(NetworkFingerprint::new(
+            sdk_auth::types::SecretBytes::new(network.key.expose_secret().to_vec()),
+            network.proxy_hops,
+        )?)),
+        None => None,
+    };
+    browser = browser.device(device::hook(network));
+    if let Some(target) = &config.delivery {
+        let sender = sdk_auth::webhook::WebhookSender::new(target.endpoint.clone());
+        let sender = if target.loopback {
+            sender.danger_allow_loopback_for_tests()
+        } else {
+            sender
+        };
+        browser = browser.delivery(Arc::new(WebhookDelivery::with_sender(sender)));
+    }
+    Ok(browser)
+}
+
+/// The browser-state store and its readiness probe: Redis when configured,
+/// otherwise a bounded in-process store (one replica only).
+pub async fn blob_store(
+    config: &ServerConfig,
+) -> Result<(Arc<dyn AtomicBlobStore>, Option<Probe>), AuthError> {
+    match &config.redis {
+        #[cfg(feature = "redis")]
+        Some(target) => {
+            let mut redis = sdk_auth_axum::RedisBlobStoreConfig::new(
+                sdk_auth::types::SecretString::new(target.url.expose_secret()),
+            );
+            redis.allow_insecure_localhost = target.allow_insecure_localhost;
+            let store = Arc::new(sdk_auth_axum::RedisBlobStore::connect(redis).await?);
+            let probed = Arc::clone(&store);
+            let probe: Probe = Arc::new(move || {
+                let store = Arc::clone(&probed);
+                Box::pin(async move { store.health_check().await })
+            });
+            Ok((store, Some(probe)))
+        }
+        #[cfg(not(feature = "redis"))]
+        Some(_) => Err(AuthError::new(
+            ErrorCode::Misconfigured,
+            "Redis support is not compiled in (feature redis)",
+            false,
+        )),
+        None => {
+            tracing::warn!(
+                "browser state is kept in memory: run a single replica, or set SDK_AUTH_REDIS_URL"
+            );
+            Ok((Arc::new(MemoryBlobStore::new(MEMORY_RECORDS)), None))
+        }
+    }
+}
+
+/// Resolves on Ctrl-C, or on `SIGTERM` (what container runtimes send).
+pub async fn termination() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        // No signal handling: run until the process is killed.
+        std::future::pending::<()>().await;
+    }
+}
+
+fn bind_failed(_: std::io::Error) -> AuthError {
+    AuthError::new(
+        ErrorCode::Misconfigured,
+        "a listener address cannot be bound (in use, or not allowed)",
+        false,
+    )
+}
+
+/// A server that is listening.
+pub struct Running {
+    /// Address of the public listener (useful with port 0).
+    pub public: SocketAddr,
+    /// Address of the administration listener, if enabled.
+    pub admin: Option<SocketAddr>,
+    task: tokio::task::JoinHandle<Result<(), AuthError>>,
+}
+
+impl Running {
+    /// Waits until the server stopped.
+    pub async fn wait(self) -> Result<(), AuthError> {
+        self.task.await.map_err(|_| {
+            AuthError::new(
+                ErrorCode::Internal,
+                "the server task ended abnormally",
+                false,
+            )
+        })?
+    }
+}
+
+/// Runs the server until `shutdown` resolves, then gives in-flight requests
+/// [`SHUTDOWN_GRACE`] to finish.
+pub async fn serve(
+    env: &dyn EnvSource,
+    config: ServerConfig,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), AuthError> {
+    start(env, config, shutdown).await?.wait().await
+}
+
+/// Connects the store, binds both listeners and serves in the background.
+/// Fails before binding when the configuration or a dependency is wrong.
+pub async fn start(
+    env: &dyn EnvSource,
+    config: ServerConfig,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<Running, AuthError> {
+    let kit = Arc::new(AuthKitBuilder::from_env_source(env).await?.build().await?);
+    let retention = chrono::Duration::days(7).max(kit.sessions().minimum_purge_retention());
+    let maintenance = kit.spawn_maintenance(MAINTENANCE_EVERY, retention)?;
+    let (store, store_probe) = blob_store(&config).await?;
+
+    let probed = Arc::clone(&kit);
+    let mut probes: Vec<Probe> = vec![Arc::new(move || {
+        let kit: Arc<AuthKit> = Arc::clone(&probed);
+        Box::pin(async move { kit.health_check().await })
+    })];
+    probes.extend(store_probe);
+
+    let browser = browser::router(
+        Arc::clone(&kit),
+        browser_config(&config)?,
+        store,
+        config.keys,
+    );
+    let public = public_router(browser, Arc::new(Readiness::new(probes)));
+    let public_listener = TcpListener::bind(config.listen)
+        .await
+        .map_err(bind_failed)?;
+    let admin_listener = match config.admin {
+        Some(address) => Some(TcpListener::bind(address).await.map_err(bind_failed)?),
+        None => None,
+    };
+    let public_address = public_listener.local_addr().map_err(bind_failed)?;
+    let admin_address = match &admin_listener {
+        Some(listener) => Some(listener.local_addr().map_err(bind_failed)?),
+        None => None,
+    };
+    tracing::info!(
+        listen = %public_address,
+        admin = %admin_address.map_or_else(|| "off".to_owned(), |address| address.to_string()),
+        "sdk-auth-server ready"
+    );
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let signal = |mut receiver: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = receiver.wait_for(|stop| *stop).await;
+    };
+    let mut servers = tokio::task::JoinSet::new();
+    servers.spawn(
+        axum::serve(
+            public_listener,
+            public.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(signal(stopped.clone()))
+        .into_future(),
+    );
+    if let Some(listener) = admin_listener {
+        servers.spawn(
+            axum::serve(
+                listener,
+                admin_router().into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(signal(stopped))
+            .into_future(),
+        );
+    }
+
+    let task = tokio::spawn(async move {
+        // Purges expired sessions for as long as the server runs.
+        let _maintenance = maintenance;
+        let failed = tokio::select! {
+            () = shutdown => false,
+            // A listener stopped on its own: shut the other one down too.
+            _ = servers.join_next() => true,
+        };
+        let _ = stop.send(true);
+        if tokio::time::timeout(SHUTDOWN_GRACE, async {
+            while servers.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("in-flight requests outlived the shutdown grace period");
+        }
+        if failed {
+            return Err(AuthError::new(
+                ErrorCode::DependencyUnavailable,
+                "a listener stopped unexpectedly",
+                false,
+            ));
+        }
+        tracing::info!("sdk-auth-server stopped");
+        Ok(())
+    });
+    Ok(Running {
+        public: public_address,
+        admin: admin_address,
+        task,
+    })
+}

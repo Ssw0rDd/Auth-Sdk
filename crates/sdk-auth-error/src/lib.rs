@@ -14,6 +14,8 @@ pub enum ErrorCode {
     InvalidCredentials,
     /// The account cannot perform the operation until its email is verified.
     AccountUnverified,
+    /// The account is disabled by an administrator or pending deletion.
+    AccountDisabled,
     /// A supplied MFA proof is invalid without exposing factor state.
     SecondFactorInvalid,
     /// The requested account has no active MFA factor.
@@ -64,6 +66,7 @@ impl ErrorCode {
             Self::InvalidInput => "INVALID_INPUT",
             Self::InvalidCredentials => "INVALID_CREDENTIALS",
             Self::AccountUnverified => "ACCOUNT_UNVERIFIED",
+            Self::AccountDisabled => "ACCOUNT_DISABLED",
             Self::SecondFactorInvalid => "SECOND_FACTOR_INVALID",
             Self::MfaNotEnrolled => "MFA_NOT_ENROLLED",
             Self::Conflict => "CONFLICT",
@@ -84,6 +87,39 @@ impl ErrorCode {
             Self::CryptoFailure => "CRYPTO_FAILURE",
             Self::Misconfigured => "MISCONFIGURED",
             Self::Internal => "INTERNAL",
+        }
+    }
+
+    /// HTTP status a server should answer with for this code.
+    ///
+    /// `AccountDisabled` shares 401 with `InvalidCredentials`, so a status
+    /// alone never tells a disabled account from a wrong password. Retryable
+    /// infrastructure failures map to 503, configuration and internal
+    /// failures to 500.
+    #[must_use]
+    pub const fn http_status(self) -> u16 {
+        match self {
+            Self::InvalidInput => 400,
+            Self::InvalidCredentials
+            | Self::AccountDisabled
+            | Self::SecondFactorInvalid
+            | Self::TokenInvalid
+            | Self::TokenExpired
+            | Self::TokenReused
+            | Self::AuthenticatorCompromised
+            | Self::SessionRevoked => 401,
+            Self::AccountUnverified | Self::PermissionDenied => 403,
+            Self::MfaNotEnrolled | Self::Conflict | Self::OutboxClaimInvalid => 409,
+            Self::RateLimited => 429,
+            Self::RealmNotInitialized
+            | Self::StorageUnavailable
+            | Self::DependencyUnavailable
+            | Self::PoolExhausted => 503,
+            Self::SchemaIncompatible
+            | Self::MigrationIncomplete
+            | Self::CryptoFailure
+            | Self::Misconfigured
+            | Self::Internal => 500,
         }
     }
 }
@@ -127,6 +163,12 @@ impl AuthError {
     #[must_use]
     pub const fn retryable(&self) -> bool {
         self.retryable
+    }
+
+    /// Creates the failure for a disabled account or one pending deletion.
+    #[must_use]
+    pub const fn account_disabled() -> Self {
+        Self::new(ErrorCode::AccountDisabled, "account is disabled", false)
     }
 
     /// Creates a generic validation failure.
@@ -221,6 +263,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn http_status_never_separates_disabled_from_wrong_password() {
+        assert_eq!(
+            ErrorCode::AccountDisabled.http_status(),
+            ErrorCode::InvalidCredentials.http_status()
+        );
+        assert_eq!(ErrorCode::RateLimited.http_status(), 429);
+        assert_eq!(ErrorCode::PoolExhausted.http_status(), 503);
+        assert_eq!(ErrorCode::Internal.http_status(), 500);
+        assert!(
+            [
+                AuthError::invalid_input(),
+                AuthError::invalid_credentials(),
+                AuthError::storage_unavailable(),
+                AuthError::crypto_failure(),
+            ]
+            .iter()
+            .all(|error| (400..600).contains(&error.code().http_status()))
+        );
+    }
+
+    #[test]
     fn public_error_shape_is_stable() {
         insta::assert_json_snapshot!(AuthError::invalid_credentials(), @r###"
         {
@@ -240,6 +303,7 @@ mod tests {
             ErrorCode::InvalidInput,
             ErrorCode::InvalidCredentials,
             ErrorCode::AccountUnverified,
+            ErrorCode::AccountDisabled,
             ErrorCode::SecondFactorInvalid,
             ErrorCode::MfaNotEnrolled,
             ErrorCode::Conflict,

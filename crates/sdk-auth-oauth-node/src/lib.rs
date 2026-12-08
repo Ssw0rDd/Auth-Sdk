@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use sdk_auth_core::VerifiedFederatedClaims;
+use sdk_auth_core::{EmailEvidenceGrade, VerifiedFederatedClaims};
 use sdk_auth_error::AuthError;
 use sdk_auth_oauth::{
     GitHubProvider, GitHubProviderConfig, OidcProvider, OidcProviderConfig,
@@ -26,8 +26,11 @@ pub struct NodeVerifiedFederatedClaims {
     pub subject: String,
     /// Optional provider email attribute.
     pub email: Option<String>,
-    /// Whether the provider verified ownership of the email attribute.
+    /// Whether the provider is authoritative for the email and asserted ownership.
+    /// Provider-verified but mutable or external addresses report `false`.
     pub email_verified: bool,
+    /// `hint`, `provider_verified`, or `authoritative`.
+    pub email_evidence: String,
 }
 
 /// Native OpenID Connect adapter for a trusted Node.js server.
@@ -86,6 +89,70 @@ impl NodeOidcProvider {
                 redirect_uri,
             )
             .map_err(node_error)?,
+        )
+        .await
+    }
+
+    /// Discovers Microsoft Entra work and school accounts, rejecting personal accounts.
+    #[napi(factory)]
+    pub async fn microsoft_organizations(
+        client_id: String,
+        client_secret: String,
+        redirect_uri: String,
+    ) -> Result<Self> {
+        discover_oidc(
+            OidcProviderConfig::microsoft_organizations(
+                client_id,
+                SecretString::new(client_secret),
+                redirect_uri,
+            )
+            .map_err(node_error)?,
+        )
+        .await
+    }
+
+    /// Discovers the opt-in Microsoft profile that accepts every Entra tenant.
+    #[napi(factory)]
+    pub async fn microsoft_common(
+        client_id: String,
+        client_secret: String,
+        redirect_uri: String,
+    ) -> Result<Self> {
+        discover_oidc(
+            OidcProviderConfig::microsoft_common(
+                client_id,
+                SecretString::new(client_secret),
+                redirect_uri,
+            )
+            .map_err(node_error)?,
+        )
+        .await
+    }
+
+    /// Discovers Sign in with Apple. The client secret must be a current host-signed JWT.
+    #[napi(factory)]
+    pub async fn apple(
+        client_id: String,
+        client_secret: String,
+        redirect_uri: String,
+    ) -> Result<Self> {
+        discover_oidc(
+            OidcProviderConfig::apple(client_id, SecretString::new(client_secret), redirect_uri)
+                .map_err(node_error)?,
+        )
+        .await
+    }
+
+    /// Discovers LinkedIn's OpenID Connect metadata.
+    #[napi(factory)]
+    pub async fn linkedin(
+        client_id: String,
+        client_secret: String,
+        redirect_uri: String,
+    ) -> Result<Self> {
+        discover_oidc(
+            OidcProviderConfig::linkedin(client_id, SecretString::new(client_secret), redirect_uri)
+                .map_err(node_error)?,
         )
         .await
     }
@@ -244,7 +311,13 @@ fn verified_claims_result(claims: VerifiedFederatedClaims) -> NodeVerifiedFedera
         issuer: claims.issuer,
         subject: claims.subject,
         email: claims.email,
-        email_verified: claims.email_verified,
+        email_verified: claims.email_evidence.permits_registration(),
+        email_evidence: match claims.email_evidence {
+            EmailEvidenceGrade::Hint => "hint",
+            EmailEvidenceGrade::ProviderVerified => "provider_verified",
+            EmailEvidenceGrade::Authoritative => "authoritative",
+        }
+        .to_owned(),
     }
 }
 
@@ -266,9 +339,11 @@ mod tests {
             issuer: "https://github.com".to_owned(),
             subject: "42".to_owned(),
             email: None,
-            email_verified: false,
+            email_evidence: EmailEvidenceGrade::Hint,
         });
         assert_eq!(projected.subject, "42");
+        assert!(!projected.email_verified);
+        assert_eq!(projected.email_evidence, "hint");
         assert_eq!(projected.email, None);
     }
 }

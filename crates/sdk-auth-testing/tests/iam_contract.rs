@@ -1,14 +1,19 @@
 //! Cross-adapter IAM, API-key and authorization contract.
 
+// Exercises are public so database adapters can call them through
+// `sdk_auth_testing::contracts`; the exercise names document them.
+#![allow(missing_docs)]
+
 use std::sync::Arc;
 
 use chrono::{Duration, TimeZone as _, Utc};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sdk_auth_authorization::{PermissionDefinition, PermissionKey, PrincipalId, Role, RoleKey};
 use sdk_auth_core::{
-    AuthConfig, AuthorizationCredential, AuthorizeRequest, BeginTotpEnrollmentRequest,
-    BootstrapIam, ClaimEventsRequest, Clock, ConfirmTotpEnrollmentRequest, IamAdminProof,
-    LoginOutcome, LoginRequest, MfaManagementProof, RegisterRequest, SdkAuth, SdkStore,
+    ApplicationPermissionSpec, AuthConfig, AuthorizationCredential, AuthorizeRequest,
+    BeginTotpEnrollmentRequest, BootstrapIam, ClaimEventsRequest, Clock,
+    ConfirmTotpEnrollmentRequest, IamAdminProof, ImportLegacyUserRequest, LoginOutcome,
+    LoginRequest, MfaManagementProof, ReconcileApplicationRole, RegisterRequest, SdkAuth, SdkStore,
     SecondFactorProof,
 };
 use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
@@ -18,7 +23,7 @@ use sdk_auth_sqlite::SqliteAuthStore;
 use sdk_auth_testing::ManualClock;
 use sdk_auth_types::{
     AuthEvent, AuthEventKind, DeviceContext, EventId, PermissionId, RealmId, RoleId, SecretBytes,
-    SecretString,
+    SecretString, UserId,
 };
 use sha1::Sha1;
 
@@ -74,6 +79,7 @@ async fn enrolled_admin(sdk: &SdkAuth, clock: Arc<ManualClock>) -> Result<AdminF
             realm_id,
             email: "owner@example.com".to_owned(),
             password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     sdk.identity()
@@ -132,7 +138,7 @@ async fn enrolled_admin(sdk: &SdkAuth, clock: Arc<ManualClock>) -> Result<AdminF
     })
 }
 
-pub(crate) async fn exercise<T>(store: Arc<T>) -> Result<(), AuthError>
+pub async fn exercise<T>(store: Arc<T>) -> Result<(), AuthError>
 where
     T: SdkStore + 'static,
 {
@@ -163,6 +169,83 @@ where
     assert_eq!(
         duplicate.err().map(|error| error.code()),
         Some(ErrorCode::Conflict)
+    );
+
+    let migrated_admin_id = UserId::new();
+    sdk.identity()
+        .import_legacy_user(ImportLegacyUserRequest {
+            realm_id: admin.realm_id,
+            user_id: migrated_admin_id,
+            email: "migrated-admin@example.com".to_owned(),
+            created_at: clock.now() - Duration::days(365),
+        })
+        .await?;
+
+    let application_role = || -> Result<ReconcileApplicationRole, AuthError> {
+        Ok(ReconcileApplicationRole {
+            role_key: RoleKey::parse("golive_admin")?,
+            name: "GoLive administrator".to_owned(),
+            description: "Operates the GoLive application".to_owned(),
+            permissions: [
+                ("admin:read", "Read GoLive administration state"),
+                ("admin:write", "Change GoLive administration state"),
+                ("rooms:moderate", "Moderate GoLive rooms"),
+            ]
+            .into_iter()
+            .map(|(key, description)| {
+                Ok(ApplicationPermissionSpec {
+                    key: PermissionKey::parse(key)?,
+                    description: description.to_owned(),
+                })
+            })
+            .collect::<Result<Vec<_>, AuthError>>()?,
+            principals: vec![
+                PrincipalId::User(admin.user_id),
+                PrincipalId::User(migrated_admin_id),
+            ],
+        })
+    };
+    let reconciled = sdk
+        .iam()
+        .reconcile_application_role(admin.proof()?, application_role()?)
+        .await?;
+    let retried = sdk
+        .iam()
+        .reconcile_application_role(admin.proof()?, application_role()?)
+        .await?;
+    assert_eq!(reconciled.role.id(), retried.role.id());
+    assert_eq!(
+        reconciled
+            .permissions
+            .iter()
+            .map(PermissionDefinition::id)
+            .collect::<Vec<_>>(),
+        retried
+            .permissions
+            .iter()
+            .map(PermissionDefinition::id)
+            .collect::<Vec<_>>()
+    );
+    for permission in ["admin:read", "admin:write", "rooms:moderate"] {
+        let grant = sdk
+            .authorization()
+            .authorize(AuthorizeRequest::new(
+                admin.realm_id,
+                AuthorizationCredential::UserAccessToken(SecretString::new(&admin.access_token)),
+                PermissionKey::parse(permission)?,
+            ))
+            .await?;
+        assert_eq!(grant.principal(), PrincipalId::User(admin.user_id));
+    }
+    let migrated_permissions = audit_store
+        .principal_permissions(admin.realm_id, PrincipalId::User(migrated_admin_id))
+        .await?;
+    assert_eq!(
+        migrated_permissions,
+        ["admin:read", "admin:write", "rooms:moderate"]
+            .into_iter()
+            .map(PermissionKey::parse)
+            .collect::<Result<Vec<_>, _>>()?
     );
 
     let application_permission = sdk
@@ -381,8 +464,8 @@ where
         Some(ErrorCode::Conflict)
     );
 
-    assert_eq!(sdk.iam().list_permissions(admin.proof()?).await?.len(), 8);
-    assert_eq!(sdk.iam().list_roles(admin.proof()?).await?.len(), 2);
+    assert_eq!(sdk.iam().list_permissions(admin.proof()?).await?.len(), 11);
+    assert_eq!(sdk.iam().list_roles(admin.proof()?).await?.len(), 3);
     assert_eq!(
         sdk.iam().list_service_accounts(admin.proof()?).await?.len(),
         1
@@ -416,7 +499,7 @@ where
     );
     assert!(audit_records.iter().any(|record| record.kind
         == sdk_auth_types::AuthEventKind::LoginSucceeded
-        && record.outbox_event_id.is_none()));
+        && record.outbox_event_id.is_some()));
     assert!(audit_records.iter().any(|record| record.kind
         == sdk_auth_types::AuthEventKind::EmailVerified
         && record.outbox_event_id.is_none()));
@@ -437,7 +520,7 @@ where
         .await?;
     assert!(post_logout.iter().any(|record| {
         record.kind == sdk_auth_types::AuthEventKind::SessionRevoked
-            && record.outbox_event_id.is_none()
+            && record.outbox_event_id.is_some()
     }));
     assert_ne!(admin.user_id, sdk_auth_types::UserId::new());
     Ok(())
@@ -453,7 +536,7 @@ async fn sqlite_iam_contract() -> Result<(), AuthError> {
     exercise(Arc::new(SqliteAuthStore::in_memory()?)).await
 }
 
-pub(crate) async fn bootstrap_race<T>(store: Arc<T>) -> Result<(), AuthError>
+pub async fn bootstrap_race<T>(store: Arc<T>) -> Result<(), AuthError>
 where
     T: SdkStore + 'static,
 {
@@ -469,6 +552,7 @@ where
             realm_id,
             email: "race@example.com".to_owned(),
             password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     let mut tasks = Vec::new();

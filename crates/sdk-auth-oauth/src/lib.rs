@@ -1,17 +1,24 @@
 //! Server-side OAuth 2.0 and OpenID Connect provider adapters.
 
 use async_trait::async_trait;
-use sdk_auth_core::VerifiedFederatedClaims;
+use sdk_auth_core::{EmailEvidenceGrade, VerifiedFederatedClaims};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::SecretString;
 use serde::Deserialize;
-use url::Url;
+use url::{Host, Url};
 
+mod catalog;
 mod github;
 mod oidc;
+mod registry;
 
+pub use catalog::{
+    BuiltInProvider, CapabilitySupport, ProviderCapabilities, ProviderDescriptor, ProviderId,
+    ProviderProtocol, ProviderResponseMode, built_in_adapter_available, built_in_provider,
+};
 pub use github::{GitHubProvider, GitHubProviderConfig};
 pub use oidc::{OidcProvider, OidcProviderConfig};
+pub use registry::ProviderRegistry;
 
 /// Secrets retained by a trusted BFF while constructing an authorization request.
 #[derive(Debug)]
@@ -57,7 +64,7 @@ pub(crate) struct OidcClaims {
     issuer: String,
     subject: String,
     email: Option<String>,
-    email_verified: bool,
+    email_evidence: EmailEvidenceGrade,
 }
 
 pub(crate) fn map_oidc_claims(claims: OidcClaims) -> Result<VerifiedFederatedClaims, AuthError> {
@@ -68,8 +75,12 @@ pub(crate) fn map_oidc_claims(claims: OidcClaims) -> Result<VerifiedFederatedCla
         provider_id: claims.provider_id,
         issuer: claims.issuer,
         subject: claims.subject,
+        email_evidence: if claims.email.is_some() {
+            claims.email_evidence
+        } else {
+            EmailEvidenceGrade::Hint
+        },
         email: claims.email,
-        email_verified: claims.email_verified,
     })
 }
 
@@ -111,7 +122,12 @@ pub(crate) fn map_github_identity(
         provider_id: "github".to_owned(),
         issuer: "https://github.com".to_owned(),
         subject: identity.id.to_string(),
-        email_verified: email.is_some(),
+        // GitHub only lists an address as verified after the user proved control of it.
+        email_evidence: if email.is_some() {
+            EmailEvidenceGrade::Authoritative
+        } else {
+            EmailEvidenceGrade::Hint
+        },
         email,
     })
 }
@@ -133,11 +149,18 @@ pub(crate) fn dependency_unavailable() -> AuthError {
 }
 
 pub(crate) fn validate_redirect_uri(value: &str) -> Result<Url, AuthError> {
+    if value
+        .chars()
+        .any(|character| character == '\\' || character.is_whitespace() || character.is_control())
+    {
+        return Err(AuthError::invalid_input());
+    }
     let url = Url::parse(value).map_err(|_| AuthError::invalid_input())?;
-    let loopback = url
-        .host_str()
-        .and_then(|host| host.parse::<std::net::IpAddr>().ok())
-        .is_some_and(|address| address.is_loopback());
+    let loopback = match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        Some(Host::Domain(_)) | None => false,
+    };
     if url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -181,9 +204,10 @@ mod tests {
             issuer: "https://accounts.google.com".to_owned(),
             subject: "109876543210987654321".to_owned(),
             email: Some("old@example.com".to_owned()),
-            email_verified: true,
+            email_evidence: EmailEvidenceGrade::ProviderVerified,
         })?;
         assert_eq!(google.subject, "109876543210987654321");
+        assert_eq!(google.email_evidence, EmailEvidenceGrade::ProviderVerified);
 
         let github = map_github_identity(GitHubIdentity {
             id: 42,
@@ -196,7 +220,7 @@ mod tests {
         })?;
         assert_eq!(github.subject, "42");
         assert_ne!(github.subject, "renameable-login");
-        assert!(github.email_verified);
+        assert_eq!(github.email_evidence, EmailEvidenceGrade::Authoritative);
         Ok(())
     }
 
@@ -219,7 +243,43 @@ mod tests {
             ],
         })?;
         assert_eq!(claims.email, None);
-        assert!(!claims.email_verified);
+        assert_eq!(claims.email_evidence, EmailEvidenceGrade::Hint);
+        assert_ne!(claims.subject, "octo");
+        Ok(())
+    }
+
+    #[test]
+    fn github_user_payload_email_is_not_identity_or_verified_email() -> Result<(), AuthError> {
+        let identity: GitHubIdentity =
+            serde_json::from_str(r#"{"id":42,"login":"octo","email":"public@example.com"}"#)
+                .map_err(|_| AuthError::invalid_input())?;
+        assert!(identity.emails.is_empty());
+        let claims = map_github_identity(identity)?;
+        assert_eq!(claims.subject, "42");
+        assert_eq!(claims.email, None);
+        assert_eq!(claims.email_evidence, EmailEvidenceGrade::Hint);
+        assert_ne!(claims.subject, "public@example.com");
+        Ok(())
+    }
+
+    #[test]
+    fn oidc_subject_stays_stable_when_the_email_changes() -> Result<(), AuthError> {
+        let first = map_oidc_claims(OidcClaims {
+            provider_id: "google".to_owned(),
+            issuer: "https://accounts.google.com".to_owned(),
+            subject: "stable-subject".to_owned(),
+            email: Some("old@example.com".to_owned()),
+            email_evidence: EmailEvidenceGrade::Authoritative,
+        })?;
+        let second = map_oidc_claims(OidcClaims {
+            provider_id: "google".to_owned(),
+            issuer: "https://accounts.google.com".to_owned(),
+            subject: "stable-subject".to_owned(),
+            email: Some("new@example.com".to_owned()),
+            email_evidence: EmailEvidenceGrade::Authoritative,
+        })?;
+        assert_eq!(first.subject, second.subject);
+        assert_ne!(first.email, second.email);
         Ok(())
     }
 
@@ -275,6 +335,93 @@ mod tests {
         assert!(parameters.contains_key("code_challenge"));
         assert!(!url.as_str().contains(verifier));
         assert!(!url.as_str().contains("client-secret"));
+        assert_eq!(
+            parameters.get("scope").map(|value| value.as_ref()),
+            Some("read:user user:email")
+        );
+        assert!(!parameters.contains_key("nonce"));
+        assert!(!url.as_str().contains("repo"));
+        assert_eq!(
+            parameters.get("redirect_uri").map(|value| value.as_ref()),
+            Some("https://app.example.com/auth/github/callback")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_redirect_rejects_public_http_userinfo_and_fragment() -> Result<(), AuthError> {
+        for value in [
+            "http://app.example.com/callback",
+            "https://user:secret@app.example.com/callback",
+            "https://app.example.com/callback#fragment",
+        ] {
+            assert!(
+                GitHubProviderConfig::new(
+                    "client-id",
+                    SecretString::new("client-secret"),
+                    value,
+                    "sdk-auth-tests",
+                )
+                .is_err()
+            );
+        }
+        GitHubProviderConfig::new(
+            "client-id",
+            SecretString::new("client-secret"),
+            "http://127.0.0.1:8080/callback",
+            "sdk-auth-tests",
+        )?;
+        for value in [
+            "http://localhost/callback",
+            "http://127.0.0.1.evil.example/callback",
+            "http://[::ffff:127.0.0.1]/callback",
+            "javascript:alert(1)",
+            "https://app.example.com/callback\\@evil.example",
+            "https://app.example.com\\@evil.example",
+            "https://app.example.com/callback?next=http://evil.example#fragment",
+            "",
+            "https://",
+        ] {
+            let parsed = validate_redirect_uri(value);
+            assert!(parsed.is_err(), "{value} was accepted");
+        }
+        let loopback = validate_redirect_uri("http://[::1]/callback")?;
+        assert_eq!(loopback.scheme(), "http");
+        assert!(matches!(
+            loopback.host(),
+            Some(url::Host::Ipv6(address)) if address.is_loopback()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn github_authorization_rejects_short_state_and_plain_pkce() -> Result<(), AuthError> {
+        let provider = GitHubProvider::new(GitHubProviderConfig::new(
+            "client-id",
+            SecretString::new("client-secret"),
+            "https://app.example.com/auth/github/callback",
+            "sdk-auth-tests",
+        )?)?;
+        let verifier = "verifier-verifier-verifier-verifier-verifier-1234";
+        let state = "state-state-state-state-state-state-state-state";
+        assert!(
+            provider
+                .authorization_url(ProviderAuthorizationRequest {
+                    state: SecretString::new("short-state"),
+                    nonce: SecretString::new("ignored-by-github-oauth"),
+                    pkce_verifier: SecretString::new(verifier),
+                })
+                .is_err()
+        );
+        assert!(
+            provider
+                .authorization_url(ProviderAuthorizationRequest {
+                    state: SecretString::new(state),
+                    nonce: SecretString::new("ignored-by-github-oauth"),
+                    pkce_verifier: SecretString::new("plain verifier with spaces............"),
+                })
+                .is_err()
+        );
         Ok(())
     }
 }

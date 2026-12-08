@@ -3,26 +3,40 @@
 use std::sync::Arc;
 
 use sdk_auth_crypto::{
-    CryptoProvider, CryptoProviderMetadata, PasswordEngine, SecretVault, TokenGenerator,
+    CryptoProvider, CryptoProviderMetadata, EmailOtpCodeEngine, PasswordEngine, SecretVault,
+    TokenGenerator,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 
 use crate::{
-    AuditService, AuditStore, AuthConfig, AuthService, AuthStore, AuthenticationService,
-    AuthenticatorService, AuthorizationConfig, AuthorizationService, Clock, FederationConfig,
-    FederationService, FederationStore, IamService, IamStore, IdentityService, LeasedEventStore,
-    OutboxService, PasskeyService, PasskeyStore, RateLimitStore, RecoveryService, SessionService,
-    SystemClock, UnitOfWorkCapabilities, UnitOfWorkStore, WebAuthnEngine,
+    AuditService, AuditStore, AuthConfig, AuthFlowService, AuthFlowStore, AuthService, AuthStore,
+    AuthenticationService, AuthenticatorService, AuthorizationConfig, AuthorizationService,
+    BlockingExecutor, Clock, EmailOtpStore, FederationConfig, FederationService, FederationStore,
+    IamService, IamStore, IdentityService, LeasedEventStore, OutboxService, PasskeyService,
+    PasskeyStore, RateLimitStore, RecoveryService, SessionService, SystemClock,
+    UnitOfWorkCapabilities, UnitOfWorkStore, WebAuthnEngine,
 };
 
 /// Composite adapter implemented by production and test storage crates.
 pub trait SdkStore:
-    AuthStore + FederationStore + IamStore + AuditStore + LeasedEventStore + UnitOfWorkStore
+    AuthStore
+    + AuthFlowStore
+    + FederationStore
+    + IamStore
+    + AuditStore
+    + LeasedEventStore
+    + UnitOfWorkStore
 {
 }
 
 impl<T> SdkStore for T where
-    T: AuthStore + FederationStore + IamStore + AuditStore + LeasedEventStore + UnitOfWorkStore
+    T: AuthStore
+        + AuthFlowStore
+        + FederationStore
+        + IamStore
+        + AuditStore
+        + LeasedEventStore
+        + UnitOfWorkStore
 {
 }
 
@@ -41,6 +55,7 @@ pub struct SdkAuth {
     iam: IamService,
     authorization: AuthorizationService,
     passkeys: Option<PasskeyService>,
+    flows: AuthFlowService,
 }
 
 impl SdkAuth {
@@ -137,12 +152,63 @@ impl SdkAuth {
     pub const fn passkeys(&self) -> Option<&PasskeyService> {
         self.passkeys.as_ref()
     }
+
+    /// Assembles everything the SDK stores about the signed-in account, for
+    /// its owner: account, sessions, trusted devices, linked identities,
+    /// passkeys and the most recent security events. Requires fresh proof.
+    /// Never includes secrets, token digests or network fingerprints.
+    #[tracing::instrument(name = "sdk_auth.export_account_data", skip_all)]
+    pub async fn export_account_data(
+        &self,
+        realm_id: sdk_auth_types::RealmId,
+        access_token: &sdk_auth_types::SecretString,
+        proof: &crate::AuthenticatorManagementProof,
+    ) -> Result<crate::AccountDataExport, sdk_auth_error::AuthError> {
+        let (account, sessions, devices, now) = self
+            .legacy_authentication
+            .export_base(realm_id, access_token, proof)
+            .await?;
+        let user_id = sdk_auth_types::UserId::parse(&account.id)
+            .map_err(|_| sdk_auth_error::AuthError::storage_unavailable())?;
+        let identities = self
+            .federation
+            .list_identities(realm_id, access_token)
+            .await?;
+        let passkeys = match &self.passkeys {
+            Some(passkeys) => passkeys.list(realm_id, access_token).await?,
+            None => Vec::new(),
+        };
+        let mut audit = self
+            .audit
+            .user_records(realm_id, user_id, crate::EXPORT_AUDIT_LIMIT + 1)
+            .await?;
+        let audit_truncated = audit.len() > crate::EXPORT_AUDIT_LIMIT as usize;
+        audit.truncate(crate::EXPORT_AUDIT_LIMIT as usize);
+        Ok(crate::AccountDataExport {
+            format_version: 1,
+            generated_at: now,
+            account,
+            sessions: sessions.into_iter().map(Into::into).collect(),
+            trusted_devices: devices.into_iter().map(Into::into).collect(),
+            federated_identities: identities.into_iter().map(Into::into).collect(),
+            passkeys: passkeys.into_iter().map(Into::into).collect(),
+            audit: audit.into_iter().map(Into::into).collect(),
+            audit_truncated,
+        })
+    }
+
+    /// Resumable mechanism-neutral authentication flow service.
+    #[must_use]
+    pub const fn flows(&self) -> &AuthFlowService {
+        &self.flows
+    }
 }
 
 /// Builder for [`SdkAuth`].
 #[derive(Default)]
 pub struct SdkAuthBuilder {
     auth_store: Option<Arc<dyn AuthStore>>,
+    auth_flow_store: Option<Arc<dyn AuthFlowStore>>,
     federation_store: Option<Arc<dyn FederationStore>>,
     iam_store: Option<Arc<dyn IamStore>>,
     audit_store: Option<Arc<dyn AuditStore>>,
@@ -151,7 +217,10 @@ pub struct SdkAuthBuilder {
     unit_of_work_capabilities: Option<UnitOfWorkCapabilities>,
     crypto_provider: Option<Arc<dyn CryptoProvider>>,
     password_engine: Option<Arc<dyn PasswordEngine>>,
+    blocking: Option<Arc<dyn BlockingExecutor>>,
     token_generator: Option<Arc<dyn TokenGenerator>>,
+    email_otp_engine: Option<Arc<dyn EmailOtpCodeEngine>>,
+    email_otp_store: Option<Arc<dyn EmailOtpStore>>,
     secret_vault: Option<Arc<dyn SecretVault>>,
     clock: Option<Arc<dyn Clock>>,
     auth_config: Option<AuthConfig>,
@@ -170,6 +239,7 @@ impl SdkAuthBuilder {
     {
         self.unit_of_work_capabilities = Some(store.unit_of_work_capabilities());
         self.auth_store = Some(store.clone());
+        self.auth_flow_store = Some(store.clone());
         self.federation_store = Some(store.clone());
         self.iam_store = Some(store.clone());
         self.audit_store = Some(store.clone());
@@ -184,6 +254,13 @@ impl SdkAuthBuilder {
     #[must_use]
     pub fn rate_limit_store(mut self, store: Arc<dyn RateLimitStore>) -> Self {
         self.rate_limit_store = Some(store);
+        self
+    }
+
+    /// Overrides resumable-flow persistence with a dedicated adapter.
+    #[must_use]
+    pub fn auth_flow_store(mut self, store: Arc<dyn AuthFlowStore>) -> Self {
+        self.auth_flow_store = Some(store);
         self
     }
 
@@ -205,10 +282,32 @@ impl SdkAuthBuilder {
         self
     }
 
+    /// Runs password hashing on `executor` instead of the calling async task.
+    /// Hosts with a runtime should always set one; see [`BlockingExecutor`].
+    #[must_use]
+    pub fn blocking_executor(mut self, executor: Arc<dyn BlockingExecutor>) -> Self {
+        self.blocking = Some(executor);
+        self
+    }
+
     /// Supplies the cryptographically secure token generator.
     #[must_use]
     pub fn token_generator(mut self, value: Arc<dyn TokenGenerator>) -> Self {
         self.token_generator = Some(value);
+        self
+    }
+
+    /// Supplies the keyed generator and verifier for passwordless email codes.
+    #[must_use]
+    pub fn email_otp_engine(mut self, value: Arc<dyn EmailOtpCodeEngine>) -> Self {
+        self.email_otp_engine = Some(value);
+        self
+    }
+
+    /// Supplies passwordless email-code persistence and atomic completion.
+    #[must_use]
+    pub fn email_otp_store(mut self, value: Arc<dyn EmailOtpStore>) -> Self {
+        self.email_otp_store = Some(value);
         self
     }
 
@@ -264,6 +363,7 @@ impl SdkAuthBuilder {
     /// Validates all dependencies and constructs the composed SDK.
     pub fn build(self) -> Result<SdkAuth, AuthError> {
         let auth_store = self.auth_store.ok_or_else(misconfigured)?;
+        let auth_flow_store = self.auth_flow_store.ok_or_else(misconfigured)?;
         let federation_store = self.federation_store.ok_or_else(misconfigured)?;
         let iam_store = self.iam_store.ok_or_else(misconfigured)?;
         let audit_store = self.audit_store.ok_or_else(misconfigured)?;
@@ -315,17 +415,30 @@ impl SdkAuthBuilder {
         }
         let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock));
         let auth_config = self.auth_config.unwrap_or_default();
-        let legacy_authentication = Arc::new(
-            AuthService::builder()
-                .store(auth_store)
-                .rate_limit_store(rate_limit_store)
-                .password_engine(password_engine)
-                .token_generator(Arc::clone(&token_generator))
-                .secret_vault(secret_vault)
-                .clock(Arc::clone(&clock))
-                .config(auth_config.clone())
-                .build()?,
-        );
+        auth_config.validate()?;
+        let flows = AuthFlowService::new(
+            auth_flow_store,
+            Arc::clone(&clock),
+            auth_config.auth_flow_ttl,
+        )?;
+        let mut authentication_builder = AuthService::builder()
+            .store(auth_store)
+            .rate_limit_store(rate_limit_store)
+            .password_engine(password_engine)
+            .token_generator(Arc::clone(&token_generator))
+            .secret_vault(secret_vault)
+            .clock(Arc::clone(&clock))
+            .config(auth_config.clone());
+        if let Some(executor) = self.blocking {
+            authentication_builder = authentication_builder.blocking_executor(executor);
+        }
+        if let Some(engine) = self.email_otp_engine {
+            authentication_builder = authentication_builder.email_otp_engine(engine);
+        }
+        if let Some(store) = self.email_otp_store {
+            authentication_builder = authentication_builder.email_otp_store(store);
+        }
+        let legacy_authentication = Arc::new(authentication_builder.build()?);
         let federation = FederationService::with_clock(
             Arc::clone(&legacy_authentication),
             federation_store,
@@ -375,6 +488,7 @@ impl SdkAuthBuilder {
             iam,
             authorization,
             passkeys,
+            flows,
         })
     }
 }

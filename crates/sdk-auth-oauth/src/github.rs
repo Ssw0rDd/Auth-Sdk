@@ -18,6 +18,9 @@ const AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const USER_URL: &str = "https://api.github.com/user";
 const EMAILS_URL: &str = "https://api.github.com/user/emails";
+/// Current supported GitHub REST API version.
+/// <https://docs.github.com/en/rest/about-the-rest-api/api-versions>
+const GITHUB_API_VERSION: &str = "2026-03-10";
 const MAX_PROVIDER_BODY_BYTES: usize = 256 * 1024;
 
 /// GitHub OAuth application configuration with a fixed callback.
@@ -136,7 +139,7 @@ impl ProviderAdapter for GitHubProvider {
             .bearer_auth(access_token.expose_secret())
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .header(reqwest::header::USER_AGENT, &self.config.user_agent)
-            .header("X-GitHub-Api-Version", "2026-03-10")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
             .send()
             .await
             .map_err(|_| dependency_unavailable())?;
@@ -150,7 +153,7 @@ impl ProviderAdapter for GitHubProvider {
             .bearer_auth(access_token.expose_secret())
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .header(reqwest::header::USER_AGENT, &self.config.user_agent)
-            .header("X-GitHub-Api-Version", "2026-03-10")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
             .send()
             .await
             .map_err(|_| dependency_unavailable())?;

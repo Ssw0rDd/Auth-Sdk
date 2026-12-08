@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_types::{
     DeviceContext, MfaEnrollmentId, OpaqueToken, RealmId, SecretString, Session, TokenPair,
-    TrustedDevice, TrustedDeviceId, User,
+    TrustedDevice, TrustedDeviceId, User, UserId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,35 @@ pub struct RegisterRequest {
     pub email: String,
     /// Plaintext password held in zeroizing memory.
     pub password: SecretString,
+    /// Request metadata. Its network fingerprint feeds the per-network
+    /// sign-up limit (`AuthConfig::signup_network_attempts`).
+    pub device: DeviceContext,
+}
+
+/// One legacy identity staged by a trusted offline migration host.
+///
+/// No legacy password hash is accepted. The service creates an unknown random
+/// credential and leaves the email unverified, so the person must verify the
+/// address and complete password recovery before first login.
+#[derive(Debug)]
+pub struct ImportLegacyUserRequest {
+    /// Realm receiving the imported identity.
+    pub realm_id: RealmId,
+    /// Stable legacy UUID that must remain the application identity.
+    pub user_id: UserId,
+    /// Operator-reviewed email mapping for the legacy account.
+    pub email: String,
+    /// Original account creation timestamp retained for audit continuity.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Idempotent result of staging one legacy identity.
+#[derive(Debug)]
+pub enum LegacyUserImportOutcome {
+    /// This invocation created the user and a delivery-only verification challenge.
+    Imported(Registration),
+    /// The exact UUID/email pair had already been staged by an earlier invocation.
+    AlreadyPresent(User),
 }
 
 /// Successful registration and its one-time verification dispatch.
@@ -43,6 +72,53 @@ pub struct LoginRequest {
     pub device: DeviceContext,
     /// Optional rotating token that can satisfy MFA after password verification.
     pub trusted_device_token: Option<SecretString>,
+}
+
+/// Requests delivery of an optional email one-time code.
+#[derive(Debug)]
+pub struct RequestEmailOtpRequest {
+    /// Realm in which the email is resolved.
+    pub realm_id: RealmId,
+    /// Untrusted email input.
+    pub email: String,
+    /// Host-generated privacy-preserving network fingerprint.
+    pub network_hash: Option<String>,
+    /// Host-generated privacy-preserving device fingerprint.
+    pub device_hash: Option<String>,
+}
+
+/// Secret email OTP material returned only to a trusted delivery adapter.
+#[derive(Debug)]
+pub struct EmailOtpDelivery {
+    /// Address bound to the account or newly accepted signup, never the raw lookup text.
+    pub recipient_email: String,
+    /// Eight-digit single-use code.
+    pub code: SecretString,
+    /// Time after which the code is rejected.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Enumeration-resistant result of requesting an email OTP.
+#[derive(Debug)]
+pub struct RequestEmailOtpOutcome {
+    /// Delivery exists only when policy permits login or signup for the email.
+    /// Browser-facing adapters must always return the same public response.
+    pub delivery: Option<EmailOtpDelivery>,
+}
+
+/// Completes email OTP authentication on a trusted server.
+#[derive(Debug)]
+pub struct CompleteEmailOtpRequest {
+    /// Realm that owns the challenge.
+    pub realm_id: RealmId,
+    /// Email to which the code was delivered.
+    pub email: String,
+    /// Eight-digit single-use code.
+    pub code: SecretString,
+    /// Whether the caller requests the longer session lifetime.
+    pub remember_me: bool,
+    /// Minimal device context supplied by the host.
+    pub device: DeviceContext,
 }
 
 /// Result of the password phase of a login.
@@ -224,6 +300,32 @@ pub struct RefreshRequest {
     pub refresh_token: SecretString,
 }
 
+/// Authenticated password replacement requiring fresh proof.
+#[derive(Debug)]
+pub struct ChangePasswordRequest {
+    /// Realm that owns the account.
+    pub realm_id: RealmId,
+    /// Current session bearer, retained by the BFF.
+    pub access_token: SecretString,
+    /// Current password, independently verified for this operation.
+    pub current_password: SecretString,
+    /// Fresh factor required when MFA is enabled.
+    pub second_factor: Option<SecondFactorProof>,
+    /// Replacement password held in zeroizing memory.
+    pub new_password: SecretString,
+}
+
+/// Secret-free account capabilities for a first-party management UI.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountSecurityState {
+    /// Whether the primary email is verified.
+    pub email_verified: bool,
+    /// Whether a local password exists (federated accounts may not have one).
+    pub has_password: bool,
+    /// Whether an active TOTP factor exists; independent of session assurance.
+    pub mfa_enabled: bool,
+}
+
 /// Password reset completion request.
 #[derive(Debug)]
 pub struct ResetPasswordRequest {
@@ -235,6 +337,61 @@ pub struct ResetPasswordRequest {
     pub new_password: SecretString,
 }
 
+/// Asks to move the account to a new email address.
+#[derive(Debug)]
+pub struct RequestEmailChangeRequest {
+    /// Realm that owns the account.
+    pub realm_id: RealmId,
+    /// Current session bearer.
+    pub access_token: SecretString,
+    /// Address the account moves to after it is confirmed.
+    pub new_email: String,
+    /// Fresh proof of the account owner.
+    pub proof: crate::AuthenticatorManagementProof,
+}
+
+/// A confirmed email change and the undo link for the previous address.
+#[derive(Debug)]
+pub struct EmailChangeConfirmation {
+    /// Account after the change. Every session was revoked.
+    pub user: User,
+    /// Send this to the previous address: it undoes the change.
+    pub revert: ChallengeDispatch,
+}
+
+/// Asks to delete the account after the configured grace period.
+#[derive(Debug)]
+pub struct AccountDeletionRequest {
+    /// Realm that owns the account.
+    pub realm_id: RealmId,
+    /// Current session bearer.
+    pub access_token: SecretString,
+    /// Fresh proof of the account owner.
+    pub proof: crate::AuthenticatorManagementProof,
+}
+
+/// A scheduled deletion and the link that undoes it.
+#[derive(Debug)]
+pub struct ScheduledAccountDeletion {
+    /// When the account is deleted for good.
+    pub delete_at: DateTime<Utc>,
+    /// Send this to the account address: it restores the account until `delete_at`.
+    pub restore: ChallengeDispatch,
+}
+
+/// Sets the first local password of an account that has none.
+#[derive(Debug)]
+pub struct SetPasswordRequest {
+    /// Realm that owns the account.
+    pub realm_id: RealmId,
+    /// Current session bearer.
+    pub access_token: SecretString,
+    /// The new password, held in zeroizing memory.
+    pub new_password: SecretString,
+    /// Fresh proof: [`crate::AuthenticatorManagementProof::RecentSignIn`] or a fresh passkey session.
+    pub proof: crate::AuthenticatorManagementProof,
+}
+
 /// Kind of one-time authentication challenge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -243,11 +400,15 @@ pub enum ChallengeKind {
     EmailVerification,
     /// Challenge that authorizes a password replacement.
     PasswordReset,
+    /// Undoes a self-service account deletion during its grace period.
+    AccountRestore,
 }
 
 /// Secret challenge returned only to a trusted delivery adapter.
 #[derive(Debug)]
 pub struct ChallengeDispatch {
+    /// Address bound to the account that owns the challenge.
+    pub recipient_email: String,
     /// One-time bearer secret.
     pub token: OpaqueToken,
     /// Time after which the challenge is rejected.

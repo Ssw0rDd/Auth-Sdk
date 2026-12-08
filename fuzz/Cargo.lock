@@ -1042,7 +1042,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sdk-auth-authorization"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "sdk-auth-error",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1063,13 +1063,16 @@ dependencies = [
  "sdk-auth-types",
  "sdk-auth-validation",
  "serde",
+ "serde_json",
  "tracing",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "sdk-auth-crypto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1084,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-error"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "thiserror 2.0.19",
@@ -1107,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-mfa"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hmac",
  "rand_core 0.6.4",
@@ -1121,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-types"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "email_address",
@@ -1133,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-validation"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "regex",
@@ -1146,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-auth-webauthn"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "sdk-auth-core",
  "sdk-auth-error",
@@ -1154,6 +1157,7 @@ dependencies = [
  "serde_json",
  "url",
  "webauthn-rs",
+ "webauthn-rs-proto",
 ]
 
 [[package]]

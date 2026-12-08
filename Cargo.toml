@@ -1,6 +1,8 @@
 [workspace]
 members = [
+    "crates/sdk-auth",
     "crates/sdk-auth-authorization",
+    "crates/sdk-auth-axum",
     "crates/sdk-auth-core",
     "crates/sdk-auth-crypto",
     "crates/sdk-auth-error",
@@ -13,6 +15,7 @@ members = [
     "crates/sdk-auth-redis",
     "crates/sdk-auth-sqlite",
     "crates/sdk-auth-migrate",
+    "crates/sdk-auth-server",
     "crates/sdk-auth-testing",
     "crates/sdk-auth-types",
     "crates/sdk-auth-validation",
@@ -24,9 +27,12 @@ members = [
 # API requires native OpenSSL; `sdk-auth-node` includes that adapter and must be
 # distributed as a prebuilt native package before public release. Full
 # maintainers' builds continue to use `--workspace` and exercise both native
-# crates explicitly.
+# crates explicitly. The `sdk-auth` umbrella crate is excluded for the same
+# reason: `--all-features` would enable its OpenSSL-backed `passkey` feature.
+# CI tests it with `-p sdk-auth --features portable-full` on every platform.
 default-members = [
     "crates/sdk-auth-authorization",
+    "crates/sdk-auth-axum",
     "crates/sdk-auth-core",
     "crates/sdk-auth-crypto",
     "crates/sdk-auth-error",
@@ -38,6 +44,7 @@ default-members = [
     "crates/sdk-auth-redis",
     "crates/sdk-auth-sqlite",
     "crates/sdk-auth-migrate",
+    "crates/sdk-auth-server",
     "crates/sdk-auth-testing",
     "crates/sdk-auth-types",
     "crates/sdk-auth-validation",
@@ -46,16 +53,21 @@ default-members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.6.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 authors = ["SDK-Auth maintainers"]
+repository = "https://github.com/Ssw0rDd/Auth-Sdk"
+homepage = "https://github.com/Ssw0rDd/Auth-Sdk#readme"
 publish = false
 
 [workspace.dependencies]
 argon2 = { version = "0.5.3", features = ["std", "zeroize"] }
 async-trait = "0.1.89"
+# HTTP/1 and HTTP/2 server only; JSON, forms and queries are parsed by the
+# routes themselves with explicit size and shape limits.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 base64 = "0.22.1"
 blake3 = "1.8.2"
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
@@ -63,6 +75,7 @@ chrono = { version = "0.4.42", default-features = false, features = ["clock", "s
 criterion = { version = "0.7.0", features = ["html_reports"] }
 email_address = "0.2.9"
 hmac = { version = "0.13.0", features = ["zeroize"] }
+http-body-util = "0.1.5"
 insta = { version = "1.43.2", features = ["json"] }
 napi = { version = "3.4.0", default-features = false, features = ["napi8", "tokio_rt"] }
 napi-build = "2.2.3"
@@ -70,6 +83,9 @@ napi-derive = "3.3.0"
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 proptest = "1.8.0"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
+# Test-only: OIDC tests generate their RS256 key at run time (already in the
+# tree through openidconnect).
+rsa = "0.9.10"
 regex = "1.12.2"
 redis = { version = "=1.4.1", default-features = false, features = ["acl", "connection-manager", "script", "tokio-rustls-comp"] }
 rusqlite = { version = "0.37.0", features = ["bundled", "chrono", "uuid"] }
@@ -81,12 +97,18 @@ subtle = "2.6.1"
 tempfile = "3.23.0"
 thiserror = "2.0.17"
 tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tracing = "0.1.41"
+# Only the server binary installs a subscriber; libraries emit events.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "std"] }
 url = "2.5.7"
 ulid = { version = "1.2.1", default-features = false }
 uuid = { version = "1.18.1", features = ["js", "serde", "v7"] }
 wasm-bindgen = "0.2.105"
 webauthn-rs = { version = "=0.5.5", default-features = false, features = ["danger-allow-state-serialisation"] }
+webauthn-rs-proto = "=0.5.5"
+# Only named to turn on `vendored`; webauthn-rs picks the version.
+openssl = "0.10.81"
 zeroize = { version = "1.8.2", features = ["derive"] }
 
 [workspace.lints.rust]
@@ -106,5 +128,25 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[profile.dev]
+# Line tables keep file:line in backtraces but cut debug info (and the Windows
+# PDBs, which made test linking I/O bound) to a fraction. Dependencies carry no
+# debug info at all; use a local override when you need to step into one.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Hashing and the bundled SQLite run on every test; unoptimized they dominate
+# test time.
 [profile.dev.package.argon2]
 opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 1
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 1
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 1

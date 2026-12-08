@@ -468,6 +468,16 @@ pub trait PasskeyStore: Send + Sync {
 pub enum AuthenticatorManagementProof {
     /// A recently established UV-required passkey session.
     CurrentPasskeySession,
+    /// A recently established password plus TOTP/recovery-code session.
+    CurrentMfaSession,
+    /// A session signed in within `passkey_management_max_age`, for an
+    /// account without a local password (social, email code or passkey
+    /// only). Accounts with a password must use [`Self::Password`] or a
+    /// fresh MFA or passkey session.
+    RecentSignIn {
+        /// Required when the account has an active TOTP factor.
+        second_factor: Option<SecondFactorProof>,
+    },
     /// Current password and, when enrolled, the current second factor.
     Password {
         /// Current account password.
@@ -742,7 +752,8 @@ impl PasskeyService {
                     validated.user.id,
                     AuthEventKind::PasskeyRegistered,
                     now,
-                ),
+                )
+                .published(),
                 now,
             })
             .await?;
@@ -762,14 +773,11 @@ impl PasskeyService {
             self.config.max_device_metadata_bytes,
         )?;
         let now = self.clock.now();
-        self.auth
-            .record_authentication_attempt(
-                request.realm_id,
-                email.normalized(),
-                device.network_hash.as_deref(),
-                now,
-            )
-            .await?;
+        // Starting a WebAuthn ceremony proves no control over the account.
+        // Counting this anonymous lookup as an authentication failure lets an
+        // attacker lock out any known email without presenting an assertion.
+        // Invalid assertions remain bounded by the one-time ceremony attempt
+        // counter and the host's network-scoped HTTP limiter.
         let stored_user = self
             .auth
             .find_user_by_email(request.realm_id, email.normalized())
@@ -974,7 +982,8 @@ impl PasskeyService {
                     validated.user.id,
                     AuthEventKind::PasskeyRenamed,
                     now,
-                ),
+                )
+                .published(),
             )
             .await
     }
@@ -1000,7 +1009,8 @@ impl PasskeyService {
                     validated.user.id,
                     AuthEventKind::PasskeyRevoked,
                     now,
-                ),
+                )
+                .published(),
             )
             .await
     }

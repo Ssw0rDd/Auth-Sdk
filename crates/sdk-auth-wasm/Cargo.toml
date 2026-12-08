@@ -2,6 +2,8 @@
 name = "sdk-auth-wasm"
 description = "Client-safe WebAssembly validators for SDK-Auth"
 version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,8 +14,8 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.6.0", default-features = false }
-sdk-auth-validation = { path = "../sdk-auth-validation", version = "=0.6.0" }
+sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.8.0", default-features = false }
+sdk-auth-validation = { path = "../sdk-auth-validation", version = "=0.8.0" }
 wasm-bindgen.workspace = true
 
 [lints]
