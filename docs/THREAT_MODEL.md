@@ -118,6 +118,67 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   Qualquer outro erro passa intacto. Prova:
   `crates/sdk-auth-node/test/loader.cjs`, rodado sobre cópias fora do
   repositório.
+- **Texto puro do PostgreSQL decidido pela conexão discada.** Com
+  `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST`, a regra julga as opções que o
+  sqlx montou, não uma segunda leitura da URL. Exige:
+  - nenhum socket Unix: nem host com `/` na URL ou em `host=`, nem o
+    diretório de socket padrão de uma URL sem host;
+  - host de loopback, e todo `host=` e `hostaddr=` da URL de loopback, mesmo
+    os que um valor posterior sobrescreve;
+  - `hostaddr` de loopback, venha da URL ou de `PGHOSTADDR`. O endereço
+    julgado fica fixado nas opções, então o endereço discado é o conferido.
+
+  O `sdk-auth-migrate` conecta pela mesma função
+  (`PostgresConfig::connect_options`) e decide o TLS igual ao adapter. Prova:
+  `sdk-auth-postgres/src/config.rs`
+  (`plaintext_requires_every_host_override_to_be_loopback`,
+  `plaintext_judges_pghostaddr_as_sqlx_reads_it`,
+  `plaintext_options_dial_the_judged_address`,
+  `sqlx_dials_the_query_overrides`) e `sdk-auth-migrate`
+  (`plaintext_target_follows_the_adapter_loopback_rule`).
+- **Parâmetros da URL do PostgreSQL.** Só chegam ao sqlx os parâmetros que
+  ele lê:
+  - os inofensivos do libpq saem com aviso;
+  - os que pedem uma garantia que o sqlx não dá são recusados com
+    `MISCONFIGURED`: `channel_binding=require`, `sslcrl`, `sslcrldir`,
+    `gssencmode=require`, `sslnegotiation=direct` e standby em
+    `target_session_attrs`;
+  - qualquer outro também é recusado com `MISCONFIGURED`.
+
+  Antes, o sqlx registrava em WARN o valor de cada parâmetro que não
+  reconhecia, como um `sslpassword=...`. Agora nenhuma mensagem, `Debug` ou
+  log repete um valor, e um parâmetro desconhecido aparece só pela posição.
+  Prova: `sdk-auth-postgres/src/url_query.rs`
+  (`nothing_pasted_into_the_query_is_repeated`,
+  `an_unknown_key_is_reported_by_position_only`,
+  `unsupported_keys_are_refused_by_name`,
+  `sqlx_logs_the_value_of_a_key_it_does_not_read`).
+- **Transporte do Redis montado pelo SDK.** Depois de validar a URL, o
+  `sdk-auth-redis` e o blob store do axum montam o endereço eles mesmos:
+  `rediss` sempre com verificação de certificado e de nome, e `redis` só em
+  loopback. Nenhuma opção que o crate `redis` leia da URL, nesta versão ou
+  numa futura, desliga a verificação. Sozinho, o crate a desligaria com
+  `#insecure`. Fragmento, `valkey`, `valkeys` e esquemas de socket Unix
+  continuam recusados. Prova: `url_fragments_are_refused` e
+  `the_transport_comes_from_the_validated_url`, em
+  `sdk-auth-redis/src/lib.rs` e em `sdk-auth-axum/src/redis_store.rs`.
+- **Loaders nativos sem pacote de plataforma.** O `index.js` que o napi gera
+  para os dois pacotes nativos tentava `@sdk-auth/<pacote>-<plataforma>` em
+  27 plataformas, mais um pacote WASI. Nenhum desses nomes foi publicado, e
+  quem registrasse um deles no npm teria o próprio código nativo carregado.
+  Agora o build passa por `scripts/release/build-native.mjs`, que remove
+  esses `require` e falha diante de um formato que não conhece. Ficam só os
+  `.node` locais e `NAPI_RS_NATIVE_LIBRARY_PATH`. O teste
+  `loader-specifiers.cjs` executa o loader dos 8 alvos de release, e o CI
+  confere com `git diff` que o build reproduz o loader commitado. Prova:
+  `crates/sdk-auth-node/test/no-platform-requires.cjs` e
+  `crates/sdk-auth-node/test/loader-specifiers.cjs`.
+- **Advisories de dependências.** O `cargo audit` sobre o `Cargo.lock` e
+  sobre o binário do servidor só lista as duas exceções do `deny.toml`
+  (RUSTSEC-2023-0071 e RUSTSEC-2026-0543). A 0.9 sobe `quinn-proto` para
+  0.11.19, `quinn-udp` para 0.5.16 e `rustix` para 1.1.6, e troca o `serde`
+  1.0.229 (retirado) pelo 1.0.230.
+
 - **Relógios diferentes entre nós.** Cada nó data Flows e sessões com o
   próprio relógio. `MAX_CLOCK_SKEW` (2 s, no core) é a diferença aceita entre
   dois nós:
@@ -164,11 +225,12 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   - **Sem comando para revogar antes de um instante:** o piso recusa, mas não
     apaga. Ele precisa ficar configurado até a última sessão antiga vencer.
     O comando está no backlog (plano v4, Fase 2.5).
-  - A confiança TLS do PostgreSQL e do Redis segue a URL e o ambiente do
-    processo (`sslrootcert`, `PGSSLROOTCERT`, `SSL_CERT_FILE`,
-    `SSL_CERT_DIR`), e os sinalizadores de texto puro aceitam `localhost`, que
-    passa pelo resolvedor. Fica com o host; detalhe em "Responsabilidade do
-    host".
+  - A confiança TLS do PostgreSQL segue a URL e o ambiente do processo
+    (`sslrootcert`, `PGSSLROOTCERT`, `SSL_CERT_FILE`, `SSL_CERT_DIR`). A do
+    Redis segue só o ambiente (`SSL_CERT_FILE`, `SSL_CERT_DIR`), porque a URL
+    não muda mais o transporte. Os sinalizadores de texto puro aceitam
+    `localhost`, que passa pelo resolvedor. Fica com o host; detalhe em
+    "Responsabilidade do host".
   - Os guards de verificação humana e de senha vazada continuam fora do Rust
     (plano v4, Fase 3).
   - Os digests sem chave (SDK-019) seguem abertos. A Fase 2 do plano v4
@@ -186,6 +248,21 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     Só pesa com S perto dos intervalos (o menor cooldown é de segundos). Com
     NTP, S fica em milissegundos. Aceito; o requisito é NTP em todos os nós
     (ver "Responsabilidade do host").
+  - **Linha malformada do pgpass no log:** sem senha na URL e sem
+    `PGPASSWORD`, o sqlx lê o pgpass (`PGPASSFILE`, `~/.pgpass` ou
+    `%APPDATA%\postgresql\pgpass.conf`). Uma linha que ele não consegue ler
+    vai inteira, com a senha, para o log em WARN. Só ocorre com arquivo
+    malformado.
+  - **`PGHOSTADDR` alterado durante a partida:** o SDK e o sqlx leem a
+    variável em momentos diferentes. Se ela aparecer entre as duas leituras,
+    o endereço não fica fixado. Exige código do próprio processo mudando o
+    ambiente (no Node, `process.env`).
+  - **`?db=` ignorado no Redis:** o crate `redis` lê o banco só do caminho
+    (`/2`). Um `?db=2` cai no banco 0, e duas instalações com o mesmo
+    `namespace` passam a dividir contadores.
+  - **`PostgresConfig::connect_options()` público:** o `Debug` do
+    `PgConnectOptions` do sqlx mostra a senha. Não registre o valor
+    devolvido.
 
 ## Atualização 2026-12-08 — plano v3, Fase 1.2 (senha e MFA no servidor Rust)
 
@@ -705,9 +782,10 @@ antigo. O piso não substitui revogação explícita nem cobre queda depois de u
 commit já confirmado.
 
 A regra de texto puro do PostgreSQL e do Redis decide só se a conexão usa TLS.
-Em quem o TLS confia vem da URL e do ambiente do processo, e a biblioteca não
-filtra essas entradas. Quem controla a URL ou o ambiente controla essa
-confiança:
+No PostgreSQL, em quem o TLS confia vem da URL e do ambiente do processo. A
+triagem de parâmetros da 0.9 deixa passar os de confiança (`sslrootcert` e
+afins) como estão. No Redis, só o ambiente decide. Quem controla a URL ou o
+ambiente controla essa confiança:
 
 - No PostgreSQL, os parâmetros `sslrootcert`, `ssl-root-cert` e `ssl-ca` da
   URL somam uma raiz às do sistema. O valor pode ser um caminho ou o próprio
@@ -726,6 +804,9 @@ como segredos do mesmo nível das chaves:
 - restrinja quem altera o ambiente do deploy;
 - não defina variáveis `PG*`, `SSL_CERT_FILE` ou `SSL_CERT_DIR` sem saber o
   que elas trocam.
+- aponte `NAPI_RS_NATIVE_LIBRARY_PATH` só para um binário que você mesmo
+  compilou, porque o loader carrega o que estiver ali;
+- deixe o pgpass bem formado e legível só pelo dono.
 
 Os sinalizadores de texto puro (`SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST`,
 `SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST`) aceitam o nome `localhost`. Esse

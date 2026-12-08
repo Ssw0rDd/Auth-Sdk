@@ -246,11 +246,47 @@ pacotes empacotam só binários com nome de plataforma
 **Quem é afetado.** Quem importava `@sdk-auth/node/index.js` pelo caminho: siga
 importando `@sdk-auth/node`.
 
+**Também muda.** Os loaders deixam de procurar pacotes por plataforma
+(`@sdk-auth/node-<plataforma>`, `@sdk-auth/oauth-node-<plataforma>` e o pacote
+WASI). Nenhum deles foi publicado, e quem registrasse um desses nomes teria
+o próprio código nativo carregado. Agora só valem os `.node` ao lado do
+`index.js` e o `NAPI_RS_NATIVE_LIBRARY_PATH`. O `npm run build` dos dois
+pacotes passa por `scripts/release/build-native.mjs`, que gera o loader e
+remove esses `require`. Um `napi build` chamado direto devolve o loader
+antigo, e o `npm test` falha.
+
+Quem instalou por conta própria um pacote de plataforma com um desses nomes
+deve apontar `NAPI_RS_NATIVE_LIBRARY_PATH` para o `.node` ou copiá-lo para a
+pasta do pacote.
+
 ## `sdk-auth-migrate`: uso em argumento inválido
 
 **O que muda.** Com argumentos inválidos, o `sdk-auth-migrate` imprime o uso no
 stderr e sai com código 2, sem tocar em nenhum banco. Antes ele saía com 1 e
 `migration failed: invalid_input`.
+
+## PostgreSQL: texto puro só com a conexão inteira em loopback
+
+**O que muda.** Com `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST` (ou
+`--allow-insecure-localhost` no `sdk-auth-migrate`), a 0.8 olhava só o host
+da URL. A 0.9 julga a conexão que o sqlx vai abrir e recusa com
+`MISCONFIGURED` quando:
+- a conexão usa socket Unix: um `host=/var/run/postgresql`, um host com `/`
+  ou `%2F`, ou uma URL sem host;
+- algum `host=` ou `hostaddr=` da URL não é de loopback, mesmo que um valor
+  posterior o sobrescreva;
+- `PGHOSTADDR` traz um IP fora do loopback.
+
+O endereço julgado fica fixado nas opções. Com TLS, que é o padrão, nada
+muda. O `sdk-auth-migrate` passa a decidir pelo mesmo código do adapter,
+`PostgresConfig::connect_options()`, que agora é público. O `Debug` das
+opções devolvidas mostra a senha, então não registre esse valor.
+
+**Quem é afetado.** Ambientes de desenvolvimento que usam socket Unix ou
+`PGHOSTADDR` junto com o sinalizador de texto puro.
+
+**O que fazer.** Use `postgres://usuario@127.0.0.1:5432/banco` (ou `[::1]`),
+sem `host=` de socket, e tire ou ajuste o `PGHOSTADDR`.
 
 ## PostgreSQL: só os parâmetros de URL que o sqlx lê
 
@@ -305,6 +341,24 @@ Vale para tudo que conecta pelo `sdk-auth-postgres`: `PostgresAuthStore`,
 
 **O que fazer.** Tire da URL os parâmetros que a mensagem citar. Para um
 `search_path` próprio, use `options=-c search_path=...` (codificado na URL).
+
+## Dependências com advisories
+
+**O que muda.** O `Cargo.lock` da 0.9 sobe:
+- `quinn-proto` para 0.11.19 (RUSTSEC-2026-0523 e RUSTSEC-2026-0524);
+- `quinn-udp` para 0.5.16 (RUSTSEC-2026-0538);
+- `rustix` para 1.1.6 (RUSTSEC-2026-0486);
+- `serde`, `serde_core` e `serde_derive` para 1.0.230, porque a 1.0.229 foi
+  retirada.
+
+Os dois do quinn chegam pelo `reqwest`.
+
+**Quem é afetado.** Quem depende dos crates pelo git ou por caminho: o seu
+`Cargo.lock` não muda sozinho.
+
+**O que fazer.** Rode
+`cargo update -p quinn-proto -p quinn-udp -p rustix -p serde -p serde_core -p serde_derive`
+e confira com `cargo audit` ou `cargo deny check advisories`.
 
 ## Relógios entre nós: passo de Flow atrasado vira `503` retentável
 
