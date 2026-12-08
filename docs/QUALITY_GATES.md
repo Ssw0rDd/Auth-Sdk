@@ -391,11 +391,14 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
   - `sdk-auth/tests/kit.rs`:
     - `unknown_accounts_wait_in_the_same_bounded_queue`;
     - `busy_hashing_never_counts_as_a_failed_attempt`;
+    - `busy_hashing_never_counts_against_a_current_password_check`;
     - `builder_refuses_limits_out_of_range`;
 
-    O teste de fila ocupada cobre login (conta conhecida e inexistente) e
-    cadastro. A reautenticação (`verify_current_password`) segue o mesmo
-    caminho, mas não tem teste próprio.
+    Os dois testes de fila ocupada cobrem login (conta conhecida e inexistente),
+    cadastro e a checagem da senha atual (`verify_current_password`, via
+    `change_password`): seis recusas com `POOL_EXHAUSTED`, mais que o orçamento
+    de 5, não contam tentativa, e a senha certa ainda passa. Sem a liberação
+    da tentativa nesse caminho, a sexta recusa vira `RATE_LIMITED`.
   - `sdk-auth/src/env.rs`:
     `hashing_limits_are_bounded_and_never_echo_the_value` e
     `hashing_limits_need_the_tokio_feature`;

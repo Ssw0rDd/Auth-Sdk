@@ -545,6 +545,65 @@ mod hashing_queue {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_hashing_never_counts_against_a_current_password_check() -> Result<(), AuthError> {
+        let (entered, holding) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let auth = Arc::new(
+            AuthKit::builder()
+                .ephemeral_dev_keys()
+                .store(sdk_auth::storage::memory())
+                .password_engine(Arc::new(HeldEngine {
+                    entered,
+                    release: Mutex::new(held),
+                }))
+                .max_concurrent_hashes(std::num::NonZeroUsize::MIN)
+                .hash_queue_timeout(Duration::from_millis(100))
+                .build()
+                .await?,
+        );
+        let realm = RealmId::new();
+        register_verified(&auth, realm, "reauth@example.com").await?;
+        let signed_in = login(&auth, realm, "reauth@example.com").await?;
+        let change = |current: &str| ChangePasswordRequest {
+            realm_id: realm,
+            access_token: SecretString::new(signed_in.tokens.access_token.expose_secret()),
+            current_password: SecretString::new(current),
+            second_factor: None,
+            new_password: SecretString::new("another long and unique passphrase 43"),
+        };
+
+        let holder = {
+            let auth = Arc::clone(&auth);
+            tokio::spawn(async move { unknown_login(&auth, realm).await.map(|_| ()) })
+        };
+        tokio::task::spawn_blocking(move || holding.recv_timeout(Duration::from_secs(10)))
+            .await
+            .map_err(|_| AuthError::crypto_failure())?
+            .map_err(|_| AuthError::crypto_failure())?;
+
+        // More busy answers than the login budget (5) allows: were each one
+        // counted, the sixth would be `RateLimited`, not `PoolExhausted`.
+        for _ in 0..6 {
+            let busy = auth.recovery().change_password(change(PASSWORD)).await;
+            assert_eq!(
+                busy.err().map(|error| error.code()),
+                Some(ErrorCode::PoolExhausted)
+            );
+        }
+        release.send(()).map_err(|_| AuthError::crypto_failure())?;
+        let held = holder.await.map_err(|_| AuthError::crypto_failure())?;
+        assert_eq!(
+            held.err().map(|error| error.code()),
+            Some(ErrorCode::InvalidCredentials)
+        );
+
+        // Nothing was checked, so nothing was counted: the right password
+        // still works.
+        auth.recovery().change_password(change(PASSWORD)).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn builder_refuses_limits_out_of_range() {
         let too_many = AuthKit::builder()
