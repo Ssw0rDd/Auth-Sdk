@@ -42,6 +42,7 @@ fn env(extra: &[(&str, &str)]) -> HashMap<String, String> {
         ("SDK_AUTH_REALM_ID", "0192f0c4-5b1e-7c4a-9d2e-3f4a5b6c7d8e"),
         ("SDK_AUTH_BFF_KEY_B64", KEY_B),
         ("SDK_AUTH_BFF_INDEX_KEY_B64", KEY_C),
+        ("SDK_AUTH_NETWORK_HASH_KEY_B64", NETWORK_KEY),
         ("SDK_AUTH_LISTEN_ADDR", "127.0.0.1:0"),
         ("SDK_AUTH_ADMIN_ADDR", "off"),
     ]

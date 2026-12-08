@@ -375,25 +375,6 @@ async fn a_trusted_device_that_cannot_be_stored_ends_the_new_session() -> TestRe
         )
         .await?;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{:?}", reply.body);
-    // While that challenge waits, there is no room to keep another one:
-    // the answer is a 503, never a challenge the server cannot complete.
-    let mut second = Browser::ready(&harness).await?;
-    let refused = second
-        .post(
-            &harness.app,
-            "/password",
-            &json!({ "email": email, "password": PASSWORD }),
-        )
-        .await?;
-    assert_eq!(
-        (refused.status, refused.error()),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("temporarily_unavailable")
-        )
-    );
-    assert!(refused.set_cookie(&second.name("pending")).is_none());
-
     let reply = browser
         .post(
             &harness.app,
@@ -420,6 +401,65 @@ async fn a_trusted_device_that_cannot_be_stored_ends_the_new_session() -> TestRe
         .filter(|session| session.revoked_at.is_none())
         .count();
     assert_eq!((sessions.len(), active), (2, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_still_replaces_the_pending_challenge() -> TestResult {
+    // Room for one record, held by the first browser's pending challenge.
+    let harness = harness_with(Setup {
+        store: Some(Arc::new(MemoryBlobStore::new(1)) as Arc<dyn AtomicBlobStore>),
+        ..Setup::default()
+    })
+    .await?;
+    let email = "replaced@example.com";
+    harness.account(email).await?;
+    let (secret, _token) = totp_through_the_sdk(&harness, email).await?;
+
+    let mut browser = Browser::ready(&harness).await?;
+    let reply = browser
+        .post(
+            &harness.app,
+            "/password",
+            &json!({ "email": email, "password": PASSWORD }),
+        )
+        .await?;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{:?}", reply.body);
+
+    // No room to keep another challenge: the answer is a 503, never a
+    // challenge the server cannot complete.
+    let mut second = Browser::ready(&harness).await?;
+    let refused = second
+        .post(
+            &harness.app,
+            "/password",
+            &json!({ "email": email, "password": PASSWORD }),
+        )
+        .await?;
+    assert_eq!(
+        (refused.status, refused.error()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("temporarily_unavailable")
+        )
+    );
+    assert!(refused.set_cookie(&second.name("pending")).is_none());
+
+    // One pending challenge per user: the core replaced the first browser's
+    // challenge before the second browser's record failed to store, so the
+    // first one can no longer complete. The orphan expires on its own.
+    let reply = browser
+        .post(
+            &harness.app,
+            "/mfa/complete",
+            &json!({ "method": "totp", "proof": totp_at(&secret, 1)? }),
+        )
+        .await?;
+    assert_eq!(
+        (reply.status, reply.error()),
+        (StatusCode::UNAUTHORIZED, Some("authentication_failed"))
+    );
+    assert!(reply.set_cookie(&browser.name("session")).is_none());
     Ok(())
 }
 
@@ -908,7 +948,19 @@ async fn the_shared_response_helpers_fail_closed() -> TestResult {
             .and_then(|value| value.to_str().ok()),
         Some("no-store, max-age=0")
     );
-    assert_eq!(headers.len(), 8);
+    assert_eq!(
+        headers
+            .get("cross-origin-opener-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        headers
+            .get("permissions-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("camera=(), geolocation=(), microphone=(), payment=(), usb=()")
+    );
+    assert_eq!(headers.len(), 10);
 
     // Routes reject other methods in JSON, with Allow.
     let harness = harness().await?;
