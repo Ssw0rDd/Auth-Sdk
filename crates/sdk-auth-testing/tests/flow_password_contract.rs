@@ -553,13 +553,16 @@ where
         .map_err(|error| error.code()),
         Err(ErrorCode::Conflict)
     ));
+    // The service advanced this Flow on the real clock, so a cancel stamped
+    // from the fixed `now` would predate it (`InvalidInput`) once the steps
+    // above take longer than the offset, as they do under load.
     store
         .mutate_auth_flow(MutateAuthFlow {
             realm_id,
             flow_id: retry_mfa_flow.id(),
             expected_revision: 1,
             mutation: AuthFlowMutation::Cancel,
-            now: now + Duration::seconds(1),
+            now: Utc::now(),
         })
         .await?;
     assert!(matches!(
