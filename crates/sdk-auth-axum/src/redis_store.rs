@@ -71,7 +71,10 @@ impl RedisBlobStoreConfig {
                 .namespace
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        // The redis crate reads a fragment as TLS options: `rediss://...#insecure`
+        // turns off certificate and hostname checks. No fragment is accepted.
         if (!secure && !insecure_loopback)
+            || parsed.fragment().is_some()
             || !namespace_ok
             || self.connect_timeout.is_zero()
             || self.response_timeout.is_zero()
@@ -305,5 +308,31 @@ impl AtomicBlobStore for RedisBlobStore {
                 });
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_fragments_are_refused() {
+        // `#insecure` would make the redis crate skip certificate checks.
+        for url in [
+            "rediss://cache.example.test/0#insecure",
+            "rediss://cache.example.test/0#anything",
+            "rediss://cache.example.test/0#",
+            "redis://127.0.0.1/0#insecure",
+        ] {
+            let mut config = RedisBlobStoreConfig::new(SecretString::new(url));
+            config.allow_insecure_localhost = true;
+            assert_eq!(
+                config.validate().err().map(|error| error.code()),
+                Some(ErrorCode::Misconfigured),
+                "{url}"
+            );
+        }
+        let secure = RedisBlobStoreConfig::new(SecretString::new("rediss://cache.example.test/0"));
+        assert!(secure.validate().is_ok());
     }
 }

@@ -190,7 +190,10 @@ impl RedisRateLimitConfig {
         let insecure_loopback = parsed.scheme() == "redis"
             && self.allow_insecure_localhost
             && is_loopback(parsed.host_str());
+        // The redis crate reads a fragment as TLS options: `rediss://...#insecure`
+        // turns off certificate and hostname checks. No fragment is accepted.
         if (!secure && !insecure_loopback)
+            || parsed.fragment().is_some()
             || self.privacy_key.len() != 32
             || self.namespace.is_empty()
             || self.namespace.len() > 64
@@ -565,6 +568,31 @@ mod tests {
             local.allow_insecure_localhost = true;
             assert!(local.validate().is_ok(), "{url}");
         }
+    }
+
+    #[test]
+    fn url_fragments_are_refused() {
+        // `#insecure` would make the redis crate skip certificate checks.
+        for url in [
+            "rediss://cache.example.test/0#insecure",
+            "rediss://cache.example.test/0#anything",
+            "rediss://cache.example.test/0#",
+            "redis://127.0.0.1/0#insecure",
+        ] {
+            let mut config =
+                RedisRateLimitConfig::new(SecretString::new(url), SecretBytes::new(vec![1_u8; 32]));
+            config.allow_insecure_localhost = true;
+            assert_eq!(
+                config.validate().err().map(|error| error.code()),
+                Some(ErrorCode::Misconfigured),
+                "{url}"
+            );
+        }
+        let secure = RedisRateLimitConfig::new(
+            SecretString::new("rediss://cache.example.test/0"),
+            SecretBytes::new(vec![1_u8; 32]),
+        );
+        assert!(secure.validate().is_ok());
     }
 
     #[test]

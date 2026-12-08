@@ -44,6 +44,17 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 - Workflow hardening: `persist-credentials: false` on every checkout that does
   not push, and every third-party action pinned by full SHA with a version
   comment.
+- PostgreSQL `allow_insecure_localhost` also requires the `host` and `hostaddr`
+  URL query overrides and `PGHOSTADDR` to be loopback, since sqlx dials them
+  instead of the URL host; a Unix-socket path is refused. `sdk-auth-migrate`
+  applies the same rule (`is_loopback_database_url`), which also accepts
+  `[::1]` there.
+- Redis URLs with a fragment are refused by the rate limiter and the blob
+  store: the redis crate reads `rediss://...#insecure` as "skip certificate and
+  hostname checks". This workspace builds redis without
+  `tls-rustls-insecure`, so such a URL failed at startup, but an app whose
+  dependency graph enables that feature (Cargo unifies features) would have
+  connected without verifying the server.
 
 ### Added
 

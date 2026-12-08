@@ -5,7 +5,7 @@ use std::{env, path::PathBuf, process::ExitCode, str::FromStr as _, time::Durati
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, types::Value};
 use sdk_auth_error::{AuthError, ErrorCode};
-use sdk_auth_postgres::{PostgresConfig, PostgresMigrator};
+use sdk_auth_postgres::{PostgresConfig, PostgresMigrator, is_loopback_database_url};
 use sdk_auth_sqlite::LATEST_SCHEMA_VERSION;
 use sdk_auth_types::SecretString;
 use sqlx::{
@@ -1088,23 +1088,24 @@ fn verify_source(source: &Connection) -> Result<(), AuthError> {
     Ok(())
 }
 
-async fn connect_target(database_url: &str, allow_insecure: bool) -> Result<PgPool, AuthError> {
-    let parsed = Url::parse(database_url).map_err(|_| AuthError::invalid_input())?;
-    let loopback = parsed
-        .host_str()
-        .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1"));
-    if allow_insecure && !loopback {
+/// Plaintext only under the PostgreSQL adapter's own loopback rule.
+fn target_ssl_mode(database_url: &str, allow_insecure: bool) -> Result<PgSslMode, AuthError> {
+    Url::parse(database_url).map_err(|_| AuthError::invalid_input())?;
+    if !allow_insecure {
+        return Ok(PgSslMode::VerifyFull);
+    }
+    if !is_loopback_database_url(database_url) {
         return Err(AuthError::new(
             ErrorCode::Misconfigured,
             "insecure PostgreSQL transport is restricted to loopback",
             false,
         ));
     }
-    let ssl_mode = if allow_insecure {
-        PgSslMode::Disable
-    } else {
-        PgSslMode::VerifyFull
-    };
+    Ok(PgSslMode::Disable)
+}
+
+async fn connect_target(database_url: &str, allow_insecure: bool) -> Result<PgPool, AuthError> {
+    let ssl_mode = target_ssl_mode(database_url, allow_insecure)?;
     let options = PgConnectOptions::from_str(database_url)
         .map_err(|_| AuthError::invalid_input())?
         .ssl_mode(ssl_mode)
@@ -1400,6 +1401,40 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::*;
+
+    #[test]
+    fn plaintext_target_follows_the_adapter_loopback_rule() {
+        for (url, loopback) in [
+            ("postgres://sdk@127.0.0.1:5432/db", true),
+            ("postgres://sdk@localhost/db", true),
+            // The old copy compared "::1", which `Url::host_str` never yields.
+            ("postgres://sdk@[::1]:5432/db", true),
+            ("postgres://sdk@db.example.test/db", false),
+            ("postgres://sdk@localhost/db?host=db.example.test", false),
+            ("postgres://sdk@localhost/db?hostaddr=192.0.2.10", false),
+            (
+                "postgres://sdk@localhost/db?host=/var/run/postgresql",
+                false,
+            ),
+        ] {
+            assert!(
+                matches!(target_ssl_mode(url, false), Ok(PgSslMode::VerifyFull)),
+                "{url}"
+            );
+            let insecure = target_ssl_mode(url, true).map_err(|error| error.code());
+            if loopback {
+                assert!(matches!(insecure, Ok(PgSslMode::Disable)), "{url}");
+            } else {
+                assert!(matches!(insecure, Err(ErrorCode::Misconfigured)), "{url}");
+            }
+        }
+        assert_eq!(
+            target_ssl_mode("not a database url", false)
+                .err()
+                .map(|error| error.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+    }
 
     #[test]
     fn credential_revisions_are_explicitly_preserved() -> Result<(), AuthError> {

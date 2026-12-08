@@ -195,6 +195,15 @@ fn is_loopback_ip(value: &str) -> bool {
     value.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Whether plaintext to `database_url` stays on this machine, by the rule
+/// [`PostgresConfig::allow_insecure_localhost`] enforces: the URL host, any
+/// `host` or `hostaddr` query override and `PGHOSTADDR` are all loopback TCP.
+/// An unparsable URL or a Unix-socket path is not loopback.
+#[must_use]
+pub fn is_loopback_database_url(database_url: &str) -> bool {
+    Url::parse(database_url).is_ok_and(|url| plaintext_stays_on_loopback(&url))
+}
+
 /// Judges the URL with `PGHOSTADDR` as sqlx reads it from the environment.
 fn plaintext_stays_on_loopback(url: &Url) -> bool {
     plaintext_target_is_loopback(url, std::env::var("PGHOSTADDR").ok().as_deref())
@@ -311,6 +320,16 @@ mod tests {
             .map_err(|_| AuthError::invalid_input())?;
         assert!(plaintext_target_is_loopback(&pinned, Some("192.0.2.10")));
         Ok(())
+    }
+
+    #[test]
+    fn exported_predicate_applies_the_config_rule() {
+        assert!(is_loopback_database_url("postgres://sdk@[::1]:5432/db"));
+        assert!(is_loopback_database_url("postgres://sdk@localhost/db"));
+        assert!(!is_loopback_database_url(
+            "postgres://sdk@localhost/db?host=db.example.test"
+        ));
+        assert!(!is_loopback_database_url("not a database url"));
     }
 
     /// Pins the sqlx behavior the check mirrors, so an upgrade that changes it
