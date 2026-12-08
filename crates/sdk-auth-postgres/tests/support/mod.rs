@@ -58,6 +58,12 @@ impl TestDatabase {
             .any(|(key, value)| key == "sslmode" && value == "verify-full");
         let mut config = PostgresConfig::new(SecretString::new(self.url.clone()));
         config.allow_insecure_localhost = !tls;
+        // Each test runs on a current-thread runtime, where a burst of cold
+        // connections shares one thread (about 0.1 s of debug-build client
+        // CPU each). Under a loaded parallel run that exceeds the 3 s production
+        // budget and racers fail with `PoolExhausted` before reaching the
+        // code under test. A leaked connection still fails, only later.
+        config.pool.acquire_timeout = std::time::Duration::from_secs(30);
         Ok(config)
     }
 
