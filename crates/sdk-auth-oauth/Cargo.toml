@@ -24,6 +24,7 @@ url.workspace = true
 [dev-dependencies]
 rand_core.workspace = true
 rsa.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
