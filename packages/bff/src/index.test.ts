@@ -3206,8 +3206,6 @@ describe('device metadata', () => {
       '[2001:db8::1]:123456',
       '[not-an-address]:443',
       'host.example:443',
-      ':::',
-      '1:2:3:4:5:6:7:8:9',
       '::1]@evil.example/[',
       'not-an-address',
     ]) {
@@ -3936,5 +3934,141 @@ describe('busy backend', () => {
       post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie),
     )
     expect(answer(response)).toEqual([503, null])
+  })
+})
+
+describe('hardening from the T48 review', () => {
+  const key = new Uint8Array(32).fill(9)
+
+  it('refuses an IPv6 address with an unbracketed port instead of hashing it raw', async () => {
+    for (const address of ['::ffff:203.0.113.7:51234', '2001:db8:1:2:a:b:c:d:51234', ':::', '1:2:3:4:5:6:7:8:9']) {
+      expect(() => ipv6Network(address), address).toThrow('invalid network address')
+      await expect(networkHash(address, key), address).rejects.toThrow('invalid network address')
+    }
+    expect(ipv6Network('203.0.113.7:443')).toBe('203.0.113.7')
+    expect(ipv6Network('[2001:db8:1:2::5]:443')).toBe('2001:db8:1:2::/64')
+    expect(ipv6Network('[fe80::1%eth0]:443')).toBe('fe80::/64')
+  })
+
+  describe('a breach source answer that is not a range list', () => {
+    const answering = (body: BodyInit | null) =>
+      hibpBreachChecker({ fetch: (async () => new Response(body, { status: 200 })) as unknown as typeof fetch })
+
+    it('is an outage, never "not breached"', async () => {
+      await expect(answering(null).isBreached('password123')).rejects.toThrow()
+      await expect(answering('<html>blocked</html>').isBreached('password123')).rejects.toThrow()
+      await expect(answering('').isBreached('password123')).rejects.toThrow()
+      const padded = `${'0'.repeat(35)}:0\r\n${'A'.repeat(35)}:0\r\n`
+      expect(await answering(padded).isBreached('password123')).toBe(false)
+    })
+
+    it.each([null, '<html>blocked</html>'])('rejects a registration under onUnavailable reject (%s)', async (body) => {
+      const events: AuthBffObservation[] = []
+      const registration = {
+        register: vi.fn(async () => {}),
+        requestEmailVerification: vi.fn(async () => {}),
+        verifyEmail: vi.fn(async () => {}),
+      }
+      const handle = minimalBff({
+        registration,
+        passwordBreach: { checker: answering(body), onUnavailable: 'reject' },
+        observe: (event) => { events.push(event) },
+      })
+      const issued = await csrf(handle)
+      const response = await handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
+        issued.token, issued.cookie))
+      expect(response.status).toBe(503)
+      expect(registration.register).not.toHaveBeenCalled()
+      expect(events.at(-1)!.guardUnavailable).toEqual(['breach_check'])
+    })
+  })
+
+  it('reports a human-check memory that cannot record a rate limit', async () => {
+    const events: AuthBffObservation[] = []
+    const backend = new FakeBackend()
+    backend.password.mockRejectedValueOnce(new RateLimitedError(30))
+    const memory = { has: async () => false, mark: async () => { throw new Error('OOM') } }
+    const handle = minimalBff({
+      backend,
+      device: () => ({ networkHash: 'network-hash-aaaaaaaa' }),
+      humanVerification: { verifier: { verify: async () => true }, memory },
+      observe: (event) => { events.push(event) },
+    })
+    const issued = await csrf(handle)
+    const response = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' },
+      issued.token, issued.cookie))
+    expect(response.status).toBe(429)
+    expect(events.at(-1)!.guardUnavailable).toEqual(['human_verification'])
+  })
+
+  describe('in-memory stores under a development NODE_ENV on a public origin', () => {
+    it('warns once, naming the opt-in, and stays quiet otherwise', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      vi.stubEnv('NODE_ENV', 'development')
+      try {
+        minimalBff({ publicOrigin: 'https://auth.example.com' })
+        expect(warn).toHaveBeenCalledTimes(1)
+        expect(String(warn.mock.calls[0]![0])).toMatch(/allowInMemoryStoresInProduction/u)
+        warn.mockClear()
+        minimalBff({ publicOrigin: 'https://auth.example.com', allowInMemoryStoresInProduction: true })
+        minimalBff({ publicOrigin: 'https://app.localhost' })
+        expect(warn).not.toHaveBeenCalled()
+      } finally {
+        vi.unstubAllEnvs()
+        warn.mockRestore()
+      }
+    })
+  })
+
+  it('treats an unreadable NODE_ENV as unset', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'process')
+    const unused = async (): Promise<never> => {
+      throw new Error('unused')
+    }
+    const sealedStores = createEncryptedBffStores({
+      blobs: { putIfAbsent: unused, set: unused, get: unused, getAndDelete: unused, delete: unused, runExclusive: unused },
+      prefix: 'env-denied',
+      activeKeyId: 'k1',
+      keys: { k1: new Uint8Array(32).fill(3) },
+      indexKey: new Uint8Array(32).fill(4),
+    })
+    const denied = new Proxy({}, { get() { throw new Error('env access denied') } })
+    Object.defineProperty(globalThis, 'process', { value: { env: denied }, configurable: true, writable: true })
+    try {
+      expect(() => minimalBff({ publicOrigin: 'https://auth.example.com' })).toThrow(/allowInMemoryStoresInProduction/u)
+      expect(() => minimalBff({
+        publicOrigin: 'https://auth.example.com',
+        ...sealedStores,
+      })).not.toThrow()
+    } finally {
+      if (descriptor !== undefined) Object.defineProperty(globalThis, 'process', descriptor)
+    }
+  })
+
+  it('refuses a webhook tolerance or clock that is not a usable number', async () => {
+    const secret = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'
+    const id = 'msg_old'
+    const created = Math.floor(Date.now() / 1_000) - 365 * 24 * 3_600
+    const body = '{}'
+    const mac = new Uint8Array(await crypto.subtle.sign('HMAC',
+      await crypto.subtle.importKey('raw', Uint8Array.from(atob('MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'), (c) => c.charCodeAt(0)),
+        { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
+      new TextEncoder().encode(`${id}.${created}.${body}`)))
+    const headers = {
+      'webhook-id': id,
+      'webhook-timestamp': String(created),
+      'webhook-signature': `v1,${btoa(String.fromCharCode(...mac))}`,
+    }
+    for (const toleranceSeconds of [Number.NaN, -1, 3_601, 1.5]) {
+      await expect(verifyWebhook({ secrets: [secret], headers, body, toleranceSeconds }), String(toleranceSeconds))
+        .rejects.toBeInstanceOf(TypeError)
+    }
+    await expect(verifyWebhook({ secrets: [secret], headers, body, now: () => Number.NaN }))
+      .rejects.toBeInstanceOf(TypeError)
+  })
+
+  it('bounds a non-finite Retry-After to one second', () => {
+    expect(new ServiceBusyError(Number.NaN).retryAfterSeconds).toBe(1)
+    expect(new RateLimitedError(Number.NaN).retryAfterSeconds).toBe(1)
   })
 })

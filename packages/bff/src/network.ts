@@ -5,7 +5,10 @@
  * `203.0.113.7:443` is `203.0.113.7`). Then an IPv6 address becomes its /64
  * network (`2001:db8:1:2::/64`), or the IPv4 address when IPv4-mapped.
  * Anything else, including an address already written as a network, is
- * returned unchanged.
+ * returned unchanged. IPv6 with a port needs brackets (`[v6]:443`): an
+ * unbracketed port (`::ffff:203.0.113.7:51234`) cannot be told from an
+ * address group, and one that makes the address invalid throws
+ * `invalid network address` instead of becoming a bucket of its own.
  */
 export function ipv6Network(address: string): string {
   const ipv4 = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/u.exec(address)?.[1]
@@ -22,7 +25,7 @@ export function ipv6Network(address: string): string {
     // Canonical form: lowercase, no leading zeros, IPv4-mapped as `::ffff:x:y`.
     host = new URL(`http://[${bare}]`).hostname.slice(1, -1)
   } catch {
-    return address
+    throw new Error('invalid network address')
   }
   const mapped = /^::ffff:(\w+):(\w+)$/u.exec(host)
   if (mapped) {

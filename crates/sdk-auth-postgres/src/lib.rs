@@ -17,6 +17,7 @@ mod passkey;
 mod password_login;
 mod rate_limit;
 mod session;
+mod url_query;
 
 use sdk_auth_core::{UnitOfWorkCapabilities, UnitOfWorkStore};
 use sdk_auth_error::AuthError;
@@ -58,7 +59,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "users",
 ];
 
-pub use config::{PostgresConfig, PostgresPoolConfig, is_loopback_database_url};
+pub use config::{PostgresConfig, PostgresPoolConfig};
 pub use migrate::{POSTGRES_SCHEMA_VERSION, PostgresMigrationReport, PostgresMigrator};
 
 /// Snapshot of the bounded SQLx connection pool.

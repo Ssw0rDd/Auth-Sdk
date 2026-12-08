@@ -161,6 +161,11 @@ try {
     ...imports.map(({ local, specifier }) => `import * as ${local} from '${specifier}'`),
     '',
     `export const entries = [${imports.map(({ local }) => local).join(', ')}]`,
+    // The documented composition: the native OIDC provider feeds the BFF adapter as generated.
+    "import type { NodeOidcProvider } from '@sdk-auth/oauth-node'",
+    "import { createNativeOAuthAdapter } from '@sdk-auth/bff/node'",
+    'export const nativeAdapter = (provider: NodeOidcProvider) =>',
+    "  createNativeOAuthAdapter({ providerId: 'google', issuer: 'https://accounts.google.com', redirectUri: 'https://app.example/cb', provider })",
     ...elements.map((line) => `export ${line}`),
     '',
   ].join('\n')

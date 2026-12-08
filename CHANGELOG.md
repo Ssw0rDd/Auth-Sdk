@@ -30,6 +30,13 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   imports of `index.js` stop working.
 - `sdk-auth-migrate` exits with code 2 and prints usage on invalid arguments
   (was 1).
+- PostgreSQL URLs accept only the query parameters sqlx reads; any other fails
+  with `MISCONFIGURED`. A few harmless libpq ones (`connect_timeout`,
+  `channel_binding=prefer`, ...) are removed with a warning, and those sqlx
+  cannot honor (`channel_binding=require`, `sslcrl`, a standby
+  `target_session_attrs`, ...) are refused by name. URLs copied from Neon,
+  Prisma-style or JDBC setups need editing once; see
+  [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 
 ### Security
 
@@ -41,20 +48,54 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   `SDK_AUTH_SESSION_ISSUED_AFTER` and `AuthKitBuilder::session_issued_after`.
 - COOP, Permissions-Policy and HSTS headers, identical in the TypeScript BFF and
   the Rust server.
+- The native loaders (`@sdk-auth/node`, `@sdk-auth/oauth-node`) no longer fall
+  back to `@sdk-auth/<package>-<platform>` packages, which are not published:
+  anyone who registered one of those names could have had native code loaded by
+  a `require`. Only the local `<name>.<platform>.node` files and
+  `NAPI_RS_NATIVE_LIBRARY_PATH` are tried. `scripts/release/build-native.mjs`
+  strips the generated requires after `napi build`, and a test fails if one
+  returns.
+- BFF `networkHash` throws `invalid network address` for an IPv6 address with
+  an unbracketed port (`::ffff:203.0.113.7:51234`) instead of hashing it raw,
+  which gave every connection its own bucket. Write IPv6 with a port as
+  `[v6]:port`.
+- The Pwned Passwords checker treats an answer without a body, or with a line
+  that is not `<35 hex>:<count>`, as an outage (`guardUnavailable`,
+  `onUnavailable: 'reject'` honoured) instead of "not breached".
+- A human-check memory that cannot record a rate limit is reported as
+  `guardUnavailable: ['human_verification']`.
+- The BFF warns once when in-memory stores run on a public https origin with
+  `NODE_ENV` `development` or `test`; a host wrapper around a memory store
+  loses its brand and must copy it (see `allowInMemoryStoresInProduction`).
+  An unreadable `NODE_ENV` counts as unset.
+- `verifyWebhook` throws `TypeError` for a `toleranceSeconds` that is not an
+  integer from 0 to 3600 and for a `now()` that is not finite; `NaN` used to
+  switch the timestamp check off.
+- `RateLimitedError` and `ServiceBusyError` give `Retry-After: 1` for a
+  non-finite value instead of `NaN`.
 - Workflow hardening: `persist-credentials: false` on every checkout that does
   not push, and every third-party action pinned by full SHA with a version
   comment.
 - PostgreSQL `allow_insecure_localhost` also requires the `host` and `hostaddr`
   URL query overrides and `PGHOSTADDR` to be loopback, since sqlx dials them
-  instead of the URL host; a Unix-socket path is refused. `sdk-auth-migrate`
-  applies the same rule (`is_loopback_database_url`), which also accepts
-  `[::1]` there.
+  instead of the URL host; a Unix-socket path is refused. The rule judges the
+  options sqlx built (socket, host, `hostaddr`) and pins the address it
+  judged. `PostgresConfig::connect_options` is public, and `sdk-auth-migrate`
+  connects through it, so it makes the same TLS decision (and accepts `[::1]`).
 - Redis URLs with a fragment are refused by the rate limiter and the blob
   store: the redis crate reads `rediss://...#insecure` as "skip certificate and
   hostname checks". This workspace builds redis without
   `tls-rustls-insecure`, so such a URL failed at startup, but an app whose
   dependency graph enables that feature (Cargo unifies features) would have
-  connected without verifying the server.
+  connected without verifying the server. Both now set the transport
+  themselves (TLS with certificate and hostname checks for `rediss`, plain TCP
+  only for loopback `redis`), so no option the redis crate reads from the URL
+  can change it.
+- PostgreSQL URL query parameters sqlx does not read no longer reach the log:
+  sqlx logged each one at WARN with its value (a `sslpassword=...` or a
+  mistyped `pasword=...` in plain text). They are now refused or removed
+  before sqlx parses the URL, and no SDK message repeats a value or an unknown
+  parameter name.
 
 ### Added
 
@@ -66,6 +107,8 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 - `SDK_AUTH_NATIVE_BINDING_MISSING` and `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`
   errors with build instructions.
 - `AuthError::hashing_busy()`.
+- `@sdk-auth/ui/theme-tokens`: the `--ska-*` custom properties as types
+  (`SdkAuthThemeToken`, `SdkAuthThemeOverrides`). Types only; no JavaScript.
 - BFF `observe` events carry `guardUnavailable`, a list of `'human_verification'`
   and/or `'breach_check'`, when a human check or the password breach check could not
   run, whether the provider was down or its lazily loaded code failed to load.
@@ -73,6 +116,13 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 
 ### Fixed
 
+- `createNativeOAuthAdapter` accepts the `NodeOidcProvider` that
+  `@sdk-auth/oauth-node` generates: `emailEvidence` is typed `string` there
+  and the adapter already validates it at run time. The documented composition
+  did not type-check before. `scripts/check-consumer-types.mjs` now compiles it.
+- `docs/integrations/node-typescript.md` is in English and covers the hashing
+  queue, `POOL_EXHAUSTED`, `NAPI_RS_NATIVE_LIBRARY_PATH`, the production guards,
+  the network key and native error codes.
 - PostgreSQL serialization failures, deadlocks and lock waits past
   `lock_timeout` (40001, 40P01, 55P03) still fail as retryable
   `STORAGE_UNAVAILABLE`, now with the message `storage contention; retry`, so

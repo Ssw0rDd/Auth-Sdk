@@ -25,7 +25,8 @@ add `class="ska-forge"` or `data-ska-theme="forge"` to `<html>`, `<body>` or a
 wrapper. Without it, `theme.css` only sets `box-sizing` and a focus ring; the
 components still render with their built-in forge-coloured surfaces, and the
 host keeps its own page background. Override any `--ska-*` token on the same
-scope to rebrand. Animations use `transform`/`opacity` only and are disabled
+scope to rebrand. The tokens are typed: `import type { SdkAuthThemeToken, SdkAuthThemeOverrides } from '@sdk-auth/ui/theme-tokens'`
+(types only, no JavaScript, no bundle cost). Animations use `transform`/`opacity` only and are disabled
 under `prefers-reduced-motion: reduce`.
 
 `providers` accepts up to eight validated provider IDs. Built-in presentation

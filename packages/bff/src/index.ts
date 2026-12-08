@@ -541,13 +541,18 @@ export class InvalidInputError extends AuthenticationRejectedError {
   }
 }
 
+/** One to 3600 seconds; a value that is not a finite number counts as one. */
+function boundedRetryAfter(seconds: number): number {
+  return Number.isFinite(seconds) ? Math.max(1, Math.min(3_600, Math.ceil(seconds))) : 1
+}
+
 export class RateLimitedError extends Error {
   readonly retryAfterSeconds: number
 
   constructor(retryAfterSeconds = 1) {
     super('rate limited')
     this.name = 'RateLimitedError'
-    this.retryAfterSeconds = Math.max(1, Math.min(3_600, Math.ceil(retryAfterSeconds)))
+    this.retryAfterSeconds = boundedRetryAfter(retryAfterSeconds)
   }
 }
 
@@ -563,7 +568,7 @@ export class ServiceBusyError extends Error {
   constructor(retryAfterSeconds = 1) {
     super('service busy')
     this.name = 'ServiceBusyError'
-    this.retryAfterSeconds = Math.max(1, Math.min(3_600, Math.ceil(retryAfterSeconds)))
+    this.retryAfterSeconds = boundedRetryAfter(retryAfterSeconds)
   }
 }
 
@@ -1226,6 +1231,11 @@ export interface AuthBffConfig {
    * deployment. The default
    * `humanVerification.memory` is per-process too but is not refused: it only
    * decides when to ask for the check, and losing it loses no session.
+   * The check reads a brand on the store, which a host wrapper around a memory
+   * store loses; copy it with
+   * `Object.defineProperty(wrapper, Symbol.for('@sdk-auth/bff.in-memory-store'), { value: true })`.
+   * A public https origin with `NODE_ENV` `development` or `test` is not
+   * refused, but logs a warning once.
    */
   allowInMemoryStoresInProduction?: boolean
   /** Receives bounded metadata only; Request, body, cookies and tokens are never passed. */
@@ -1352,7 +1362,9 @@ async function guardedRequest(config: ResolvedConfig, request: Request): Promise
   if (gate === 'unavailable' || gate === 'open') markGuardUnavailable(request, 'human_verification')
   if (gate === 'unavailable') return unavailable()
   const response = await handleRequest(config, request)
-  if (response.status === 429) await rememberRateLimited(config.guards, networkKey)
+  if (response.status === 429 && !(await rememberRateLimited(config.guards, networkKey))) {
+    markGuardUnavailable(request, 'human_verification')
+  }
   return response
 }
 
@@ -4598,7 +4610,9 @@ async function requestDevice(
  * (`2001:db8:1:2::/64`), because one subscriber usually holds a whole /64
  * and could otherwise rotate past the lock; an IPv4-mapped IPv6 address
  * counts as its IPv4 address. `groupIpv6By64: false` hashes the address as
- * given. Anything that is not a bare IPv6 address is hashed unchanged.
+ * given. Anything that is not an IPv6 address is hashed unchanged. IPv6
+ * with a port needs brackets (`[2001:db8::1]:443`); an unbracketed port that
+ * makes the address invalid throws `invalid network address`.
  */
 export async function networkHash(
   address: string,
@@ -4873,18 +4887,31 @@ function resolveConfig(config: AuthBffConfig): ResolvedConfig {
   // there a public HTTPS origin counts as production. Only an explicit
   // `development` or `test` (case and surrounding spaces ignored) turns that
   // off, so `Production`, `prod` or `staging` cannot disable the guard.
-  const nodeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV
-    ?.trim()
-    .toLowerCase()
-  if (
+  let nodeEnv: string | undefined
+  try {
+    // Reading the environment can throw (Deno without --allow-env): then it is unset.
+    nodeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV
+      ?.trim()
+      .toLowerCase()
+  } catch {
+    nodeEnv = undefined
+  }
+  const inMemory =
     config.allowInMemoryStoresInProduction !== true &&
-    (nodeEnv === 'production' || (publicHttps && nodeEnv !== 'development' && nodeEnv !== 'test')) &&
     [config.transactions, config.sessions, config.pendingFlows, config.trustedDevices].some(
       (store) => (store as Record<symbol, unknown> | undefined)?.[IN_MEMORY_STORE] === true,
     )
-  ) {
+  const developmentEnv = nodeEnv === 'development' || nodeEnv === 'test'
+  if (inMemory && (nodeEnv === 'production' || (publicHttps && !developmentEnv))) {
     throw new Error(
       'in-memory stores in production need allowInMemoryStoresInProduction (NODE_ENV=production, or any value other than development or test with a public https origin)',
+    )
+  }
+  if (inMemory && publicHttps && developmentEnv) {
+    // `next dev`, a forgotten `ENV NODE_ENV=development` or a copied .env must not go unseen.
+    console.warn(
+      `@sdk-auth/bff: in-memory stores on the public origin ${publicUrl.origin} with NODE_ENV=${nodeEnv}; ` +
+        'they lose sessions on restart and across replicas. Set allowInMemoryStoresInProduction to acknowledge a single process.',
     )
   }
   const hstsMaxAge = config.hsts === false ? 0 : config.hsts?.maxAgeSeconds ?? 31_536_000

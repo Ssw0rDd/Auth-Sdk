@@ -20,12 +20,12 @@ sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
-url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 sdk-auth-testing = { path = "../sdk-auth-testing", version = "=0.9.0" }
 tempfile.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

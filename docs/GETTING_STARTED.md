@@ -255,7 +255,10 @@ production, replace the in-memory stores with `createEncryptedBffStores` over
 Redis, and the random keys with stored secrets. The BFF refuses in-memory
 stores under `NODE_ENV=production` (case and spaces ignored), and on a public
 `https` origin whenever `NODE_ENV` is anything but `development` or `test`
-(unset, `prod` and `staging` included).
+(unset, `prod` and `staging` included). `development` or `test` on a public
+origin only logs a warning. The refusal reads a brand on the store: a host
+wrapper around a memory store loses it, and can copy it with
+`Object.defineProperty(wrapper, Symbol.for('@sdk-auth/bff.in-memory-store'), { value: true })`.
 
 TypeScript: the type declarations work with `nodenext` and `bundler` module
 resolution. Since TypeScript 6, `@types` packages are no longer loaded by

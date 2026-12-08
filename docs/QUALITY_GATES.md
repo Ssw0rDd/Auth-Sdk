@@ -466,6 +466,22 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
       `127.0.0.1.nip.io`);
     - `NODE_ENV` `development` ou `test` aceita, mesmo com origem pública;
     - runtime sem `process` (borda) conta como `NODE_ENV` ausente;
+    - `NODE_ENV` ilegível (`process.env` que lança) conta como ausente;
+    - `development` ou `test` numa origem pública `https` com store em
+      memória dá um `console.warn` só, que cita
+      `allowInMemoryStoresInProduction`, e nenhum com o opt-in nem em
+      `*.localhost`;
+  - `index.test.ts`, "hardening from the T48 review":
+    - IPv6 com porta sem colchetes lança `invalid network address`, e as formas
+      com porta e colchetes seguem valendo;
+    - resposta do HIBP sem corpo, vazia ou com HTML é queda: `isBreached`
+      rejeita, e com `onUnavailable: 'reject'` o cadastro dá 503 com
+      `guardUnavailable: ['breach_check']`;
+    - memória do gate humano que falha ao gravar depois de um 429 dá
+      `guardUnavailable: ['human_verification']`;
+    - `verifyWebhook` com `toleranceSeconds` `NaN`, `-1`, `3601` ou `1.5`, ou
+      com `now` que devolve `NaN`, lança `TypeError`;
+    - `Retry-After` não finito vira 1 em `RateLimitedError` e `ServiceBusyError`;
   - `stores.test.ts`, "Redis transport":
     - exige `rediss://` fora do loopback;
     - nunca ecoa a URL;
@@ -485,9 +501,9 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
   - binário que não carrega: `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`;
   - qualquer outro erro passa intacto.
 
-TypeScript: BFF com 155 testes em 5 arquivos, todos passando; `tsc` limpo;
+TypeScript: BFF com 168 testes em 5 arquivos, todos passando; `tsc` limpo;
 pentest com 15; `conformance:check` limpo. O chunk principal do BFF fica em
-20,01 de 20,50 kB gzip.
+20,24 de 20,50 kB gzip.
 
 ```bash
 cargo test -p sdk-auth-crypto -p sdk-auth -p sdk-auth-oauth -p sdk-auth-axum -p sdk-auth-server -p sdk-auth-redis

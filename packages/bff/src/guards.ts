@@ -229,11 +229,17 @@ export async function humanGate(
   }
 }
 
-/** Records that `networkKey` was rate limited, so later requests need the check. */
-export async function rememberRateLimited(guards: ResolvedGuards, networkKey: string): Promise<void> {
+/**
+ * Records that `networkKey` was rate limited, so later requests need the
+ * check. False when the memory could not record it: the check will not turn on.
+ */
+export async function rememberRateLimited(guards: ResolvedGuards, networkKey: string): Promise<boolean> {
   const human = guards.human
-  if (human === undefined || human.require === 'always') return
-  await human.memory.mark(networkKey, human.rememberSeconds).catch(() => {})
+  if (human === undefined || human.require === 'always') return true
+  return human.memory.mark(networkKey, human.rememberSeconds).then(
+    () => true,
+    () => false,
+  )
 }
 
 /**
