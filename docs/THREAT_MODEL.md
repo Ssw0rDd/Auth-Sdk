@@ -1,5 +1,140 @@
 # Modelo de ameaças
 
+## Atualização 2026-12-08 — plano v4, Fase 1 (0.9: endurecimento)
+
+Cada controle cita o teste que o prova. A lista completa, por camada, está em
+`QUALITY_GATES.md` ("Fase 1 do plano v4").
+
+- **Pico de logins e fila de hash.** Hash, verificação e verificação falsa
+  (conta inexistente) do Argon2 passam pela mesma fila limitada:
+  - `SDK_AUTH_MAX_CONCURRENT_HASHES`, de 1 a 256 vagas;
+  - espera de até `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`, de 100 a 30000 ms
+    (padrão 2000).
+
+  Com a fila cheia, a chamada falha na hora com `POOL_EXHAUSTED`, que é
+  retentável:
+  - o axum e o servidor Rust respondem `503` com `Retry-After: 1`;
+  - o BFF TS traduz para `ServiceBusyError` e responde igual;
+  - nunca vira `401`, então ninguém lê "senha errada";
+  - a recusa por fila cheia não conta como tentativa falha, então o usuário
+    não se bloqueia sob carga.
+
+  Conta inexistente espera na mesma fila, então a fila cheia não revela se a
+  conta existe. Prova: `sdk-auth/tests/kit.rs`
+  (`unknown_accounts_wait_in_the_same_bounded_queue`,
+  `busy_hashing_never_counts_as_a_failed_attempt`) e
+  `sdk-auth-axum/tests/browser_routes.rs`
+  (`a_full_hashing_queue_answers_503_with_retry_after`).
+- **Chave de assinatura OIDC rotacionada ou provedor fora do ar.** O cache do
+  JWKS:
+  - vive pelo `max-age`, entre 5 min e 24 h (padrão 1 h);
+  - busca de novo para um `kid` desconhecido, no máximo a cada 5 min;
+  - numa queda do provedor, mantém as últimas chaves boas por no máximo um dia
+    depois de vencerem; passado isso, recusa ID tokens até uma busca dar
+    certo;
+  - recusa conjunto de chaves vazio;
+  - busca sem seguir redirect, com timeouts de 5 e 10 s e teto de 256 KiB.
+
+  Prova: `sdk-auth-oauth/src/oidc.rs`
+  (`a_provider_outage_keeps_the_last_good_keys`,
+  `last_good_keys_serve_at_most_a_day_after_expiring`,
+  `unknown_kids_refetch_at_most_every_five_minutes`).
+- **Logout com access token vencido.** Revoga a sessão no core, com o
+  refresh token junto (detalhe na seção `sdk-auth-axum` de 2026-12-07). Prova:
+  `exercise_logout_with_expired_access` no contrato de sessão, rodado na
+  memória, no SQLite e no PostgreSQL.
+- **Piso de sessão (`SDK_AUTH_SESSION_ISSUED_AFTER`,
+  `AuthConfig::session_issued_after`).** Feito para depois de um restore ou de
+  uma chave vazada. Aceita RFC 3339 com fuso, no máximo
+  5 min no futuro; um valor inválido impede a partida com `MISCONFIGURED`,
+  sem ecoar o valor. O piso vale assim:
+  - o refresh de uma sessão criada antes do piso falha e revoga a sessão;
+  - o `validate_access` recusa o access token com `SESSION_REVOKED`;
+  - desde a 0.9, também vale para dispositivos confiáveis: um login com uma
+    concessão criada antes do piso pede o segundo fator de novo, e as
+    concessões do usuário anteriores ao piso são revogadas, não só recusadas.
+
+  Prova: `sdk-auth/tests/kit.rs`
+  (`session_floor_refuses_sessions_created_before_it`) e
+  `sdk-auth-testing/tests/auth_contract.rs`
+  (`*_rejects_sessions_issued_before_the_restore_floor`,
+  `*_trusted_devices_issued_before_the_floor_need_mfa`).
+
+  **Limite: recusa, não revoga.** A validação recusa sem gravar
+  `revoked_at`. Remover o piso faz voltar a valer as sessões anteriores a
+  ele que nunca passaram por refresh. Por isso, o piso fica configurado
+  enquanto houver sessão antiga dentro da validade.
+- **Cabeçalhos iguais nos três alvos.** BFF TS, `sdk-auth-axum` e
+  `sdk-auth-server` mandam os mesmos bytes:
+  - `Cross-Origin-Opener-Policy: same-origin`;
+  - `Permissions-Policy: camera=(), geolocation=(), microphone=(), payment=(), usb=()`;
+  - HSTS `max-age=31536000` por padrão, ajustável até dois anos;
+    `includeSubDomains` só por opção; nunca `preload`.
+
+  O HSTS fica desligado para `localhost`, `*.localhost`, a forma com ponto
+  final e IPs de loopback. Prova: a suíte `security/conformance` exige os
+  bytes exatos nos dois alvos; `sdk-auth-axum/src/browser/mod.rs`
+  (`hsts_is_off_for_every_localhost_name`) e o `index.test.ts` do BFF
+  ("HSTS on localhost names").
+- **Chave do hash de rede obrigatória.** Sem
+  `SDK_AUTH_NETWORK_HASH_KEY_B64`, o servidor não sobe. A dispensa exige o
+  sinalizador de desenvolvimento
+  (`SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1`) *e* uma origem `http`
+  de loopback. Uma origem `https`, um nome `*.localhost` ou o sinalizador
+  sozinho nunca dispensam a chave. Prova:
+  `sdk-auth-server/src/config.rs`
+  (`only_a_development_origin_may_omit_the_network_key`).
+- **Guardas de produção.**
+  - Stores em memória são recusados em produção, salvo com
+    `allowInMemoryStoresInProduction`. A marca também pega subclasse e cópia de
+    outra instalação do pacote. Com `NODE_ENV` ausente, comum em contêineres
+    e runtimes de borda, uma origem pública `https` conta como produção; só
+    `NODE_ENV` igual a `development` ou `test` desliga a guarda; `Production`,
+    `prod` e `staging` não.
+  - No BFF, o Redis exige `rediss://` fora do loopback, e o erro nunca ecoa a
+    URL. No Rust, o Redis em texto puro só vale com o sinalizador explícito
+    de desenvolvimento e um host de loopback (`127.0.0.1`, `localhost`,
+    `[::1]`).
+  - Um `max-age` de HSTS fora de zero a dois anos impede a criação.
+  - Quando o verificador humano ou a fonte de senhas vazadas não responde
+    (fora do ar, timeout ou código que não carregou), o evento de `observe`
+    da requisição leva `guardUnavailable`, qualquer que seja a política. Um
+    chunk ausente conta como queda, nunca como aprovação silenciosa. Com
+    `onUnavailable: 'allow'`, o padrão da checagem de senha vazada, a senha
+    passa sem checagem, mas agora fica visível. Quem exige a checagem usa
+    `'reject'`.
+
+  Prova: `index.test.ts` ("in-memory stores in production", "security
+  headers", "a guard that cannot run"), `stores.test.ts` ("Redis transport") e
+  `sdk-auth-redis/src/lib.rs`
+  (`plaintext_is_restricted_to_explicit_loopback_development`).
+- **Binding nativo que não carrega.** O loader dos dois pacotes nativos
+  separa os casos:
+  - binário ausente: `SDK_AUTH_NATIVE_BINDING_MISSING`, com o comando de
+    build;
+  - binário presente que não carrega: `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`,
+    com a falha original.
+
+  Qualquer outro erro passa intacto. Prova:
+  `crates/sdk-auth-node/test/loader.cjs`, rodado sobre cópias fora do
+  repositório.
+- **Riscos residuais.**
+  - **Logout com token vencido:** qualquer access token já emitido para uma
+    sessão viva consegue encerrá-la até o purge apagar a linha (até 30 dias
+    sem purge agendado). O impacto é deslogar aquela sessão. Aceito; está no
+    backlog limitar a idade do token aceito.
+  - **Rotação de JWKS sem publicação prévia:** durante uma busca em
+    andamento, ou nos 5 min seguintes a outra busca, logins com o `kid` novo
+    falham. Afeta só disponibilidade, e ninguém de fora provoca a busca.
+    Aceito; está no backlog.
+  - **Sem comando para revogar antes de um instante:** o piso recusa, mas não
+    apaga. Ele precisa ficar configurado até a última sessão antiga vencer.
+    O comando está no backlog (plano v4, Fase 2.5).
+  - Os guards de verificação humana e de senha vazada continuam fora do Rust
+    (plano v4, Fase 3).
+  - Os digests sem chave (SDK-019) seguem abertos. A Fase 2 do plano v4
+    trata deles.
+
 ## Atualização 2026-12-08 — plano v3, Fase 1.2 (senha e MFA no servidor Rust)
 
 - **Mesmas regras nos dois lados.** A conformidade agora cobre, nos dois
@@ -153,9 +288,12 @@
     Redis.
   - Os guards de verificação humana e de senha vazada ainda não existem no
     Rust.
-  - Um logout com o access token já expirado não revoga a sessão no core. O
-    refresh token, porém, é apagado do store junto com o registro, e ninguém
-    mais consegue usá-lo.
+  - Desde a 0.9, um logout com o access token já expirado também revoga a
+    sessão no core: o core acha a sessão pelo digest do token, mesmo vencido,
+    e a revoga, com o refresh token junto. Só vale para token do
+    mesmo realm cuja sessão não foi revogada nem venceu; token desconhecido,
+    forjado, de outro realm ou de sessão já revogada continua `TOKEN_INVALID`
+    e não muda nada, então repetir o logout é inofensivo.
 
 ## Atualização 2026-12-07 — plano v3, Fase 1.1
 

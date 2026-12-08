@@ -12,8 +12,9 @@ cp .env.example .env
 The machine-readable list is [`config/env.schema.json`](config/env.schema.json):
 format, whether a value is a secret, whether it accepts `NAME_FILE`, when it is
 required and whether a tool may generate it. A test fails when the code or
-`.env.example` drift from it, so tools (the MCP server, `create-sdk-auth`)
-can trust it.
+`.env.example` drift from it, so tools can trust it. Tools that would read it
+(an MCP server, `create-sdk-auth` and an `sdk-auth doctor` command) are
+**planned**; none of them exists yet.
 
 ### Public origin
 

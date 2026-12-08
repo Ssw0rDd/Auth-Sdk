@@ -378,6 +378,123 @@ com `pg_stat_statements` (4 × 20, banco já migrado, checagens de FK incluídas
   uma a cada três falha depois de gravar (só elas são desfeitas), e uma escrita
   que entra em panic (é recusada, e o escritor segue atendendo).
 
+### Fase 1 do plano v4 (0.9): endurecimento — 2026-12-08
+
+Cada controle da 0.9 e os testes que o provam. O risco que cada um cobre está
+em `THREAT_MODEL.md`, na atualização de mesma data.
+
+- **Fila de hash limitada, com `POOL_EXHAUSTED` virando `503` e
+  `Retry-After: 1`:**
+  - `sdk-auth-crypto/src/offload.rs`:
+    `a_full_queue_fails_fast_with_a_retryable_error` e
+    `hashing_bounds_match_the_documented_ranges`;
+  - `sdk-auth/tests/kit.rs`:
+    - `unknown_accounts_wait_in_the_same_bounded_queue`;
+    - `busy_hashing_never_counts_as_a_failed_attempt`;
+    - `builder_refuses_limits_out_of_range`;
+
+    O teste de fila ocupada cobre login (conta conhecida e inexistente) e
+    cadastro. A reautenticação (`verify_current_password`) segue o mesmo
+    caminho, mas não tem teste próprio.
+  - `sdk-auth/src/env.rs`:
+    `hashing_limits_are_bounded_and_never_echo_the_value` e
+    `hashing_limits_need_the_tokio_feature`;
+  - `sdk-auth-node/src/lib.rs`:
+    `hashing_options_are_bounded_and_never_echo_the_value`;
+  - `sdk-auth-axum`:
+    - `api.rs`: `only_a_full_pool_asks_for_a_retry`;
+    - `browser/mod.rs`: `a_full_pool_is_busy_not_down`;
+    - `tests/browser_routes.rs`:
+      `a_full_hashing_queue_answers_503_with_retry_after`;
+  - BFF: `index.test.ts` ("busy backend") e `node.test.ts` ("busy native
+    backend": `POOL_EXHAUSTED` vira `ServiceBusyError`, também nas chamadas de
+    fluxo).
+- **JWKS com última chave boa e prazo:** `sdk-auth-oauth/src/oidc.rs`:
+  - `a_rotated_signing_key_is_fetched_once_and_accepted`;
+  - `unknown_kids_refetch_at_most_every_five_minutes`;
+  - `a_provider_outage_keeps_the_last_good_keys`;
+  - `last_good_keys_serve_at_most_a_day_after_expiring`;
+  - `keys_are_refreshed_when_their_max_age_ends`;
+  - `cache_lifetime_follows_max_age_within_bounds`;
+  - `the_token_header_names_its_key`.
+- **Logout com access token vencido:**
+  `sdk-auth-testing/tests/session_contract.rs`
+  (`exercise_logout_with_expired_access`), em memória, no SQLite e no SQLite
+  com pool de leitura. O PostgreSQL roda o mesmo caso em
+  `sdk-auth-postgres/tests/full_contract.rs` (`logout_with_expired_access`).
+- **Piso de sessão:**
+  - parse: `sdk-auth/src/env.rs` e `sdk-auth-node/src/lib.rs`
+    (`session_floor_is_rfc3339_and_not_far_ahead`);
+  - sessões: `sdk-auth/tests/kit.rs`
+    (`session_floor_refuses_sessions_created_before_it`) e
+    `sdk-auth-testing/tests/auth_contract.rs`
+    (`memory_` e `sqlite_rejects_sessions_issued_before_the_restore_floor`);
+  - dispositivos confiáveis: `auth_contract.rs` (`memory_` e
+    `sqlite_trusted_devices_issued_before_the_floor_need_mfa`, exercício
+    `trusted_device_floor`). Depois do pedido de MFA no serviço com piso, um
+    login no serviço sem piso, com o mesmo token, ainda pede MFA. Isso só
+    acontece se a concessão foi revogada, e não apenas recusada.
+- **HSTS, COOP e Permissions-Policy nos três alvos:**
+  - `security/conformance` (`expectSecure`): COOP, Permissions-Policy e o
+    HSTS padrão byte a byte, no BFF TS e no servidor Rust;
+  - `sdk-auth-axum/src/browser/mod.rs`:
+    - `hsts_is_on_for_a_public_https_origin_only`;
+    - `hsts_is_tunable_within_two_years`;
+    - `hsts_is_off_for_every_localhost_name`;
+  - `sdk-auth-server/tests/server.rs`
+    (`serves_health_browser_routes_and_an_empty_admin_listener`: COOP e
+    Permissions-Policy em toda resposta, HSTS só na origem pública `https`);
+  - BFF:
+    - `index.test.ts` ("security headers", "HSTS on localhost names");
+    - `adapters.test.ts`: as respostas do próprio adaptador (`413`, `400`,
+      `500`) também levam os cabeçalhos.
+- **Chave do hash de rede obrigatória:** `sdk-auth-server/src/config.rs`
+  (`only_a_development_origin_may_omit_the_network_key`). O teste também
+  recusa a dispensa com origem `https`, com `*.localhost` e sem o
+  sinalizador.
+- **Guardas de produção do BFF:**
+  - `index.test.ts`, "in-memory stores in production":
+    - recusa em produção sem opt-in;
+    - pega subclasse e cópia de outra instalação pela marca;
+    - `NODE_ENV=production` recusa até com origem localhost;
+    - `NODE_ENV` ausente, ou com outra grafia (`Production`, `prod`,
+      `staging`), conta como produção com origem pública `https`, e não com
+      origem local nem com um nome parecido (`localhost.evil.com`,
+      `127.0.0.1.nip.io`);
+    - `NODE_ENV` `development` ou `test` aceita, mesmo com origem pública;
+    - runtime sem `process` (borda) conta como `NODE_ENV` ausente;
+  - `stores.test.ts`, "Redis transport":
+    - exige `rediss://` fora do loopback;
+    - nunca ecoa a URL;
+    - só confere cliente que expõe a URL;
+  - Redis no Rust: `sdk-auth-redis/src/lib.rs`
+    (`plaintext_is_restricted_to_explicit_loopback_development`, agora com
+    `[::1]`);
+  - `index.test.ts`, "a guard that cannot run":
+    - "reports a breach source outage on the observe event, whatever the
+      policy decides";
+    - "treats breach and human-check code that fails to load exactly like an
+      outage, never a silent pass";
+- **Loader do binding nativo:** `crates/sdk-auth-node/test/loader.cjs` roda
+  sobre cópias fora do repositório, para `@sdk-auth/node` e
+  `@sdk-auth/oauth-node`:
+  - binário ausente: `SDK_AUTH_NATIVE_BINDING_MISSING`;
+  - binário que não carrega: `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`;
+  - qualquer outro erro passa intacto.
+
+TypeScript: BFF com 155 testes em 5 arquivos, todos passando; `tsc` limpo;
+pentest com 15; `conformance:check` limpo. O chunk principal do BFF fica em
+20,01 de 20,50 kB gzip.
+
+```bash
+cargo test -p sdk-auth-crypto -p sdk-auth -p sdk-auth-oauth -p sdk-auth-axum -p sdk-auth-server -p sdk-auth-redis
+cargo test -p sdk-auth-testing --test auth_contract --test session_contract
+SDK_AUTH_REQUIRE_SERVICES=1 cargo test -p sdk-auth-postgres --test full_contract  # com SDK_AUTH_TEST_POSTGRES_URL (CONFIGURATION.md)
+node crates/sdk-auth-node/test/loader.cjs
+npx vitest run   # em packages/bff
+npm run conformance
+```
+
 ### Fase 1.2 do plano v3: senha e MFA no servidor Rust — 2026-12-08
 
 **`security/conformance`:** 74 casos, 37 por alvo. Dois novos por alvo:

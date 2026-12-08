@@ -20,7 +20,7 @@ Isso deixa de fora:
 
 - **Proteção de API.** Extractor `AuthUser`, que valida
   `Authorization: Bearer <token opaco>` com `validate_access`, e checagem de
-  permissão exata do IAM (`require_permission`). Erros seguem o mesmo
+  permissão exata do IAM (`AuthUser::require`). Erros seguem o mesmo
   `problem+json` e o mesmo `ErrorCode::http_status()` do resto do SDK. O token
   nunca aparece em log nem em erro.
 - **Rotas de navegador.** Um `Router` que implementa o `bff.yaml` com a mesma
@@ -84,7 +84,7 @@ implementações de divergirem.
 
 **Pronto em `crates/sdk-auth-axum`:**
 
-- `AuthUser` e `AuthUser::require` (o nome final do `require_permission`).
+- `AuthUser` e `AuthUser::require`.
 - `AtomicBlobStore` com `MemoryBlobStore` (limitado) e `RedisBlobStore`
   (feature `redis`), com `lease` além das operações acima.
 - Registros cifrados (`BffKeys`), com a chave de armazenamento como AAD.

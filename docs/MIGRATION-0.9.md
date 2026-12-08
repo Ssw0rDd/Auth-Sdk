@@ -1,0 +1,253 @@
+# Migração 0.8 → 0.9
+
+A 0.9 continua o endurecimento da 0.8. A série 0.x aceita quebras quando elas
+fecham uma falha. Cada item diz o que muda, quem é afetado e o que fazer.
+
+## Fila de hash de senha com limite de espera
+
+**O que muda.** O `TokioBlockingExecutor` já limitava quantos hashes Argon2
+rodam ao mesmo tempo; o excedente esperava na fila sem limite. Agora a espera
+por uma vaga tem teto (2 s por padrão). Passado o teto, a chamada falha na hora
+com `POOL_EXHAUSTED` (`AuthError::hashing_busy()`, `retryable = true`), que o
+contrato HTTP traduz em `503 temporarily_unavailable` com `Retry-After: 1`. O
+login de conta inexistente usa a mesma fila (o `fake_verify` também espera
+vaga), então a fila cheia responde igual para conta existente e inexistente.
+
+O BFF TS e o `sdk-auth-axum` respondem igual: todo `503` causado por
+`POOL_EXHAUSTED` (fila de hash ou pool de conexões do PostgreSQL) leva
+`Retry-After: 1`, inclusive nas rotas com tempo mínimo de resposta. Os demais
+`503` (store, Redis, banco fora do ar) continuam sem o cabeçalho.
+
+Uma resposta "ocupado" não conta como tentativa falha: o core devolve a
+tentativa a todos os limites que ela tinha gasto (par conta+rede, rede, conta,
+cadastro por endereço e por rede, reautenticação). Assim, quem repete a senha
+certa durante um pico não bloqueia a própria conta nem a rede do escritório.
+
+Configuração:
+
+| Onde | Vagas (1 a 256) | Espera (100 ms a 30 s) |
+|---|---|---|
+| Variável de ambiente (`AuthKit::from_env`, `sdk-auth-server`) | `SDK_AUTH_MAX_CONCURRENT_HASHES` | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` (padrão 2000) |
+| `AuthKitBuilder` | `max_concurrent_hashes` | `hash_queue_timeout` |
+| Node (`NodeAuthOptions`, `NodePostgresAuthOptions`) | `maxConcurrentHashes` | `hashQueueTimeoutMs` |
+
+O padrão de vagas não muda: uma por CPU, no mínimo duas. Valor fora da faixa
+falha na inicialização com `MISCONFIGURED`, e a mensagem cita a variável, nunca
+o valor.
+
+**Quem é afetado.**
+
+- Clientes sob rajada de login: em vez de esperar sem limite, recebem `503`
+  com `Retry-After: 1`. Trate como "tente de novo em instantes", com backoff.
+- `AuthKitBuilder::max_concurrent_hashes` acima de 256 agora falha no `build`.
+- Quem monta o runtime Tokio à mão: a fila cheia usa o timer do runtime. Use
+  `enable_all()` (ou `enable_time()`); `#[tokio::main]` já faz isso.
+- Backend próprio no BFF (sem o binding nativo): lance `ServiceBusyError`,
+  exportado por `@sdk-auth/bff`, quando o serviço estiver só ocupado, para ter
+  o mesmo `503` com `Retry-After`. Os adapters de `@sdk-auth/bff/node` já
+  traduzem `POOL_EXHAUSTED` nele, inclusive nas chamadas de Flow.
+
+**O que fazer.** Ajuste as vagas à memória do host (cada hash usa ~19 MiB) e a
+espera ao tempo que o cliente aceita esperar. Monitore `503` no login como
+sinal de capacidade.
+
+## OIDC: renovação das chaves do provedor (JWKS)
+
+**O que muda.** Antes, o JWKS era lido uma vez, na descoberta, e nunca mais: se
+o provedor girasse a chave, todo login falhava até reiniciar o processo. Agora:
+
+- O JWKS fica em cache pelo `max-age` do `Cache-Control` da resposta, limitado
+  a 5 min..24 h (1 h quando não há `max-age`; na descoberta genérica o cabeçalho
+  não é visível e vale 1 h).
+- Um ID token com `kid` desconhecido força uma nova leitura, no máximo uma vez a
+  cada 5 minutos por provedor, e a verificação roda de novo com o conjunto novo.
+  Tokens forjados não conseguem forçar leituras em sequência.
+- Se a leitura falhar (rede, 5xx, JSON inválido ou conjunto sem chave
+  utilizável), o último conjunto bom continua valendo. O log `warn` traz só o
+  id do provedor e o tipo da falha, nunca a URL, o token ou as chaves.
+- Esse conjunto vencido vale por no máximo 24 h depois de vencer. Passado
+  isso, o login por esse provedor falha com `DEPENDENCY_UNAVAILABLE` até uma
+  leitura dar certo: chave velha demais pode ter sido revogada pelo provedor.
+
+**Quem é afetado.** Ninguém precisa mudar código. O `sdk-auth-oauth` passa a
+depender de `tracing` para esse aviso.
+
+## Logout com access token expirado revoga a sessão
+
+**O que muda.** Antes, um logout com o access token já vencido não revogava a
+sessão no core, e o refresh token continuava válido. Agora o core acha a sessão
+pelo digest do token, mesmo vencido (ou com a sessão ociosa), e a revoga. Só vale
+para token do mesmo realm cuja sessão não foi revogada nem venceu. Token
+desconhecido, forjado, de outro realm ou de sessão já revogada continua
+`TOKEN_INVALID` e não muda nada; repetir o logout é inofensivo.
+
+**Quem é afetado.** Adapters de store próprios. O trait `SessionStore` ganhou
+`find_access_session(realm, digest, now)`. A implementação padrão devolve
+`None`, o que mantém o comportamento da 0.8 (token vencido não desloga). Memory,
+SQLite e PostgreSQL já implementam.
+
+**O que fazer.** Em store próprio, implemente `find_access_session`: devolva
+dono e id da sessão ligada ao digest quando a sessão não está revogada e
+`expires_at > now`, ignorando a validade do próprio access token, o tempo ocioso
+e o status do usuário. O exercício
+`contracts::session::exercise_logout_with_expired_access` cobre o contrato.
+
+## Piso de sessão pela configuração do processo
+
+**O que muda.** O piso `AuthConfig::session_issued_after` (sessões criadas antes
+dele são recusadas na validação e no refresh, mesmo com `revoked_at` vazio)
+agora pode vir de fora do código:
+
+- Variável `SDK_AUTH_SESSION_ISSUED_AFTER`, lida por `AuthKit::from_env` e pelo
+  `sdk-auth-server`: instante RFC 3339 com fuso (`2026-12-08T10:00:00Z`).
+- `AuthKitBuilder::session_issued_after(instante)`. Ele sobrevive a um
+  `auth_config` posterior; se os dois definirem piso, vale o mais recente.
+
+Um piso mais de 5 minutos no futuro é recusado com `MISCONFIGURED`, porque
+recusaria toda sessão nova até lá. Valor inválido também falha com
+`MISCONFIGURED`, citando a variável, nunca o valor.
+
+O piso também vale para dispositivos confiáveis: um login com um dispositivo
+confiável concedido antes do piso pede o segundo fator de novo, e essa
+concessão é revogada.
+
+O piso recusa sessões antigas, mas não as revoga: a validação recusa sem gravar
+`revoked_at` (só o refresh revoga). Se o piso for removido depois, as sessões
+anteriores a ele que nunca passaram por refresh voltam a valer. Mantenha o
+piso enquanto houver sessões antigas dentro do prazo de validade. Um comando
+que revoga de vez tudo o que foi emitido antes de um instante fica para depois.
+
+**Quem é afetado.** No Node, `sessionIssuedAfter` inválido falhava com
+`INVALID_INPUT`; agora falha com `MISCONFIGURED:sessionIssuedAfter ...`, e
+também recusa piso mais de 5 minutos no futuro.
+
+**O que fazer.** Depois de restaurar um backup, defina o piso no instante do
+restore. Depois de vazamento de chave, defina no instante atual. Guarde o valor
+fora do banco.
+
+## Cabeçalhos de segurança: COOP, Permissions-Policy e HSTS
+
+**O que muda.** Toda resposta do BFF TS e do servidor Rust (`sdk-auth-axum`)
+ganha dois cabeçalhos, com o mesmo valor nos dois:
+
+- `Cross-Origin-Opener-Policy: same-origin`;
+- `Permissions-Policy: camera=(), geolocation=(), microphone=(), payment=(), usb=()`.
+  As features de passkey (`publickey-credentials-*`) ficam no padrão do
+  navegador.
+
+Além disso, as respostas passam a mandar
+`Strict-Transport-Security: max-age=31536000` quando a origem pública é `https`
+e o host não é local: `localhost`, um nome terminado em `.localhost`,
+`127.0.0.1` ou `[::1]` (maiúsculas e um ponto final no host não contam). Em
+origem `http` ou local ele nunca é enviado, qualquer que seja a configuração.
+Não há `preload`.
+
+| Onde | Desligar | Ajustar |
+|---|---|---|
+| BFF (`createAuthBff`) | `hsts: false` ou `hsts: { maxAgeSeconds: 0 }` | `hsts: { maxAgeSeconds, includeSubDomains }` |
+| `sdk-auth-axum` | `BrowserConfig::hsts(0, false)` | `BrowserConfig::hsts(max_age, include_subdomains)` |
+| `sdk-auth-server` | `SDK_AUTH_HSTS_MAX_AGE_SECONDS=0` | `SDK_AUTH_HSTS_MAX_AGE_SECONDS`, `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS=1` |
+
+O `max-age` vai de 0 a 63072000 (dois anos); fora disso a inicialização falha.
+
+**Quem é afetado.** Quem serve outras aplicações no mesmo host por `http`: o
+navegador passa a exigir `https` nesse host por um ano. Quem abre o fluxo de
+login em popup e lê `window.opener` de outra origem: o COOP corta esse vínculo.
+
+**O que fazer.** Confirme que o host público só atende por `https` antes do
+deploy. Use `includeSubDomains` só quando todos os subdomínios já forem `https`.
+
+## Servidor: chave de network-hash obrigatória
+
+**O que muda.** O `sdk-auth-server` não sobe sem
+`SDK_AUTH_NETWORK_HASH_KEY_B64`. Sem ela o servidor não distingue redes: o
+bloqueio de senha cobre a conta inteira, o que permite travar a conta de
+alguém de qualquer lugar, e o cadastro fica sem limite por rede. Só uma origem
+pública `http` em loopback (`localhost`, `127.0.0.1` ou `[::1]`, com
+`SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1`) dispensa a chave. Uma
+origem `https` sempre exige a chave, mesmo com essa flag.
+
+**Quem é afetado.** Deploys do servidor que não definiam a variável. Quem usa o
+`keygen` (como no `examples/server`) já tem a chave.
+
+**O que fazer.** Gere 32 bytes aleatórios (`openssl rand -base64 32`, ou o
+`keygen`) e defina `SDK_AUTH_NETWORK_HASH_KEY_B64` (ou `_FILE`).
+
+## BFF: guardas de produção e IPv6 por /64
+
+**O que muda.**
+
+- **Stores em memória.** Em produção, o BFF recusa os stores em memória
+  (`transactions`, `sessions`, `pendingFlows`, `trustedDevices`): eles perdem
+  tudo a cada reinício e não funcionam com mais de uma réplica. O BFF considera
+  produção:
+  - `NODE_ENV=production` (maiúsculas e espaços não importam);
+  - ou `publicOrigin` `https` num host que não seja loopback, `localhost.` nem
+    `*.localhost` (a mesma regra do HSTS), com `NODE_ENV` ausente, vazio ou
+    com qualquer valor que não seja `development` nem `test` (`prod`,
+    `staging`). Muitos containers não definem `NODE_ENV`. Um runtime sem
+    `process` (edge) conta como `NODE_ENV` ausente.
+
+  Para aceitar mesmo assim, passe `allowInMemoryStoresInProduction: true`. A
+  recusa também pega uma subclasse e um store de outra cópia do pacote. Só
+  `NODE_ENV` igual a `development` ou `test` (sem diferenciar maiúsculas)
+  desliga a segunda condição, mesmo numa origem pública; por isso não o use
+  em produção. A memória padrão da verificação humana fica de fora: ela só
+  decide quando pedir o desafio, e perdê-la não derruba nenhuma sessão.
+- **Guardas que não rodam.** Quando a verificação humana ou a checagem de
+  senha vazada não consegue responder, o evento do `observe` daquela
+  requisição traz `guardUnavailable`, uma lista com `'human_verification'`
+  e/ou `'breach_check'` (as duas, se as duas falharam na mesma requisição). Isso vale para provedor fora do ar, tempo esgotado ou
+  resposta inválida, e também para o código do guarda que não carregou (um
+  chunk lazy que o empacotador deixou de fora). O campo aparece mesmo quando
+  `onUnavailable` deixou a requisição passar, então uma senha não conferida
+  não passa mais em silêncio.
+- **Redis.** `createRedisAtomicBlobStore` recusa um cliente cuja URL não seja
+  `rediss://`, salvo em loopback. O erro nunca mostra a URL. Um cliente sem URL
+  conhecida não é conferido.
+- **IPv6.** `networkHash` agrupa endereços IPv6 pelo `/64`, como o servidor
+  Rust já fazia, e trata o IPv4 mapeado (`::ffff:a.b.c.d`) como IPv4. Antes
+  disso, tira porta, colchetes e zone id, como o servidor faz ao ler o socket
+  e o `X-Forwarded-For` (`[fe80::1%eth0]:443` vira `fe80::/64`;
+  `203.0.113.7:443` vira `203.0.113.7`). Para o comportamento antigo, passe
+  `{ groupIpv6By64: false }`.
+
+**Quem é afetado.**
+
+- BFF em produção com stores em memória: deixa de subir. Isso inclui um
+  container sem `NODE_ENV` cuja origem pública é `https`.
+- Quem consome o `observe`: o evento pode ter o campo novo
+  `guardUnavailable`. Alerte quando ele aparecer.
+- Redis sem TLS fora do loopback, inclusive `redis://host` com
+  `socket: { tls: true }`: escreva `rediss://`.
+- Clientes IPv6, e endereços que chegavam com porta: a impressão de rede muda
+  uma vez, então os contadores por rede e o estado da verificação humana
+  desses clientes recomeçam do zero.
+
+**O que fazer.** Use os stores cifrados com Redis em produção. Se você já
+agrupava por `/64` antes de chamar `networkHash`, o resultado só se mantém
+se o valor estava escrito exatamente como `2001:db8:1:2::/64` (com o sufixo
+`/64` e sem zeros à esquerda). Outra grafia, como `2001:db8:1:2::`, passa a
+dar outra impressão; nesse caso, entregue o endereço cru.
+
+## Pacotes nativos: erro claro quando falta o binário
+
+**O que muda.** `@sdk-auth/node` e `@sdk-auth/oauth-node` passam a ter
+`loader.cjs` como `main`. Ele carrega o `index.js` gerado pelo napi. Quando
+nenhum binário serve para a plataforma, o erro passa a ter o código
+`SDK_AUTH_NATIVE_BINDING_MISSING` e explica como compilar (com OpenSSL, com
+OpenSSL embutido ou sem passkeys). Quando o binário existe mas não carrega
+(falta a `libssl`, outra arquitetura, versão errada), o código passa a ser
+`SDK_AUTH_NATIVE_BINDING_UNLOADABLE` e a mensagem cita a falha real. O erro
+original fica em `cause`. Os
+pacotes empacotam só binários com nome de plataforma
+(`sdk-auth-node.<plataforma>.node`).
+
+**Quem é afetado.** Quem importava `@sdk-auth/node/index.js` pelo caminho: siga
+importando `@sdk-auth/node`.
+
+## `sdk-auth-migrate`: uso em argumento inválido
+
+**O que muda.** Com argumentos inválidos, o `sdk-auth-migrate` imprime o uso no
+stderr e sai com código 2, sem tocar em nenhum banco. Antes ele saía com 1 e
+`migration failed: invalid_input`.

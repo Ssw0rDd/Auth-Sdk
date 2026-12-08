@@ -12,12 +12,25 @@
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License" /></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-MSRV%201.94+-orange?logo=rust" alt="Rust MSRV" /></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D22-brightgreen?logo=node.js" alt="Node.js" /></a>
-  <img src="https://img.shields.io/badge/status-0.7.0--alpha-red" alt="Alpha status" />
+  <img src="https://img.shields.io/badge/status-0.8.0--alpha-red" alt="Alpha status" />
 </p>
 
 Modular authentication SDK with a **Rust core** and adapters for Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API), WebAssembly, plus a **token-blind TypeScript BFF**, browser client, and Lit/React login UI.
 
 Current line: `0.8.0`, one version for every crate and npm package (not published yet). Crates remain `publish = false` until independent API and security review. TypeScript packages ship as workspace alphas and are **not** approved for production-critical use yet.
+
+## Choose your path
+
+| If you want... | Use | Start at |
+|---|---|---|
+| Auth as a library in a Rust app, with an axum extractor | `sdk-auth` crate (and `sdk-auth-axum`) | [`crates/sdk-auth/README.md`](crates/sdk-auth/README.md), [`crates/sdk-auth-axum/README.md`](crates/sdk-auth-axum/README.md) |
+| A Node/TypeScript BFF | `@sdk-auth/bff` + `@sdk-auth/node` | [Node + TypeScript integration](docs/integrations/node-typescript.md) |
+| A ready-made server in Docker, no Rust to write | `sdk-auth-server` | [`crates/sdk-auth-server/README.md`](crates/sdk-auth-server/README.md), [`examples/server`](examples/server/README.md) |
+| Another language (Python, Go, Java...) | the server or the BFF as a sidecar behind your proxy | [Other languages](docs/integrations/other-languages.md) |
+
+The Node BFF and the Rust server serve the same browser contract
+([`bff.yaml`](docs/openapi/bff.yaml)), so the front end built on
+`@sdk-auth/browser` and `@sdk-auth/ui` does not change.
 
 ## Why SDK-Auth
 
@@ -30,8 +43,10 @@ Current line: `0.8.0`, one version for every crate and npm package (not publishe
 ```mermaid
 flowchart LR
   Browser["Browser / UI"] -->|same-origin| BFF["@sdk-auth/bff"]
+  Browser -->|"same-origin, same contract"| Server["sdk-auth-server / sdk-auth-axum (Rust)"]
   BFF --> Node["N-API Node binding"]
   Node --> Core["sdk-auth-core"]
+  Server --> Core
   Core --> Store["SQLite / Postgres / Memory"]
   Core --> Redis["Redis rate limit"]
   Core --> OAuth["OAuth adapters"]
@@ -55,14 +70,18 @@ Details: [Architecture](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODE
 
 ## Quick start
 
-**Requirements:** Rust ≥ 1.94 (toolchain pin in `rust-toolchain.toml`), Node.js ≥ 22, OpenSSL 3 dev libs for WebAuthn/Node full builds.
+**Prerequisites:**
+
+- **Node.js 22 or later.** `.nvmrc` pins 22 (`nvm use`), and CI runs 24. npm 11.16.0 comes from `packageManager` in `package.json`.
+- **Rust via rustup.** `rust-toolchain.toml` pins 1.97.1, and rustup installs it on the first `cargo` command. The MSRV is 1.94.
+- **OpenSSL: not needed for the steps below.** Only passkeys (WebAuthn) and the default `@sdk-auth/node` build need it. They take OpenSSL 3 development files, or Perl and a C compiler for the vendored build. On Windows, see [Troubleshooting](docs/TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows).
 
 ```bash
 git clone https://github.com/Ssw0rDd/Auth-Sdk.git
 cd Auth-Sdk
-cp .env.example .env   # fill secrets locally — never commit .env
-cargo test             # portable default workspace members
-npm install
+cp .env.example .env       # fill secrets locally — never commit .env
+cargo test                 # portable default workspace members
+npm ci --ignore-scripts    # exact versions from package-lock.json, as in CI
 npm run bff:test && npm run browser:test && npm run ui:test
 ```
 
@@ -97,7 +116,7 @@ recovery, TOTP and IAM are always included. See
 
 ### Minimal Rust compose by hand (in-memory)
 
-```rust,no_run
+```rust
 use std::sync::Arc;
 use sdk_auth_core::{AuthConfig, SdkAuth};
 use sdk_auth_crypto::{
@@ -106,24 +125,25 @@ use sdk_auth_crypto::{
 use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_types::SecretBytes;
 
-# fn build(key_material: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
-let vault = XChaCha20Vault::new(
-    "auth-v1",
-    vec![VaultKey::new("auth-v1", SecretBytes::new(key_material))?],
-)?;
-let crypto = SoftwareCryptoProvider::new(
-    Arc::new(Argon2PasswordEngine::recommended()?),
-    Arc::new(OsTokenGenerator),
-    Arc::new(vault),
-);
-let sdk = SdkAuth::builder()
-    .store(Arc::new(MemoryAuthStore::new()))
-    .crypto_provider(Arc::new(crypto))
-    .auth_config(AuthConfig::default())
-    .build()?;
-# let _ = sdk;
-# Ok(())
-# }
+fn build(key_material: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+    let vault = XChaCha20Vault::new(
+        "auth-v1",
+        vec![VaultKey::new("auth-v1", SecretBytes::new(key_material))?],
+    )?;
+    let crypto = SoftwareCryptoProvider::new(
+        Arc::new(Argon2PasswordEngine::recommended()?),
+        Arc::new(OsTokenGenerator),
+        Arc::new(vault),
+    );
+    let sdk = SdkAuth::builder()
+        .store(Arc::new(MemoryAuthStore::new()))
+        .crypto_provider(Arc::new(crypto))
+        .auth_config(AuthConfig::default())
+        .build()?;
+    // Keep `sdk` and share it with your handlers.
+    let _ = sdk;
+    Ok(())
+}
 ```
 
 Provide a **host-owned 32-byte vault key**. Never persist that key in the database.
@@ -167,10 +187,12 @@ Production BFF stores must use `@sdk-auth/bff/stores` (`createEncryptedBffStores
 | [Getting started](docs/GETTING_STARTED.md) | Prerequisites, clone, first build |
 | [Configuration](docs/CONFIGURATION.md) | `.env.example`, vault/BFF keys, OAuth, cookies |
 | [Local development](docs/LOCAL_DEVELOPMENT.md) | npm scripts, tests, Postgres/Redis, pentest |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Native binding and OpenSSL builds, cookies on http, 403/404/429/503, startup guards |
 | [Contributing](CONTRIBUTING.md) | Quality gates and PR expectations |
-| [Node + TypeScript integration](docs/integrations/node-typescript.md) | Recommended 0.7 stack |
+| [Node + TypeScript integration](docs/integrations/node-typescript.md) | Recommended 0.8 stack |
 | [Browser + React](docs/integrations/browser-react.md) | Frontend wiring |
 | [Other languages](docs/integrations/other-languages.md) | Sidecar / proxy hosts |
+| [Migration 0.7 → 0.8](docs/MIGRATION-0.8.md) | Security and performance breaking changes, schema v14 |
 | [Migration 0.6 → 0.7](docs/MIGRATION-0.7.md) | Schema and ops migration |
 | [Architecture & audits](docs/) | ADR, threat model, version audits |
 | [Security policy](SECURITY.md) | Vulnerability reporting |

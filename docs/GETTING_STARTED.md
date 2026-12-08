@@ -116,9 +116,94 @@ npm run test --workspace @sdk-auth/node
 ```
 
 No package is published yet: the release workflow only runs as a dry run. Do not
-treat a local `*.node` binary as an official release artifact. To test another
-build, point `SDK_AUTH_NODE_BINDING` (or the loader's `NAPI_RS_NATIVE_LIBRARY_PATH`)
-at it.
+treat a local `*.node` binary as an official release artifact. To load another
+build, set `NAPI_RS_NATIVE_LIBRARY_PATH` to its `.node` file.
+`SDK_AUTH_NODE_BINDING` only redirects this repository's own binding tests.
+
+### A minimal Node app (development)
+
+Until the packages are published, install them into your app from tarballs.
+The repository's `.npmrc` turns lifecycle scripts off, so `npm pack` does not
+build; build first:
+
+```bash
+# in the clone
+npm run build
+mkdir -p tarballs
+for p in packages/bff packages/browser packages/ui crates/sdk-auth-node; do
+  (cd "$p" && npm pack --pack-destination ../../tarballs)
+done
+# in your app
+npm install ../path/to/tarballs/*.tgz
+```
+
+Set `NAPI_RS_NATIVE_LIBRARY_PATH` to the `.node` file you built. Then this
+`node:http` server does sign-up, email verification, sign-in and
+`GET /auth/session` on `http://localhost:3000`, with SQLite and in-memory
+browser state:
+
+```ts
+import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:http'
+import { NodeAuthService, migrateSqlite } from '@sdk-auth/node'
+import {
+  MemoryBrowserSessionStore, MemoryOAuthTransactionStore, MemoryPendingFlowStore,
+  createAuthBff, networkHash,
+} from '@sdk-auth/bff'
+import { createNodeAuthBackend, createNodeRegistrationBackend } from '@sdk-auth/bff/node'
+import { CLIENT_ADDRESS_HEADER, toNodeHandler } from '@sdk-auth/bff/adapters'
+
+const origin = 'http://localhost:3000'
+const realmId = '018f47a2-97e5-7b68-a8f4-58c33d3a6f10'
+const vaultKey = randomBytes(32)   // development only: production keys come from a secret manager
+const networkKey = randomBytes(32)
+
+migrateSqlite('./auth.db')
+const native = new NodeAuthService({
+  sqlitePath: './auth.db',
+  activeKeyId: 'dev-1',
+  vaultKeys: [{ keyId: 'dev-1', material: vaultKey }],
+})
+
+const auth = createAuthBff({
+  publicOrigin: origin,
+  allowInsecureLoopback: true,   // http on localhost; cookies become ska-dev-*
+  providers: {},
+  backend: createNodeAuthBackend({ realmId, service: native }),
+  registration: createNodeRegistrationBackend({
+    realmId,
+    service: native,
+    // Send the token by email. Never log it or return it to the browser.
+    deliverVerification: async ({ email, token }) => { await mailer.sendVerification(email, token) },
+  }),
+  device: async (request) => ({
+    networkHash: await networkHash(request.headers.get(CLIENT_ADDRESS_HEADER) ?? 'unknown', networkKey),
+  }),
+  transactions: new MemoryOAuthTransactionStore(),
+  sessions: new MemoryBrowserSessionStore(),
+  pendingFlows: new MemoryPendingFlowStore(),
+})
+
+const handle = toNodeHandler(auth, { publicOrigin: origin })
+createServer((req, res) => {
+  if (req.url?.startsWith('/auth/')) return void handle(req, res)
+  res.statusCode = 404
+  res.end()
+}).listen(3000, '127.0.0.1')
+```
+
+Serve your front end from the same origin, so the browser's `Origin` matches
+(see [Troubleshooting](TROUBLESHOOTING.md#403-request_rejected)). Before
+production, replace the in-memory stores with `createEncryptedBffStores` over
+Redis, and the random keys with stored secrets. The BFF refuses in-memory
+stores under `NODE_ENV=production` (case and spaces ignored), and on a public
+`https` origin whenever `NODE_ENV` is anything but `development` or `test`
+(unset, `prod` and `staging` included).
+
+TypeScript: the type declarations work with `nodenext` and `bundler` module
+resolution. Since TypeScript 6, `@types` packages are no longer loaded by
+default, so list `"types": ["node"]`: `@sdk-auth/bff/adapters` uses the
+`node:http` types.
 
 Account screens (linked identities, device sessions, passkeys, TOTP and
 password change) ship separately as `@sdk-auth/ui/identities` so the login

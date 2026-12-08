@@ -16,7 +16,7 @@ as part of the contribution, not optional polish.
 git clone https://github.com/Ssw0rDd/Auth-Sdk.git
 cd Auth-Sdk
 cp .env.example .env
-npm install
+npm ci --ignore-scripts    # exact versions from package-lock.json, as in CI
 ```
 
 Never commit `.env`, vault/BFF keys, OAuth secrets, real tokens, or production

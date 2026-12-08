@@ -2,7 +2,175 @@
 
 Todas as mudanças relevantes são registradas neste arquivo.
 
-## [Unreleased]
+## [0.9.0] - Unreleased (not published)
+
+Hardening on top of 0.8. Breaking changes are accepted in the 0.x line when they
+close a security or availability gap. Every item below is described with
+upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
+
+### Breaking
+
+- Password hashing: the wait for an Argon2 slot is bounded (2 s by default).
+  A full queue fails fast with `POOL_EXHAUSTED` (`retryable`), served as
+  `503 {"error":"temporarily_unavailable"}`. `AuthKitBuilder::max_concurrent_hashes`
+  above 256 now fails at `build`; hand-built Tokio runtimes need the time driver.
+- `SessionStore` gains `find_access_session` (the default returns `None`, which
+  keeps the 0.8 behaviour). Custom stores should implement it.
+- Node `sessionIssuedAfter` errors are now `MISCONFIGURED:sessionIssuedAfter ...`
+  (was `INVALID_INPUT`), and a floor more than 5 minutes ahead is refused.
+- Every BFF and `sdk-auth-axum` response carries `Cross-Origin-Opener-Policy` and
+  `Permissions-Policy`; HSTS is sent on public `https` origins.
+- `sdk-auth-server` refuses to start without `SDK_AUTH_NETWORK_HASH_KEY_B64`
+  (except in the insecure-localhost development mode).
+- BFF in production refuses in-memory stores (override:
+  `allowInMemoryStoresInProduction`) and Redis clients without `rediss://` off
+  loopback. `networkHash` groups IPv6 by `/64` and strips port, brackets and
+  zone id, so network fingerprints change once.
+- `@sdk-auth/node` and `@sdk-auth/oauth-node` use `loader.cjs` as `main`; deep
+  imports of `index.js` stop working.
+- `sdk-auth-migrate` exits with code 2 and prints usage on invalid arguments
+  (was 1).
+
+### Security
+
+- Logout with an expired access token revokes the session and its refresh token.
+- OIDC JWKS is refreshed (cache by `max-age`, 5 min to 24 h; one forced refresh
+  per 5 min per provider on an unknown `kid`; the last good set survives a
+  failed refresh).
+- Session floor `session_issued_after` can be set with
+  `SDK_AUTH_SESSION_ISSUED_AFTER` and `AuthKitBuilder::session_issued_after`.
+- COOP, Permissions-Policy and HSTS headers, identical in the TypeScript BFF and
+  the Rust server.
+- Workflow hardening: `persist-credentials: false` on every checkout that does
+  not push, and every third-party action pinned by full SHA with a version
+  comment.
+
+### Added
+
+- `SDK_AUTH_MAX_CONCURRENT_HASHES`, `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`,
+  `SDK_AUTH_SESSION_ISSUED_AFTER`, `SDK_AUTH_HSTS_MAX_AGE_SECONDS` and
+  `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS`, with builder and Node equivalents
+  (`maxConcurrentHashes`, `hashQueueTimeoutMs`).
+- `BrowserConfig::hsts` and the BFF `hsts` option.
+- `SDK_AUTH_NATIVE_BINDING_MISSING` and `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`
+  errors with build instructions.
+- `AuthError::hashing_busy()`.
+- BFF `observe` events carry `guardUnavailable`, a list of `'human_verification'`
+  and/or `'breach_check'`, when a human check or the password breach check could not
+  run, whether the provider was down or its lazily loaded code failed to load.
+  Both cases follow `onUnavailable`; neither passes silently.
+
+### Fixed
+
+- A `503 {"error":"temporarily_unavailable"}` caused by `POOL_EXHAUSTED`
+  (password-hashing queue or PostgreSQL pool timeout) now carries
+  `Retry-After: 1`, in `sdk-auth-axum` (browser routes and the `AuthUser`
+  extractor), `sdk-auth-server` and the TypeScript BFF. Other 503s are unchanged
+  and carry no header. The BFF exports `ServiceBusyError` so custom backends can
+  signal the same.
+- A forced-logout with an expired access token no longer leaves the refresh
+  token valid.
+- An unknown account and an existing one answer the same when the hash queue is
+  full.
+- The type declarations of `@sdk-auth/bff`, `@sdk-auth/browser` and
+  `@sdk-auth/ui` resolve under `"moduleResolution": "nodenext"` (relative
+  imports carry `.js`), and `<sdk-auth-account>` is in `HTMLElementTagNameMap`.
+  `scripts/check-consumer-types.mjs` type-checks the packed packages the way a
+  strict consumer does.
+
+## [0.8.0] - Unreleased (not published)
+
+Breaking changes are accepted in the 0.x line when they close a security or
+performance gap. Every item below is described with upgrade steps in
+[docs/MIGRATION-0.8.md](docs/MIGRATION-0.8.md). One version, `0.8.0`, now covers
+every crate, npm package and the BFF OpenAPI contract.
+
+### Added
+
+- `sdk-auth-axum`: `AuthUser` extractor for `Authorization: Bearer` routes and a
+  `browser::router` that serves the BFF contract (`docs/openapi/bff.yaml`) to
+  `@sdk-auth/browser`, with in-memory or Redis route state.
+- `sdk-auth-server`: standalone binary that serves the same browser contract
+  without writing Rust, plus a Docker image, `examples/server/compose.yaml` and
+  test services in `docker-compose.test.yml`.
+- `AuthKit::from_env()` and `AuthKitBuilder::from_env()`, with `NAME_FILE`
+  variants for every secret and a machine-readable catalog in
+  `docs/config/env.schema.json`.
+- `AuthKit::health_check()` readiness probes.
+- Account lifecycle: disable, enable and restore, scheduled deletion, email
+  change with revert, first password for passwordless accounts, session
+  revocation (others, all) and account data export. Matching optional BFF
+  routes, browser client methods and the `<sdk-auth-profile>` screen.
+- Webhooks in the Standard Webhooks format (`sdk_auth::webhook`, `verifyWebhook`
+  in `@sdk-auth/bff`), more outbox events and the `NewDeviceSignIn` event.
+- BFF adapters in `@sdk-auth/bff/adapters` for Node (Express, Fastify,
+  `node:http`), Next.js App Router and Hono.
+- Optional BFF guards: `humanVerification` (Turnstile, hCaptcha or custom) and
+  `passwordBreach` (k-anonymity).
+- `networkHash` helper and `device` hook in the BFF.
+- Typed errors: `BrowserAuthErrorCode`, `BffErrorCode` and
+  `ErrorCode::http_status()`.
+- UI i18n catalog (`pt-BR` and `en`) with `setSdkAuthLocale`.
+- Conformance suite (`security/conformance`, `npm run conformance`) that runs the
+  same HTTP cases against the TypeScript BFF and the Rust server.
+- Optional `vendored-openssl` features that link OpenSSL 3 statically.
+- Native packages load through the NAPI-RS `index.js` loader; CI jobs for
+  conformance, the server image and a release dry-run.
+
+### Changed
+
+- Version `0.8.0` everywhere (crates were `0.6.0`, npm packages and OpenAPI were
+  `0.7.0-alpha.1`).
+- Schema v14 for SQLite and PostgreSQL: `users.disabled_at`,
+  `users.deletion_scheduled_at`, `refresh_tokens.replaced_by`, expiry indexes,
+  `email_change_challenges`, and passkey credential IDs unique per realm.
+- `SessionStore::validate_access` is replaced by `authenticate_access`;
+  `rotate_refresh` takes a `RotateRefresh` and implements a reuse grace window.
+- Login attempt policy uses three keys (account + network, network, account);
+  `AuthConfig` and `LoginAttemptPolicy` gain required fields.
+- `RegisterRequest` gains `device`; sign-ups are limited per network.
+- `createEncryptedBffStores` and `createPasswordResetCode` require `indexKey`;
+  existing BFF records become unreachable and each browser signs in once again.
+- BFF delivery runs in the background (`onDeliveryError`) and generic responses
+  have a minimum response time (`genericResponseFloorMs`).
+- Argon2 runs outside async threads behind a bounded `BlockingExecutor`;
+  `OffloadedPasswordEngine` is deprecated.
+- SQLite opens read-only connections next to a group-committing writer.
+- PostgreSQL records login attempts in one statement; a password login now
+  costs 12 statements instead of 24.
+- Redis rate limit timestamps are documented and tested at millisecond
+  granularity.
+- BFF returns `400 invalid_request` (not `401`) for malformed input on account
+  management routes and for unknown `GET /sessions` cursors; passkey routes
+  follow `/capabilities` and answer `404` without a passkey backend.
+- `@sdk-auth/ui`: `react` is an optional peer dependency.
+- npm packages gain repository metadata and `publishConfig` with provenance.
+- Dependencies: `openidconnect` 4.1.0, `rusqlite` 0.41, `url` 2.5.9 or newer and
+  `serde_json` 1.0.157 or newer.
+- The documented `SDK_AUTH_EMAIL_OTP_PEPPER_B64` was never read by the SDK; the
+  variable is `SDK_AUTH_EMAIL_OTP_KEY_B64`.
+
+### Security
+
+- Password lockout no longer lets a third party who only knows an email lock the
+  owner out from another network; the per-account key only applies a
+  progressive delay.
+- Second-factor failures are counted per account across challenges, and
+  email-verification and password-reset requests are limited per address
+  without revealing whether the account exists.
+- BFF keys in Redis are HMAC of the cookie ID, and the reset-code digest is a
+  keyed HMAC.
+- `complete_federated_link` locks the user before the challenge, closing a
+  deadlock with `begin_federated_link`.
+- Database restore floor `session_issued_after` rejects sessions created before
+  the configured instant.
+- `deny.toml` is the single list of advisory exceptions; RUSTSEC-2026-0387,
+  RUSTSEC-2026-0459, RUSTSEC-2026-0592, RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650 are fixed by the dependency updates above.
+- PostgreSQL and Redis contract tests fail in CI when the service is missing
+  (`SDK_AUTH_REQUIRE_SERVICES=1`) instead of passing without running.
+
+## [0.7.0] - 2026-08-08 (alpha, not published)
 
 ### Added
 
