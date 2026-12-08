@@ -13,7 +13,8 @@ use sdk_auth::keys::{secret_from_base64, vault_key_from_base64};
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::webhook::{WebhookEndpoint, WebhookSecret};
 use sdk_auth::{AuthError, ErrorCode};
-use sdk_auth_axum::BffKeys;
+use sdk_auth_axum::browser::{DEFAULT_HSTS_MAX_AGE_SECONDS, MAX_HSTS_MAX_AGE_SECONDS};
+use sdk_auth_axum::{BffKeys, BrowserConfig};
 
 /// Public listener address.
 pub const LISTEN_ADDR_ENV: &str = "SDK_AUTH_LISTEN_ADDR";
@@ -53,6 +54,10 @@ pub const DELIVERY_INSECURE_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECUR
 pub const LOG_ENV: &str = "SDK_AUTH_LOG";
 /// `1` writes one JSON object per log line.
 pub const LOG_JSON_ENV: &str = "SDK_AUTH_LOG_JSON";
+/// `Strict-Transport-Security` max-age in seconds; `0` turns it off.
+pub const HSTS_MAX_AGE_ENV: &str = "SDK_AUTH_HSTS_MAX_AGE_SECONDS";
+/// `1` adds `includeSubDomains` to `Strict-Transport-Security`.
+pub const HSTS_SUBDOMAINS_ENV: &str = "SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS";
 
 /// Identifier of the record key when `SDK_AUTH_BFF_KEY_ID` is unset.
 pub const DEFAULT_BFF_KEY_ID: &str = "bff-v1";
@@ -137,6 +142,11 @@ pub struct ServerConfig {
     pub public_origin: String,
     /// Accept an `http://` loopback origin (development).
     pub allow_insecure_origin: bool,
+    /// `Strict-Transport-Security` max-age in seconds (`0`: off). Never sent
+    /// for an `http` or loopback origin.
+    pub hsts_max_age_seconds: u32,
+    /// `includeSubDomains` on `Strict-Transport-Security`.
+    pub hsts_include_subdomains: bool,
     /// Mount point of the browser routes (`/auth` when `None`).
     pub base_path: Option<String>,
     /// TOTP issuer (the public origin's host when `None`).
@@ -145,7 +155,8 @@ pub struct ServerConfig {
     pub realm_id: RealmId,
     /// Record and index keys.
     pub keys: BffKeys,
-    /// Client-network fingerprint, if configured.
+    /// Client-network fingerprint. Required unless the origin is the
+    /// development one (`allow_insecure_origin`).
     pub network: Option<NetworkConfig>,
     /// Receiver of verification and reset links, if configured.
     pub delivery: Option<DeliveryTarget>,
@@ -161,6 +172,8 @@ impl fmt::Debug for ServerConfig {
             .field("admin", &self.admin)
             .field("public_origin", &self.public_origin)
             .field("allow_insecure_origin", &self.allow_insecure_origin)
+            .field("hsts_max_age_seconds", &self.hsts_max_age_seconds)
+            .field("hsts_include_subdomains", &self.hsts_include_subdomains)
             .field("base_path", &self.base_path)
             .field("totp_issuer", &self.totp_issuer)
             .field("realm_id", &self.realm_id)
@@ -218,19 +231,55 @@ impl ServerConfig {
                         misconfigured("SDK_AUTH_REALM_ID must be a UUID other than the nil one")
                     })
             })?;
+        let allow_insecure_origin = flag_var(env, PUBLIC_ORIGIN_INSECURE_ENV)?;
+        let network = network(env)?;
+        // Without the fingerprint the password lock covers the whole account
+        // and sign-up has no per-network limit: fine on a laptop, not online.
+        // The flag alone proves nothing: an https origin is a real site.
+        if network.is_none()
+            && !(allow_insecure_origin && development_origin(&public_origin, realm_id))
+        {
+            return Err(misconfigured(
+                "SDK_AUTH_NETWORK_HASH_KEY_B64 is required: without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+            ));
+        }
         Ok(Self {
             listen,
             admin,
             public_origin,
-            allow_insecure_origin: flag_var(env, PUBLIC_ORIGIN_INSECURE_ENV)?,
+            allow_insecure_origin,
+            hsts_max_age_seconds: hsts_max_age(env)?,
+            hsts_include_subdomains: flag_var(env, HSTS_SUBDOMAINS_ENV)?,
             base_path: plain_var(env, BASE_PATH_ENV),
             totp_issuer: totp_issuer(env)?,
             realm_id,
             keys: bff_keys(env)?,
-            network: network(env)?,
+            network,
             delivery: delivery(env)?,
             redis: redis(env)?,
         })
+    }
+}
+
+/// Whether `origin` is a development one: plain `http` on a loopback host,
+/// the exact hosts [`BrowserConfig::insecure_loopback`] accepts over http.
+fn development_origin(origin: &str, realm_id: RealmId) -> bool {
+    BrowserConfig::new(origin, realm_id).is_err()
+        && BrowserConfig::insecure_loopback(origin, realm_id).is_ok()
+}
+
+fn hsts_max_age(env: &dyn EnvSource) -> Result<u32, AuthError> {
+    match plain_var(env, HSTS_MAX_AGE_ENV) {
+        None => Ok(DEFAULT_HSTS_MAX_AGE_SECONDS),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|seconds| *seconds <= MAX_HSTS_MAX_AGE_SECONDS)
+            .ok_or_else(|| {
+                misconfigured(
+                    "SDK_AUTH_HSTS_MAX_AGE_SECONDS must be 0 to 63072000 (two years); 0 turns HSTS off",
+                )
+            }),
     }
 }
 
@@ -352,6 +401,7 @@ mod tests {
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     const OTHER_KEY: &str = "Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA=";
+    const NETWORK_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
     const REALM: &str = "0192f0c4-5b1e-7c4a-9d2e-3f4a5b6c7d8e";
 
     fn env(extra: &[(&str, &str)]) -> HashMap<String, String> {
@@ -360,6 +410,7 @@ mod tests {
             (REALM_ID_ENV, REALM),
             (BFF_KEY_ENV, KEY),
             (BFF_INDEX_KEY_ENV, OTHER_KEY),
+            (NETWORK_HASH_KEY_ENV, NETWORK_KEY),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -380,11 +431,19 @@ mod tests {
         assert_eq!(config.listen, DEFAULT_LISTEN);
         assert_eq!(config.admin, Some(DEFAULT_ADMIN));
         assert!(!config.allow_insecure_origin);
-        assert!(config.network.is_none());
+        assert_eq!(config.hsts_max_age_seconds, 31_536_000);
+        assert!(!config.hsts_include_subdomains);
+        assert!(
+            config
+                .network
+                .as_ref()
+                .is_some_and(|network| network.proxy_hops == 0)
+        );
         assert!(config.delivery.is_none());
         assert!(config.redis.is_none());
         assert!(config.totp_issuer.is_none());
-        assert!(!format!("{config:?}").contains(KEY));
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(KEY) && !debug.contains(NETWORK_KEY));
         let named = ServerConfig::from_env(&env(&[(TOTP_ISSUER_ENV, "Example App")]))?;
         assert_eq!(named.totp_issuer.as_deref(), Some("Example App"));
         Ok(())
@@ -397,6 +456,10 @@ mod tests {
             (REALM_ID_ENV, "SDK_AUTH_REALM_ID is required"),
             (BFF_KEY_ENV, "SDK_AUTH_BFF_KEY_B64 is required"),
             (BFF_INDEX_KEY_ENV, "SDK_AUTH_BFF_INDEX_KEY_B64 is required"),
+            (
+                NETWORK_HASH_KEY_ENV,
+                "SDK_AUTH_NETWORK_HASH_KEY_B64 is required: without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+            ),
         ] {
             let mut map = env(&[]);
             map.remove(missing);
@@ -441,6 +504,10 @@ mod tests {
             (TRUSTED_PROXY_HOPS_ENV, "9"),
             (TRUSTED_PROXY_HOPS_ENV, "-1"),
             (PUBLIC_ORIGIN_INSECURE_ENV, "yes"),
+            (HSTS_MAX_AGE_ENV, "63072001"),
+            (HSTS_MAX_AGE_ENV, "-1"),
+            (HSTS_MAX_AGE_ENV, "1y"),
+            (HSTS_SUBDOMAINS_ENV, "yes"),
         ] {
             assert!(
                 ServerConfig::from_env(&env(&[(name, value)])).is_err(),
@@ -448,7 +515,57 @@ mod tests {
             );
         }
         // Proxy hops without a fingerprint key would be silently ignored.
-        assert!(ServerConfig::from_env(&env(&[(TRUSTED_PROXY_HOPS_ENV, "1")])).is_err());
+        let mut development = env(&[
+            (PUBLIC_ORIGIN_ENV, "http://127.0.0.1:8080"),
+            (PUBLIC_ORIGIN_INSECURE_ENV, "1"),
+            (TRUSTED_PROXY_HOPS_ENV, "1"),
+        ]);
+        development.remove(NETWORK_HASH_KEY_ENV);
+        assert!(ServerConfig::from_env(&development).is_err());
+    }
+
+    #[test]
+    fn only_a_development_origin_may_omit_the_network_key() -> Result<(), AuthError> {
+        for origin in [
+            "http://127.0.0.1:8080",
+            "http://localhost:3000",
+            "http://[::1]:8080",
+        ] {
+            let mut development = env(&[
+                (PUBLIC_ORIGIN_ENV, origin),
+                (PUBLIC_ORIGIN_INSECURE_ENV, "1"),
+            ]);
+            development.remove(NETWORK_HASH_KEY_ENV);
+            assert!(
+                ServerConfig::from_env(&development)?.network.is_none(),
+                "{origin}"
+            );
+        }
+        // The development flag never waives the key for an https origin,
+        // a non-loopback host, or without the flag itself.
+        for (origin, flag) in [
+            ("https://app.example", "1"),
+            ("https://localhost", "1"),
+            ("http://app.localhost:3000", "1"),
+            ("http://127.0.0.1:8080", "0"),
+        ] {
+            let mut online = env(&[
+                (PUBLIC_ORIGIN_ENV, origin),
+                (PUBLIC_ORIGIN_INSECURE_ENV, flag),
+            ]);
+            online.remove(NETWORK_HASH_KEY_ENV);
+            let refused = message(ServerConfig::from_env(&online));
+            assert!(
+                refused.starts_with("SDK_AUTH_NETWORK_HASH_KEY_B64 is required"),
+                "{origin}: {refused}"
+            );
+            assert!(!refused.contains(PUBLIC_ORIGIN_INSECURE_ENV), "{origin}");
+        }
+        let tuned =
+            ServerConfig::from_env(&env(&[(HSTS_MAX_AGE_ENV, "0"), (HSTS_SUBDOMAINS_ENV, "1")]))?;
+        assert_eq!(tuned.hsts_max_age_seconds, 0);
+        assert!(tuned.hsts_include_subdomains);
+        Ok(())
     }
 
     #[test]

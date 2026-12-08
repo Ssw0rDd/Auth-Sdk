@@ -25,7 +25,8 @@ the `keys` volume, mounted read-only.
 ```sh
 cd examples/server
 
-# 1. Settings. The password only ever travels inside the pod.
+# 1. Settings (or copy .env.example to .env and fill it in). The password
+#    only ever travels inside the pod.
 cat > .env <<EOF
 SDK_AUTH_PUBLIC_ORIGIN=https://app.example.com
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
@@ -48,6 +49,13 @@ realm id, never a key.
 The browser routes answer under `/auth` (`SDK_AUTH_BASE_PATH`). Point
 `@sdk-auth/browser` at your public origin, and have the reverse proxy forward
 `/auth/*` to the server.
+
+## Changing the published port
+
+The server is published on the host's `127.0.0.1:8080`. When that port is
+taken, set `SDK_AUTH_HOST_PORT` in `.env` (for example `SDK_AUTH_HOST_PORT=8090`)
+and use that port in the `curl` check and in your reverse proxy. Only the
+host side changes; inside the pod the server still listens on 8080.
 
 ## Turning things on
 
