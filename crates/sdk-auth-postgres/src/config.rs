@@ -78,9 +78,57 @@ impl PostgresConfig {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), AuthError> {
+    /// The sqlx options this configuration connects with: TLS `verify-full`,
+    /// or plaintext when [`Self::allow_insecure_localhost`] is set and the
+    /// connection stays on loopback TCP. The plaintext rule judges the options
+    /// sqlx built from the URL and the `PG*` environment, not a second reading
+    /// of them, and pins the address it judged. `sdk-auth-migrate` uses this,
+    /// so both make the same TLS decision.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_INPUT` for an unparsable URL or out-of-range pool settings, and
+    /// `MISCONFIGURED` when plaintext is allowed but the connection would leave
+    /// loopback.
+    pub fn connect_options(&self) -> Result<PgConnectOptions, AuthError> {
+        self.connect_options_with(std::env::var("PGHOSTADDR").ok().as_deref())
+    }
+
+    /// [`Self::connect_options`] with `PGHOSTADDR` passed in, so tests need not
+    /// change the process environment.
+    fn connect_options_with(
+        &self,
+        env_hostaddr: Option<&str>,
+    ) -> Result<PgConnectOptions, AuthError> {
         let parsed = Url::parse(self.database_url.expose_secret())
             .map_err(|_| AuthError::invalid_input())?;
+        self.validate_bounds(&parsed)?;
+        let mut options = PgConnectOptions::from_str(self.database_url.expose_secret())
+            .map_err(|_| AuthError::invalid_input())?;
+        let ssl_mode = if self.allow_insecure_localhost {
+            let hostaddr = dialed_hostaddr(&parsed, env_hostaddr);
+            if !plaintext_stays_on_loopback(&parsed, &options, hostaddr) {
+                return Err(AuthError::new(
+                    ErrorCode::Misconfigured,
+                    "insecure PostgreSQL transport is restricted to loopback",
+                    false,
+                ));
+            }
+            // sqlx read `PGHOSTADDR` on its own; dial the address judged here.
+            if let Some(hostaddr) = hostaddr {
+                options = options.hostaddr(hostaddr);
+            }
+            PgSslMode::Disable
+        } else {
+            PgSslMode::VerifyFull
+        };
+        Ok(options
+            .ssl_mode(ssl_mode)
+            .application_name(&self.application_name)
+            .disable_statement_logging())
+    }
+
+    fn validate_bounds(&self, parsed: &Url) -> Result<(), AuthError> {
         if !matches!(parsed.scheme(), "postgres" | "postgresql")
             || self.pool.max_connections == 0
             || self.pool.min_connections > self.pool.max_connections
@@ -103,33 +151,7 @@ impl PostgresConfig {
         {
             return Err(AuthError::invalid_input());
         }
-        if self.allow_insecure_localhost && !plaintext_stays_on_loopback(&parsed) {
-            return Err(AuthError::new(
-                ErrorCode::Misconfigured,
-                "insecure PostgreSQL transport is restricted to loopback",
-                false,
-            ));
-        }
         Ok(())
-    }
-
-    fn connect_options(&self) -> Result<PgConnectOptions, AuthError> {
-        self.validate()?;
-        let parsed = Url::parse(self.database_url.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
-        let ssl_mode = if self.allow_insecure_localhost && plaintext_stays_on_loopback(&parsed) {
-            PgSslMode::Disable
-        } else {
-            PgSslMode::VerifyFull
-        };
-        PgConnectOptions::from_str(self.database_url.expose_secret())
-            .map(|options| {
-                options
-                    .ssl_mode(ssl_mode)
-                    .application_name(&self.application_name)
-                    .disable_statement_logging()
-            })
-            .map_err(|_| AuthError::invalid_input())
     }
 }
 
@@ -186,61 +208,60 @@ fn duration_setting(duration: Duration) -> Result<String, AuthError> {
         .map_err(|_| AuthError::invalid_input())
 }
 
-/// `host` as `Url::host_str` gives it: IPv6 comes in brackets.
-fn is_loopback_host(host: Option<&str>) -> bool {
-    host.is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+/// `localhost` or a loopback address, bracketed or not.
+fn is_loopback_name(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn is_loopback_ip(value: &str) -> bool {
-    value.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+/// The address sqlx 0.9 dials instead of resolving the host: the last
+/// `hostaddr` query parameter (sqlx already refused one that is not an IP
+/// address), else `PGHOSTADDR` when it is an IP address, as sqlx reads it.
+/// sqlx has no getter for it, and `to_url_lossy` can panic on a username
+/// that does not fit back into a URL, so it is derived from the same inputs.
+fn dialed_hostaddr(url: &Url, env_hostaddr: Option<&str>) -> Option<IpAddr> {
+    url.query_pairs()
+        .filter(|(key, _)| key == "hostaddr")
+        .filter_map(|(_, value)| value.parse::<IpAddr>().ok())
+        .last()
+        .or_else(|| env_hostaddr.and_then(|value| value.parse::<IpAddr>().ok()))
 }
 
-/// Whether plaintext to `database_url` stays on this machine, by the rule
-/// [`PostgresConfig::allow_insecure_localhost`] enforces: the URL host, any
-/// `host` or `hostaddr` query override and `PGHOSTADDR` are all loopback TCP.
-/// An unparsable URL or a Unix-socket path is not loopback.
-#[must_use]
-pub fn is_loopback_database_url(database_url: &str) -> bool {
-    Url::parse(database_url).is_ok_and(|url| plaintext_stays_on_loopback(&url))
-}
-
-/// Judges the URL with `PGHOSTADDR` as sqlx reads it from the environment.
-fn plaintext_stays_on_loopback(url: &Url) -> bool {
-    plaintext_target_is_loopback(url, std::env::var("PGHOSTADDR").ok().as_deref())
-}
-
-/// Whether every input sqlx 0.9 uses to pick the server is loopback. After the
-/// URL host, sqlx applies the `host` and `hostaddr` query parameters, and
-/// without a `hostaddr` parameter it dials `PGHOSTADDR` (ignored when it is
-/// not an IP address). A Unix-socket path (`host=/...`) is refused: the
-/// insecure flag covers loopback TCP only, as it already did for a socket
-/// path in the URL host.
-fn plaintext_target_is_loopback(url: &Url, env_hostaddr: Option<&str>) -> bool {
-    if !is_loopback_host(url.host_str()) {
-        return false;
-    }
-    let mut hostaddr_in_url = false;
-    for (key, value) in url.query_pairs() {
-        match &*key {
-            "host" if value != "localhost" && !is_loopback_ip(&value) => return false,
-            "hostaddr" => {
-                hostaddr_in_url = true;
-                if !is_loopback_ip(&value) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    hostaddr_in_url
-        || env_hostaddr
-            .and_then(|value| value.parse::<IpAddr>().ok())
-            .is_none_or(|ip| ip.is_loopback())
+/// Whether plaintext stays on this machine. The options sqlx built must dial
+/// loopback TCP: no Unix socket (a `/` host, from the URL, a `host` parameter
+/// or a default socket directory), a loopback host and, when set, a loopback
+/// `hostaddr`. The text must agree: the URL host and every `host` or
+/// `hostaddr` parameter, even one a later value overrides, are loopback too.
+fn plaintext_stays_on_loopback(
+    url: &Url,
+    options: &PgConnectOptions,
+    hostaddr: Option<IpAddr>,
+) -> bool {
+    options.get_socket().is_none()
+        && is_loopback_name(options.get_host())
+        && hostaddr.is_none_or(|ip| ip.is_loopback())
+        && url.host_str().is_some_and(is_loopback_name)
+        && url.query_pairs().all(|(key, value)| match &*key {
+            "host" => is_loopback_name(&value),
+            "hostaddr" => value.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+            _ => true,
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether plaintext is allowed for `url` with this `PGHOSTADDR`.
+    fn plaintext_allowed(url: &str, env_hostaddr: Option<&str>) -> bool {
+        let mut config = PostgresConfig::new(SecretString::new(url));
+        config.allow_insecure_localhost = true;
+        config.connect_options_with(env_hostaddr).is_ok()
+    }
 
     #[test]
     fn plaintext_is_restricted_to_loopback_hosts() {
@@ -257,15 +278,17 @@ mod tests {
                 false,
             ),
         ] {
-            let mut config = PostgresConfig::new(SecretString::new(url));
-            assert!(config.validate().is_ok(), "{url}: TLS is always allowed");
-            config.allow_insecure_localhost = true;
-            assert_eq!(config.validate().is_ok(), loopback, "{url}");
+            let config = PostgresConfig::new(SecretString::new(url));
+            assert!(
+                config.connect_options_with(None).is_ok(),
+                "{url}: TLS is always allowed"
+            );
+            assert_eq!(plaintext_allowed(url, None), loopback, "{url}");
         }
     }
 
     #[test]
-    fn plaintext_requires_every_host_override_to_be_loopback() -> Result<(), AuthError> {
+    fn plaintext_requires_every_host_override_to_be_loopback() {
         for (url, loopback) in [
             ("postgres://sdk@localhost/db?host=localhost", true),
             ("postgres://sdk@localhost/db?host=127.0.0.1", true),
@@ -293,43 +316,54 @@ mod tests {
             ("postgres://sdk@localhost/db?hostaddr=192.0.2.10", false),
             ("postgres://sdk@localhost/db?hostaddr=not-an-address", false),
             ("postgres://sdk@db.example.test/db?host=localhost", false),
+            // The last value wins in sqlx; the earlier remote one still counts.
+            (
+                "postgres://sdk@localhost/db?hostaddr=192.0.2.10&hostaddr=127.0.0.1",
+                false,
+            ),
         ] {
-            let parsed = Url::parse(url).map_err(|_| AuthError::invalid_input())?;
-            assert_eq!(
-                plaintext_target_is_loopback(&parsed, None),
-                loopback,
-                "{url}"
-            );
+            assert_eq!(plaintext_allowed(url, None), loopback, "{url}");
         }
-        Ok(())
     }
 
     #[test]
-    fn plaintext_judges_pghostaddr_as_sqlx_reads_it() -> Result<(), AuthError> {
-        let plain =
-            Url::parse("postgres://sdk@localhost/db").map_err(|_| AuthError::invalid_input())?;
-        assert!(plaintext_target_is_loopback(&plain, Some("127.0.0.1")));
-        assert!(!plaintext_target_is_loopback(&plain, Some("192.0.2.10")));
+    fn plaintext_judges_pghostaddr_as_sqlx_reads_it() {
+        let plain = "postgres://sdk@localhost/db";
+        assert!(plaintext_allowed(plain, Some("127.0.0.1")));
+        assert!(!plaintext_allowed(plain, Some("192.0.2.10")));
         // sqlx ignores a value that is not an IP address.
-        assert!(plaintext_target_is_loopback(
-            &plain,
-            Some("db.example.test")
-        ));
+        assert!(plaintext_allowed(plain, Some("db.example.test")));
         // A `hostaddr` parameter replaces the environment value.
-        let pinned = Url::parse("postgres://sdk@localhost/db?hostaddr=127.0.0.1")
-            .map_err(|_| AuthError::invalid_input())?;
-        assert!(plaintext_target_is_loopback(&pinned, Some("192.0.2.10")));
-        Ok(())
+        assert!(plaintext_allowed(
+            "postgres://sdk@localhost/db?hostaddr=127.0.0.1",
+            Some("192.0.2.10")
+        ));
     }
 
     #[test]
-    fn exported_predicate_applies_the_config_rule() {
-        assert!(is_loopback_database_url("postgres://sdk@[::1]:5432/db"));
-        assert!(is_loopback_database_url("postgres://sdk@localhost/db"));
-        assert!(!is_loopback_database_url(
-            "postgres://sdk@localhost/db?host=db.example.test"
+    fn plaintext_options_dial_the_judged_address() -> Result<(), AuthError> {
+        let hostaddr = |options: &PgConnectOptions| {
+            options
+                .to_url_lossy()
+                .query_pairs()
+                .find(|(key, _)| key == "hostaddr")
+                .map(|(_, value)| value.into_owned())
+        };
+        let mut config = PostgresConfig::new(SecretString::new("postgres://sdk@[::1]:5432/db"));
+        config.allow_insecure_localhost = true;
+        let pinned = config.connect_options_with(Some("127.0.0.1"))?;
+        assert!(matches!(pinned.get_ssl_mode(), PgSslMode::Disable));
+        assert_eq!(hostaddr(&pinned).as_deref(), Some("127.0.0.1"));
+        config.allow_insecure_localhost = false;
+        let tls = config.connect_options_with(Some("192.0.2.10"))?;
+        assert!(matches!(tls.get_ssl_mode(), PgSslMode::VerifyFull));
+        // The username decodes to `[::/x`, which `to_url_lossy` cannot put
+        // back into a URL; the rule never calls it.
+        assert!(plaintext_allowed(
+            "postgres://%5B%3A%3A%2Fx@localhost/db",
+            None
         ));
-        assert!(!is_loopback_database_url("not a database url"));
+        Ok(())
     }
 
     /// Pins the sqlx behavior the check mirrors, so an upgrade that changes it
@@ -352,6 +386,12 @@ mod tests {
                 .to_url_lossy()
                 .query_pairs()
                 .any(|(key, value)| key == "hostaddr" && value == "192.0.2.10")
+        );
+        // Why `dialed_hostaddr` exists: no getter, and `to_url_lossy` panics on
+        // a username that does not fit back into a URL.
+        let odd = options("postgres://%5B%3A%3A%2Fx@localhost/db")?;
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| odd.to_url_lossy())).is_err()
         );
         Ok(())
     }

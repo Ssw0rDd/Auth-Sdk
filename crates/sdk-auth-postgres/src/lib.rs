@@ -58,7 +58,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "users",
 ];
 
-pub use config::{PostgresConfig, PostgresPoolConfig, is_loopback_database_url};
+pub use config::{PostgresConfig, PostgresPoolConfig};
 pub use migrate::{POSTGRES_SCHEMA_VERSION, PostgresMigrationReport, PostgresMigrator};
 
 /// Snapshot of the bounded SQLx connection pool.

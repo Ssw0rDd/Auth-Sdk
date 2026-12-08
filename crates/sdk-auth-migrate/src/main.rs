@@ -1,18 +1,17 @@
 //! Offline, all-or-nothing SQLite to PostgreSQL migration command.
 
-use std::{env, path::PathBuf, process::ExitCode, str::FromStr as _, time::Duration};
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, types::Value};
 use sdk_auth_error::{AuthError, ErrorCode};
-use sdk_auth_postgres::{PostgresConfig, PostgresMigrator, is_loopback_database_url};
+use sdk_auth_postgres::{PostgresConfig, PostgresMigrator};
 use sdk_auth_sqlite::LATEST_SCHEMA_VERSION;
 use sdk_auth_types::SecretString;
 use sqlx::{
-    ConnectOptions as _, PgPool, Postgres, QueryBuilder,
-    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    PgPool, Postgres, QueryBuilder,
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
-use url::Url;
 use uuid::Uuid;
 
 const IMPORT_LOCK_ID: i64 = 0x5344_4B41_494D_5006;
@@ -1088,29 +1087,16 @@ fn verify_source(source: &Connection) -> Result<(), AuthError> {
     Ok(())
 }
 
-/// Plaintext only under the PostgreSQL adapter's own loopback rule.
-fn target_ssl_mode(database_url: &str, allow_insecure: bool) -> Result<PgSslMode, AuthError> {
-    Url::parse(database_url).map_err(|_| AuthError::invalid_input())?;
-    if !allow_insecure {
-        return Ok(PgSslMode::VerifyFull);
-    }
-    if !is_loopback_database_url(database_url) {
-        return Err(AuthError::new(
-            ErrorCode::Misconfigured,
-            "insecure PostgreSQL transport is restricted to loopback",
-            false,
-        ));
-    }
-    Ok(PgSslMode::Disable)
+/// The target connection, with the PostgreSQL adapter's own TLS decision.
+fn target_options(database_url: &str, allow_insecure: bool) -> Result<PgConnectOptions, AuthError> {
+    let mut config = PostgresConfig::new(SecretString::new(database_url));
+    config.application_name = "sdk-auth-migrate".to_owned();
+    config.allow_insecure_localhost = allow_insecure;
+    config.connect_options()
 }
 
 async fn connect_target(database_url: &str, allow_insecure: bool) -> Result<PgPool, AuthError> {
-    let ssl_mode = target_ssl_mode(database_url, allow_insecure)?;
-    let options = PgConnectOptions::from_str(database_url)
-        .map_err(|_| AuthError::invalid_input())?
-        .ssl_mode(ssl_mode)
-        .application_name("sdk-auth-migrate")
-        .disable_statement_logging();
+    let options = target_options(database_url, allow_insecure)?;
     tokio::time::timeout(
         Duration::from_secs(5),
         PgPoolOptions::new()
@@ -1395,10 +1381,14 @@ fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, AuthError> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr as _;
+
     use rusqlite::params;
     use sdk_auth_postgres::PostgresAuthStore;
     use sdk_auth_sqlite::SqliteMigrator;
+    use sqlx::postgres::PgSslMode;
     use tempfile::NamedTempFile;
+    use url::Url;
 
     use super::*;
 
@@ -1417,19 +1407,34 @@ mod tests {
                 false,
             ),
         ] {
+            let ssl_mode = |allow_insecure| {
+                target_options(url, allow_insecure)
+                    .map(|options| options.get_ssl_mode())
+                    .map_err(|error| error.code())
+            };
             assert!(
-                matches!(target_ssl_mode(url, false), Ok(PgSslMode::VerifyFull)),
+                matches!(ssl_mode(false), Ok(PgSslMode::VerifyFull)),
                 "{url}"
             );
-            let insecure = target_ssl_mode(url, true).map_err(|error| error.code());
             if loopback {
-                assert!(matches!(insecure, Ok(PgSslMode::Disable)), "{url}");
+                assert!(matches!(ssl_mode(true), Ok(PgSslMode::Disable)), "{url}");
             } else {
-                assert!(matches!(insecure, Err(ErrorCode::Misconfigured)), "{url}");
+                assert!(
+                    matches!(ssl_mode(true), Err(ErrorCode::Misconfigured)),
+                    "{url}"
+                );
             }
         }
+        let options = target_options("postgres://sdk@localhost/db", true);
         assert_eq!(
-            target_ssl_mode("not a database url", false)
+            options
+                .as_ref()
+                .ok()
+                .and_then(|options| options.get_application_name()),
+            Some("sdk-auth-migrate")
+        );
+        assert_eq!(
+            target_options("not a database url", false)
                 .err()
                 .map(|error| error.code()),
             Some(ErrorCode::InvalidInput)
