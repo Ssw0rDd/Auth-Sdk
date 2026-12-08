@@ -107,6 +107,8 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 - `SDK_AUTH_NATIVE_BINDING_MISSING` and `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`
   errors with build instructions.
 - `AuthError::hashing_busy()`.
+- `@sdk-auth/ui/theme-tokens`: the `--ska-*` custom properties as types
+  (`SdkAuthThemeToken`, `SdkAuthThemeOverrides`). Types only; no JavaScript.
 - BFF `observe` events carry `guardUnavailable`, a list of `'human_verification'`
   and/or `'breach_check'`, when a human check or the password breach check could not
   run, whether the provider was down or its lazily loaded code failed to load.
@@ -114,6 +116,13 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 
 ### Fixed
 
+- `createNativeOAuthAdapter` accepts the `NodeOidcProvider` that
+  `@sdk-auth/oauth-node` generates: `emailEvidence` is typed `string` there
+  and the adapter already validates it at run time. The documented composition
+  did not type-check before. `scripts/check-consumer-types.mjs` now compiles it.
+- `docs/integrations/node-typescript.md` is in English and covers the hashing
+  queue, `POOL_EXHAUSTED`, `NAPI_RS_NATIVE_LIBRARY_PATH`, the production guards,
+  the network key and native error codes.
 - PostgreSQL serialization failures, deadlocks and lock waits past
   `lock_timeout` (40001, 40P01, 55P03) still fail as retryable
   `STORAGE_UNAVAILABLE`, now with the message `storage contention; retry`, so

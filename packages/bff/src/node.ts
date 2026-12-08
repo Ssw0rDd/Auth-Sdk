@@ -1405,7 +1405,8 @@ export interface NativeVerifiedClaims {
   subject: string
   email?: string
   emailVerified: boolean
-  emailEvidence?: 'hint' | 'provider_verified' | 'authoritative'
+  /** napi types this as `string`; the adapter accepts only the three grades below at run time. */
+  emailEvidence?: string
 }
 
 export interface NodePasskeyServiceLike {

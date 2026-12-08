@@ -70,7 +70,10 @@
       "types": "./dist/entry-react.d.ts",
       "import": "./dist/entry-react.js"
     },
-    "./theme.css": "./dist/theme.css"
+    "./theme.css": "./dist/theme.css",
+    "./theme-tokens": {
+      "types": "./dist/theme-tokens.d.ts"
+    }
   },
   "scripts": {
     "build": "vite build && tsc -p tsconfig.build.json --emitDeclarationOnly",
