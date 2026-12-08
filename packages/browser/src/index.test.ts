@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { BrowserAuthClient, BrowserAuthError, isBrowserAuthError } from './index'
+import { BrowserAuthClient, BrowserAuthError, isBrowserAuthError } from './index.js'
 
 const csrfToken = 'csrf_0123456789abcdefghijklmnopqrstuvwxyzABCDEF'
 

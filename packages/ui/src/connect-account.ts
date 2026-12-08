@@ -1,11 +1,11 @@
-import type { ChallengeMethod } from './auth-challenge'
+import type { ChallengeMethod } from './auth-challenge.js'
 import type {
   LinkedIdentityView,
   SdkAuthIdentities,
   UnlinkIdentityDetail,
   UnlinkProof,
-} from './auth-identities'
-import type { AccountSessionView, RevokeSessionDetail, SdkAuthSessions } from './auth-sessions'
+} from './auth-identities.js'
+import type { AccountSessionView, RevokeSessionDetail, SdkAuthSessions } from './auth-sessions.js'
 import type {
   PasskeyProof,
   PasskeyView,
@@ -13,7 +13,7 @@ import type {
   RenamePasskeyDetail,
   RevokePasskeyDetail,
   SdkAuthPasskeys,
-} from './auth-passkeys'
+} from './auth-passkeys.js'
 import type {
   BeginTotpDetail,
   ChangePasswordDetail,
@@ -22,8 +22,8 @@ import type {
   StrongMfaProof,
   TotpEnrollmentView,
   TrustedDeviceView,
-} from './auth-mfa'
-import type { SdkAuthAccount } from './auth-account'
+} from './auth-mfa.js'
+import type { SdkAuthAccount } from './auth-account.js'
 import type {
   ProfileCapabilities,
   ProfileProof,
@@ -31,7 +31,7 @@ import type {
   RequestEmailChangeDetail,
   SdkAuthProfile,
   SetPasswordDetail,
-} from './auth-profile'
+} from './auth-profile.js'
 import {
   failureText,
   isProof,
@@ -40,8 +40,8 @@ import {
   validPassword,
   validResourceId,
   type Failure,
-} from './connect-shared'
-import { errorMessage as codeMessage, getSdkAuthLocale, msg } from './i18n'
+} from './connect-shared.js'
+import { errorMessage as codeMessage, getSdkAuthLocale, msg } from './i18n.js'
 
 /** Client surface the identities screen needs; `@sdk-auth/browser` satisfies it. */
 export interface TokenBlindIdentitiesClient {

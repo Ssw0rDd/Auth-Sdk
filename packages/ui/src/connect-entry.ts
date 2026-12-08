@@ -1,6 +1,6 @@
-import type { RegisterSubmitDetail, ResendVerificationDetail, SdkAuthRegister } from './auth-register'
-import type { RecoveryRequestDetail, RecoveryResetDetail, SdkAuthRecovery } from './auth-recovery'
-import { run, validPassword, type Failure } from './connect-shared'
+import type { RegisterSubmitDetail, ResendVerificationDetail, SdkAuthRegister } from './auth-register.js'
+import type { RecoveryRequestDetail, RecoveryResetDetail, SdkAuthRecovery } from './auth-recovery.js'
+import { run, validPassword, type Failure } from './connect-shared.js'
 
 /** Client surface for registration; `@sdk-auth/browser` satisfies it. */
 export interface TokenBlindRegisterClient {

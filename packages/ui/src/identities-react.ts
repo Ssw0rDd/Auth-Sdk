@@ -1,11 +1,11 @@
 import React from 'react'
 import { createComponent } from '@lit/react'
 
-import { SdkAuthIdentities } from './auth-identities'
-import { SdkAuthSessions } from './auth-sessions'
-import { SdkAuthPasskeys } from './auth-passkeys'
-import { SdkAuthMfa } from './auth-mfa'
-import { SdkAuthAccount } from './auth-account'
+import { SdkAuthIdentities } from './auth-identities.js'
+import { SdkAuthSessions } from './auth-sessions.js'
+import { SdkAuthPasskeys } from './auth-passkeys.js'
+import { SdkAuthMfa } from './auth-mfa.js'
+import { SdkAuthAccount } from './auth-account.js'
 
 export const AuthAccount = createComponent({
   tagName: 'sdk-auth-account',

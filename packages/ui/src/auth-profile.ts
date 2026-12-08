@@ -1,6 +1,6 @@
-import { LitElement, css, html, nothing } from 'lit'
+import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
-import { LocaleController, msg, msgParts } from './i18n'
+import { LocaleController, msg, msgParts } from './i18n.js'
 
 /**
  * Fresh owner proof, built from the fields the screen shows: the current
@@ -144,7 +144,7 @@ export class SdkAuthProfile extends LitElement {
     `
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     const caps = this.capabilities
     return html`
       <section class="profile" aria-busy=${String(this.busy)} aria-labelledby="profile-heading">

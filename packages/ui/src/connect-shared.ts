@@ -1,5 +1,5 @@
-import type { PasskeyProof } from './auth-passkeys'
-import { errorMessage, msg, type SdkAuthMessageKey } from './i18n'
+import type { PasskeyProof } from './auth-passkeys.js'
+import { errorMessage, msg, type SdkAuthMessageKey } from './i18n.js'
 
 /** Any screen with the shared busy/error contract. */
 export interface BusyErrorElement {

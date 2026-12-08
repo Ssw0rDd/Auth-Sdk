@@ -1,11 +1,11 @@
-import { LitElement, css, html, nothing } from 'lit'
+import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
-import { SdkAuthMfa } from './auth-mfa'
-import { SdkAuthPasskeys } from './auth-passkeys'
-import { SdkAuthIdentities } from './auth-identities'
-import { SdkAuthSessions } from './auth-sessions'
-import { SdkAuthProfile } from './auth-profile'
-import { LocaleController, msg, type SdkAuthMessageKey } from './i18n'
+import { SdkAuthMfa } from './auth-mfa.js'
+import { SdkAuthPasskeys } from './auth-passkeys.js'
+import { SdkAuthIdentities } from './auth-identities.js'
+import { SdkAuthSessions } from './auth-sessions.js'
+import { SdkAuthProfile } from './auth-profile.js'
+import { LocaleController, msg, type SdkAuthMessageKey } from './i18n.js'
 
 /**
  * The account screens, in the order the Account Center shows them. `profile`
@@ -82,7 +82,7 @@ export class SdkAuthAccount extends LitElement {
     target.focus({ preventScroll: true })
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     const sections = this.visible()
     return html`
       <div class="account">
@@ -236,4 +236,10 @@ function renderSection(section: AccountSection) {
 
 if (!customElements.get('sdk-auth-account')) {
   customElements.define('sdk-auth-account', SdkAuthAccount)
+}
+
+declare global {
+  interface HTMLElementTagNameMap {
+    'sdk-auth-account': SdkAuthAccount
+  }
 }

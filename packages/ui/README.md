@@ -179,7 +179,7 @@ if it wants one, and the component drops both when the user leaves the panel.
 
 React bindings for these screens come from `@sdk-auth/ui/identities/react`.
 
-See the repository [Getting started](../../docs/GETTING_STARTED.md) for wiring
+See the repository [Getting started](https://github.com/Ssw0rDd/Auth-Sdk/blob/main/docs/GETTING_STARTED.md) for wiring
 examples.
 
 This package is an alpha and is not yet approved for production-critical use.

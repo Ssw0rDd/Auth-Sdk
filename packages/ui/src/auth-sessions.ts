@@ -1,6 +1,6 @@
-import { LitElement, css, html, nothing } from 'lit'
+import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
-import { LocaleController, formatDateTime, msg } from './i18n'
+import { LocaleController, formatDateTime, msg } from './i18n.js'
 
 /** One device session as the BFF exposes it. IDs are public handles, not bearers. */
 export interface AccountSessionView {
@@ -83,7 +83,7 @@ export class SdkAuthSessions extends LitElement {
     this.dispatchEvent(new CustomEvent('sdk-auth:load-more-sessions', { bubbles: true, composed: true }))
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     return html`
       <section class="sessions" aria-busy=${String(this.busy)} aria-labelledby="sessions-heading">
         <div class="edge" aria-hidden="true"></div>

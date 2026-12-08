@@ -1,6 +1,6 @@
-import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
-import { LocaleController, msg, msgParts } from './i18n'
+import { LocaleController, msg, msgParts } from './i18n.js'
 
 export interface RecoveryRequestDetail {
   email: string
@@ -97,7 +97,7 @@ export class SdkAuthRecovery extends LitElement {
       : html`<p class="status" aria-live="polite">${this.busy ? msg('common.processing') : ''}</p>`
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     return html`
       <section class="recovery" aria-busy=${String(this.busy)} aria-labelledby="recovery-heading">
         <div class="edge" aria-hidden="true"></div>
