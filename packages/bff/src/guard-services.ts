@@ -67,10 +67,18 @@ export async function isPwnedPassword(
   })
   if (!response.ok) throw new Error('breach source unavailable')
   const text = await readCapped(response, 2_000_000)
+  // A real answer is a list of `<35 hex>:<count>` lines (hundreds, with
+  // padding). Anything else, such as a proxy's block page, is an outage.
   const suffix = hex.slice(5)
+  let lines = 0
+  let hits = -1
   for (const line of text.split('\n')) {
-    const [candidate, count] = line.trim().split(':')
-    if (candidate === suffix) return Number.parseInt(count ?? '0', 10) >= minimumCount
+    const entry = line.trim()
+    if (entry === '') continue
+    if (!/^[0-9A-F]{35}:\d{1,10}$/u.test(entry)) throw new Error('breach source unavailable')
+    lines += 1
+    if (entry.startsWith(suffix)) hits = Number.parseInt(entry.slice(36), 10)
   }
-  return false
+  if (lines === 0) throw new Error('breach source unavailable')
+  return hits >= 0 && hits >= minimumCount
 }

@@ -41,6 +41,24 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   `SDK_AUTH_SESSION_ISSUED_AFTER` and `AuthKitBuilder::session_issued_after`.
 - COOP, Permissions-Policy and HSTS headers, identical in the TypeScript BFF and
   the Rust server.
+- BFF `networkHash` throws `invalid network address` for an IPv6 address with
+  an unbracketed port (`::ffff:203.0.113.7:51234`) instead of hashing it raw,
+  which gave every connection its own bucket. Write IPv6 with a port as
+  `[v6]:port`.
+- The Pwned Passwords checker treats an answer without a body, or with a line
+  that is not `<35 hex>:<count>`, as an outage (`guardUnavailable`,
+  `onUnavailable: 'reject'` honoured) instead of "not breached".
+- A human-check memory that cannot record a rate limit is reported as
+  `guardUnavailable: ['human_verification']`.
+- The BFF warns once when in-memory stores run on a public https origin with
+  `NODE_ENV` `development` or `test`; a host wrapper around a memory store
+  loses its brand and must copy it (see `allowInMemoryStoresInProduction`).
+  An unreadable `NODE_ENV` counts as unset.
+- `verifyWebhook` throws `TypeError` for a `toleranceSeconds` that is not an
+  integer from 0 to 3600 and for a `now()` that is not finite; `NaN` used to
+  switch the timestamp check off.
+- `RateLimitedError` and `ServiceBusyError` give `Retry-After: 1` for a
+  non-finite value instead of `NaN`.
 - Workflow hardening: `persist-credentials: false` on every checkout that does
   not push, and every third-party action pinned by full SHA with a version
   comment.

@@ -23,7 +23,7 @@ export interface VerifyWebhookOptions {
   headers: Headers | Record<string, string | string[] | undefined>
   /** Raw request body. */
   body: string | Uint8Array
-  /** Allowed clock skew, in seconds. Default 300. */
+  /** Allowed clock skew, in seconds: an integer from 0 to 3600, else `TypeError`. Default 300. */
   toleranceSeconds?: number
   /** Injectable clock, in milliseconds. */
   now?: () => number

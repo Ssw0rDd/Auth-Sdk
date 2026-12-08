@@ -14,7 +14,13 @@ export async function verifySignedWebhook(options: VerifyWebhookOptions): Promis
     return null
   }
   const tolerance = options.toleranceSeconds ?? 300
-  const now = Math.floor((options.now ?? Date.now)() / 1_000)
+  // NaN would make every timestamp comparison false and switch the check off.
+  if (!Number.isInteger(tolerance) || tolerance < 0 || tolerance > 3_600) {
+    throw new TypeError('toleranceSeconds must be an integer from 0 to 3600')
+  }
+  const clock = (options.now ?? Date.now)()
+  if (!Number.isFinite(clock)) throw new TypeError('now() must return a finite number')
+  const now = Math.floor(clock / 1_000)
   if (Math.abs(now - Number(timestamp)) > tolerance) return null
 
   const body = typeof options.body === 'string' ? new TextEncoder().encode(options.body) : options.body
