@@ -24,12 +24,14 @@
     "directory": "crates/sdk-auth-oauth-node"
   },
   "license": "MIT OR Apache-2.0",
-  "main": "index.js",
+  "main": "loader.cjs",
   "types": "index.d.ts",
   "files": [
+    "loader.cjs",
     "index.js",
     "index.d.ts",
-    "*.node",
+    "sdk-auth-oauth-node.*.node",
+    "README.md",
     "LICENSE-APACHE",
     "LICENSE-MIT"
   ],
@@ -42,7 +44,7 @@
     "@napi-rs/cli": "3.8.2"
   },
   "overrides": {
-    "js-yaml": "4.3.1"
+    "js-yaml": "4.3.2"
   },
   "napi": {
     "binaryName": "sdk-auth-oauth-node",
