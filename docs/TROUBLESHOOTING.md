@@ -45,7 +45,10 @@ npm run build --workspace @sdk-auth/oauth-node                             # nee
 ```
 
 To load a binary built on another machine of the same platform, set
-`NAPI_RS_NATIVE_LIBRARY_PATH` to the absolute path of its `.node` file.
+`NAPI_RS_NATIVE_LIBRARY_PATH` to the absolute path of its `.node` file. Point it
+only at a binary you built yourself, never at a value from user-supplied
+configuration: the file is loaded and runs as native code. The loaders try no
+`@sdk-auth/*-<platform>` package, because none is published.
 
 ### `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`
 

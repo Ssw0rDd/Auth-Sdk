@@ -36,8 +36,8 @@
     "LICENSE-MIT"
   ],
   "scripts": {
-    "build": "napi build --platform --release",
-    "build:ci": "napi build --platform --release -- --locked",
+    "build": "node ../../scripts/release/build-native.mjs",
+    "build:ci": "node ../../scripts/release/build-native.mjs -- --locked",
     "test": "node test/smoke.cjs"
   },
   "devDependencies": {

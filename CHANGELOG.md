@@ -48,6 +48,13 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   `SDK_AUTH_SESSION_ISSUED_AFTER` and `AuthKitBuilder::session_issued_after`.
 - COOP, Permissions-Policy and HSTS headers, identical in the TypeScript BFF and
   the Rust server.
+- The native loaders (`@sdk-auth/node`, `@sdk-auth/oauth-node`) no longer fall
+  back to `@sdk-auth/<package>-<platform>` packages, which are not published:
+  anyone who registered one of those names could have had native code loaded by
+  a `require`. Only the local `<name>.<platform>.node` files and
+  `NAPI_RS_NATIVE_LIBRARY_PATH` are tried. `scripts/release/build-native.mjs`
+  strips the generated requires after `napi build`, and a test fails if one
+  returns.
 - BFF `networkHash` throws `invalid network address` for an IPv6 address with
   an unbracketed port (`::ffff:203.0.113.7:51234`) instead of hashing it raw,
   which gave every connection its own bucket. Write IPv6 with a port as
