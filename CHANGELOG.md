@@ -73,6 +73,12 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 
 ### Fixed
 
+- PostgreSQL serialization failures, deadlocks and lock waits past
+  `lock_timeout` (40001, 40P01, 55P03) still fail as retryable
+  `STORAGE_UNAVAILABLE`, now with the message `storage contention; retry`, so
+  they can be told apart from an outage. They stay STORAGE_UNAVAILABLE on
+  purpose: every consumer reads CONFLICT as a rejection (logout, or the
+  constant 204 of sign-up).
 - A `503 {"error":"temporarily_unavailable"}` caused by `POOL_EXHAUSTED`
   (password-hashing queue or PostgreSQL pool timeout) now carries
   `Retry-After: 1`, in `sdk-auth-axum` (browser routes and the `AuthUser`
