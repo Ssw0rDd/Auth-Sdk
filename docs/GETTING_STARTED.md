@@ -279,6 +279,18 @@ connectAuthMfa(document.querySelector('sdk-auth-mfa')!, auth, { onPasswordChange
 Set `sessionIssuedAfter` on the native service after restoring a database
 backup; see [CONFIGURATION.md](CONFIGURATION.md).
 
+## Docker server (no Rust, no Node)
+
+`sdk-auth-server` is the same browser contract as the Node BFF in one container.
+Build the image from the clone, generate the keys into a volume and run it:
+the commands are in the server README under
+[Run it](../crates/sdk-auth-server/README.md#run-it), and
+`examples/server` adds PostgreSQL and Redis with Docker Compose. To see the
+whole path work, with timings, run `scripts/smoke/first-login.sh`: it builds the
+image, generates keys, starts the server on a free local port and does the
+sign-up, email verification, sign-in and session check described in
+"Testing without a front end" above.
+
 ## Next steps
 
 - Wire production secrets and OAuth callbacks → [CONFIGURATION.md](CONFIGURATION.md)

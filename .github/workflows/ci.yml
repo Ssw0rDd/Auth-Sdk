@@ -308,6 +308,20 @@ jobs:
           path: sbom/
           if-no-files-found: error
 
+  # The measured install target: from a clean clone to a first login on the
+  # Docker server (build, keys, start, sign up, verify, sign in), with the
+  # seconds of each stage in the job summary. Runs the same script a new user
+  # can run (docs/GETTING_STARTED.md, crates/sdk-auth-server/README.md).
+  first-login:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Clean clone to first login
+        run: bash scripts/smoke/first-login.sh
+
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 30
