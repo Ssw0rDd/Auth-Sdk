@@ -21,6 +21,41 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> DateTime<Utc>;
 }
 
+/// How far apart the clocks of two nodes sharing a store may be. Within it a
+/// flow transition stamped before the last one keeps the later time, and a
+/// session's `last_seen_at` stamped ahead by another node is kept. Past it the
+/// flow transition fails retryably, and a `last_seen_at` or a refresh-token
+/// `consumed_at` further ahead is not trusted. Expiry gets no tolerance.
+pub const MAX_CLOCK_SKEW: Duration = Duration::seconds(2);
+
+/// The `last_seen_at` a refresh rotation at `now` records over `stored`.
+///
+/// A `stored` up to [`MAX_CLOCK_SKEW`] ahead was stamped by a node whose clock
+/// runs a little ahead and is kept, so the value never goes back. One further
+/// ahead is not trusted and gives way to `now`: kept, it would stretch the
+/// idle timeout for as long as that clock was wrong.
+#[must_use]
+pub fn refreshed_last_seen_at(stored: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    if stored > now && stored - now <= MAX_CLOCK_SKEW {
+        stored
+    } else {
+        now
+    }
+}
+
+/// Whether a refresh token consumed at `consumed_at` may be presented again
+/// at `now` under a reuse `grace`. A `consumed_at` more than
+/// [`MAX_CLOCK_SKEW`] in the future is not trusted and falls outside, so the
+/// family is revoked: the safe side.
+#[must_use]
+pub fn within_refresh_reuse_grace(
+    consumed_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    grace: Duration,
+) -> bool {
+    (-MAX_CLOCK_SKEW..=grace).contains(&(now - consumed_at))
+}
+
 /// Atomic mutation applied to one resumable authentication flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

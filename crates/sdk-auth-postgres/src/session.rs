@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sdk_auth_core::{
     AccessValidation, CreateSession, PurgeExpired, PurgeReport, RefreshRotation, RotateRefresh,
-    SessionCheck, SessionStore,
+    SessionCheck, SessionStore, refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_error::AuthError;
@@ -151,7 +151,8 @@ impl SessionStore for PostgresAuthStore {
             let successor: Option<Vec<u8>> =
                 row.try_get("replaced_by").map_err(mapping::storage)?;
             let retry = session.revoked_at.is_none()
-                && reuse_grace.is_some_and(|grace| now - consumed_at <= grace);
+                && reuse_grace
+                    .is_some_and(|grace| within_refresh_reuse_grace(consumed_at, now, grace));
             if retry && let Some(successor) = successor {
                 // The session lock is held, so this read sees every committed
                 // rotation of the family.
@@ -198,12 +199,14 @@ impl SessionStore for PostgresAuthStore {
             return Ok(RefreshRotation::Expired);
         }
         let user = joined_user(&row, realm_id, session.user_id)?;
+        // The session row is locked, so the value read above is current.
+        let last_seen_at = refreshed_last_seen_at(session.last_seen_at, now);
         let changed = sqlx::query(concat!(
             "WITH retired AS (UPDATE refresh_tokens SET consumed_at=$3 WHERE realm_id=$1 AND digest=$7::bytea AND consumed_at IS NULL RETURNING 1), ",
             "consumed AS (UPDATE refresh_tokens SET consumed_at=COALESCE(consumed_at,$3),replaced_by=$4 WHERE realm_id=$1 AND digest=$2 RETURNING 1), ",
             "fresh AS (INSERT INTO refresh_tokens(realm_id,digest,session_id,family_id,expires_at) VALUES($1,$4,$5,$6,$8) RETURNING 1), ",
             "issued AS (INSERT INTO access_tokens(realm_id,digest,session_id,expires_at) VALUES($1,$9,$5,$10) RETURNING 1) ",
-            "UPDATE sessions SET last_seen_at=$3 WHERE realm_id=$1 AND id=$5",
+            "UPDATE sessions SET last_seen_at=$11 WHERE realm_id=$1 AND id=$5",
         ))
         .bind(realm_id.as_uuid())
         .bind(presented.as_bytes().as_slice())
@@ -215,6 +218,7 @@ impl SessionStore for PostgresAuthStore {
         .bind(session.expires_at)
         .bind(access.digest.as_bytes().as_slice())
         .bind(access.expires_at)
+        .bind(last_seen_at)
         .execute(&mut *transaction)
         .await
         .map_err(mapping::storage)?
@@ -223,7 +227,7 @@ impl SessionStore for PostgresAuthStore {
             return Err(AuthError::storage_unavailable());
         }
         transaction.commit().await.map_err(mapping::storage)?;
-        session.last_seen_at = now;
+        session.last_seen_at = last_seen_at;
         Ok(RefreshRotation::Rotated(Box::new(AccessValidation {
             session,
             user,

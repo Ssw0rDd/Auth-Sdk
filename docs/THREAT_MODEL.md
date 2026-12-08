@@ -118,6 +118,40 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   Qualquer outro erro passa intacto. Prova:
   `crates/sdk-auth-node/test/loader.cjs`, rodado sobre cópias fora do
   repositório.
+- **Relógios diferentes entre nós.** Cada nó data Flows e sessões com o
+  próprio relógio. `MAX_CLOCK_SKEW` (2 s, no core) é a diferença aceita entre
+  dois nós:
+  - Uma transição de Flow num nó até 2 s atrás da anterior grava o horário da
+    anterior, então o `updated_at` nunca recua.
+  - Mais atrás que isso, a transição falha com `DEPENDENCY_UNAVAILABLE`
+    retentável e não muda o Flow, a sessão nem o código do segundo fator. O
+    BFF responde `503` (o axum mapeia o código igual): nunca `401`, e não
+    conta como login recusado. Antes da 0.9, o mesmo caso dava `INVALID_INPUT`, não
+    retentável.
+  - A expiração do Flow não tem tolerância.
+  - Esse caso gera no máximo um aviso por minuto por processo. O aviso leva
+    só `skew_ms`, `tolerance_ms`, `operation`, `realm_id` e quantos
+    avisos foram suprimidos.
+  - O refresh mantém um `last_seen_at` até 2 s à frente, gravado por um nó
+    adiantado. Um valor mais à frente dá lugar ao horário de quem faz o
+    refresh, então um relógio errado não estica a ociosidade da sessão.
+  - Um `consumed_at` mais de 2 s no futuro fica fora da janela de reuso do
+    refresh. Reapresentar o token revoga a família, o lado seguro.
+  - Ao conectar, o store PostgreSQL compara uma vez, em segundo plano, o
+    relógio do nó com o `clock_timestamp()` do banco. Ele avisa quando a
+    diferença passa de 1 s mais metade da ida e volta. O aviso leva só
+    números, e a sonda nunca falha a conexão.
+
+  Prova:
+  - `sdk-auth-core/src/flow.rs`
+    (`a_node_within_the_skew_tolerance_keeps_the_later_time`,
+    `a_node_further_behind_fails_retryably_and_changes_nothing`);
+  - `flow_clock_skew_contract.rs`,
+    `exercise_refresh_last_seen_under_skew` e
+    `exercise_refresh_reuse_grace_under_skew`, rodados na memória, no
+    SQLite e no PostgreSQL;
+  - `flow_clock_skew_log.rs` e `sdk-auth-postgres/src/clock_probe.rs`;
+  - o `index.test.ts` do BFF ("clock behind").
 - **Riscos residuais.**
   - **Logout com token vencido:** qualquer access token já emitido para uma
     sessão viva consegue encerrá-la até o purge apagar a linha (até 30 dias
@@ -139,6 +173,19 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     (plano v4, Fase 3).
   - Os digests sem chave (SDK-019) seguem abertos. A Fase 2 do plano v4
     trata deles.
+  - **Limites de tempo deslocados pelo desvio entre nós:** com uma
+    diferença S entre os relógios, todo limite decidido por um nó se desloca
+    até S, para mais ou para menos:
+    - o bloqueio por tentativas (o `now` de cada nó; no Redis, o TTL do
+      bloqueio conta pelo relógio do Redis) acaba até S antes num nó
+      adiantado e dura até S a mais num atrasado;
+    - tentativas datadas por um nó adiantado ficam até S a mais na janela;
+    - expiração de sessão, desafios e tokens, e os pisos, se deslocam do
+      mesmo jeito.
+
+    Só pesa com S perto dos intervalos (o menor cooldown é de segundos). Com
+    NTP, S fica em milissegundos. Aceito; o requisito é NTP em todos os nós
+    (ver "Responsabilidade do host").
 
 ## Atualização 2026-12-08 — plano v3, Fase 1.2 (senha e MFA no servidor Rust)
 
@@ -641,6 +688,13 @@ sessões conforme seu plano de incidente.
 TLS, cookies, CSRF, CORS, CSP, proxy confiável, WAF, rate limit global, secret
 manager/HSM, rotação operacional de chaves, SMTP, backup, retenção, SIEM,
 autorização HTTP/por recurso e resposta a incidentes ficam fora da biblioteca.
+
+Todos os nós que compartilham um store precisam de relógio sincronizado (NTP
+ou chrony). Cada nó decide expirações e bloqueios com o próprio relógio, e a
+biblioteca tolera até 2 s de diferença entre dois nós (`MAX_CLOCK_SKEW`).
+Acima disso, passos de Flow falham com `503` até os relógios se acertarem. O
+aviso "clock difference between this node and PostgreSQL exceeds the
+tolerance" no log da partida aponta um nó fora de sincronia.
 
 Restore de um dump anterior reativa sessão revogada depois desse dump quando
 o processo não tem piso fora do banco. `AuthConfig::session_issued_after`, e

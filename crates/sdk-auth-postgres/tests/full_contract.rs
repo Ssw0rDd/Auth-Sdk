@@ -12,9 +12,9 @@ use sdk_auth_error::AuthError;
 use sdk_auth_postgres::PostgresAuthStore;
 use sdk_auth_testing::contracts::{
     account as account_contract, auth as auth_contract, federation as federation_contract,
-    flow as flow_contract, flow_password as flow_password_contract, iam as iam_contract,
-    passkey as passkey_contract, session as session_contract, throttle as throttle_contract,
-    totp as totp_support,
+    flow as flow_contract, flow_clock_skew as flow_clock_skew_contract,
+    flow_password as flow_password_contract, iam as iam_contract, passkey as passkey_contract,
+    session as session_contract, throttle as throttle_contract, totp as totp_support,
 };
 use sdk_auth_types::SecretString;
 use support::with_database;
@@ -85,6 +85,12 @@ contract_tests! {
     refresh_reuse_without_grace => |store, database| {
         session_contract::exercise_refresh_reuse_without_grace(shared(store))
     };
+    refresh_last_seen_under_skew => |store, database| {
+        session_contract::exercise_refresh_last_seen_under_skew(shared(store))
+    };
+    refresh_reuse_grace_under_skew => |store, database| {
+        session_contract::exercise_refresh_reuse_grace_under_skew(shared(store))
+    };
     parallel_refresh_single_winner => |store, database| {
         session_contract::exercise_parallel_refresh_single_winner(shared(store))
     };
@@ -97,6 +103,12 @@ contract_tests! {
     flow_password => |store, database| async {
         let peer = database.connect().await?;
         let result = flow_password_contract::exercise(store, Arc::clone(&peer)).await;
+        peer.close().await;
+        result
+    };
+    flow_clock_skew => |store, database| async {
+        let peer = database.connect().await?;
+        let result = flow_clock_skew_contract::exercise(store, Arc::clone(&peer)).await;
         peer.close().await;
         result
     };

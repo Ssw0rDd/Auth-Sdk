@@ -305,3 +305,35 @@ Vale para tudo que conecta pelo `sdk-auth-postgres`: `PostgresAuthStore`,
 
 **O que fazer.** Tire da URL os parâmetros que a mensagem citar. Para um
 `search_path` próprio, use `options=-c search_path=...` (codificado na URL).
+
+## Relógios entre nós: passo de Flow atrasado vira `503` retentável
+
+**O que muda.** Cada nó data Flows e sessões com o próprio relógio. A 0.9
+aceita até 2 s de diferença entre dois nós (`MAX_CLOCK_SKEW`, no core):
+
+- Um passo de Flow (avançar, cancelar, senha, segundo fator) num nó até 2 s
+  atrás do nó que fez o passo anterior agora passa. O Flow guarda o horário
+  mais recente. Antes, falhava com `INVALID_INPUT`, não retentável.
+- Mais atrás que isso, o passo falha com `DEPENDENCY_UNAVAILABLE`,
+  `retryable = true` e a mensagem "authentication flow clock is behind". O
+  BFF responde `503 temporarily_unavailable`, como o `sdk-auth-axum` faria
+  com o mesmo código (ele não tem rotas de Flow). O Flow, a
+  sessão e o código do segundo fator ficam como estavam. O processo registra
+  no máximo um aviso por minuto, só com números de tempo, a operação e o
+  realm.
+- O refresh mantém um `last_seen_at` até 2 s à frente e troca um mais à
+  frente pelo próprio horário. Um `consumed_at` mais de 2 s no futuro fica
+  fora da janela de reuso do refresh.
+- Ao conectar, o `PostgresAuthStore` compara uma vez o relógio do nó com o do
+  banco. Ele avisa no log quando a diferença passa de 1 s mais metade da ida
+  e volta. A comparação roda em segundo plano e nunca falha a conexão.
+
+**Quem é afetado.**
+- Quem roda mais de um nó sem NTP.
+- Quem tratava pelo código o erro de um passo de Flow: nesse caso,
+  `INVALID_INPUT` deixa de aparecer. No Node, o erro chega como
+  `DEPENDENCY_UNAVAILABLE:authentication flow clock is behind`.
+
+**O que fazer.**
+- Rode NTP ou chrony em todos os nós que compartilham o store.
+- Trate `DEPENDENCY_UNAVAILABLE` com `retryable = true` como "tente de novo".

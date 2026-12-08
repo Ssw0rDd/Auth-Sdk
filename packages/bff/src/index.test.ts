@@ -822,6 +822,34 @@ describe('createAuthBff', () => {
     expect(flows.createdSessions).toBe(1)
   })
 
+  it('answers 503 and keeps the Flow when the node handling it has a clock behind', async () => {
+    const flows = new FakeIdempotentFlows(true)
+    const handle = createAuthBff({
+      publicOrigin: origin, providers: {}, backend: new FakeBackend(), flows,
+      transactions: new MemoryOAuthTransactionStore(),
+      sessions: new MemoryBrowserSessionStore(), pendingFlows: new MemoryPendingFlowStore(),
+    })
+    const owner = await csrf(handle)
+    const started = await handle(post('/auth/flow', { intent: 'sign_in' }, owner.token, owner.cookie))
+    const cookies = `${owner.cookie}; __Host-ska-auth-flow=${cookieValue(started, '__Host-ska-auth-flow')}`
+    const credentials = { email: 'owner@example.com', password: 'correct password' }
+    const behind = new Error('DEPENDENCY_UNAVAILABLE:authentication flow clock is behind')
+    flows.passwordIdempotent.mockRejectedValueOnce(behind)
+    const refused = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+    expect(refused.status).toBe(503)
+    expect(await refused.json()).toEqual({ error: 'temporarily_unavailable' })
+    expect(flows.current).toMatchObject({ status: 'pending', revision: 0, completedSteps: 0 })
+    expect((await handle(post('/auth/flow/password', credentials, owner.token, cookies))).status).toBe(200)
+
+    flows.completeSecondFactorIdempotent.mockRejectedValueOnce(behind)
+    const second = { method: 'totp', proof: '123456' }
+    expect((await handle(post('/auth/flow/mfa', second, owner.token, cookies))).status).toBe(503)
+    expect(flows.current).toMatchObject({ status: 'pending', revision: 1, completedSteps: 1 })
+    expect(flows.createdSessions).toBe(0)
+    expect((await handle(post('/auth/flow/mfa', second, owner.token, cookies))).status).toBe(204)
+    expect(flows.createdSessions).toBe(1)
+  })
+
   it('converges concurrent Flow submits on one Core receipt and one browser-session ID', async () => {
     const flows = new FakeIdempotentFlows()
     const stores = {

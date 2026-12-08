@@ -134,6 +134,9 @@ Controles herdados das versões anteriores:
 O host deve aplicar TLS, cookies seguros, CSRF, origem confiável do endereço IP,
 política de retenção, autorização por recurso contra IDOR, redaction de logs e
 entrega segura dos eventos de email.
+Todos os nós que compartilham um store devem rodar NTP (ou chrony): a
+biblioteca tolera até 2 s de diferença entre os relógios de dois nós, e
+acima disso passos de Flow falham com `503` (ver `docs/THREAT_MODEL.md`).
 O keyring do vault deve vir de secret manager/HSM, nunca do banco ou repositório.
 O mesmo vale para o keyring dos stores BFF; KV e chave devem ter domínios de
 acesso separados.

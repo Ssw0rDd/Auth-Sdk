@@ -37,6 +37,12 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   `target_session_attrs`, ...) are refused by name. URLs copied from Neon,
   Prisma-style or JDBC setups need editing once; see
   [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
+- A flow step on a node whose clock is more than 2 s (`MAX_CLOCK_SKEW`) behind
+  the node that made the previous step fails with a retryable
+  `DEPENDENCY_UNAVAILABLE` (a `503` in the BFF, as in `sdk-auth-axum`) instead
+  of `INVALID_INPUT`, and changes nothing. Within 2 s it now succeeds and the
+  flow keeps the later time. Run NTP on every node; see
+  [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 
 ### Security
 
@@ -96,6 +102,11 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   mistyped `pasword=...` in plain text). They are now refused or removed
   before sqlx parses the URL, and no SDK message repeats a value or an unknown
   parameter name.
+- A refresh keeps a session `last_seen_at` at most 2 s ahead of its own clock
+  and replaces one further ahead with its own time, so a node whose clock runs
+  far ahead cannot stretch the idle timeout. A refresh token `consumed_at` more
+  than 2 s in the future is outside the reuse grace: presenting the token again
+  revokes the family.
 
 ### Added
 
@@ -107,6 +118,12 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 - `SDK_AUTH_NATIVE_BINDING_MISSING` and `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`
   errors with build instructions.
 - `AuthError::hashing_busy()`.
+- `MAX_CLOCK_SKEW`, `refreshed_last_seen_at` and `within_refresh_reuse_grace`
+  in `sdk-auth-core`.
+- Clock warnings with time figures only: `PostgresAuthStore::connect` compares
+  the node clock with PostgreSQL's once, in the background, and warns past 1 s
+  plus half the round trip; a flow step refused for a clock behind logs at most
+  one line a minute per process.
 - `@sdk-auth/ui/theme-tokens`: the `--ska-*` custom properties as types
   (`SdkAuthThemeToken`, `SdkAuthThemeOverrides`). Types only; no JavaScript.
 - BFF `observe` events carry `guardUnavailable`, a list of `'human_verification'`
