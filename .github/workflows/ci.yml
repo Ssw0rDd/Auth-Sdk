@@ -433,7 +433,15 @@ jobs:
       - run: rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install cargo-llvm-cov --version 0.9.4 --locked
-      - run: cargo llvm-cov --locked --workspace --all-features --ignore-filename-regex 'sdk-auth-(node|wasm|testing|memory|sqlite|postgres|redis|migrate|error|types)|sdk-auth-core[/\\]src[/\\](facades|sdk)\.rs|sdk-auth-webauthn[/\\]src' --fail-under-lines 90 --lcov --output-path lcov.info
+      # The per-file summary prints before the gate, so a run under the
+      # threshold still shows where the uncovered lines are.
+      - name: Measure coverage
+        env:
+          IGNORE: 'sdk-auth-(node|wasm|testing|memory|sqlite|postgres|redis|migrate|error|types)|sdk-auth-core[/\\]src[/\\](facades|sdk)\.rs|sdk-auth-webauthn[/\\]src'
+        run: |
+          cargo llvm-cov --locked --workspace --all-features --no-report
+          cargo llvm-cov report --ignore-filename-regex "$IGNORE" --summary-only
+          cargo llvm-cov report --ignore-filename-regex "$IGNORE" --fail-under-lines 90 --lcov --output-path lcov.info
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: coverage
