@@ -103,6 +103,10 @@ impl RateLimitStore for PostgresAuthStore {
         //   `settle_attempts` uses, and reads their latest versions;
         // - if any key is still cooling down nothing is written, so a refused
         //   request leaves every counter as it was;
+        // - a row another request created after this statement's snapshot is
+        //   not in `locked`, but the upsert meets its latest version under the
+        //   row lock: the `WHERE` leaves it untouched while it cools down, and
+        //   it is then missing from `RETURNING` (handled below);
         // - otherwise the upsert creates missing keys with this attempt and
         //   advances the others: keep attempts inside the window (a fixed
         //   lockout that ended starts over), append this one, and start a
@@ -124,7 +128,7 @@ impl RateLimitStore for PostgresAuthStore {
             "FILTER (WHERE a.ts>=$7-k.window_micros*interval '1 microsecond'),'{}'::timestamptz[]),$7) AS attempts ",
             "FROM unnest(CASE WHEN l.blocked_until IS NOT NULL AND NOT k.progressive THEN '{}'::timestamptz[] ELSE l.attempts END) ",
             "WITH ORDINALITY AS a(ts,ord)) n WHERE k.subject=EXCLUDED.subject) ",
-            "RETURNING l.subject,l.blocked_until) ",
+            "WHERE l.blocked_until IS NULL OR l.blocked_until<=$7 RETURNING l.subject,l.blocked_until) ",
             "SELECT subject,blocked_until,NULL::timestamptz AS refused FROM recorded ",
             "UNION ALL SELECT NULL,NULL,until FROM refused WHERE until IS NOT NULL",
         ))
@@ -147,14 +151,15 @@ impl RateLimitStore for PostgresAuthStore {
             }
         }
         let mut decision = AttemptDecision::Allowed;
+        let mut cooling = Vec::new();
         for key in &keys {
-            let row = rows
-                .iter()
-                .find(|row| {
-                    row.try_get::<Option<&str>, _>("subject")
-                        .is_ok_and(|subject| subject == Some(key.subject))
-                })
-                .ok_or_else(AuthError::storage_unavailable)?;
+            let Some(row) = rows.iter().find(|row| {
+                row.try_get::<Option<&str>, _>("subject")
+                    .is_ok_and(|subject| subject == Some(key.subject))
+            }) else {
+                cooling.push(key.subject);
+                continue;
+            };
             let blocked: Option<DateTime<Utc>> =
                 row.try_get("blocked_until").map_err(mapping::storage)?;
             // A progressive key lets the attempt that starts a cooldown through;
@@ -162,6 +167,21 @@ impl RateLimitStore for PostgresAuthStore {
             if let (Some(until), false) = (blocked, key.policy.progressive) {
                 decision = decision.later(AttemptDecision::BlockedUntil(until));
             }
+        }
+        if !cooling.is_empty() {
+            // Keys the upsert found cooling down: a race with the request that
+            // locked them, so this extra read is rare. The other keys of this
+            // request were counted, which only makes the limit stricter.
+            let until: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT max(blocked_until) FROM login_attempts WHERE realm_id=$1 AND scope='account' AND subject=ANY($2::text[])",
+            )
+            .bind(realm_id.as_uuid())
+            .bind(&cooling)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(mapping::storage)?;
+            // Cleared in the meantime: still refuse this attempt.
+            decision = decision.later(AttemptDecision::BlockedUntil(until.unwrap_or(now)));
         }
         Ok(decision)
     }
