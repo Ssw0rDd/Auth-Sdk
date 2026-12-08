@@ -130,6 +130,11 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   - **Sem comando para revogar antes de um instante:** o piso recusa, mas não
     apaga. Ele precisa ficar configurado até a última sessão antiga vencer.
     O comando está no backlog (plano v4, Fase 2.5).
+  - A confiança TLS do PostgreSQL e do Redis segue a URL e o ambiente do
+    processo (`sslrootcert`, `PGSSLROOTCERT`, `SSL_CERT_FILE`,
+    `SSL_CERT_DIR`), e os sinalizadores de texto puro aceitam `localhost`, que
+    passa pelo resolvedor. Fica com o host; detalhe em "Responsabilidade do
+    host".
   - Os guards de verificação humana e de senha vazada continuam fora do Rust
     (plano v4, Fase 3).
   - Os digests sem chave (SDK-019) seguem abertos. A Fase 2 do plano v4
@@ -644,3 +649,35 @@ criada antes desse instante é recusada em `validate_access` e no refresh, mesmo
 com `revoked_at` vazio. Sem esse piso, o restore continua voltando ao estado
 antigo. O piso não substitui revogação explícita nem cobre queda depois de um
 commit já confirmado.
+
+A regra de texto puro do PostgreSQL e do Redis decide só se a conexão usa TLS.
+Em quem o TLS confia vem da URL e do ambiente do processo, e a biblioteca não
+filtra essas entradas. Quem controla a URL ou o ambiente controla essa
+confiança:
+
+- No PostgreSQL, os parâmetros `sslrootcert`, `ssl-root-cert` e `ssl-ca` da
+  URL somam uma raiz às do sistema. O valor pode ser um caminho ou o próprio
+  PEM, escrito na URL. `PGSSLROOTCERT` faz o mesmo pelo ambiente.
+- `SSL_CERT_FILE` e `SSL_CERT_DIR` trocam o repositório de certificados do
+  sistema, no PostgreSQL e no Redis. Com qualquer um dos dois definido, só
+  valem as raízes que eles apontam.
+- No PostgreSQL, o parâmetro `options` da URL, as formas `options[...]` e
+  `PGOPTIONS` definem configurações da sessão no servidor, como `search_path`.
+  Não mudam o transporte, mas mudam onde e como as consultas rodam.
+
+Trate `SDK_AUTH_POSTGRES_URL`, `SDK_AUTH_REDIS_URL` e o ambiente do processo
+como segredos do mesmo nível das chaves:
+
+- entregue as URLs por secret manager ou pela forma `_FILE`;
+- restrinja quem altera o ambiente do deploy;
+- não defina variáveis `PG*`, `SSL_CERT_FILE` ou `SSL_CERT_DIR` sem saber o
+  que elas trocam.
+
+Os sinalizadores de texto puro (`SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST`,
+`SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST`) aceitam o nome `localhost`. Esse
+nome passa pelo resolvedor do sistema, que normalmente responde pelo
+`/etc/hosts`. Um resolvedor mal configurado pode mandar a consulta ao DNS e
+levar a conexão sem TLS para outra máquina. Com TLS, o certificado barra o
+desvio; sem TLS, nada barra. Em CI, staging e qualquer ambiente parecido com
+produção, use os literais `127.0.0.1` ou `[::1]`. O mesmo vale para a exceção
+de loopback do Redis no BFF.
