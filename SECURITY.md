@@ -1,12 +1,101 @@
 # Política de segurança
 
-## Relato
+## Como relatar uma vulnerabilidade
 
-Não abra issue pública para vulnerabilidades. Envie um relatório privado aos
-mantenedores com componente, impacto, pré-condições e forma segura de reproduzir.
-Não inclua credenciais, dados pessoais ou tokens reais.
+Relate em particular pelo formulário de Security Advisories do GitHub:
+<https://github.com/Ssw0rDd/Auth-Sdk/security/advisories/new>.
 
-## Controles do 0.7
+**Não abra issue, pull request ou discussão pública** para vulnerabilidades.
+
+Inclua, quando souber:
+
+- componente afetado (crate, pacote npm, imagem do servidor ou documento) e versão;
+- impacto e pré-condições;
+- passos mínimos e seguros para reproduzir.
+
+Não inclua credenciais, dados pessoais nem tokens reais. Use dados de teste.
+
+### Prazos
+
+Estas são metas do mantenedor, não garantias nem SLA:
+
+- confirmar o recebimento em até 5 dias úteis;
+- dar uma avaliação inicial (aceito, fora de escopo ou precisa de mais dados) em até 15 dias úteis.
+
+Quando a correção estiver pronta, combinamos com quem relatou a divulgação
+coordenada por meio do próprio advisory. O projeto não mantém programa de
+recompensas.
+
+## Versões suportadas
+
+| Versão | Suportada |
+|--------|-----------|
+| 0.8.x  | Sim |
+| 0.7.x e anteriores | Não |
+
+A série 0.8 ainda não foi publicada em npm nem em crates.io (os crates seguem
+com `publish = false`). Pacotes e crates são alphas de workspace; leia o
+[README](README.md) antes de usar em produção.
+
+## Escopo
+
+Dentro do escopo:
+
+- os crates Rust deste repositório (`sdk-auth` e os demais `sdk-auth-*`);
+- os pacotes npm (`@sdk-auth/bff`, `@sdk-auth/browser`, `@sdk-auth/ui` e os
+  bindings Node);
+- o binário e a imagem Docker do `sdk-auth-server`, incluindo o
+  `examples/server`;
+- documentação, exemplos e configuração padrão que levem a um uso inseguro.
+
+Fora do escopo:
+
+- serviços de terceiros (provedores OAuth/OIDC, PostgreSQL, Redis, GitHub,
+  registries);
+- negação de serviço por volume de tráfego; limites de taxa globais e WAF são
+  responsabilidade do host (veja abaixo);
+- achados que exigem um host, uma conta de administrador do host ou o banco de
+  dados já comprometidos;
+- versões não suportadas;
+- relatórios sem impacto demonstrável na segurança (por exemplo, saída de
+  scanner sem prova de exploração).
+
+## Controles do 0.8
+
+O detalhamento e os riscos residuais estão em
+[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md); os critérios de liberação, em
+[docs/QUALITY_GATES.md](docs/QUALITY_GATES.md).
+
+- Login por senha usa três chaves de limite: conta + rede e rede com bloqueio
+  duro, e conta com atraso progressivo. Quem só conhece o e-mail não tranca o
+  dono que entra de outra rede.
+- Falhas de segundo fator contam por conta entre desafios; pedidos de
+  verificação e de reset têm limite por endereço, com resposta igual para conta
+  existente e inexistente. Contas novas por rede também têm limite.
+- Nenhuma sessão é criada antes da conclusão da segunda prova.
+- O estado do BFF em produção é selado com AES-256-GCM (BFF TypeScript) ou
+  XChaCha20-Poly1305 (servidor Rust); as chaves de armazenamento usam HMAC ou
+  BLAKE3 com chave, então quem lê o Redis não obtém cookie nem token.
+- O servidor Rust (`sdk-auth-axum`, `sdk-auth-server`) e o BFF TypeScript
+  passam pela mesma suíte de conformidade HTTP (`security/conformance`), que
+  cobre CSRF, `Origin`, corpos inválidos, enumeração de contas e links de uso
+  único.
+- O refresh roda sob lease por sessão, para que requisições concorrentes não
+  sejam tratadas como reuso de token.
+- Contas desabilitadas são recusadas em sessão, access token e refresh.
+- Webhooks seguem o formato Standard Webhooks, assinados com HMAC-SHA256; a
+  entrega só aceita `https` e recusa endereços internos (proteção contra SSRF).
+- O piso `session_issued_after`, mantido fora do banco, recusa sessões criadas
+  antes do instante configurado, o que fecha a janela de um restore de dump
+  reativar sessões revogadas.
+- A imagem do `sdk-auth-server` roda sem privilégios, sobre distroless, com
+  imagens base fixadas por digest; o log de acesso nunca registra query,
+  cabeçalho, cookie, endereço ou corpo.
+- Cadeia de suprimentos: `deny.toml` é a única lista de exceções de advisories,
+  o CI usa `--locked`, `npm ci --ignore-scripts` e ferramentas com versão fixa,
+  e há fuzzing semanal dos quatro alvos.
+
+Controles herdados das versões anteriores:
 
 - Identidade federada usa issuer HTTPS exato mais subject; e-mail não faz
   auto-link e constraints transacionais evitam usuário duplicado.
@@ -14,15 +103,9 @@ Não inclua credenciais, dados pessoais ou tokens reais.
   provider e validação de assinatura/issuer/audience/expiração.
 - O browser é token-blind; bearers SDK/OAuth e challenges ficam no BFF.
 - Mutações BFF exigem Origin exata, CSRF e cookies `__Host-` seguros.
-- Estado BFF de produção pode ser selado com AES-256-GCM, keyring versionado e
-  AAD por deployment/tipo/record ID sobre operações distribuídas atômicas.
-- Login browser por MFA e passkey retém challenge e ceremony token server-side.
 - Builds browser não publicam source maps; nenhuma segurança depende de esconder
   código entregue ao cliente.
-
-Controles herdados do 0.6:
-
-- `unsafe` proibido no workspace.
+- `unsafe` proibido no código próprio, exceto o gerado pela fronteira N-API.
 - Senhas protegidas por Argon2id e salts aleatórios.
 - Tokens opacos com 256 bits; somente digests persistidos.
 - Refresh token de uso único com revogação da família em caso de reuse.
@@ -30,7 +113,6 @@ Controles herdados do 0.6:
 - Toda identidade é isolada por `RealmId`.
 - Seeds TOTP são selados com XChaCha20-Poly1305 e AAD contextual.
 - TOTP, recovery codes e trusted devices possuem proteção contra replay.
-- Nenhuma sessão é criada antes da conclusão da segunda prova.
 - RBAC usa permissões exatas e deny-by-default; wildcard e herança não existem.
 - API keys têm 256 bits, são persistidas por digest, limitadas por scopes,
   expiram, rotacionam e podem ser revogadas.
@@ -44,7 +126,6 @@ Controles herdados do 0.6:
 - Email é usado somente para ownership/recovery; não existe login por magic link.
 - PostgreSQL exige TLS `verify-full` fora de loopback, pool limitado e timeouts.
 - Redis usa TLS fora de loopback, subjects keyed-BLAKE3 e falha fechado.
-- Rate limit de login usa janela sliding exata e buckets de conta/rede independentes.
 - Outbox distribuído exige claim válido, lease ativo e consumidor idempotente.
 - Schema parcial e migração SQLite→PostgreSQL interrompida bloqueiam startup.
 

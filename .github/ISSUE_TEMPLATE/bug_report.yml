@@ -1,0 +1,60 @@
+name: Bug report
+description: Something does not work as documented. Not for security vulnerabilities.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities must not be reported here.** Use the
+        [private advisory form](https://github.com/Ssw0rDd/Auth-Sdk/security/advisories/new).
+
+        Never paste secrets, tokens, cookies, vault or BFF keys, connection strings
+        or real user data. Redact them first.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - sdk-auth (Rust crate)
+        - sdk-auth-axum
+        - sdk-auth-server (binary or Docker image)
+        - "@sdk-auth/bff"
+        - "@sdk-auth/node or @sdk-auth/oauth-node"
+        - "@sdk-auth/browser or @sdk-auth/ui"
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: For example 0.8.0, or the git commit you built from.
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps or code that shows the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Rust and Node versions, store (memory, SQLite, PostgreSQL), Redis, browser.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or output
+      description: Redact secrets and personal data.
+      render: text
