@@ -46,6 +46,7 @@ export type BrowserAuthErrorCode =
   | 'no_pending_link'
   | 'not_found'
   | 'password_compromised'
+  | 'password_rejected'
   | 'provider_unavailable'
   | 'rate_limited'
   | 'request_rejected'
@@ -62,12 +63,28 @@ export type BrowserAuthErrorCode =
   | 'passkey_unavailable'
   | 'request_failed'
 
+/**
+ * Why the realm policy refused a new password (`password_rejected`; the old
+ * `password_compromised` carries `compromised`). The closed set the BFF sends.
+ */
+export type PasswordRejectedReason =
+  | 'too_short'
+  | 'too_long'
+  | 'pattern'
+  | 'too_common'
+  | 'context'
+  | 'compromised'
+
+const PASSWORD_REASONS: ReadonlySet<string> = new Set<PasswordRejectedReason>([
+  'too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised',
+])
+
 const ERROR_CODES: ReadonlySet<string> = new Set<BrowserAuthErrorCode>([
   'account_pair_unavailable', 'authentication_failed', 'authentication_required', 'email_change_failed',
   'flow_in_progress', 'flow_not_available', 'flow_step_conflict', 'human_verification_required',
   'invalid_oauth_response', 'invalid_request', 'last_access_method', 'method_not_allowed',
   'no_pending_challenge', 'no_pending_flow', 'no_pending_link', 'not_found', 'password_compromised',
-  'provider_unavailable', 'rate_limited', 'request_rejected', 'reset_failed', 'restore_failed',
+  'password_rejected', 'provider_unavailable', 'rate_limited', 'request_rejected', 'reset_failed', 'restore_failed',
   'temporarily_unavailable', 'verification_failed', 'ceremony_cancelled', 'invalid_credential',
   'invalid_provider', 'invalid_response', 'network_error', 'passkey_unavailable', 'request_failed',
 ])
@@ -292,12 +309,15 @@ export class BrowserAuthError extends Error {
   readonly status: number
   /** A known code; an unknown one from a newer BFF reads as `request_failed`. */
   readonly code: BrowserAuthErrorCode
+  /** Only with `password_rejected` (and `password_compromised`): which rule refused the password. */
+  readonly reason: PasswordRejectedReason | undefined
 
-  constructor(status: number, code: BrowserAuthErrorCode) {
+  constructor(status: number, code: BrowserAuthErrorCode, reason?: PasswordRejectedReason) {
     super(`${code} (${status})`)
     this.name = 'BrowserAuthError'
     this.status = status
     this.code = code
+    this.reason = reason
   }
 }
 
@@ -1270,7 +1290,11 @@ async function responseError(response: Response): Promise<BrowserAuthError> {
     const code = typeof body?.error === 'string' && ERROR_CODES.has(body.error)
       ? (body.error as BrowserAuthErrorCode)
       : 'request_failed'
-    return new BrowserAuthError(response.status, code)
+    const reason = typeof body?.reason === 'string' && PASSWORD_REASONS.has(body.reason) &&
+      (code === 'password_rejected' || code === 'password_compromised')
+      ? (body.reason as PasswordRejectedReason)
+      : undefined
+    return new BrowserAuthError(response.status, code, reason)
   } catch {
     return new BrowserAuthError(response.status, 'request_failed')
   }

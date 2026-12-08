@@ -24,6 +24,8 @@ const SPECIFIC_CODES: ReadonlySet<string> = new Set([
   'temporarily_unavailable',
 ])
 
+
+
 /** The `code` of an error such as `BrowserAuthError`, or `null`. */
 export function errorCode(error: unknown): string | null {
   if (error === null || typeof error !== 'object') return null
@@ -40,6 +42,11 @@ export function failureText(error: unknown, failure: Failure): string {
   const { key, override } = typeof failure === 'string' ? { key: failure, override: undefined } : failure
   if (override !== undefined) return override
   const code = errorCode(error)
+  // The policy said which rule the password broke: tell the person what to change.
+  const reason = (error as { reason?: unknown } | null)?.reason
+  if (code === 'password_rejected' && typeof reason === 'string') {
+    return errorMessage(reason === 'compromised' ? 'password_compromised' : `password_rejected.${reason}`)
+  }
   return code !== null && SPECIFIC_CODES.has(code) ? errorMessage(code) : msg(key)
 }
 

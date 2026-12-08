@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SdkAuthLogin } from './auth-login.js'
 import { SdkAuthSessions, type AccountSessionView } from './auth-sessions.js'
 import { connectAuthLogin } from './controller.js'
+import { failureText } from './connect-shared.js'
 import {
   en,
   errorMessage,
@@ -164,5 +165,27 @@ describe('errorMessage', () => {
       new CustomEvent('sdk-auth:password-submit', { detail: { email: 'owner@example.com', password: 'pw' } }),
     )
     await vi.waitFor(() => expect(overridden.error).toBe('Host text'))
+  })
+})
+
+describe('password_rejected texts', () => {
+  const reasons = ['too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised'] as const
+
+  it('has one text per reason in both locales, and failureText picks it from the error', () => {
+    for (const locale of ['pt-BR', 'en'] as const) {
+      setSdkAuthLocale(locale)
+      const seen = new Set<string>()
+      for (const reason of reasons) {
+        const text = errorMessage(reason === 'compromised' ? 'password_compromised' : `password_rejected.${reason}`)
+        expect(text, `${locale} ${reason}`).not.toBe(errorMessage('generic'))
+        seen.add(text)
+        expect(failureText({ code: 'password_rejected', reason }, 'login.error')).toBe(text)
+      }
+      // The compromised text equals the old code's; every reason has its own text.
+      expect(seen.size).toBe(reasons.length)
+    }
+    // A reason outside the set reads as the generic failure; it is never echoed.
+    expect(failureText({ code: 'password_rejected', reason: 'owner@example.com' }, 'login.error'))
+      .toBe(errorMessage('generic'))
   })
 })

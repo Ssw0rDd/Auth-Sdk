@@ -13,6 +13,7 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
@@ -65,6 +66,29 @@ export function selectedTargets(): TargetName[] {
 
 const key = () => randomBytes(32).toString('base64')
 
+/** One vector of `password-rejected.json`, shared with the Rust suite. */
+export interface PasswordVector {
+  name: string
+  password: string
+  email: string
+  context_words: string[]
+  expected_reason: 'too_short' | 'too_long' | 'pattern' | 'too_common' | 'context' | 'compromised' | null
+}
+
+export const PASSWORD_VECTORS: PasswordVector[] = JSON.parse(
+  readFileSync(new URL('./password-rejected.json', import.meta.url), 'utf8'),
+)
+
+/**
+ * The words the host configures (`SDK_AUTH_PASSWORD_CONTEXT_WORDS` on the
+ * Rust server) and the passwords the breach source reports: both are fixed per
+ * run, so the vectors name what each target has to be given.
+ */
+const HOST_CONTEXT_WORDS = [...new Set(PASSWORD_VECTORS.flatMap((vector) => vector.context_words))]
+const BREACHED = new Set(
+  PASSWORD_VECTORS.filter((vector) => vector.expected_reason === 'compromised').map((vector) => vector.password),
+)
+
 async function typescript(mailbox: Mailbox): Promise<Target> {
   const require = createRequire(import.meta.url)
   const binding = resolve(ROOT, process.env.SDK_AUTH_CONFORMANCE_NODE_BINDING ?? 'crates/sdk-auth-node/index.js')
@@ -79,6 +103,7 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
     sqlitePath,
     activeKeyId: 'conformance',
     vaultKeys: [{ keyId: 'conformance', material: randomBytes(32) }],
+    passwordContextWords: HOST_CONTEXT_WORDS,
   })
   const handle = createAuthBff({
     publicOrigin: ORIGIN,
@@ -97,6 +122,7 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
         mailbox.deliver({ type: 'password_reset', recipient: email, token }),
     }),
     management: createNodeAccountManagementBackend({ realmId: REALM, service, totpIssuer: TOTP_ISSUER }),
+    passwordBreach: { checker: { isBreached: async (password: string) => BREACHED.has(password) } },
     transactions: new MemoryOAuthTransactionStore(1024),
     sessions: new MemoryBrowserSessionStore(1024),
     pendingFlows: new MemoryPendingFlowStore(1024),
@@ -145,6 +171,7 @@ async function rust(mailbox: Mailbox): Promise<Target> {
     SDK_AUTH_DELIVERY_WEBHOOK_SECRET: WEBHOOK_SECRET,
     SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_TOTP_ISSUER: TOTP_ISSUER,
+    SDK_AUTH_PASSWORD_CONTEXT_WORDS: HOST_CONTEXT_WORDS.join(','),
     SDK_AUTH_LOG: 'info',
     SDK_AUTH_LOG_JSON: '1',
   })

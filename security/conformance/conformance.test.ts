@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { CookieJar, send, type Headers, type Reply } from './http'
 import { Mailbox } from './mailbox'
-import { ORIGIN, TOTP_ISSUER, selectedTargets, start, type Target } from './targets'
+import { ORIGIN, PASSWORD_VECTORS, TOTP_ISSUER, selectedTargets, start, type Target } from './targets'
 
 const PASSWORD = 'correct horse battery staple 1'
 const NEW_PASSWORD = 'another long passphrase 22'
@@ -311,6 +311,29 @@ describe.each(selectedTargets())('%s target', (name) => {
       expect(reply.json()).toEqual({ error: 'authentication_failed' })
       expect(session.jar.values.has('__Host-ska-session')).toBe(false)
     }
+  })
+
+  describe('a refused password names one reason from a closed set', () => {
+    // The Rust core applies the policy. Until it sends `INVALID_INPUT:password_rejected:<reason>`
+    // (and reads the host's context words), the vectors that expect a reason fail on both targets.
+    it.each(PASSWORD_VECTORS)('$name', async (vector) => {
+      const session = await browser()
+      const reply = await mutate(session, '/register', { email: vector.email, password: vector.password })
+      if (vector.expected_reason === null) {
+        expect(reply.status).toBe(204)
+        return
+      }
+      expect(reply.status).toBe(400)
+      // A breached password keeps its old code for one release, with the same reason.
+      expect(reply.json()).toEqual({
+        error: vector.expected_reason === 'compromised' ? 'password_compromised' : 'password_rejected',
+        reason: vector.expected_reason,
+      })
+      // Only the reason leaves: nothing of the password, the address or the host's words.
+      for (const secret of [vector.password, vector.email.split('@')[0]!, ...vector.context_words]) {
+        expect(reply.body).not.toContain(secret)
+      }
+    })
   })
 
   it('does not reveal whether an address is registered', async () => {

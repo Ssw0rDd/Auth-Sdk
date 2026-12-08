@@ -2,6 +2,7 @@ import {
   AccountConstraintError,
   AuthenticationRejectedError,
   InvalidInputError,
+  type PasswordRejectedReason,
   RateLimitedError,
   ServiceBusyError,
   type AccountManagementBackend,
@@ -770,6 +771,14 @@ function linkDelivery(delivery: NodeEmailDeliveryLike): AccountLinkDelivery {
 }
 
 /** The code of a native error (`CODE:message`), or empty. */
+const PASSWORD_REASON = /^INVALID_INPUT:password_rejected:(too_short|too_long|pattern|too_common|context|compromised)$/u
+
+/** The closed reason of a native `password_rejected` error; anything else, native text included, is dropped. */
+function passwordReason(error: unknown): PasswordRejectedReason | undefined {
+  const reason = error instanceof Error ? PASSWORD_REASON.exec(error.message)?.[1] : undefined
+  return reason as PasswordRejectedReason | undefined
+}
+
 function nativeCode(error: unknown): string {
   return error instanceof Error ? /^([A-Z_]+):/u.exec(error.message)?.[1] ?? '' : ''
 }
@@ -807,7 +816,7 @@ async function translateNativeError<T>(operation: () => Promise<T>): Promise<T> 
     }
     // Still an AuthenticationRejectedError, so existing handlers are unchanged;
     // registration and reset can tell a policy rejection apart from a refusal.
-    if (code === 'INVALID_INPUT') throw new InvalidInputError()
+    if (code === 'INVALID_INPUT') throw new InvalidInputError(passwordReason(error))
     if (code === 'RATE_LIMITED') throw new RateLimitedError()
     // Busy, not broken: the hashing queue or the connection pool is full.
     if (code === 'POOL_EXHAUSTED') throw new ServiceBusyError()

@@ -1477,7 +1477,14 @@ components:
         error:
           type: string
           description: Clients branch on this code; unknown future codes must be treated as a generic failure.
-          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_compromised, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_compromised, password_rejected, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+        reason:
+          description: >-
+            Only with password_rejected, and with password_compromised (always compromised) for one
+            release: which rule refused the new password. One reason per response, in this order of
+            precedence. Nothing else about the password or the account is sent. Unknown future values
+            must be treated as a generic failure.
+          enum: [too_short, too_long, pattern, too_common, context, compromised]
         action:
           description: Only with human_verification_required; the widget action to render.
           enum: [register, login, email_otp, password_reset]
@@ -1493,7 +1500,7 @@ components:
       schema: { type: string, minLength: 1, maxLength: 4096 }
   responses:
     InvalidRequest:
-      description: Invalid request without internal detail (invalid_request), or password_compromised when the breach check refuses a new password.
+      description: Invalid request without internal detail (invalid_request), password_rejected (with a reason) when the password policy refuses a new password, or password_compromised (with reason compromised, kept for one release as an alias of password_rejected) when the breach check refuses it.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }

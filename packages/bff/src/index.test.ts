@@ -3418,7 +3418,8 @@ describe('abuse guards', () => {
     const refused = await handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
       issued.token, issued.cookie))
     expect(refused.status).toBe(400)
-    expect(await refused.json()).toEqual({ error: 'password_compromised' })
+    // For one release the breached case keeps its old code and adds the new reason.
+    expect(await refused.json()).toEqual({ error: 'password_compromised', reason: 'compromised' })
     expect(registration.register).not.toHaveBeenCalled()
     const accepted = await handle(post('/auth/register', { email: 'new@example.com', password: 'a long unique passphrase' },
       issued.token, issued.cookie))
@@ -4070,5 +4071,70 @@ describe('hardening from the T48 review', () => {
   it('bounds a non-finite Retry-After to one second', () => {
     expect(new ServiceBusyError(Number.NaN).retryAfterSeconds).toBe(1)
     expect(new RateLimitedError(Number.NaN).retryAfterSeconds).toBe(1)
+  })
+})
+
+describe('password_rejected', () => {
+  const registrationWith = (overrides: Record<string, unknown> = {}) => ({
+    register: vi.fn(async () => {}),
+    requestEmailVerification: vi.fn(async () => {}),
+    verifyEmail: vi.fn(async () => {}),
+    ...overrides,
+  })
+  const submit = async (handle: ReturnType<typeof minimalBff>, password = 'a long unique passphrase') => {
+    const issued = await csrf(handle)
+    const response = await handle(post('/auth/register', { email: 'new@example.com', password }, issued.token, issued.cookie))
+    return { status: response.status, body: await response.text() }
+  }
+
+  it.each(['too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised'] as const)(
+    'answers 400 with the reason %s from a backend',
+    async (reason) => {
+      const registration = registrationWith({ register: vi.fn(async () => { throw new InvalidInputError(reason) }) })
+      expect(await submit(minimalBff({ registration }))).toEqual({
+        status: 400,
+        body: JSON.stringify({ error: 'password_rejected', reason }),
+      })
+    },
+  )
+
+  it('adds no reason when the backend gives none, and never echoes native text', async () => {
+    const registration = registrationWith({ register: vi.fn(async () => { throw new InvalidInputError() }) })
+    expect(await submit(minimalBff({ registration }))).toEqual({
+      status: 400,
+      body: JSON.stringify({ error: 'invalid_request' }),
+    })
+    const unknown = registrationWith({
+      register: vi.fn(async () => { throw new InvalidInputError('owner' as never) }),
+    })
+    // A plain JavaScript backend can pass anything: only the closed set is sent.
+    expect(await submit(minimalBff({ registration: unknown }))).toEqual({
+      status: 400,
+      body: JSON.stringify({ error: 'invalid_request' }),
+    })
+  })
+
+  it('does not call the breach source when the backend policy check refuses the password', async () => {
+    const isBreached = vi.fn(async () => false)
+    const registration = registrationWith({
+      checkPassword: vi.fn(async () => { throw new InvalidInputError('context') }),
+    })
+    const handle = minimalBff({ registration, passwordBreach: { checker: { isBreached } } })
+    expect(await submit(handle)).toEqual({
+      status: 400,
+      body: JSON.stringify({ error: 'password_rejected', reason: 'context' }),
+    })
+    expect(isBreached).not.toHaveBeenCalled()
+    expect(registration.register).not.toHaveBeenCalled()
+  })
+
+  it('still asks the breach source when the policy check passes, or the backend has none', async () => {
+    const isBreached = vi.fn(async () => true)
+    const checked = registrationWith({ checkPassword: vi.fn(async () => {}) })
+    expect((await submit(minimalBff({ registration: checked, passwordBreach: { checker: { isBreached } } }))).body)
+      .toBe(JSON.stringify({ error: 'password_compromised', reason: 'compromised' }))
+    expect(isBreached).toHaveBeenCalledTimes(1)
+    await submit(minimalBff({ registration: registrationWith(), passwordBreach: { checker: { isBreached } } }))
+    expect(isBreached).toHaveBeenCalledTimes(2)
   })
 })

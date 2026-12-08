@@ -754,3 +754,30 @@ describe('human verification and error codes', () => {
     expect((failure as BrowserAuthError).code).toBe('request_failed')
   })
 })
+
+describe('password_rejected', () => {
+  const register = (body: unknown) => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith('/csrf') ? json({ csrfToken }) : json(body, 400))
+    return new BrowserAuthClient({ baseUrl: 'https://app.example.com/auth', fetch: fetcher })
+      .register({ email: 'a@example.com', password: 'x' })
+      .catch((error: unknown) => error)
+  }
+
+  it('carries the reason from the closed set and drops anything else', async () => {
+    for (const reason of ['too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised']) {
+      const error = await register({ error: 'password_rejected', reason })
+      expect(error).toBeInstanceOf(BrowserAuthError)
+      expect(error).toMatchObject({ status: 400, code: 'password_rejected', reason })
+    }
+    expect(await register({ error: 'password_rejected', reason: 'owner@example.com' }))
+      .toMatchObject({ code: 'password_rejected', reason: undefined })
+    expect(await register({ error: 'invalid_request', reason: 'too_short' }))
+      .toMatchObject({ code: 'invalid_request', reason: undefined })
+  })
+
+  it('reads the alias a breached password still answers with', async () => {
+    expect(await register({ error: 'password_compromised', reason: 'compromised' }))
+      .toMatchObject({ code: 'password_compromised', reason: 'compromised' })
+  })
+})

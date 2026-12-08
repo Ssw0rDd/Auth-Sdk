@@ -871,6 +871,40 @@ describe('background delivery', () => {
   })
 })
 
+describe('password policy errors from the binding', () => {
+  const registerWith = async (message: string) => {
+    const service = {
+      register: vi.fn(async () => {
+        throw new Error(message)
+      }),
+    } as unknown as Parameters<typeof createNodeRegistrationBackend>[0]['service']
+    const backend = createNodeRegistrationBackend({ realmId: 'realm-1', service, deliverVerification: async () => {} })
+    return backend.register({ email: 'owner@example.com', password: 'x' }).catch((error: unknown) => error)
+  }
+
+  it('carries only a reason from the closed set', async () => {
+    for (const reason of ['too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised']) {
+      const error = await registerWith(`INVALID_INPUT:password_rejected:${reason}`)
+      expect(error).toBeInstanceOf(InvalidInputError)
+      expect((error as InvalidInputError).passwordReason).toBe(reason)
+    }
+    for (const message of [
+      'INVALID_INPUT:password_rejected:owner',
+      'INVALID_INPUT:password_rejected:too_short extra',
+      'INVALID_INPUT:password_rejected:',
+      'INVALID_INPUT:password_rejected:TOO_SHORT',
+      'INVALID_INPUT:invalid input',
+      'MISCONFIGURED:password_rejected:too_short',
+    ]) {
+      const error = await registerWith(message)
+      if (message.startsWith('INVALID_INPUT:')) {
+        expect(error).toBeInstanceOf(InvalidInputError)
+        expect((error as InvalidInputError).passwordReason).toBeUndefined()
+      }
+    }
+  })
+})
+
 describe('busy native backend', () => {
   const flowId = '018fae96-497a-7b00-8000-000000000001'
   const fail = (message: string) => vi.fn(async () => {

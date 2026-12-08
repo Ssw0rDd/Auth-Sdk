@@ -274,6 +274,11 @@ const ptBRMessages = {
   'error.rate_limited': 'Muitas tentativas em pouco tempo. Aguarde alguns instantes e tente novamente.',
   'error.human_verification_required': 'Conclua a verificação de segurança e tente novamente.',
   'error.password_compromised': 'Essa senha apareceu em vazamentos de dados. Escolha outra.',
+  'error.password_rejected.too_short': 'A senha é curta demais. Escolha uma mais longa.',
+  'error.password_rejected.too_long': 'A senha é longa demais. Escolha uma mais curta.',
+  'error.password_rejected.pattern': 'Senha previsível (sequências ou repetições). Escolha outra.',
+  'error.password_rejected.too_common': 'Senha comum demais. Prefira uma frase com várias palavras.',
+  'error.password_rejected.context': 'A senha lembra seus dados ou o serviço. Escolha outra.',
   'error.temporarily_unavailable': 'O serviço está temporariamente indisponível. Tente de novo em instantes.',
   'error.last_access_method':
     'Esta é a única forma de entrar na conta. Cadastre uma senha ou outra conta antes de desligar.',
@@ -547,6 +552,11 @@ export const en: SdkAuthMessages = Object.freeze({
   'error.rate_limited': 'Too many attempts in a short time. Wait a moment and try again.',
   'error.human_verification_required': 'Complete the security check and try again.',
   'error.password_compromised': 'This password has appeared in data breaches. Choose another one.',
+  'error.password_rejected.too_short': 'The password is too short. Choose a longer one.',
+  'error.password_rejected.too_long': 'The password is too long. Choose a shorter one.',
+  'error.password_rejected.pattern': 'Predictable password (runs or repeats). Choose another.',
+  'error.password_rejected.too_common': 'Common password. Try a phrase of several words.',
+  'error.password_rejected.context': 'The password echoes your details or the service. Choose another.',
   'error.temporarily_unavailable': 'The service is temporarily unavailable. Try again in a moment.',
   'error.last_access_method':
     'This is the only way to sign in to the account. Add a password or another account before unlinking.',
