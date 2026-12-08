@@ -1,0 +1,310 @@
+name: release
+
+# Builds every release artifact and checks it the way a consumer receives it:
+#
+# - the two native npm packages for eight platforms, loaded through their
+#   `index.js` loader on a machine of each platform;
+# - the TypeScript packages;
+# - the crate packages, verified against each other;
+# - SHA-256 checksums and CycloneDX SBOMs.
+#
+# Nothing is published by default. The `publish` job runs only when a
+# maintainer starts the workflow by hand with `publish` checked AND the
+# repository variable SDK_AUTH_RELEASE_ENABLED is `true`; it then waits for the
+# reviewers of the `release` environment. npm publishing uses trusted
+# publishing (OIDC), so no npm token is stored. See docs/RELEASE.md.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to npm (also needs vars.SDK_AUTH_RELEASE_ENABLED == 'true')
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release/**
+      - crates/sdk-auth-node/**
+      - crates/sdk-auth-oauth-node/**
+      - Cargo.lock
+  schedule:
+    # Weekly dry run, so a broken platform shows up before a release does.
+    - cron: '23 5 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  native:
+    name: native ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows arm64 and macOS x64 are cross-compiled; `consumer` runs them
+          # on their own hardware.
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          # Debian 11 (glibc 2.31) keeps the gnu binaries loadable on older
+          # distributions than the runner's own.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, image: 'rust:1.97.1-bullseye' }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, image: 'rust:1.97.1-bullseye' }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, image: 'rust:1.97.1-alpine' }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, image: 'rust:1.97.1-alpine' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      # Node 22 supports macOS 11 and later.
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Build with the runner's toolchain
+        if: ${{ !matrix.image }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Git Bash puts the MSYS Perl first, which the OpenSSL build rejects.
+            export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
+          fi
+          rustup target add "$TARGET"
+          cargo build --locked --release --target "$TARGET" -p sdk-auth-oauth-node
+          cargo build --locked --release --target "$TARGET" -p sdk-auth-node --features vendored-openssl
+      - name: Build in ${{ matrix.image }}
+        if: ${{ matrix.image }}
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -e TARGET -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL "$IMAGE" sh -euc '
+              if command -v apk >/dev/null; then
+                apk add --no-cache musl-dev perl make linux-headers
+                # musl links statically by default, which cannot produce a cdylib.
+                export RUSTFLAGS="-C target-feature=-crt-static"
+              fi
+              cargo build --locked --release --target "$TARGET" -p sdk-auth-oauth-node
+              cargo build --locked --release --target "$TARGET" -p sdk-auth-node --features vendored-openssl
+            '
+      - name: Collect binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          for crate in crates/sdk-auth-node crates/sdk-auth-oauth-node; do
+            node scripts/release/collect-native.mjs "$crate" "$TARGET" target dist/native
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/native/*.node
+          if-no-files-found: error
+          retention-days: 7
+
+  npm-packages:
+    needs: native
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm install --global --ignore-scripts npm@11.16.0
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: native-*
+          path: dist/native
+          merge-multiple: true
+      - name: Lay out and pack the native packages
+        run: |
+          set -euo pipefail
+          mkdir -p dist/tarballs
+          for crate in crates/sdk-auth-node crates/sdk-auth-oauth-node; do
+            node scripts/release/npm-packages.mjs "$crate" dist/native dist/npm
+          done
+          for dir in dist/npm/*/; do
+            npm pack --silent --ignore-scripts --pack-destination dist/tarballs "./$dir"
+          done
+      - name: Build and pack the TypeScript packages
+        run: |
+          set -euo pipefail
+          for name in bff browser ui; do
+            npm pack --silent --pack-destination dist/tarballs --workspace "@sdk-auth/$name"
+          done
+      - name: Checksums, SBOMs and sizes
+        run: |
+          set -euo pipefail
+          mkdir -p dist/sbom
+          for name in bff browser ui; do
+            npm sbom --sbom-format cyclonedx --omit dev --workspace "@sdk-auth/$name" > "dist/sbom/npm-$name.cdx.json"
+          done
+          (cd dist/tarballs && sha256sum -- *.tgz > SHA256SUMS)
+          (cd dist/native && sha256sum -- *.node > SHA256SUMS)
+          {
+            echo '| file | bytes |'
+            echo '|---|---:|'
+            for file in dist/native/*.node dist/tarballs/*.tgz; do
+              echo "| $(basename "$file") | $(stat -c %s "$file") |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-tarballs
+          path: |
+            dist/tarballs
+            dist/sbom
+            dist/native/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  consumer:
+    name: consumer ${{ matrix.target }}
+    needs: npm-packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, suffix: win32-x64-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, suffix: win32-arm64-msvc, os: windows-11-arm }
+          - { target: x86_64-apple-darwin, suffix: darwin-x64, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, suffix: darwin-arm64, os: macos-latest }
+          - { target: x86_64-unknown-linux-gnu, suffix: linux-x64-gnu, os: ubuntu-latest, image: 'node:22-bullseye' }
+          - { target: aarch64-unknown-linux-gnu, suffix: linux-arm64-gnu, os: ubuntu-24.04-arm, image: 'node:22-bullseye' }
+          - { target: x86_64-unknown-linux-musl, suffix: linux-x64-musl, os: ubuntu-latest, image: 'node:22-alpine' }
+          - { target: aarch64-unknown-linux-musl, suffix: linux-arm64-musl, os: ubuntu-24.04-arm, image: 'node:22-alpine' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-tarballs
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/native
+      # The oldest Node the packages support.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: ${{ !matrix.image }}
+        with:
+          node-version: 22
+      - name: Install from the tarballs and run the smoke tests
+        if: ${{ !matrix.image }}
+        shell: bash
+        run: sh scripts/release/verify-platform.sh '${{ matrix.target }}' '${{ matrix.suffix }}'
+      - name: Install from the tarballs and run the smoke tests in ${{ matrix.image }}
+        if: ${{ matrix.image }}
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work "$IMAGE" \
+            sh scripts/release/verify-platform.sh '${{ matrix.target }}' '${{ matrix.suffix }}'
+
+  crates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-semver-checks,cargo-cyclonedx
+      # `cargo package --workspace` verifies each crate against the packaged
+      # versions of the others, as crates.io would see them. The NAPI crates
+      # ship through npm only.
+      - name: Package and verify the crates
+        run: cargo package --locked --workspace --exclude sdk-auth-node --exclude sdk-auth-oauth-node --exclude sdk-auth-wasm
+      # One BOM per crate, written next to each Cargo.toml; the ones for
+      # sdk-auth-node and sdk-auth-oauth-node list what the npm binaries embed.
+      - name: SBOMs
+        run: |
+          set -euo pipefail
+          mkdir -p dist/sbom
+          cargo cyclonedx --format json --all-features
+          find crates -name '*.cdx.json' -exec mv -t dist/sbom {} +
+      # Breaking changes are allowed on 0.x; this reports them so the
+      # migration guide gets an entry.
+      - name: Public API changes against the base branch
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        run: |
+          cargo semver-checks --workspace --exclude sdk-auth-node --exclude sdk-auth-oauth-node \
+            --exclude sdk-auth-wasm --exclude sdk-auth-testing --exclude sdk-auth-migrate \
+            --baseline-rev "origin/${GITHUB_BASE_REF}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crates
+          path: |
+            target/package/*.crate
+            dist/sbom
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [consumer, crates]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && vars.SDK_AUTH_RELEASE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      # npm trusted publishing, npm provenance and build attestations.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm install --global --ignore-scripts npm@11.16.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-tarballs
+          path: dist
+      - name: Verify the checksums the dry run recorded
+        run: (cd dist/tarballs && sha256sum --check --strict SHA256SUMS)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/tarballs/*.tgz
+      # Platform packages first: the main packages name them as exact
+      # optionalDependencies.
+      - name: Publish
+        run: |
+          set -euo pipefail
+          cd dist/tarballs
+          is_platform() { case "$1" in *-win32-*|*-darwin-*|*-linux-*) return 0 ;; *) return 1 ;; esac; }
+          for file in *.tgz; do
+            if is_platform "$file"; then npm publish --provenance --access public "./$file"; fi
+          done
+          for file in *.tgz; do
+            if ! is_platform "$file"; then npm publish --provenance --access public "./$file"; fi
+          done
