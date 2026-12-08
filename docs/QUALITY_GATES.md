@@ -500,14 +500,45 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
   - binário ausente: `SDK_AUTH_NATIVE_BINDING_MISSING`;
   - binário que não carrega: `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`;
   - qualquer outro erro passa intacto.
+- **Relógios diferentes entre nós (`MAX_CLOCK_SKEW`, 2 s):**
+  - `sdk-auth-core/src/flow.rs`:
+    - `a_node_within_the_skew_tolerance_keeps_the_later_time` (inclui o
+      limite exato de 2 s);
+    - `a_node_further_behind_fails_retryably_and_changes_nothing`;
+    - `revision_status_and_expiry_are_judged_before_the_skew`;
+    - `a_clamp_near_expiry_stays_before_it`,
+      `cancel_on_a_node_behind_keeps_the_later_time` e
+      `chained_clamps_never_move_the_time_back` (o snapshot passa no
+      `restore`);
+    - `the_clock_behind_warning_goes_out_once_an_interval`;
+  - `sdk-auth-testing/tests/flow_clock_skew_contract.rs`: dois
+    `AuthService` no mesmo store, com `ManualClock` diferentes. Cobre
+    senha, recibo de retentativa, cancelamento, segundo fator (o código
+    recusado a 10 s de atraso continua valendo no outro nó) e expiração. Roda
+    na memória e no SQLite; o PostgreSQL roda em `full_contract.rs`
+    (`flow_clock_skew`);
+  - `sdk-auth-testing/tests/flow_clock_skew_log.rs`: 100 recusas dão uma
+    linha de aviso, só com os campos permitidos, e nenhum id, e-mail, senha
+    ou chave de retentativa no log;
+  - `session_contract.rs` (`exercise_refresh_last_seen_under_skew`,
+    `exercise_refresh_reuse_grace_under_skew`), nos três stores;
+  - `sdk-auth-postgres/src/clock_probe.rs`: a conta do desvio; a sonda que
+    falha ou expira dá uma linha DEBUG sem nada da URL; contra o servidor de
+    teste, com o relógio deslocado em ±1,5 s, um aviso só com números;
+  - `sdk-auth-axum/src/browser/mod.rs`
+    (`a_flow_clock_behind_is_unavailable_not_rejected`) e o BFF:
+    `index.test.ts` e `node.test.ts` ("clock behind": `503`, Flow intacto,
+    erro nativo repassado sem virar rejeição).
 
-TypeScript: BFF com 168 testes em 5 arquivos, todos passando; `tsc` limpo;
+TypeScript: BFF com 170 testes em 5 arquivos, todos passando; `tsc` limpo;
 pentest com 15; `conformance:check` limpo. O chunk principal do BFF fica em
 20,24 de 20,50 kB gzip.
 
 ```bash
 cargo test -p sdk-auth-crypto -p sdk-auth -p sdk-auth-oauth -p sdk-auth-axum -p sdk-auth-server -p sdk-auth-redis
 cargo test -p sdk-auth-testing --test auth_contract --test session_contract
+cargo test -p sdk-auth-core -p sdk-auth-postgres --lib
+cargo test -p sdk-auth-testing --test flow_clock_skew_contract --test flow_clock_skew_log
 SDK_AUTH_REQUIRE_SERVICES=1 cargo test -p sdk-auth-postgres --test full_contract  # com SDK_AUTH_TEST_POSTGRES_URL (CONFIGURATION.md)
 node crates/sdk-auth-node/test/loader.cjs
 npx vitest run   # em packages/bff

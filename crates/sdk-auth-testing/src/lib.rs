@@ -38,6 +38,8 @@ pub mod contracts {
     pub mod federation;
     #[path = "flow_contract.rs"]
     pub mod flow;
+    #[path = "flow_clock_skew_contract.rs"]
+    pub mod flow_clock_skew;
     #[path = "flow_password_contract.rs"]
     pub mod flow_password;
     #[path = "iam_contract.rs"]

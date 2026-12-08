@@ -21,6 +21,7 @@ use sdk_auth_validation::Validator as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::flow::{FlowOperation, warn_if_clock_behind};
 use crate::{
     AccessTokenRecord, AccessValidation, AuthConfig, Authentication, BeginTotpEnrollmentRequest,
     BeginTotpReplacementRequest, BlockingExecutor, ChallengeDispatch, ChallengeKind,
@@ -979,7 +980,8 @@ impl AuthService {
                 _ => None,
             };
             if let Some((flow_id, expected_revision)) = flow {
-                self.store
+                let committed = self
+                    .store
                     .commit_flow_password_login(FlowBoundPasswordLogin {
                         guard,
                         session: prepared.command,
@@ -994,7 +996,9 @@ impl AuthService {
                         },
                         receipt: sealed_receipt,
                     })
-                    .await?;
+                    .await;
+                warn_if_clock_behind(&committed, FlowOperation::Password, request.realm_id);
+                committed?;
             } else {
                 match self
                     .store
@@ -1110,7 +1114,9 @@ impl AuthService {
                     expires_at: replay_expires_at,
                 });
             }
-            let committed = self.store.commit_flow_password_challenge(command).await?;
+            let committed = self.store.commit_flow_password_challenge(command).await;
+            warn_if_clock_behind(&committed, FlowOperation::Password, request.realm_id);
+            let committed = committed?;
             let Some(crate::AuthFlowStep::VerifySecondFactor { methods }) =
                 committed.current_step()
             else {
@@ -1472,7 +1478,8 @@ impl AuthService {
             _ => None,
         };
         let outcome = if let Some((flow_id, expected_revision)) = flow {
-            self.store
+            let completed = self
+                .store
                 .complete_flow_mfa_login(FlowBoundMfaCompletion {
                     completion,
                     flow: MutateAuthFlow {
@@ -1486,7 +1493,9 @@ impl AuthService {
                     },
                     receipt: sealed_receipt,
                 })
-                .await?
+                .await;
+            warn_if_clock_behind(&completed, FlowOperation::SecondFactor, request.realm_id);
+            completed?
         } else {
             self.store.complete_mfa_login(completion).await?
         };

@@ -3,6 +3,7 @@
 //! Schema migration is always explicit. [`PostgresAuthStore::connect`] refuses
 //! missing, incompatible, or partially imported schemas.
 
+mod clock_probe;
 mod config;
 mod email_otp;
 mod federation;
@@ -89,6 +90,8 @@ impl PostgresAuthStore {
         let pool = config::connect_pool(&config).await?;
         require_compatible_schema(&pool).await?;
         require_complete_import(&pool).await?;
+        // In the background: the store is usable whatever the probe finds.
+        clock_probe::spawn(pool.clone());
         Ok(Self {
             pool,
             max_connections,

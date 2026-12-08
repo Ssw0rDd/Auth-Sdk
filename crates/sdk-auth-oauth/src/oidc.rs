@@ -1059,6 +1059,7 @@ fn validate_issuer(value: &str) -> Result<(), AuthError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::{Canned, bind_loopback, serve};
     use sdk_auth_error::ErrorCode;
     use url::Url;
 
@@ -1686,6 +1687,230 @@ mod tests {
         )?;
         assert_eq!(jwt_header_kid(&unsigned.to_string()), None);
         assert_eq!(jwt_header_kid("not a token"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_id_token_must_match_the_access_token_it_came_with() -> Result<(), AuthError> {
+        use openidconnect::core::CoreJwsSigningAlgorithm;
+        let provider = rs256_provider(
+            OidcProviderConfig::google(
+                "google-client",
+                SecretString::new("google-secret"),
+                "https://app.example.com/auth/google/callback",
+            )?,
+            "unused",
+        )?;
+        let nonce = "nonce-nonce-nonce-nonce-nonce-nonce-nonce";
+        let keys = rs256_keys(&["tenant-key"], None)?;
+        let key = keys
+            .jwks
+            .keys()
+            .first()
+            .ok_or_else(|| AuthError::new(ErrorCode::Internal, "test key", false))?;
+        let hash_of = |access: &str| {
+            openidconnect::AccessTokenHash::from_token(
+                &openidconnect::AccessToken::new(access.to_owned()),
+                &CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+                key,
+            )
+            .map_err(fixture("access token hash"))
+        };
+        let token_for = |access: &str| -> Result<_, AuthError> {
+            let mut claims = token_claims(
+                "https://accounts.google.com",
+                "google-client",
+                "stable-subject",
+                nonce,
+                None,
+            )?;
+            claims["at_hash"] = serde_json::Value::String(hash_of(access)?.as_str().to_owned());
+            signed_rs256(claims)
+        };
+        let token = token_for("the-real-access-token")?;
+        let verified = |access: &str| {
+            provider
+                .verify_now(
+                    &token,
+                    nonce,
+                    &openidconnect::AccessToken::new(access.to_owned()),
+                )
+                .is_ok()
+        };
+        assert!(verified("the-real-access-token"));
+        assert!(
+            !verified("an-access-token-from-another-grant"),
+            "an at_hash of another access token is refused"
+        );
+        Ok(())
+    }
+
+    fn client() -> Result<openidconnect::reqwest::Client, AuthError> {
+        openidconnect::reqwest::ClientBuilder::new()
+            .redirect(openidconnect::reqwest::redirect::Policy::none())
+            .build()
+            .map_err(fixture("client"))
+    }
+
+    #[tokio::test]
+    async fn a_jwks_endpoint_is_read_with_its_cache_lifetime() -> Result<(), AuthError> {
+        let (listener, base) = bind_loopback()?;
+        let mut jwks = Canned::ok(jwks_body(&["published-key"])?);
+        jwks.headers
+            .push(("Cache-Control", "public, max-age=600".to_owned()));
+        serve(listener, vec![("/jwks", jwks)]);
+
+        let fetched = fetch_signing_keys(&client()?, &format!("{base}/jwks"), false)
+            .await
+            .map_err(|kind| AuthError::new(ErrorCode::Internal, kind, false))?;
+        assert_eq!(fetched.max_age, Some(MINUTE * 10));
+        assert!(fetched.keys.has_kid("published-key"));
+        assert!(!fetched.keys.has_kid("other-key"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_jwks_endpoint_that_fails_is_reported_by_kind() -> Result<(), AuthError> {
+        let (listener, base) = bind_loopback()?;
+        let oversized = vec![b' '; MAX_DISCOVERY_BYTES + 1];
+        serve(
+            listener,
+            vec![
+                (
+                    "/down",
+                    Canned {
+                        status: 503,
+                        ..Canned::ok(Vec::new())
+                    },
+                ),
+                ("/html", Canned::ok(b"<html>maintenance</html>".to_vec())),
+                ("/announced", Canned::ok(oversized.clone())),
+                (
+                    "/streamed",
+                    Canned {
+                        announce_length: false,
+                        ..Canned::ok(oversized)
+                    },
+                ),
+            ],
+        );
+        let http = client()?;
+        let kind = |path: &'static str| {
+            let url = format!("{base}{path}");
+            let http = http.clone();
+            async move {
+                fetch_signing_keys(&http, &url, false)
+                    .await
+                    .err()
+                    .unwrap_or("fetched")
+            }
+        };
+        assert_eq!(kind("/down").await, "http_status");
+        assert_eq!(kind("/html").await, "invalid_jwks");
+        assert_eq!(kind("/announced").await, "unreadable_body");
+        assert_eq!(kind("/streamed").await, "unreadable_body");
+        assert_eq!(kind("/missing").await, "http_status");
+
+        // A port nobody listens on.
+        let (closed, closed_base) = bind_loopback()?;
+        drop(closed);
+        let unreachable = fetch_signing_keys(&http, &format!("{closed_base}/jwks"), false)
+            .await
+            .err();
+        assert_eq!(unreachable, Some("unreachable"));
+        Ok(())
+    }
+
+    /// Discovery metadata for the loopback provider at `base`.
+    fn discovery_document(issuer: &str, base: &str) -> Result<Vec<u8>, AuthError> {
+        serde_json::to_vec(&serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "jwks_uri": format!("{base}/jwks"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        }))
+        .map_err(fixture("discovery"))
+    }
+
+    /// A configuration whose issuer is the loopback `base`; the public
+    /// constructors insist on `https`, which a test server cannot offer.
+    fn loopback_config(base: &str) -> Result<OidcProviderConfig, AuthError> {
+        let mut config = OidcProviderConfig::new(
+            "corp",
+            "https://id.example.com",
+            "corp",
+            SecretString::new("corp-secret"),
+            "https://app.example.com/auth/corp/callback",
+            vec!["email".to_owned()],
+        )?;
+        config.issuer = base.to_owned();
+        Ok(config)
+    }
+
+    #[tokio::test]
+    async fn discovery_learns_the_endpoints_of_the_provider() -> Result<(), AuthError> {
+        let (listener, base) = bind_loopback()?;
+        serve(
+            listener,
+            vec![
+                (
+                    "/.well-known/openid-configuration",
+                    Canned::ok(discovery_document(&base, &base)?),
+                ),
+                ("/jwks", Canned::ok(jwks_body(&["published-key"])?)),
+            ],
+        );
+        let provider = OidcProvider::discover(loopback_config(&base)?).await?;
+
+        let url = provider.authorization_url(ProviderAuthorizationRequest {
+            state: SecretString::new("state-state-state-state-state-state-state-state"),
+            nonce: SecretString::new("nonce-nonce-nonce-nonce-nonce-nonce-nonce"),
+            pkce_verifier: SecretString::new("verifier-verifier-verifier-verifier-verifier-1234"),
+        })?;
+        assert_eq!(
+            url.as_str().split('?').next(),
+            Some(&*format!("{base}/authorize"))
+        );
+        let kept = provider
+            .keys
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys
+            .has_kid("published-key");
+        assert!(kept, "the signing keys of the discovery document are kept");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_refuses_metadata_that_names_another_issuer() -> Result<(), AuthError> {
+        let (listener, base) = bind_loopback()?;
+        serve(
+            listener,
+            vec![
+                (
+                    "/.well-known/openid-configuration",
+                    Canned::ok(discovery_document("https://evil.example", &base)?),
+                ),
+                ("/jwks", Canned::ok(jwks_body(&["published-key"])?)),
+            ],
+        );
+        let refused = OidcProvider::discover(loopback_config(&base)?).await;
+        assert_eq!(
+            refused.err().map(|error| error.code()),
+            Some(ErrorCode::DependencyUnavailable)
+        );
+
+        let (closed, closed_base) = bind_loopback()?;
+        drop(closed);
+        let unreachable = OidcProvider::discover(loopback_config(&closed_base)?).await;
+        assert_eq!(
+            unreachable.err().map(|error| error.code()),
+            Some(ErrorCode::DependencyUnavailable)
+        );
         Ok(())
     }
 

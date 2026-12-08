@@ -553,4 +553,17 @@ mod failure_tests {
             assert!(matches!(failure(&down), Failure::Unavailable));
         }
     }
+
+    /// A flow step on a node whose clock is behind the last writer is a 503
+    /// to retry, never a rejected login.
+    #[test]
+    fn a_flow_clock_behind_is_unavailable_not_rejected() {
+        let behind = AuthError::new(
+            ErrorCode::DependencyUnavailable,
+            "authentication flow clock is behind",
+            true,
+        );
+        assert!(matches!(failure(&behind), Failure::Unavailable));
+        assert!(!rejected(&behind));
+    }
 }

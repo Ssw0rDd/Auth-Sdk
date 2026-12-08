@@ -64,14 +64,15 @@ pub use ports::{
     EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore,
     EnableAccount, EventStore, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
     FlowBoundPasswordLogin, FlowReceiptGrant, FlowReceiptOperation, IdentityStore,
-    LeasedEventStore, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome,
-    MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge, OneTimeOutcome,
-    PasswordLoginCommit, PasswordLoginGrant, PasswordLoginGuard, PendingTotpEnrollment,
-    PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation, RehashPassword, RotateRefresh,
-    RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword, StoredEmailOtpChallenge,
-    StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasswordUser, StoredTotpFactor, StoredUser,
-    SystemClock, TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore,
-    VerifiedManagementProof, VerifiedMfaProof,
+    LeasedEventStore, MAX_CLOCK_SKEW, MfaChallengeLookup, MfaCompletionOutcome,
+    MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge,
+    OneTimeOutcome, PasswordLoginCommit, PasswordLoginGrant, PasswordLoginGuard,
+    PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
+    RehashPassword, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
+    SetInitialPassword, StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge,
+    StoredPasswordUser, StoredTotpFactor, StoredUser, SystemClock, TrustedLoginOutcome,
+    UnitOfWorkCapabilities, UnitOfWorkStore, VerifiedManagementProof, VerifiedMfaProof,
+    refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 pub use sdk::{SdkAuth, SdkAuthBuilder, SdkStore};
 pub use sdk_auth_crypto::{BlockingExecutor, BlockingFuture, BlockingJob};
