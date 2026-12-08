@@ -1,0 +1,91 @@
+# Default deny, then the three things the server needs. A NetworkPolicy takes
+# effect only with a CNI that enforces it (Calico, Cilium, ...).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sdk-auth
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sdk-auth
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Only the ingress controller's namespace. Change the label value to
+    # the namespace your controller runs in.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - { protocol: TCP, port: 8080 }
+  egress:
+    # DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # PostgreSQL and Redis. In-cluster here (namespace `data`); for a managed
+    # service replace this rule with an ipBlock of its addresses.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+      ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 6379 }
+    # The delivery webhook and the breached-password service, over https, to
+    # public addresses only (private, link-local and metadata ranges excluded).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10   # shared address space (CGNAT), used for pods on some clusters
+      ports:
+        - { protocol: TCP, port: 443 }
+---
+# The migration Job needs the database, DNS and nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sdk-auth-migrate
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sdk-auth-migrate
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+      ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 6379 }

@@ -1,0 +1,34 @@
+# The TLS terminator in front of sdk-auth-server.
+#
+# Caddy does not trust a client-sent X-Forwarded-For unless `trusted_proxies`
+# says so, and this file does not: it replaces the header with the address it
+# sees. That is what SDK_AUTH_TRUSTED_PROXY_HOPS=1 expects (one proxy that
+# appends the client). If you put another proxy or a CDN in front of this one,
+# raise the hops by one for each and list them under `trusted_proxies`.
+{
+	admin off
+	auto_https off
+	# Only TCP is published, so do not advertise HTTP/3 (Alt-Svc).
+	servers {
+		protocols h1 h2
+	}
+}
+
+:8443 {
+	# The certificate and key are Docker secrets. For automatic certificates,
+	# remove `auto_https off` above, use your host name as the site address
+	# instead of :8443, delete this line and keep /data on a volume (README.md).
+	tls /run/secrets/proxy_cert.pem /run/secrets/proxy_key.pem
+
+	header -Server
+
+	reverse_proxy {$SDK_AUTH_UPSTREAM} {
+		header_up X-Forwarded-For {remote_host}
+	}
+}
+
+# Health check of the proxy itself, reachable only from inside the container.
+:8081 {
+	bind 127.0.0.1
+	respond /healthz 200
+}

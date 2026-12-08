@@ -285,6 +285,7 @@ backup; see [CONFIGURATION.md](CONFIGURATION.md).
 ## Next steps
 
 - Wire production secrets and OAuth callbacks → [CONFIGURATION.md](CONFIGURATION.md)
+- Run the server in production → [examples/production](../examples/production/README.md) (Docker Compose, Caddy, PostgreSQL and Redis over TLS, Docker secrets) and [examples/kubernetes](../examples/kubernetes/README.md) (kustomize, restricted Pod Security, NetworkPolicy)
 - Upgrading from 0.8 → [MIGRATION-0.9.md](MIGRATION-0.9.md); from 0.7 → [MIGRATION-0.8.md](MIGRATION-0.8.md); older notes in [MIGRATION-0.7.md](MIGRATION-0.7.md)
 - Threat model and security policy → [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](../SECURITY.md)
 - Contribute and run quality gates → [CONTRIBUTING.md](../CONTRIBUTING.md)

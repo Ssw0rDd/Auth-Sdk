@@ -1,0 +1,274 @@
+# sdk-auth-server behind a TLS reverse proxy, with PostgreSQL and Redis over
+# TLS, every secret a Docker secret read through a *_FILE variable. A template
+# for a single host: read README.md, then replace the placeholders.
+#
+#   ./scripts/init-secrets.sh        keys and passwords into ./secrets
+#   ./scripts/dev-certs.sh           THROWAWAY CA and certificates, for trying it
+#   docker compose up -d
+#
+# Only the proxy publishes a port. PostgreSQL and Redis live on an internal
+# network with no route out, accept TLS only, and are verified by name
+# (sslmode=verify-full, rediss://), so nothing is trusted because of where it
+# runs.
+name: sdk-auth-production
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+x-server: &server
+  <<: *hardened
+  image: ${SDK_AUTH_IMAGE:-sdk-auth-server:production}
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  networks: [backend, frontend]
+  environment: &server-env
+    SDK_AUTH_PUBLIC_ORIGIN: ${SDK_AUTH_PUBLIC_ORIGIN:?set SDK_AUTH_PUBLIC_ORIGIN in .env}
+    SDK_AUTH_REALM_ID: ${SDK_AUTH_REALM_ID:?set SDK_AUTH_REALM_ID in .env (init-secrets.sh prints it)}
+    SDK_AUTH_VAULT_KEY_B64_FILE: /run/secrets/SDK_AUTH_VAULT_KEY_B64
+    SDK_AUTH_BFF_KEY_B64_FILE: /run/secrets/SDK_AUTH_BFF_KEY_B64
+    SDK_AUTH_BFF_INDEX_KEY_B64_FILE: /run/secrets/SDK_AUTH_BFF_INDEX_KEY_B64
+    SDK_AUTH_NETWORK_HASH_KEY_B64_FILE: /run/secrets/SDK_AUTH_NETWORK_HASH_KEY_B64
+    # PostgreSQL URL (user, password, host, sslmode=verify-full, sslrootcert).
+    SDK_AUTH_POSTGRES_URL_FILE: /run/secrets/postgres_url
+    # Redis URL (rediss://:password@redis:6379/0) and the key that hides
+    # rate-limit subjects in key names.
+    SDK_AUTH_REDIS_URL_FILE: /run/secrets/redis_url
+    SDK_AUTH_REDIS_PRIVACY_KEY_B64_FILE: /run/secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64
+    # The private CA that signed the PostgreSQL and Redis certificates. Drop
+    # it when they chain to a public root.
+    SSL_CERT_FILE: /run/secrets/ca.pem
+    # One proxy in front, and it overwrites X-Forwarded-For (see Caddyfile).
+    SDK_AUTH_TRUSTED_PROXY_HOPS: "1"
+    # Sign-up, email verification and password reset need a receiver of the
+    # Standard Webhooks messages (your mailer). https at a public address.
+    SDK_AUTH_DELIVERY_WEBHOOK_URL_FILE: /run/secrets/webhook_url
+    SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE: /run/secrets/SDK_AUTH_DELIVERY_WEBHOOK_SECRET
+    SDK_AUTH_LOG_JSON: "1"
+  secrets: &server-secrets
+    - SDK_AUTH_VAULT_KEY_B64
+    - SDK_AUTH_BFF_KEY_B64
+    - SDK_AUTH_BFF_INDEX_KEY_B64
+    - SDK_AUTH_NETWORK_HASH_KEY_B64
+    - SDK_AUTH_REDIS_PRIVACY_KEY_B64
+    - SDK_AUTH_DELIVERY_WEBHOOK_SECRET
+    - postgres_url
+    - redis_url
+    - webhook_url
+    - ca.pem
+
+services:
+  # The TLS terminator and the only published port. The certificate is a
+  # secret here; for Let's Encrypt, see README.md.
+  proxy:
+    <<: *hardened
+    image: caddy:2@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    user: "65532:65532"
+    networks: [frontend]
+    ports:
+      - "${SDK_AUTH_HTTPS_BIND:-0.0.0.0}:${SDK_AUTH_HTTPS_PORT:-443}:8443"
+    environment:
+      SDK_AUTH_UPSTREAM: ${SDK_AUTH_UPSTREAM:-sdk-auth:8080}
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    secrets:
+      - proxy_cert.pem
+      - proxy_key.pem
+    # Caddy keeps its state under /data and /config; nothing here needs to
+    # outlive the container when the certificate comes from a secret.
+    tmpfs:
+      - /data:uid=65532,gid=65532
+      - /config:uid=65532,gid=65532
+    depends_on:
+      sdk-auth:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8081/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Writes the PostgreSQL certificate, key and host-based rules where the
+  # postgres user can read them (the key must be mode 0600, owned by that
+  # user), then exits. Docker secrets are mounted root-owned and world-readable.
+  postgres-tls:
+    image: &postgres-image postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: none
+    user: root
+    entrypoint: ["sh", "-euc"]
+    command:
+      - |
+        install -m 0600 -o postgres -g postgres /run/secrets/postgres_key.pem /tls/server.key
+        install -m 0644 -o postgres -g postgres /run/secrets/postgres_cert.pem /tls/server.crt
+        printf '%s\n' \
+          'local all all trust' \
+          'hostssl all all all scram-sha-256' \
+          'hostnossl all all all reject' > /tls/pg_hba.conf
+        chown postgres:postgres /tls/pg_hba.conf
+    secrets: [postgres_key.pem, postgres_cert.pem]
+    volumes:
+      - postgres-tls:/tls
+    restart: "no"
+
+  postgres:
+    <<: *hardened
+    image: *postgres-image
+    user: postgres
+    networks: [backend]
+    environment:
+      POSTGRES_USER: sdk_auth
+      POSTGRES_DB: sdk_auth
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/tls/server.crt
+      - -c
+      - ssl_key_file=/tls/server.key
+      - -c
+      - ssl_min_protocol_version=TLSv1.3
+      - -c
+      - hba_file=/tls/pg_hba.conf
+    secrets: [postgres_password]
+    volumes:
+      - postgres:/var/lib/postgresql
+      - postgres-tls:/tls:ro
+    tmpfs:
+      - /var/run/postgresql:uid=999,gid=999
+      - /tmp
+    depends_on:
+      postgres-tls:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sdk_auth -d sdk_auth"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    <<: *hardened
+    image: redis:8@sha256:0bcd6f821eb9c2f05eb90b2442f3dde12785a76d006f57b1c524a2ced486ff96
+    user: redis
+    networks: [backend]
+    command:
+      - redis-server
+      - --include
+      - /run/secrets/redis_auth.conf
+      - --port
+      - "0"
+      - --tls-port
+      - "6379"
+      - --tls-cert-file
+      - /run/secrets/redis_cert.pem
+      - --tls-key-file
+      - /run/secrets/redis_key.pem
+      - --tls-ca-cert-file
+      - /run/secrets/ca.pem
+      - --tls-auth-clients
+      - "no"
+      - --tls-protocols
+      - TLSv1.3
+      - --appendonly
+      - "yes"
+    secrets: [redis_auth.conf, redis_cert.pem, redis_key.pem, ca.pem, redis_password]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$$(cat /run/secrets/redis_password)" redis-cli --tls --cacert /run/secrets/ca.pem -h 127.0.0.1 ping | grep -q PONG
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Applies the schema, then exits. Runs before every start of the server.
+  migrate:
+    <<: *server
+    command: ["migrate"]
+    networks: !override [backend]
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  sdk-auth:
+    <<: *server
+    command: ["serve"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+# `backend` has no route out: PostgreSQL and Redis cannot reach the internet,
+# and only the server (and the one-off migration) can reach them. `frontend`
+# joins the proxy and the server, and is the way out to the webhook and the
+# breached-password service.
+networks:
+  backend:
+    internal: true
+  frontend: {}
+
+configs:
+  caddyfile:
+    file: ./Caddyfile
+
+# Each file is created by scripts/init-secrets.sh (keys and passwords) and
+# scripts/dev-certs.sh (a throwaway CA and certificates). In production they
+# come from your secret manager; ./secrets is ignored by git.
+secrets:
+  SDK_AUTH_VAULT_KEY_B64:
+    file: ./secrets/SDK_AUTH_VAULT_KEY_B64
+  SDK_AUTH_BFF_KEY_B64:
+    file: ./secrets/SDK_AUTH_BFF_KEY_B64
+  SDK_AUTH_BFF_INDEX_KEY_B64:
+    file: ./secrets/SDK_AUTH_BFF_INDEX_KEY_B64
+  SDK_AUTH_NETWORK_HASH_KEY_B64:
+    file: ./secrets/SDK_AUTH_NETWORK_HASH_KEY_B64
+  SDK_AUTH_REDIS_PRIVACY_KEY_B64:
+    file: ./secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64
+  SDK_AUTH_DELIVERY_WEBHOOK_SECRET:
+    file: ./secrets/SDK_AUTH_DELIVERY_WEBHOOK_SECRET
+  postgres_url:
+    file: ./secrets/postgres_url
+  postgres_password:
+    file: ./secrets/postgres_password
+  redis_url:
+    file: ./secrets/redis_url
+  redis_password:
+    file: ./secrets/redis_password
+  redis_auth.conf:
+    file: ./secrets/redis_auth.conf
+  webhook_url:
+    file: ./secrets/webhook_url
+  ca.pem:
+    file: ./secrets/ca.pem
+  postgres_cert.pem:
+    file: ./secrets/postgres_cert.pem
+  postgres_key.pem:
+    file: ./secrets/postgres_key.pem
+  redis_cert.pem:
+    file: ./secrets/redis_cert.pem
+  redis_key.pem:
+    file: ./secrets/redis_key.pem
+  proxy_cert.pem:
+    file: ./secrets/proxy_cert.pem
+  proxy_key.pem:
+    file: ./secrets/proxy_key.pem
+
+volumes:
+  postgres:
+  postgres-tls:
+  redis:
