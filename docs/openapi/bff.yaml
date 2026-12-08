@@ -1527,6 +1527,10 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
     Unavailable:
       description: A required datastore, provider, delivery service, or SDK dependency is unavailable.
+      headers:
+        Retry-After:
+          description: Sent only when the SDK core is busy (POOL_EXHAUSTED, a full password-hashing queue or connection pool), with the value 1. Other 503 answers omit it.
+          schema: { type: integer, minimum: 1 }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }

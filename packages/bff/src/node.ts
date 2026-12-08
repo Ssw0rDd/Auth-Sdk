@@ -3,6 +3,7 @@ import {
   AuthenticationRejectedError,
   InvalidInputError,
   RateLimitedError,
+  ServiceBusyError,
   type AccountManagementBackend,
   type AccountSecurityView,
   type AccountSessionPage,
@@ -29,8 +30,8 @@ import {
   type PublicAuthFlow,
   type RegistrationBackend,
   type SecondFactorMethod,
-} from './index'
-import { dispatchDelivery, type DeliveryErrorHandler } from './delivery'
+} from './index.js'
+import { dispatchDelivery, type DeliveryErrorHandler } from './delivery.js'
 
 type AssuranceLevel = PublicSession['assuranceLevel']
 
@@ -124,30 +125,30 @@ export function createNodeAuthFlowBackend(options: NodeAuthFlowBackendOptions): 
     async start(intent) {
       assertFlowIntent(intent)
       const steps = parseFlowPlan(await options.plan(intent))
-      const value = await service.startAuthFlow(realmId, intent, steps)
+      const value = await translateBusy(() => service.startAuthFlow(realmId, intent, steps))
       return projectAuthFlow(value, realmId, undefined, intent)
     },
     async get(flowId) {
       assertFlowId(flowId)
-      const value = await service.getAuthFlow(realmId, flowId)
+      const value = await translateBusy(() => service.getAuthFlow(realmId, flowId))
       return value === null ? null : projectAuthFlow(value, realmId, flowId)
     },
     async advance(flowId, expectedRevision, expectedStep) {
       assertFlowId(flowId)
       assertFlowRevision(expectedRevision)
       assertFlowStepKind(expectedStep)
-      const value = await service.advanceAuthFlow(
+      const value = await translateBusy(() => service.advanceAuthFlow(
         realmId,
         flowId,
         expectedRevision,
         expectedStep,
-      )
+      ))
       return projectAuthFlow(value, realmId, flowId)
     },
     async cancel(flowId, expectedRevision) {
       assertFlowId(flowId)
       assertFlowRevision(expectedRevision)
-      const value = await service.cancelAuthFlow(realmId, flowId, expectedRevision)
+      const value = await translateBusy(() => service.cancelAuthFlow(realmId, flowId, expectedRevision))
       return projectAuthFlow(value, realmId, flowId)
     },
   }
@@ -768,11 +769,28 @@ function linkDelivery(delivery: NodeEmailDeliveryLike): AccountLinkDelivery {
   }
 }
 
+/** The code of a native error (`CODE:message`), or empty. */
+function nativeCode(error: unknown): string {
+  return error instanceof Error ? /^([A-Z_]+):/u.exec(error.message)?.[1] ?? '' : ''
+}
+
+/**
+ * For the Flow calls, which keep every other native error as is: a full
+ * hashing queue or connection pool still answers 503 with `Retry-After`.
+ */
+async function translateBusy<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation()
+  } catch (error) {
+    throw nativeCode(error) === 'POOL_EXHAUSTED' ? new ServiceBusyError() : error
+  }
+}
+
 async function translateNativeError<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation()
   } catch (error) {
-    const code = error instanceof Error ? /^([A-Z_]+):/u.exec(error.message)?.[1] ?? '' : ''
+    const code = nativeCode(error)
     if (
       code === 'INVALID_CREDENTIALS' ||
       code === 'ACCOUNT_UNVERIFIED' ||
@@ -791,6 +809,8 @@ async function translateNativeError<T>(operation: () => Promise<T>): Promise<T> 
     // registration and reset can tell a policy rejection apart from a refusal.
     if (code === 'INVALID_INPUT') throw new InvalidInputError()
     if (code === 'RATE_LIMITED') throw new RateLimitedError()
+    // Busy, not broken: the hashing queue or the connection pool is full.
+    if (code === 'POOL_EXHAUSTED') throw new ServiceBusyError()
     throw error
   }
 }

@@ -122,20 +122,15 @@ function siteVerify(options: SiteVerifyOptions, defaultEndpoint: string, checkAc
   return {
     async verify(input) {
       if (input.token.length < 1 || input.token.length > MAX_TOKEN_LENGTH) return false
-      const response = await fetcher(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ secret: options.secret, response: input.token }).toString(),
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      if (!response.ok) throw new Error('human verification unavailable')
-      const body: unknown = await response.json()
-      if (body === null || typeof body !== 'object') throw new Error('human verification unavailable')
-      const result = body as { success?: unknown; hostname?: unknown; action?: unknown }
-      if (result.success !== true) return false
-      if (result.hostname !== input.hostname) return false
-      return !checkAction || result.action === input.action
+      // Loaded on first use: the provider calls stay out of the main chunk.
+      return (await import('./guard-services.js')).siteVerifyToken(
+        fetcher,
+        endpoint,
+        timeoutMs,
+        options.secret,
+        checkAction,
+        input,
+      )
     },
   }
 }
@@ -162,22 +157,13 @@ export function hibpBreachChecker(options: HibpOptions = {}): PasswordBreachChec
   const fetcher = options.fetch ?? globalThis.fetch
   return {
     async isBreached(password) {
-      const digest = new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(password)))
-      const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('').toUpperCase()
-      const response = await fetcher(`${endpoint}${hex.slice(0, 5)}`, {
-        headers: { 'add-padding': 'true' },
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      if (!response.ok) throw new Error('breach source unavailable')
-      const text = await response.text()
-      if (text.length > 2_000_000) throw new Error('breach source unavailable')
-      const suffix = hex.slice(5)
-      for (const line of text.split('\n')) {
-        const [candidate, count] = line.trim().split(':')
-        if (candidate === suffix) return Number.parseInt(count ?? '0', 10) >= minimumCount
-      }
-      return false
+      return (await import('./guard-services.js')).isPwnedPassword(
+        fetcher,
+        endpoint,
+        timeoutMs,
+        minimumCount,
+        password,
+      )
     },
   }
 }
@@ -218,8 +204,12 @@ export function resolveGuards(
   return resolved
 }
 
-/** Outcome of the human gate for one request. */
-export type HumanGateOutcome = 'pass' | 'required' | 'unavailable'
+/**
+ * Outcome of the human gate for one request. When the check could not run
+ * (provider down, or its code failed to load): `unavailable` if the policy
+ * fails closed, `open` if it fails open.
+ */
+export type HumanGateOutcome = 'pass' | 'required' | 'unavailable' | 'open'
 
 export async function humanGate(
   guards: ResolvedGuards,
@@ -235,7 +225,7 @@ export async function humanGate(
     if (token === null || token.length < 1 || token.length > MAX_TOKEN_LENGTH) return 'required'
     return (await human.verifier.verify({ token, action, hostname })) ? 'pass' : 'required'
   } catch {
-    return human.onUnavailable === 'fail_open' ? 'pass' : 'unavailable'
+    return human.onUnavailable === 'fail_open' ? 'open' : 'unavailable'
   }
 }
 
@@ -246,16 +236,19 @@ export async function rememberRateLimited(guards: ResolvedGuards, networkKey: st
   await human.memory.mark(networkKey, human.rememberSeconds).catch(() => {})
 }
 
-/** `breached` refuses the password; `unavailable` means the source failed and the policy rejects. */
+/**
+ * `breached` refuses the password. When the source could not answer (down, or
+ * its code failed to load): `unavailable` if the policy rejects, `open` if it allows.
+ */
 export async function passwordBreachCheck(
   guards: ResolvedGuards,
   password: string,
-): Promise<'ok' | 'breached' | 'unavailable'> {
+): Promise<'ok' | 'breached' | 'unavailable' | 'open'> {
   const breach = guards.breach
   if (breach === undefined) return 'ok'
   try {
     return (await breach.checker.isBreached(password)) ? 'breached' : 'ok'
   } catch {
-    return breach.onUnavailable === 'reject' ? 'unavailable' : 'ok'
+    return breach.onUnavailable === 'reject' ? 'unavailable' : 'open'
   }
 }

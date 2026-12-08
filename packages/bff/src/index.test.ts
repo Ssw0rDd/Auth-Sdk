@@ -17,8 +17,10 @@ import {
   AuthenticationRejectedError,
   InvalidInputError,
   RateLimitedError,
+  ServiceBusyError,
   type AccountManagementBackend,
   type AuthBackend,
+  type AuthBffObservation,
   type AuthFlowBackend,
   type PublicAuthFlow,
   type BackendSessionInspection,
@@ -34,8 +36,9 @@ import {
   type PendingFlowStore,
   type PasskeyBackend,
   SealedRecordUnreadableError,
-} from './index'
-import { createEncryptedBffStores, type AtomicBlobStore } from './stores'
+} from './index.js'
+import { ipv6Network } from './network.js'
+import { createEncryptedBffStores, type AtomicBlobStore } from './stores.js'
 
 const origin = 'https://app.example.com'
 
@@ -3163,6 +3166,55 @@ describe('device metadata', () => {
     await expect(networkHash('', key)).rejects.toThrow()
   })
 
+  it('counts an IPv6 client by its /64 and an IPv4-mapped one by its IPv4, like the Rust server', async () => {
+    // Same key and vectors as crates/sdk-auth-server/src/device.rs.
+    const ipv4 = '49JACwsG-s6h6xkIHrXaAdH1SJviQTA7EwB7PDT_iH0'
+    const network = 'Q27QTtnJQm2iDPhW6nRHvbPAmHr08pMLr5WvS_MMyCk'
+    expect(await networkHash('203.0.113.7', key)).toBe(ipv4)
+    expect(await networkHash('::ffff:203.0.113.7', key)).toBe(ipv4)
+    expect(await networkHash('::FFFF:cb00:7107', key)).toBe(ipv4)
+    expect(await networkHash('2001:db8:1:2:aaaa:bbbb:cccc:dddd', key)).toBe(network)
+    expect(await networkHash('2001:DB8:1:2::1', key)).toBe(network)
+    expect(await networkHash('2001:db8:1:2::/64', key)).toBe(network)
+    expect(await networkHash('2001:db8:1:3::1', key)).not.toBe(network)
+    // The explicit opt-out hashes each address on its own.
+    const exact = await networkHash('2001:db8:1:2::1', key, { groupIpv6By64: false })
+    expect(exact).not.toBe(network)
+    expect(await networkHash('2001:db8:1:2::2', key, { groupIpv6By64: false })).not.toBe(exact)
+    expect(await networkHash('203.0.113.7', key, { groupIpv6By64: false })).toBe(ipv4)
+  })
+
+  it('writes the /64 as Rust prints it and leaves anything but a bare IPv6 address alone', () => {
+    expect(ipv6Network('2001:0db8:0000:0000:0000:0000:0000:0001')).toBe('2001:db8::/64')
+    expect(ipv6Network('2001:db8:0:5:1::')).toBe('2001:db8:0:5::/64')
+    expect(ipv6Network('2001:0:0:1::5')).toBe('2001:0:0:1::/64')
+    expect(ipv6Network('0:0:0:1:2:3:4:5')).toBe('0:0:0:1::/64')
+    expect(ipv6Network('2001:db8::1:2:3:4:5')).toBe('2001:db8:0:1::/64')
+    expect(ipv6Network('::1')).toBe('::/64')
+    expect(ipv6Network('::')).toBe('::/64')
+    expect(ipv6Network('::ffff:0:0')).toBe('0.0.0.0')
+    expect(ipv6Network('::1.2.3.4')).toBe('::/64')
+    // Port, brackets and zone id go first, as in the Rust readers.
+    expect(ipv6Network('[2001:db8:1:2::1]:443')).toBe('2001:db8:1:2::/64')
+    expect(ipv6Network('[2001:db8::1]')).toBe('2001:db8::/64')
+    expect(ipv6Network('fe80::1%eth0')).toBe('fe80::/64')
+    expect(ipv6Network('[fe80::1%12]:8443')).toBe('fe80::/64')
+    expect(ipv6Network('203.0.113.7:8080')).toBe('203.0.113.7')
+    for (const value of [
+      '203.0.113.7',
+      '2001:db8:1:2::/64',
+      '[2001:db8::1]:123456',
+      '[not-an-address]:443',
+      'host.example:443',
+      ':::',
+      '1:2:3:4:5:6:7:8:9',
+      '::1]@evil.example/[',
+      'not-an-address',
+    ]) {
+      expect(ipv6Network(value)).toBe(value)
+    }
+  })
+
   it('passes the host device to sign-up, password and email-code sign-in', async () => {
     const backend = new FakeBackend()
     const emailOtp = new FakeEmailOtp()
@@ -3380,6 +3432,100 @@ describe('abuse guards', () => {
     expect(capabilities.passwordBreachCheck).toBe(true)
   })
 
+  describe('a guard that cannot run', () => {
+    const outage = (async () => new Response('', { status: 503 })) as unknown as typeof fetch
+
+    async function signUp(passwordBreach: NonNullable<Parameters<typeof createAuthBff>[0]['passwordBreach']>) {
+      const events: AuthBffObservation[] = []
+      const registration = {
+        register: vi.fn(async () => {}),
+        requestEmailVerification: vi.fn(async () => {}),
+        verifyEmail: vi.fn(async () => {}),
+      }
+      const handle = minimalBff({ registration, passwordBreach, observe: (event) => { events.push(event) } })
+      const issued = await csrf(handle)
+      const response = await handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
+        issued.token, issued.cookie))
+      const { status, outcome, guardUnavailable } = events.at(-1)!
+      return { response: response.status, status, outcome, guardUnavailable, registered: registration.register.mock.calls.length }
+    }
+
+    async function signIn(humanVerification: NonNullable<Parameters<typeof createAuthBff>[0]['humanVerification']>) {
+      const events: AuthBffObservation[] = []
+      const backend = new FakeBackend()
+      const handle = minimalBff({ backend, humanVerification, observe: (event) => { events.push(event) } })
+      const issued = await csrf(handle)
+      const response = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' },
+        issued.token, issued.cookie, { 'x-human-verification': 'human-ok' }))
+      const { status, outcome, guardUnavailable } = events.at(-1)!
+      return { response: response.status, status, outcome, guardUnavailable, signedIn: backend.password.mock.calls.length }
+    }
+
+    it('reports a breach source outage on the observe event, whatever the policy decides', async () => {
+      expect(await signUp({ checker: hibpBreachChecker({ fetch: outage }) })).toEqual({
+        response: 204, status: 204, outcome: 'success', guardUnavailable: ['breach_check'], registered: 1,
+      })
+      expect(await signUp({ checker: hibpBreachChecker({ fetch: outage }), onUnavailable: 'reject' })).toEqual({
+        response: 503, status: 503, outcome: 'unavailable', guardUnavailable: ['breach_check'], registered: 0,
+      })
+      const healthy = await signUp({ checker: { isBreached: async () => false } })
+      expect(healthy.response).toBe(204)
+      expect(healthy.guardUnavailable).toBeUndefined()
+    })
+
+    it('treats breach and human-check code that fails to load exactly like an outage, never a silent pass', async () => {
+      const allowOutage = await signUp({ checker: hibpBreachChecker({ fetch: outage }) })
+      const rejectOutage = await signUp({ checker: hibpBreachChecker({ fetch: outage }), onUnavailable: 'reject' })
+      const verifierDown = { verify: async () => { throw new Error('provider down') } }
+      const closedOutage = await signIn({ verifier: verifierDown, require: 'always' })
+      const openOutage = await signIn({ verifier: verifierDown, require: 'always', onUnavailable: 'fail_open' })
+
+      // A packager that drops the lazy chunk, or a runtime that refuses `import()`.
+      vi.doMock('./guard-services.js', () => {
+        throw new Error('chunk missing')
+      })
+      try {
+        const fetcher = vi.fn(outage)
+        const checker = hibpBreachChecker({ fetch: fetcher })
+        expect(await signUp({ checker })).toEqual(allowOutage)
+        expect(await signUp({ checker, onUnavailable: 'reject' })).toEqual(rejectOutage)
+        const verifier = turnstileVerifier({ secret: 'secret', fetch: fetcher })
+        expect(await signIn({ verifier, require: 'always' })).toEqual(closedOutage)
+        expect(await signIn({ verifier, require: 'always', onUnavailable: 'fail_open' })).toEqual(openOutage)
+        expect(fetcher).not.toHaveBeenCalled()
+      } finally {
+        vi.doUnmock('./guard-services.js')
+      }
+      expect(closedOutage).toEqual({
+        response: 503, status: 503, outcome: 'unavailable', guardUnavailable: ['human_verification'], signedIn: 0,
+      })
+      expect(openOutage).toEqual({
+        response: 204, status: 204, outcome: 'success', guardUnavailable: ['human_verification'], signedIn: 1,
+      })
+    })
+  })
+
+  it('lists every guard that could not run on one request', async () => {
+    const events: AuthBffObservation[] = []
+    const registration = {
+      register: vi.fn(async () => {}),
+      requestEmailVerification: vi.fn(async () => {}),
+      verifyEmail: vi.fn(async () => {}),
+    }
+    const verifier = { verify: async () => { throw new Error('provider down') } }
+    const handle = minimalBff({
+      registration,
+      humanVerification: { verifier, require: 'always', onUnavailable: 'fail_open' },
+      passwordBreach: { checker: hibpBreachChecker({ fetch: (async () => new Response('', { status: 503 })) as unknown as typeof fetch }) },
+      observe: (event) => { events.push(event) },
+    })
+    const issued = await csrf(handle)
+    const response = await handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
+      issued.token, issued.cookie, { 'x-human-verification': 'human-ok' }))
+    expect(response.status).toBe(204)
+    expect(events.at(-1)!.guardUnavailable).toEqual(['human_verification', 'breach_check'])
+  })
+
   it('sends only a five-character hash prefix to HIBP and ignores padding', async () => {
     const hash = await sha1Hex('password123')
     const fetcher = vi.fn(async (url: string | URL | Request) => {
@@ -3394,6 +3540,25 @@ describe('abuse guards', () => {
     expect(await padded.isBreached('password123')).toBe(false)
     const down = hibpBreachChecker({ fetch: (async () => new Response('', { status: 503 })) as unknown as typeof fetch })
     await expect(down.isBreached('password123')).rejects.toThrow()
+  })
+
+  it('stops reading a HIBP body as soon as it passes 2 MB', async () => {
+    let pulled = 0
+    let cancelled = false
+    const chunk = new Uint8Array(512 * 1024).fill(65)
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1
+        controller.enqueue(chunk) // never ends on its own
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const checker = hibpBreachChecker({ fetch: (async () => new Response(body, { status: 200 })) as unknown as typeof fetch })
+    await expect(checker.isBreached('password123')).rejects.toThrow()
+    expect(cancelled).toBe(true)
+    expect(pulled).toBeLessThan(10)
   })
 
   it('checks Turnstile hostname and action', async () => {
@@ -3440,5 +3605,336 @@ describe('verifyWebhook', () => {
       .rejects.toBeInstanceOf(WebhookVerificationError)
     await expect(verifyWebhook({ secrets: ['whsec_b2xkLXNlY3JldC1vbGQtc2VjcmV0LW9sZC0xMjM0'], headers, body, now }))
       .rejects.toBeInstanceOf(WebhookVerificationError)
+  })
+})
+
+function minimalBff(config: Partial<Parameters<typeof createAuthBff>[0]> = {}) {
+  return createAuthBff({
+    publicOrigin: origin,
+    providers: {},
+    backend: new FakeBackend(),
+    transactions: new MemoryOAuthTransactionStore(),
+    sessions: new MemoryBrowserSessionStore(),
+    pendingFlows: new MemoryPendingFlowStore(),
+    ...config,
+  })
+}
+
+describe('security headers', () => {
+  const permissionsPolicy = 'camera=(), geolocation=(), microphone=(), payment=(), usb=()'
+
+  async function hsts(handle: (request: Request) => Promise<Response>, base = origin) {
+    return (await handle(new Request(`${base}/auth/csrf`))).headers.get('strict-transport-security')
+  }
+
+  it('hardens JSON and problem responses alike', async () => {
+    const handle = minimalBff()
+    const responses = [
+      await handle(new Request(`${origin}/auth/csrf`)),
+      await handle(new Request(`${origin}/auth/capabilities`, { method: 'POST' })),
+      await handle(new Request(`${origin}/auth/no-such-route`)),
+    ]
+    expect(responses.map((response) => response.status)).toEqual([200, 405, 404])
+    for (const response of responses) {
+      expect(response.headers.get('cross-origin-opener-policy')).toBe('same-origin')
+      expect(response.headers.get('cross-origin-resource-policy')).toBe('same-origin')
+      // Passkeys keep their default allowlist.
+      expect(response.headers.get('permissions-policy')).toBe(permissionsPolicy)
+      expect(response.headers.get('strict-transport-security')).toBe('max-age=31536000')
+      expect(response.headers.get('x-frame-options')).toBe('DENY')
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff')
+    }
+  })
+
+  it('sends HSTS only for an https public origin off loopback, as configured', async () => {
+    expect(await hsts(minimalBff())).toBe('max-age=31536000')
+    const local = 'http://localhost:5173'
+    expect(await hsts(minimalBff({ publicOrigin: local, allowInsecureLoopback: true }), local)).toBeNull()
+    for (const loopback of ['https://localhost:8443', 'https://127.0.0.1', 'https://[::1]']) {
+      expect(await hsts(minimalBff({ publicOrigin: loopback }), loopback)).toBeNull()
+    }
+    expect(await hsts(minimalBff({ hsts: false }))).toBeNull()
+    expect(await hsts(minimalBff({ hsts: { maxAgeSeconds: 0 } }))).toBeNull()
+    expect(await hsts(minimalBff({ hsts: { includeSubDomains: true } }))).toBe(
+      'max-age=31536000; includeSubDomains',
+    )
+    expect(await hsts(minimalBff({ hsts: { maxAgeSeconds: 63_072_000, includeSubDomains: false } }))).toBe(
+      'max-age=63072000',
+    )
+  })
+
+  it('refuses an HSTS max-age outside zero to two years, even where it is never sent', () => {
+    for (const maxAgeSeconds of [-1, 63_072_001, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => minimalBff({ hsts: { maxAgeSeconds } })).toThrow(/HSTS/u)
+    }
+    expect(() =>
+      minimalBff({
+        publicOrigin: 'http://localhost:5173',
+        allowInsecureLoopback: true,
+        hsts: { maxAgeSeconds: -1 },
+      }),
+    ).toThrow(/HSTS/u)
+  })
+})
+
+describe('in-memory stores in production', () => {
+  const unused = async (): Promise<never> => {
+    throw new Error('unused')
+  }
+  const blobs: AtomicBlobStore = {
+    putIfAbsent: unused,
+    set: unused,
+    get: unused,
+    getAndDelete: unused,
+    delete: unused,
+    runExclusive: unused,
+  }
+  const sealed = () =>
+    createEncryptedBffStores({
+      blobs,
+      prefix: 'production-guard',
+      activeKeyId: 'k1',
+      keys: { k1: new Uint8Array(32).fill(3) },
+      indexKey: new Uint8Array(32).fill(4),
+    })
+
+  it('refuses any of them when NODE_ENV is production, unless the host opts in', () => {
+    vi.stubEnv('NODE_ENV', 'production')
+    try {
+      expect(() => minimalBff()).toThrow(/allowInMemoryStoresInProduction/u)
+      expect(() => minimalBff(sealed())).not.toThrow()
+      expect(() => minimalBff({ ...sealed(), transactions: new MemoryOAuthTransactionStore() })).toThrow()
+      expect(() => minimalBff({ ...sealed(), sessions: new MemoryBrowserSessionStore() })).toThrow()
+      expect(() => minimalBff({ ...sealed(), pendingFlows: new MemoryPendingFlowStore() })).toThrow()
+      expect(() => minimalBff({ ...sealed(), trustedDevices: new MemoryTrustedDeviceStore() })).toThrow()
+      expect(() => minimalBff({ allowInMemoryStoresInProduction: true })).not.toThrow()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('also catches a subclass and a store from a second copy of the package, by brand', () => {
+    class LoggedPendingFlowStore extends MemoryPendingFlowStore {}
+    // A second copy has its own classes, so `instanceof` fails; the global brand does not.
+    const foreign = Object.defineProperty(sealed().sessions, Symbol.for('@sdk-auth/bff.in-memory-store'), {
+      value: true,
+    })
+    vi.stubEnv('NODE_ENV', 'production')
+    try {
+      expect(() => minimalBff({ ...sealed(), pendingFlows: new LoggedPendingFlowStore() })).toThrow(
+        /allowInMemoryStoresInProduction/u,
+      )
+      expect(() => minimalBff({ ...sealed(), sessions: foreign })).toThrow(/allowInMemoryStoresInProduction/u)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+    // The brand is hidden from enumeration and cannot be removed.
+    const store = new MemoryBrowserSessionStore()
+    expect(Object.keys(store)).toEqual([])
+    expect(Reflect.deleteProperty(store, Symbol.for('@sdk-auth/bff.in-memory-store'))).toBe(false)
+  })
+
+  it('refuses them on NODE_ENV=production even on a localhost origin', () => {
+    vi.stubEnv('NODE_ENV', 'production')
+    try {
+      expect(() => minimalBff({ publicOrigin: 'https://app.localhost' })).toThrow(/allowInMemoryStoresInProduction/u)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('takes an unset NODE_ENV with a public https origin as production, but not a local one', () => {
+    for (const unset of ['', undefined]) {
+      vi.stubEnv('NODE_ENV', unset)
+      try {
+        expect(() => minimalBff()).toThrow(
+          'in-memory stores in production need allowInMemoryStoresInProduction (NODE_ENV=production, or any value other than development or test with a public https origin)',
+        )
+        expect(() => minimalBff({ publicOrigin: 'https://auth.example.com:8443' })).toThrow(/allowInMemoryStoresInProduction/u)
+        expect(() => minimalBff({ allowInMemoryStoresInProduction: true })).not.toThrow()
+        expect(() => minimalBff(sealed())).not.toThrow()
+        for (const local of ['https://app.localhost', 'https://localhost.:8443', 'https://127.0.0.1', 'https://[::1]']) {
+          expect(() => minimalBff({ publicOrigin: local }), local).not.toThrow()
+        }
+        expect(() => minimalBff({ publicOrigin: 'http://localhost:3000', allowInsecureLoopback: true })).not.toThrow()
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+  })
+
+  it('does not let a spelling of NODE_ENV switch the production guard off on a public origin', () => {
+    for (const value of ['Production', ' production ', 'PRODUCTION', 'prod', 'staging', ' ', 'preview']) {
+      vi.stubEnv('NODE_ENV', value)
+      try {
+        expect(() => minimalBff(), JSON.stringify(value)).toThrow(/allowInMemoryStoresInProduction/u)
+        expect(() => minimalBff({ allowInMemoryStoresInProduction: true })).not.toThrow()
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+    for (const value of ['Development', ' TEST ']) {
+      vi.stubEnv('NODE_ENV', value)
+      try {
+        expect(() => minimalBff(), JSON.stringify(value)).not.toThrow()
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+  })
+
+  it('tells local hosts from lookalikes when NODE_ENV is not development or test', () => {
+    vi.stubEnv('NODE_ENV', 'staging')
+    try {
+      for (const local of ['https://localhost', 'https://app.localhost', 'https://127.0.0.1', 'https://[::1]']) {
+        expect(() => minimalBff({ publicOrigin: local }), local).not.toThrow()
+      }
+      for (const lookalike of ['https://localhost.evil.com', 'https://127.0.0.1.nip.io', 'https://notlocalhost']) {
+        expect(() => minimalBff({ publicOrigin: lookalike }), lookalike).toThrow(/allowInMemoryStoresInProduction/u)
+      }
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('accepts them under an explicit non-production NODE_ENV, even on a public origin', () => {
+    for (const mode of ['development', 'test']) {
+      vi.stubEnv('NODE_ENV', mode)
+      try {
+        expect(() => minimalBff({ trustedDevices: new MemoryTrustedDeviceStore() })).not.toThrow()
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+  })
+
+  it('takes a runtime without process (edge) as NODE_ENV unset', () => {
+    const build = (publicOrigin: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'process')
+      // Edge runtimes have no `process`; nothing async runs while it is hidden.
+      Object.defineProperty(globalThis, 'process', { value: undefined, configurable: true, writable: true })
+      try {
+        minimalBff({ publicOrigin })
+        return 'built'
+      } catch (error) {
+        return error
+      } finally {
+        if (descriptor !== undefined) Object.defineProperty(globalThis, 'process', descriptor)
+      }
+    }
+    expect(build(origin)).toBeInstanceOf(Error)
+    expect(build('https://app.localhost')).toBe('built')
+  })
+})
+
+describe('HSTS on localhost names', () => {
+  const hsts = async (publicOrigin: string) =>
+    (await minimalBff({ publicOrigin })(new Request(`${publicOrigin}/auth/csrf`))).headers.get(
+      'strict-transport-security',
+    )
+
+  it('never pins localhost., a *.localhost name or its trailing-dot form, like the Rust server', async () => {
+    for (const local of [
+      'https://localhost.',
+      'https://app.localhost',
+      'https://app.localhost.:8443',
+      'https://API.LocalHost',
+      'https://127.0.0.1.',
+    ]) {
+      expect(await hsts(local), local).toBeNull()
+    }
+    for (const remote of ['https://localhost.example.com', 'https://mylocalhost', 'https://localhost..']) {
+      expect(await hsts(remote), remote).toBe('max-age=31536000')
+    }
+  })
+
+  it('still allows plain http only on the exact loopback hosts', () => {
+    expect(() =>
+      minimalBff({ publicOrigin: 'http://app.localhost:5173', allowInsecureLoopback: true }),
+    ).toThrow(/HTTPS/u)
+  })
+})
+
+describe('busy backend', () => {
+  const answer = (response: Response) => [response.status, response.headers.get('retry-after')]
+
+  it('answers 503 with Retry-After for ServiceBusyError, and other failures without it', async () => {
+    const { backend, handle } = createFixture()
+    const issued = await csrf(handle)
+    const login = () =>
+      handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+    backend.password.mockRejectedValueOnce(new ServiceBusyError())
+    const busy = await login()
+    expect(answer(busy)).toEqual([503, '1'])
+    expect(await busy.json()).toEqual({ error: 'temporarily_unavailable' })
+    expect(busy.headers.get('x-content-type-options')).toBe('nosniff')
+    backend.password.mockRejectedValueOnce(new Error('POOL_EXHAUSTED:password hashing is busy'))
+    // Only the adapter (node.ts) reads native codes; a raw error stays a plain 503.
+    expect(answer(await login())).toEqual([503, null])
+    backend.password.mockRejectedValueOnce(new ServiceBusyError(2.5))
+    expect(answer(await login())).toEqual([503, '3'])
+  })
+
+  it('bounds Retry-After like RateLimitedError', () => {
+    expect(new ServiceBusyError(0).retryAfterSeconds).toBe(1)
+    expect(new ServiceBusyError(86_400).retryAfterSeconds).toBe(3_600)
+    expect(new ServiceBusyError().name).toBe('ServiceBusyError')
+  })
+
+  it('keeps the header on floored routes, after the floor', async () => {
+    const register = vi.fn(async () => {
+      throw new ServiceBusyError()
+    })
+    const handle = minimalBff({
+      genericResponseFloorMs: 50,
+      registration: { register, requestEmailVerification: vi.fn(async () => {}), verifyEmail: vi.fn(async () => {}) },
+    })
+    const issued = await csrf(handle)
+    const startedAt = performance.now()
+    const response = await handle(
+      post('/auth/register', { email: 'new@example.com', password: 'a long passphrase' }, issued.token, issued.cookie),
+    )
+    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(45)
+    expect(answer(response)).toEqual([503, '1'])
+    expect(register).toHaveBeenCalledOnce()
+  })
+
+  it('covers the session read, the account routes and errors that reach the top level', async () => {
+    const { backend, handle } = createFixture()
+    const issued = await csrf(handle)
+    const login = await handle(
+      post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie),
+    )
+    const cookie = `__Host-ska-session=${cookieValue(login, '__Host-ska-session')}`
+    backend.inspect.mockRejectedValueOnce(new ServiceBusyError())
+    expect(answer(await handle(new Request(`${origin}/auth/session`, { headers: { cookie } })))).toEqual([503, '1'])
+
+    const account = await accountFixture()
+    vi.mocked(account.management.accountSecurity!).mockRejectedValueOnce(new ServiceBusyError())
+    const security = await account.handle(
+      new Request(`${origin}/auth/account/security`, { headers: { cookie: account.cookies } }),
+    )
+    expect(answer(security)).toEqual([503, '1'])
+
+    // The Flow routes let backend errors through to the runtime's last catch.
+    const flows = new FakeFlows()
+    flows.start.mockRejectedValueOnce(new ServiceBusyError())
+    const flowHandle = minimalBff({ flows })
+    const owner = await csrf(flowHandle)
+    expect(answer(await flowHandle(post('/auth/flow', { intent: 'sign_in' }, owner.token, owner.cookie)))).toEqual([
+      503,
+      '1',
+    ])
+  })
+
+  it('leaves store failures as a plain 503', async () => {
+    const sessions = new MemoryBrowserSessionStore()
+    vi.spyOn(sessions, 'put').mockRejectedValueOnce(new Error('store down'))
+    const handle = minimalBff({ sessions })
+    const issued = await csrf(handle)
+    const response = await handle(
+      post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie),
+    )
+    expect(answer(response)).toEqual([503, null])
   })
 })

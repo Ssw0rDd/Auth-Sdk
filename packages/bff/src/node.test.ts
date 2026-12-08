@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { AccountConstraintError, InvalidInputError } from './index'
+import { AccountConstraintError, InvalidInputError, ServiceBusyError } from './index.js'
 import {
   createNativeOAuthAdapter,
   createNodeAccountManagementBackend,
@@ -11,7 +11,7 @@ import {
   createNodePasswordResetBackend,
   createNodeRegistrationBackend,
   type NativeVerifiedClaims,
-} from './node'
+} from './node.js'
 
 const authentication = {
   userId: 'user-42',
@@ -868,5 +868,48 @@ describe('background delivery', () => {
     expect(requestEmailOtpDelivery).toHaveBeenCalledWith('realm-1', 'owner@example.com', device.networkHash)
     await otp.complete({ email: 'owner@example.com', code: '12345678', rememberMe: false, device })
     expect(completeEmailOtp).toHaveBeenCalledWith('realm-1', 'owner@example.com', '12345678', false, device)
+  })
+})
+
+describe('busy native backend', () => {
+  const flowId = '018fae96-497a-7b00-8000-000000000001'
+  const fail = (message: string) => vi.fn(async () => {
+    throw new Error(message)
+  })
+
+  it('maps POOL_EXHAUSTED, from the hashing queue or the pool, to ServiceBusyError', async () => {
+    const service = {
+      login: fail('POOL_EXHAUSTED:password hashing is busy'),
+      completeLogin: fail('POOL_EXHAUSTED:authentication storage pool is exhausted'),
+    } as unknown as Parameters<typeof createNodeAuthBackend>[0]['service']
+    const backend = createNodeAuthBackend({ realmId: 'realm-1', service })
+    const busy = await backend
+      .password({ email: 'owner@example.com', password: 'secret', rememberMe: false })
+      .catch((error: unknown) => error)
+    expect(busy).toBeInstanceOf(ServiceBusyError)
+    expect((busy as ServiceBusyError).retryAfterSeconds).toBe(1)
+    await expect(backend.completeSecondFactor({
+      challengeToken: 'challenge_0123456789abcdefghijklmnopqrstuvwxyzABC',
+      method: 'totp',
+      proof: '123456',
+      trustDevice: false,
+    })).rejects.toBeInstanceOf(ServiceBusyError)
+  })
+
+  it('maps it in the Flow calls too, which keep every other native error as is', async () => {
+    const flows = createNodeAuthFlowBackend({
+      realmId: 'realm-1',
+      service: {
+        startAuthFlow: fail('POOL_EXHAUSTED:authentication storage pool is exhausted'),
+        getAuthFlow: fail('POOL_EXHAUSTED:authentication storage pool is exhausted'),
+        advanceAuthFlow: fail('POOL_EXHAUSTED:authentication storage pool is exhausted'),
+        cancelAuthFlow: fail('CONFLICT:authentication flow changed'),
+      } as unknown as Parameters<typeof createNodeAuthFlowBackend>[0]['service'],
+      plan: () => [{ kind: 'identify' as const }],
+    })
+    await expect(flows.start('sign_in')).rejects.toBeInstanceOf(ServiceBusyError)
+    await expect(flows.get(flowId)).rejects.toBeInstanceOf(ServiceBusyError)
+    await expect(flows.advance(flowId, 0, 'identify')).rejects.toBeInstanceOf(ServiceBusyError)
+    await expect(flows.cancel(flowId, 0)).rejects.toThrow(/^CONFLICT:authentication flow changed$/u)
   })
 })

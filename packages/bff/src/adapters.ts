@@ -142,10 +142,27 @@ async function writeResponse(response: ServerResponse, fetchResponse: Response, 
   response.end(body)
 }
 
+/**
+ * The static headers of every BFF response (`securityHeaders` in index.ts),
+ * for the answers this adapter gives on its own. Tests pin both lists to the
+ * same values. HSTS depends on the BFF's configuration, so it is left out.
+ */
+const SECURITY_HEADERS: Record<string, string> = {
+  'cache-control': 'no-store, max-age=0',
+  'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-resource-policy': 'same-origin',
+  'permissions-policy': 'camera=(), geolocation=(), microphone=(), payment=(), usb=()',
+  pragma: 'no-cache',
+  'referrer-policy': 'no-referrer',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+}
+
 function send(response: ServerResponse, status: number, body: Record<string, string>): void {
   response.statusCode = status
-  response.setHeader('content-type', 'application/json')
-  response.setHeader('cache-control', 'no-store')
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) response.setHeader(name, value)
+  response.setHeader('content-type', 'application/json; charset=utf-8')
   response.end(JSON.stringify(body))
 }
 
