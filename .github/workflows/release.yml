@@ -238,11 +238,23 @@ jobs:
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-semver-checks,cargo-cyclonedx
+      - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
       # `cargo package --workspace` verifies each crate against the packaged
       # versions of the others, as crates.io would see them. The NAPI crates
       # ship through npm only.
+      #
+      # The workspace keeps `publish = false` as a lock against an accidental
+      # `cargo publish`. Cargo only builds its temporary registry of sibling
+      # crates for publishable packages, so this throwaway checkout lifts the
+      # lock to package them (hence --allow-dirty: that one line is the only
+      # change). The job holds no crates.io token.
       - name: Package and verify the crates
-        run: cargo package --locked --workspace --exclude sdk-auth-node --exclude sdk-auth-oauth-node --exclude sdk-auth-wasm
+        run: |
+          set -euo pipefail
+          sed -i 's/^publish = false$/publish = true/' Cargo.toml
+          grep -qx 'publish = true' Cargo.toml
+          test "$(git status --porcelain)" = " M Cargo.toml"
+          cargo package --locked --allow-dirty --workspace --exclude sdk-auth-node --exclude sdk-auth-oauth-node --exclude sdk-auth-wasm
       # One BOM per crate, written next to each Cargo.toml; the ones for
       # sdk-auth-node and sdk-auth-oauth-node list what the npm binaries embed.
       - name: SBOMs

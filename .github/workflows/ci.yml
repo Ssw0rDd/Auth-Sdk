@@ -349,9 +349,21 @@ jobs:
         shell: pwsh
         run: |
           choco install openssl --yes --no-progress
-          "OPENSSL_INCLUDE_DIR=C:\Program Files\OpenSSL-Win64\include" >> $env:GITHUB_ENV
-          "OPENSSL_LIB_DIR=C:\Program Files\OpenSSL-Win64\lib\VC\x64\MD" >> $env:GITHUB_ENV
-          "C:\Program Files\OpenSSL-Win64\bin" >> $env:GITHUB_PATH
+          # The Chocolatey package moved from C:\Program Files\OpenSSL-Win64
+          # (OpenSSL 3) to C:\Program Files\OpenSSL (OpenSSL 4), so find the
+          # headers and the import library instead of hard-coding their paths.
+          $root = @('C:\Program Files\OpenSSL', 'C:\Program Files\OpenSSL-Win64') |
+            Where-Object { Test-Path "$_\include\openssl\ssl.h" } | Select-Object -First 1
+          if (-not $root) { throw 'OpenSSL headers not found after choco install' }
+          $libs = @(Get-ChildItem -Path "$root\lib" -Recurse -Filter libcrypto.lib)
+          # Prefer the dynamic-CRT (MD) build, the one the MSVC Rust target links.
+          $lib = $libs | Where-Object { $_.DirectoryName -match '\\MD$' } | Select-Object -First 1
+          if (-not $lib) { $lib = $libs | Select-Object -First 1 }
+          if (-not $lib) { throw "libcrypto.lib not found under $root\lib" }
+          "OPENSSL_INCLUDE_DIR=$root\include" >> $env:GITHUB_ENV
+          "OPENSSL_LIB_DIR=$($lib.DirectoryName)" >> $env:GITHUB_ENV
+          "$root\bin" >> $env:GITHUB_PATH
+          Write-Output "OpenSSL in $root, import libraries in $($lib.DirectoryName)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -390,7 +402,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: cargo install cargo-deny --version 0.22.3 --locked
-      # deny.toml is the only advisory exception list (RISK-001). Every other
+      # deny.toml is the only advisory exception list (RISK-001, RISK-003). Every other
       # advisory, yanked crate, license or source problem remains fatal.
       - run: cargo deny check
       - name: Reject obvious committed secrets

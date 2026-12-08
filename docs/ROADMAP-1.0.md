@@ -108,7 +108,8 @@ Etapas:
 4. concluir build Linux nativo de Node, OAuth e WebAuthn;
 5. gerar prebuilds N-API assinados, checksums, SBOM e provenance;
 6. executar conformance remota para Google, Microsoft, GitHub e Apple;
-7. resolver ou substituir a dependência coberta por `RISK-001`;
+7. resolver ou substituir as dependências cobertas por `RISK-001` (`rsa`) e
+   `RISK-003` (`chrono` sem manutenção, trocado por `jiff` ou `time` com ADR);
 8. publicar somente como beta até auditoria externa.
 
 Gate de saída:

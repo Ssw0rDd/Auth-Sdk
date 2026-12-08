@@ -88,11 +88,13 @@ rand_core = { version = "0.6.4", features = ["getrandom"] }
 rsa = "0.9.10"
 regex = "1.12.2"
 redis = { version = "=1.4.1", default-features = false, features = ["acl", "connection-manager", "script", "tokio-rustls-comp"] }
-rusqlite = { version = "0.37.0", features = ["bundled", "chrono", "uuid"] }
+# `fallible_uint` keeps the checked u64/usize conversions that rusqlite made
+# opt-in in 0.38: out-of-range values are an error, never truncated.
+rusqlite = { version = "0.41.1", features = ["bundled", "chrono", "fallible_uint", "uuid"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
+serde_json = "1.0.157"
 sha1 = { version = "0.11.0", features = ["zeroize"] }
-sqlx = { version = "=0.9.0", default-features = false, features = ["chrono", "json", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "uuid"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["chrono", "json", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "uuid"] }
 subtle = "2.6.1"
 tempfile = "3.23.0"
 thiserror = "2.0.17"
@@ -101,7 +103,7 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tracing = "0.1.41"
 # Only the server binary installs a subscriber; libraries emit events.
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "std"] }
-url = "2.5.7"
+url = "2.5.9"
 ulid = { version = "1.2.1", default-features = false }
 uuid = { version = "1.18.1", features = ["js", "serde", "v7"] }
 wasm-bindgen = "0.2.105"

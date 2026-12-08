@@ -13,7 +13,17 @@
 # RISK-002 (RUSTSEC-2026-0387, crypto-bigint) was closed on 2026-12-06 by
 # moving to openidconnect 4.1.0, which pulls crypto-bigint 0.7.11 (patched
 # from 0.7.6).
-ignore = ["RUSTSEC-2023-0071"]
+#
+# RISK-003 (RUSTSEC-2026-0543, chrono unmaintained). A maintenance notice,
+# not a vulnerability: no flaw is known, and no fixed release will come.
+# chrono is in the public API of six workspace crates (`DateTime<Utc>` in
+# sdk-auth-types, -core, -authorization, -axum, -node and -testing), is used
+# by thirteen, and also arrives through oauth2/openidconnect and rusqlite's
+# `chrono` feature. Moving to jiff or time, as the advisory suggests, is a
+# breaking migration of its own, planned with an ADR on the 0.x line.
+# Reviewed 2026-12-08; revisit by 2027-03-08, or at once if a vulnerability
+# is reported against chrono.
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0543"]
 
 [bans]
 multiple-versions = "warn"

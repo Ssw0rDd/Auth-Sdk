@@ -14,6 +14,11 @@ use std::sync::{Arc, Mutex};
 /// their own store, so they no longer recompile and rerun the memory and SQLite
 /// tests. Lints run in full on the integration-test build; here, helpers used
 /// only by those local tests are unused by design.
+///
+/// The `path` on the module itself makes the child paths relative to
+/// `tests/`. Without it they would be relative to a `src/contracts/`
+/// directory that does not exist: Windows resolves `contracts/../..` by
+/// text, but Linux and macOS need every directory on the way to exist.
 #[cfg(all(feature = "contracts", not(test)))]
 #[allow(
     dead_code,
@@ -23,30 +28,31 @@ use std::sync::{Arc, Mutex};
     clippy::missing_errors_doc,
     clippy::missing_panics_doc
 )]
+#[path = "../tests"]
 pub mod contracts {
-    #[path = "../../tests/account_contract.rs"]
+    #[path = "account_contract.rs"]
     pub mod account;
-    #[path = "../../tests/auth_contract.rs"]
+    #[path = "auth_contract.rs"]
     pub mod auth;
-    #[path = "../../tests/federation_contract.rs"]
+    #[path = "federation_contract.rs"]
     pub mod federation;
-    #[path = "../../tests/flow_contract.rs"]
+    #[path = "flow_contract.rs"]
     pub mod flow;
-    #[path = "../../tests/flow_password_contract.rs"]
+    #[path = "flow_password_contract.rs"]
     pub mod flow_password;
-    #[path = "../../tests/iam_contract.rs"]
+    #[path = "iam_contract.rs"]
     pub mod iam;
-    #[path = "../../tests/model_contract.rs"]
+    #[path = "model_contract.rs"]
     pub mod model;
-    #[path = "../../tests/passkey_contract.rs"]
+    #[path = "passkey_contract.rs"]
     pub mod passkey;
-    #[path = "../../tests/password_rehash_race.rs"]
+    #[path = "password_rehash_race.rs"]
     pub mod password_rehash;
-    #[path = "../../tests/session_contract.rs"]
+    #[path = "session_contract.rs"]
     pub mod session;
-    #[path = "../../tests/throttle_contract.rs"]
+    #[path = "throttle_contract.rs"]
     pub mod throttle;
-    #[path = "../../tests/support/totp.rs"]
+    #[path = "support/totp.rs"]
     pub mod totp;
 }
 

@@ -64,6 +64,12 @@ fica em `crates/sdk-auth-testing/tests/throttle_contract.rs`.
   RUSTSEC-2026-0387. A exceção da RUSTSEC-2023-0071 (`rsa`) continua, com
   justificativa e prazo em `deny.toml`, que passa a ser a única lista de
   exceções.
+- Avisos de dezembro de 2026: `rusqlite` 0.37 → 0.41 (SQLite 3.54, fecha a
+  RUSTSEC-2026-0459), `url` ≥ 2.5.9 (RUSTSEC-2026-0592) e `serde_json`
+  ≥ 1.0.157 (RUSTSEC-2026-0649 e 0650). O `chrono` foi declarado sem
+  manutenção (RUSTSEC-2026-0543), sem falha conhecida; a exceção RISK-003 em
+  `deny.toml` tem prazo de revisão, e a troca por `jiff` ou `time` fica para
+  uma ADR própria.
 
 ### BFF (`@sdk-auth/bff`)
 
