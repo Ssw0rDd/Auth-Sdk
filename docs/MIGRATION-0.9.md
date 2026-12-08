@@ -251,3 +251,57 @@ importando `@sdk-auth/node`.
 **O que muda.** Com argumentos inválidos, o `sdk-auth-migrate` imprime o uso no
 stderr e sai com código 2, sem tocar em nenhum banco. Antes ele saía com 1 e
 `migration failed: invalid_input`.
+
+## PostgreSQL: só os parâmetros de URL que o sqlx lê
+
+**O que muda.** A URL do PostgreSQL passa a aceitar só os parâmetros que o sqlx
+0.9 lê:
+- `sslmode` (o SDK decide o modo de qualquer jeito);
+- `sslrootcert`/`ssl-root-cert`/`ssl-ca`, `sslcert` e `sslkey`;
+- `host`, `hostaddr`, `port`, `dbname`, `user`, `password`;
+- `application_name` (o do SDK vence) e `statement-cache-capacity`;
+- `options` e `options[...]`.
+
+Qualquer outro parâmetro faz a configuração falhar com `MISCONFIGURED`. O
+motivo: o sqlx loga em WARN cada parâmetro que não reconhece, com o valor, e
+assim um `sslpassword=...` ou um `pasword=...` digitado errado ia para o log
+em texto claro. Nenhum desses parâmetros funcionava antes, porque o sqlx os
+ignorava.
+
+Alguns parâmetros do libpq são removidos da URL com um aviso no log, e a
+conexão segue:
+- `channel_binding` com `disable` ou `prefer`;
+- `connect_timeout` (vale `PostgresPoolConfig::connect_timeout`, 5 s por
+  padrão);
+- `target_session_attrs` com `any`, `read-write` ou `primary`;
+- `sslnegotiation=postgres`;
+- `gssencmode` com `disable` ou `prefer`.
+
+Outros são recusados com uma mensagem própria, porque o sqlx não faz o que eles
+pedem:
+- `channel_binding=require`: o sqlx autentica com SCRAM sem channel binding;
+  o TLS `verify-full` continua autenticando o servidor;
+- `target_session_attrs` com `read-only`, `standby` ou `prefer-standby`;
+- `sslcrl` e `sslcrldir`: o sqlx não consulta lista de revogação;
+- `sslnegotiation=direct`;
+- `gssencmode=require`.
+
+A mensagem nunca repete a URL nem um valor. Um parâmetro desconhecido aparece
+só pela posição, no log.
+
+**Quem é afetado.** Quem copiou a URL de um painel ou de outra ferramenta:
+- Neon acrescenta `&channel_binding=require`;
+- URLs no estilo Prisma, inclusive o pooler do Supabase, trazem `schema`,
+  `pgbouncer`, `connection_limit`, `pool_timeout`, `socket_timeout`,
+  `statement_cache_size`, `sslaccept`, `sslidentity` ou `sslpassword`;
+- URLs JDBC e do Heroku para Java trazem `ssl=true`, `sslfactory` ou
+  `currentSchema`;
+- ajustes do libpq como `keepalives*`, `tcp_user_timeout`,
+  `client_encoding`, `sslsni` ou `service`.
+
+Vale para tudo que conecta pelo `sdk-auth-postgres`: `PostgresAuthStore`,
+`PostgresMigrator`, `AuthKit`, `@sdk-auth/node`, `sdk-auth-server` e
+`sdk-auth-migrate`.
+
+**O que fazer.** Tire da URL os parâmetros que a mensagem citar. Para um
+`search_path` próprio, use `options=-c search_path=...` (codificado na URL).

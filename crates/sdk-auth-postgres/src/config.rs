@@ -103,8 +103,13 @@ impl PostgresConfig {
         let parsed = Url::parse(self.database_url.expose_secret())
             .map_err(|_| AuthError::invalid_input())?;
         self.validate_bounds(&parsed)?;
-        let mut options = PgConnectOptions::from_str(self.database_url.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        // Only query keys sqlx reads reach it, so it has nothing to log.
+        let screened = crate::url_query::screen(&parsed)?;
+        let database_url = screened
+            .as_ref()
+            .map_or(self.database_url.expose_secret(), Url::as_str);
+        let mut options =
+            PgConnectOptions::from_str(database_url).map_err(|_| AuthError::invalid_input())?;
         let ssl_mode = if self.allow_insecure_localhost {
             let hostaddr = dialed_hostaddr(&parsed, env_hostaddr);
             if !plaintext_stays_on_loopback(&parsed, &options, hostaddr) {

@@ -30,6 +30,13 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   imports of `index.js` stop working.
 - `sdk-auth-migrate` exits with code 2 and prints usage on invalid arguments
   (was 1).
+- PostgreSQL URLs accept only the query parameters sqlx reads; any other fails
+  with `MISCONFIGURED`. A few harmless libpq ones (`connect_timeout`,
+  `channel_binding=prefer`, ...) are removed with a warning, and those sqlx
+  cannot honor (`channel_binding=require`, `sslcrl`, a standby
+  `target_session_attrs`, ...) are refused by name. URLs copied from Neon,
+  Prisma-style or JDBC setups need editing once; see
+  [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 
 ### Security
 
@@ -77,6 +84,11 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   themselves (TLS with certificate and hostname checks for `rediss`, plain TCP
   only for loopback `redis`), so no option the redis crate reads from the URL
   can change it.
+- PostgreSQL URL query parameters sqlx does not read no longer reach the log:
+  sqlx logged each one at WARN with its value (a `sslpassword=...` or a
+  mistyped `pasword=...` in plain text). They are now refused or removed
+  before sqlx parses the URL, and no SDK message repeats a value or an unknown
+  parameter name.
 
 ### Added
 

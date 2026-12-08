@@ -17,6 +17,7 @@ mod passkey;
 mod password_login;
 mod rate_limit;
 mod session;
+mod url_query;
 
 use sdk_auth_core::{UnitOfWorkCapabilities, UnitOfWorkStore};
 use sdk_auth_error::AuthError;
