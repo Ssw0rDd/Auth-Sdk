@@ -3128,6 +3128,7 @@ dependencies = [
  "sdk-auth-types",
  "serde",
  "serde_json",
+ "tracing",
  "url",
 ]
 
