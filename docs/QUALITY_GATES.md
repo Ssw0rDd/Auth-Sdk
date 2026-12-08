@@ -657,3 +657,23 @@ mesmo tempo: cada login concorrente virava uma thread de bloqueio com ~19 MiB.
 - **Onde liga.** `AuthKit` (feature `tokio`, padrão ligado;
   `max_concurrent_hashes(n)` ajusta o limite) e o binding Node. O
   `OffloadedPasswordEngine` ficou obsoleto (`#[deprecated]`).
+
+## Advisórias de dependências: o que é checado onde
+
+Uma advisória nova pode sair em qualquer dia, sem mudança no repositório.
+`deny.toml` é a única lista de exceções (RISK-001, RISK-003): `cargo deny`, o
+`cargo audit` do lock e o `cargo audit bin` leem a mesma lista.
+
+| Quando | Onde | O que verifica |
+|---|---|---|
+| Todo push e PR | `ci.yml`, job `security` | `cargo deny check`: advisórias, crates retiradas (yanked), licenças e fontes |
+| Todo push e PR | `ci.yml`, job `server-image` | `cargo audit bin` no binário que a imagem leva (a lista que o cargo-auditable embute), Trivy na imagem e SBOM do Syft |
+| Todo dia, 04:11 UTC | `advisories.yml` | `cargo deny check`, `cargo audit` no `Cargo.lock` e `npm audit`, contra bancos novos. Se falhar, abre (ou comenta em) uma issue com o rótulo `advisory` |
+| Toda segunda | `scheduled-security.yml` | `cargo deny check`, `npm audit`, fuzzing longo e SBOMs |
+| Na release | `release.yml` | binários nativos feitos com cargo-auditable (a lista vai dentro do `.node`) e `SHA256SUMS` de cada artefato |
+
+Quando uma checagem falha: atualizar o lock (`cargo update -p <crate>`
+costuma bastar) ou, só para uma exceção revisada, acrescentar o ID em
+`deny.toml` com o raciocínio e a data de revisão. Localmente:
+`cargo deny check`, `cargo audit --deny warnings` e
+`scripts/ci/audit-bin.sh <binário>` (precisa de cargo-audit 0.23.0).
