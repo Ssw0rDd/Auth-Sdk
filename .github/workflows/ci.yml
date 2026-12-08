@@ -180,6 +180,9 @@ jobs:
       - run: npm run build:ci --workspace @sdk-auth/oauth-node
       - run: npm run test --workspace @sdk-auth/oauth-node
       - run: npm run build:ci --workspace @sdk-auth/node
+      # The napi loaders are committed: a build must reproduce them, with the
+      # unpublished platform packages stripped.
+      - run: git diff --exit-code -- 'crates/*/index.js'
       - run: npm run test --workspace @sdk-auth/node
       # Delivery must always use the stored address, also through the BFF
       # adapters that now send in the background.
