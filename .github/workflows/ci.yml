@@ -29,7 +29,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test portable SDK without native system dependencies
         run: cargo test --locked --all-features
@@ -48,7 +50,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: rustup toolchain install 1.97.1 --profile minimal --component clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Lint each login method and store on its own
@@ -69,7 +73,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
       - run: rustup toolchain install 1.97.1 --profile minimal --component clippy,rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -82,8 +88,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -102,6 +110,15 @@ jobs:
       - run: npm run ui:build
       - name: Gzip budget of every published entry point
         run: npm run bundle:budget
+      - name: Every TypeScript tarball ships the files its package.json declares
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in bff browser ui; do
+            node scripts/release/verify-ts-package.mjs "packages/$name"
+          done
+      - name: Type-check the packed packages as a NodeNext consumer
+        run: node scripts/check-consumer-types.mjs
       - name: Pack and verify the BFF OpenAPI consumer contract
         shell: bash
         run: |
@@ -149,10 +166,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -180,7 +199,7 @@ jobs:
               const fs = require("node:fs")
               const result = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[0]
               const paths = result.files.map(({ path }) => path)
-              if (!paths.includes("index.d.ts") || !paths.some((path) => path.endsWith(".node"))) {
+              if (!paths.includes("index.d.ts") || !paths.includes("loader.cjs") || !paths.some((path) => path.endsWith(".node"))) {
                 throw new Error(`incomplete native package: ${paths.join(",")}`)
               }
             ' <(cd "${package_dir}" && npm pack --dry-run --json)
@@ -203,10 +222,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -224,7 +245,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Build for linux/amd64 and linux/arm64
         run: |
           docker buildx create --use --name sdk-auth-builder
@@ -241,6 +264,7 @@ jobs:
             -e SDK_AUTH_PUBLIC_ORIGIN=https://app.example \
             -e SDK_AUTH_REALM_ID=0192f0c4-5b1e-7c4a-9d2e-3f4a5b6c7d8e \
             -e SDK_AUTH_BFF_KEY_B64="$(key)" -e SDK_AUTH_BFF_INDEX_KEY_B64="$(key)" \
+            -e SDK_AUTH_NETWORK_HASH_KEY_B64="$(key)" \
             sdk-auth-server:ci
           status=starting
           for _ in $(seq 60); do
@@ -252,12 +276,45 @@ jobs:
           test "$status" = healthy
           curl --fail --silent --show-error http://127.0.0.1:8080/readyz
           test "$(docker inspect --format '{{.Config.User}}' sdk-auth-server:ci)" = 65532:65532
+      # Scanners are downloaded at a pinned version and checked against a
+      # SHA-256 pinned here (from the release's checksums file), not against
+      # a file fetched from the same place.
+      - name: Install Trivy and Syft (pinned, checksum verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="${RUNNER_TEMP}/scan-tools"
+          mkdir -p "${tools}"
+          fetch() {
+            url="$1"; sha="$2"; file="${tools}/$(basename "${url}")"
+            curl --fail --silent --show-error --location --output "${file}" "${url}"
+            echo "${sha}  ${file}" | sha256sum --check --strict -
+            tar -xzf "${file}" -C "${tools}"
+          }
+          fetch https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          fetch https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+          echo "${tools}" >> "${GITHUB_PATH}"
+      - name: Scan the image (fails on HIGH or CRITICAL with a fix available)
+        run: |
+          trivy image --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 sdk-auth-server:ci
+      - name: SBOM of the image
+        run: |
+          mkdir -p sbom
+          syft docker:sdk-auth-server:ci --output cyclonedx-json=sbom/sdk-auth-server-image.cdx.json --output spdx-json=sbom/sdk-auth-server-image.spdx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: sdk-auth-server-image-sbom
+          path: sbom/
+          if-no-files-found: error
 
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
       - run: rustup toolchain install 1.94.0 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -309,13 +366,15 @@ jobs:
       # A missing service URL fails the run instead of skipping the tests.
       SDK_AUTH_REQUIRE_SERVICES: "1"
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
       - run: rustup toolchain install 1.97.1 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Each PostgreSQL test creates and drops its own database on the service.
       - run: cargo +1.97.1 test --locked -p sdk-auth-postgres -p sdk-auth-redis -p sdk-auth-migrate
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
@@ -337,7 +396,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Configure OpenSSL on macOS
         if: runner.os == 'macOS'
         shell: bash
@@ -365,7 +426,7 @@ jobs:
           "$root\bin" >> $env:GITHUB_PATH
           Write-Output "OpenSSL in $root, import libraries in $($lib.DirectoryName)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - run: cargo test --locked --workspace --all-features
@@ -379,7 +440,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo check --locked -p sdk-auth-wasm --target wasm32-unknown-unknown
 
@@ -387,7 +450,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
@@ -400,7 +465,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: cargo install cargo-deny --version 0.22.3 --locked
       # deny.toml is the only advisory exception list (RISK-001, RISK-003). Every other
       # advisory, yanked crate, license or source problem remains fatal.
@@ -418,7 +485,7 @@ jobs:
               exit 1
             fi
           fi
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - run: npm install --global --ignore-scripts npm@11.16.0
@@ -428,13 +495,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
       - run: rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install cargo-llvm-cov --version 0.9.4 --locked
       - run: cargo llvm-cov --locked --workspace --all-features --ignore-filename-regex 'sdk-auth-(node|wasm|testing|memory|sqlite|postgres|redis|migrate|error|types)|sdk-auth-core[/\\]src[/\\](facades|sdk)\.rs|sdk-auth-webauthn[/\\]src' --fail-under-lines 90 --lcov --output-path lcov.info
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage
           path: lcov.info

@@ -151,8 +151,13 @@ jobs:
       - name: Build and pack the TypeScript packages
         run: |
           set -euo pipefail
+          # The repo .npmrc sets ignore-scripts=true, so `npm pack` never runs
+          # `prepack`: build explicitly, then refuse a tarball that lacks a file
+          # its package.json points at (dist/*.js, dist/*.d.ts, openapi.yaml).
+          npm run build
           for name in bff browser ui; do
-            npm pack --silent --pack-destination dist/tarballs --workspace "@sdk-auth/$name"
+            tarball="$(npm pack --silent --ignore-scripts --pack-destination dist/tarballs --workspace "@sdk-auth/$name" | tail -n 1)"
+            node scripts/release/verify-ts-package.mjs "packages/$name" "dist/tarballs/$tarball"
           done
       - name: Checksums, SBOMs and sizes
         run: |
