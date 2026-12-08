@@ -1,0 +1,67 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { randomBytes, randomUUID } = require('node:crypto');
+const { mkdtemp, rm, rmdir } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { NodeAuthService, migrateSqlite } = require(process.env.SDK_AUTH_NODE_BINDING || '..');
+
+// Options that reach the native service from the BFF: the hashing pool and the
+// session floor. Out-of-range values must be refused at construction.
+async function exercise(database) {
+  migrateSqlite(database);
+  const options = {
+    sqlitePath: database,
+    activeKeyId: 'test-only',
+    vaultKeys: [{ keyId: 'test-only', material: randomBytes(32) }],
+  };
+  for (const extra of [{ maxConcurrentHashes: 0 }, { maxConcurrentHashes: 257 }]) {
+    assert.throws(() => new NodeAuthService({ ...options, ...extra }), /maxConcurrentHashes/);
+  }
+  for (const extra of [{ hashQueueTimeoutMs: 99 }, { hashQueueTimeoutMs: 30001 }]) {
+    assert.throws(() => new NodeAuthService({ ...options, ...extra }), /hashQueueTimeoutMs/);
+  }
+  assert.throws(() => new NodeAuthService({ ...options, sessionIssuedAfter: 'yesterday' }), /sessionIssuedAfter/);
+  const ahead = new Date(Date.now() + 10 * 60_000).toISOString();
+  assert.throws(() => new NodeAuthService({ ...options, sessionIssuedAfter: ahead }), /more than 5 minutes/);
+
+  const realm = randomUUID();
+  const password = 'a strong native hash options password';
+  const limited = new NodeAuthService({ ...options, maxConcurrentHashes: 1, hashQueueTimeoutMs: 5000 });
+  let token;
+  try {
+    const user = await limited.register(realm, 'floor@example.test', password);
+    await limited.verifyEmail(realm, user.verificationToken);
+    const login = await limited.login(realm, 'floor@example.test', password, false);
+    assert.equal(login.kind, 'authenticated');
+    token = login.authentication.accessToken;
+    assert.equal(typeof await limited.validateAccess(realm, token), 'string');
+  } finally {
+    await limited.close();
+  }
+  // A floor a few minutes ahead is accepted and rejects every earlier session.
+  const floored = new NodeAuthService({ ...options, sessionIssuedAfter: new Date(Date.now() + 120_000).toISOString() });
+  try {
+    await assert.rejects(floored.validateAccess(realm, token), /SESSION_REVOKED/);
+  } finally {
+    await floored.close();
+  }
+}
+
+if (process.argv[2] === '--fixture-child') {
+  exercise(process.argv[3]).catch((error) => { console.error(error); process.exitCode = 1; });
+} else {
+  test('hashing pool and session floor options are validated and applied', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'sdk-auth-hash-options-'));
+    const database = join(directory, 'auth.db');
+    try {
+      // A child process releases the SQLite handles on exit, before Windows cleanup.
+      await promisify(execFile)(process.execPath, [__filename, '--fixture-child', database], { timeout: 60_000 });
+    } finally {
+      for (const suffix of ['', '-wal', '-shm']) await rm(database + suffix, { force: true });
+      await rmdir(directory);
+    }
+  });
+}
