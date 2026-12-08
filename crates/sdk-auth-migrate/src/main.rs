@@ -951,7 +951,11 @@ async fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
-    match run().await {
+    let Ok(arguments) = parse_arguments() else {
+        eprintln!("sdk-auth-migrate: invalid arguments\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    match run(arguments).await {
         Ok(rows) => {
             println!("migration complete: {rows} rows copied and verified");
             ExitCode::SUCCESS
@@ -963,8 +967,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<u64, AuthError> {
-    let arguments = parse_arguments()?;
+async fn run(arguments: Arguments) -> Result<u64, AuthError> {
     let database_url = env::var(&arguments.postgres_url_env).map_err(|_| {
         AuthError::new(
             ErrorCode::Misconfigured,
@@ -1029,10 +1032,10 @@ fn parse_arguments() -> Result<Arguments, AuthError> {
     })
 }
 
+const USAGE: &str = "Usage: sdk-auth-migrate sqlite-to-postgres --sqlite <path> [--postgres-url-env <name>] [--allow-insecure-localhost]";
+
 fn print_usage() {
-    println!(
-        "Usage: sdk-auth-migrate sqlite-to-postgres --sqlite <path> [--postgres-url-env <name>] [--allow-insecure-localhost]"
-    );
+    println!("{USAGE}");
 }
 
 fn valid_env_name(value: &str) -> bool {
