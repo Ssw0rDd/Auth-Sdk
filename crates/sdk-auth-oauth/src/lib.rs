@@ -263,6 +263,42 @@ mod tests {
     }
 
     #[test]
+    fn unusable_provider_identities_are_rejected() {
+        for (id, login) in [(0, "octo"), (7, ""), (7, "bad\nlogin")]
+            .into_iter()
+            .map(|(id, login)| (id, login.to_owned()))
+            .chain([(7, "l".repeat(256))])
+        {
+            let rejected = map_github_identity(GitHubIdentity {
+                id,
+                login,
+                emails: Vec::new(),
+            });
+            assert_eq!(
+                rejected.err().map(|e| e.code()),
+                Some(ErrorCode::TokenInvalid)
+            );
+        }
+        for (provider_id, issuer, subject) in [
+            ("", "https://issuer.example", "subject"),
+            ("custom", "", "subject"),
+            ("custom", "https://issuer.example", ""),
+        ] {
+            let rejected = map_oidc_claims(OidcClaims {
+                provider_id: provider_id.to_owned(),
+                issuer: issuer.to_owned(),
+                subject: subject.to_owned(),
+                email: None,
+                email_evidence: EmailEvidenceGrade::Authoritative,
+            });
+            assert_eq!(
+                rejected.err().map(|e| e.code()),
+                Some(ErrorCode::InvalidInput)
+            );
+        }
+    }
+
+    #[test]
     fn oidc_subject_stays_stable_when_the_email_changes() -> Result<(), AuthError> {
         let first = map_oidc_claims(OidcClaims {
             provider_id: "google".to_owned(),

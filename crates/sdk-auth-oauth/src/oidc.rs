@@ -824,6 +824,117 @@ mod tests {
     }
 
     #[test]
+    fn compact_jwt_claims_are_read_strictly() -> Result<(), AuthError> {
+        // `{}` . `{"tid":"tenant","n":1}` . opaque signature
+        let token = "e30.eyJ0aWQiOiJ0ZW5hbnQiLCJuIjoxfQ.c2ln";
+        assert_eq!(jwt_string_claim(token, "tid")?, Some("tenant".to_owned()));
+        assert_eq!(jwt_string_claim(token, "absent")?, None);
+        // A number is never coerced into a tenant id.
+        assert!(jwt_string_claim(token, "n").is_err());
+        assert!(jwt_string_claim(&format!("{token}.extra"), "tid").is_err());
+        assert!(jwt_string_claim("e30..c2ln", "tid").is_err());
+        assert_eq!(decode_base64url("-_8"), Ok(vec![0xFB, 0xFF]));
+        for foreign in ["ab+c", "ab/c", "abc=", "", "é"] {
+            assert!(decode_base64url(foreign).is_err(), "{foreign:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn microsoft_key_metadata_is_refused_unless_tenant_scoped_and_unique() {
+        let personal =
+            "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0";
+        for keys in [
+            serde_json::json!([]),
+            serde_json::json!([{"kid": "a", "issuer": "https://evil.example/v2.0"}]),
+            serde_json::json!([{"kid": "a", "issuer": "https://login.microsoftonline.com/common/v2.0"}]),
+            serde_json::json!([{"kid": "a", "issuer": personal}, {"kid": "a", "issuer": personal}]),
+        ] {
+            let document = serde_json::json!({ "keys": keys });
+            assert!(
+                microsoft_signing_key_issuers(&document).is_err(),
+                "{document}"
+            );
+        }
+        assert!(!valid_microsoft_key_issuer(
+            "https://login.microsoftonline.com/a/b/v2.0"
+        ));
+        assert!(!microsoft_https_endpoint("not a url"));
+        assert!(!microsoft_https_endpoint(
+            "http://login.microsoftonline.com/common/oauth2/v2.0/token"
+        ));
+        assert!(!microsoft_https_endpoint(
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token?x=1"
+        ));
+        assert!(microsoft_https_endpoint(
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+        ));
+        // Only the two multi-tenant authorities use template discovery.
+        assert!(is_microsoft_multi_authority(
+            "https://login.microsoftonline.com/common/v2.0"
+        ));
+        assert!(!is_microsoft_multi_authority(
+            "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
+        ));
+    }
+
+    /// An offline custom provider. Each `?` shares its line with executed
+    /// code, so the fixture adds no unreachable lines to the report.
+    fn corp_provider(requested: &[&str]) -> Result<OidcProvider, AuthError> {
+        let scopes = requested.iter().map(|scope| (*scope).to_owned()).collect();
+        let (issuer, secret) = ("https://id.example.com", SecretString::new("corp-secret"));
+        let redirect = "https://app.example.com/auth/corp/callback";
+        let config = OidcProviderConfig::new("corp", issuer, "corp", secret, redirect, scopes)?;
+        offline_provider(config)
+    }
+
+    #[test]
+    fn an_explicit_openid_scope_is_sent_once() -> Result<(), AuthError> {
+        let provider = corp_provider(&["openid", "email"])?;
+        assert_eq!(provider.provider_id(), "corp");
+        let request = ProviderAuthorizationRequest {
+            state: SecretString::new("state-state-state-state-state-state-state-state"),
+            nonce: SecretString::new("nonce-nonce-nonce-nonce-nonce-nonce-nonce"),
+            pkce_verifier: SecretString::new("verifier-verifier-verifier-verifier-verifier-1234"),
+        };
+        let scopes = scope_values(&provider.authorization_url(request)?);
+        assert_eq!(scopes.iter().filter(|scope| *scope == "openid").count(), 1);
+        assert!(scopes.iter().any(|scope| scope == "email"));
+        Ok(())
+    }
+
+    /// Polls a future once. The refusals below return before any I/O, so no
+    /// runtime and no network are involved.
+    fn poll_once<F: std::future::Future>(future: F) -> std::task::Poll<F::Output> {
+        let future = std::pin::pin!(future);
+        future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+
+    #[test]
+    fn malformed_callback_values_are_refused_before_the_token_request() -> Result<(), AuthError> {
+        let provider = corp_provider(&[])?;
+        let good_nonce = "nonce-nonce-nonce-nonce-nonce-nonce-nonce";
+        let good_verifier = "verifier-verifier-verifier-verifier-verifier-1234";
+        for (code, nonce, verifier) in [
+            ("", good_nonce, good_verifier),
+            ("authorization-code", "short-nonce", good_verifier),
+            ("authorization-code", good_nonce, "short-verifier"),
+        ] {
+            let outcome = poll_once(provider.exchange_code(ProviderCodeExchange {
+                code: SecretString::new(code),
+                nonce: SecretString::new(nonce),
+                pkce_verifier: SecretString::new(verifier),
+            }));
+            assert_eq!(
+                outcome.map(|result| result.err().map(|error| error.code())),
+                std::task::Poll::Ready(Some(ErrorCode::TokenInvalid)),
+                "{code:?} / {nonce:?} / {verifier:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn provider_email_claim_is_not_always_registration_evidence() {
         use EmailEvidenceGrade::{Authoritative, Hint, ProviderVerified};
         let google = "https://accounts.google.com";
