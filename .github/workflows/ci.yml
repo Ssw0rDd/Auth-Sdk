@@ -427,6 +427,35 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The Redis and PostgreSQL tests of the workspace (the axum blob store and
+    # browser routes among them) run here too, instead of skipping.
+    services:
+      postgres:
+        image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_USER: sdk_auth
+          POSTGRES_PASSWORD: sdk_auth_test
+          POSTGRES_DB: sdk_auth
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sdk_auth -d sdk_auth"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:8@sha256:0bcd6f821eb9c2f05eb90b2442f3dde12785a76d006f57b1c524a2ced486ff96
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SDK_AUTH_TEST_POSTGRES_URL: postgres://sdk_auth:sdk_auth_test@127.0.0.1:5432/sdk_auth
+      SDK_AUTH_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      SDK_AUTH_REQUIRE_SERVICES: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
@@ -434,16 +463,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install cargo-llvm-cov --version 0.9.4 --locked
       # The per-file summary prints before the gate, so a run under the
-      # threshold still shows where the uncovered lines are.
+      # threshold still shows where the uncovered lines are. The gate covers
+      # the project's own logic: bindings (node, oauth-node, wasm), concrete
+      # stores and test support stay out, as docs/QUALITY_GATES.md says.
       - name: Measure coverage
         env:
-          IGNORE: 'sdk-auth-(node|wasm|testing|memory|sqlite|postgres|redis|migrate|error|types)|sdk-auth-core[/\\]src[/\\](facades|sdk)\.rs|sdk-auth-webauthn[/\\]src'
+          IGNORE: 'sdk-auth-(node|oauth-node|wasm|testing|memory|sqlite|postgres|redis|migrate|error|types)|sdk-auth-core[/\\]src[/\\](facades|sdk)\.rs|sdk-auth-webauthn[/\\]src'
         run: |
           cargo llvm-cov --locked --workspace --all-features --no-report
           cargo llvm-cov report --ignore-filename-regex "$IGNORE" --summary-only
           cargo llvm-cov report --ignore-filename-regex "$IGNORE" --fail-under-lines 90 --lcov --output-path lcov.info
+      # Also under the threshold: lcov.info is what shows the missed lines.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
         with:
           name: coverage
           path: lcov.info
-          if-no-files-found: error
+          if-no-files-found: warn
