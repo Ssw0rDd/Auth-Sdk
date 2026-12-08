@@ -15,8 +15,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::http::{SameSite, random_token, seconds_until_floor};
 use super::password::{StoredTrustedDevice, retire_trusted_device};
-use super::{LEASE, Shared, State, rejected, request_rejected, unavailable};
-use crate::response::{empty, json};
+use super::{Failure, LEASE, Shared, State, failure, rejected, request_rejected, unavailable};
+use crate::response::{busy, empty, json};
 
 /// Keeps a lease-free read from drifting into the refresh window.
 const LEASE_FREE_MARGIN_SECONDS: i64 = 30;
@@ -206,8 +206,12 @@ pub(super) async fn current(Extract(state): Extract<Shared>, headers: HeaderMap)
             state.clear_session_cookie(&mut response);
             response
         }
-        // A store or database outage does not sign everyone out.
-        Err(_) => unavailable(),
+        // A store or database outage does not sign everyone out; a full
+        // pool only asks the browser to retry.
+        Err(error) => match failure(&error) {
+            Failure::Busy => busy(),
+            _ => unavailable(),
+        },
     }
 }
 

@@ -18,7 +18,7 @@ use super::session::install;
 use super::{
     Failure, LEASE, Shared, State, failure, invalid_request, request_rejected, unavailable,
 };
-use crate::response::{empty, json, problem, rate_limited};
+use crate::response::{busy, empty, json, problem, rate_limited};
 
 /// A password check that still needs a second factor.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -67,6 +67,7 @@ fn login_failure(error: &AuthError) -> Response {
     match failure(error) {
         Failure::RateLimited => rate_limited(1),
         Failure::Rejected => authentication_failed(),
+        Failure::Busy => busy(),
         Failure::InvalidInput | Failure::Unavailable => unavailable(),
     }
 }
