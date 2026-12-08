@@ -248,8 +248,11 @@ e `/logout/all`. `/capabilities` passou a anunciar `account.security`,
 
 - **Build:** multi-stage, com cross-compile no estágio de build (sem QEMU)
   para `linux/amd64` e `linux/arm64`.
-- **Runtime:** distroless `cc-debian12:nonroot`, usuário 65532, sem shell.
-  Funciona com sistema de arquivos somente leitura.
+- **Runtime:** distroless `cc-debian13:nonroot`, usuário 65532, sem shell.
+  Funciona com sistema de arquivos somente leitura. (Na 0.9 a base passou de
+  `cc-debian12` para `cc-debian13`: a imagem do Debian 12 ainda trazia o
+  `libssl3` 3.0.20, com o CVE-2026-84782, e o binário compilado no bookworm
+  roda na glibc 2.41 do Debian 13.)
 - **Saúde:** `HEALTHCHECK` com o próprio `sdk-auth-server health`.
 - **Imagens base:** fixadas por digest de índice multi-arquitetura. O
   Dependabot atualiza só os digests; a versão do Rust acompanha o

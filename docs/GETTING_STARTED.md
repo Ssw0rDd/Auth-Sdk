@@ -40,7 +40,8 @@ cargo test
 ```
 
 Full maintainer surface (includes WebAuthn, Node, etc.; `--all-features` also turns on
-the vendored OpenSSL build, so it needs Perl):
+the vendored OpenSSL build, so it needs Perl, or `OPENSSL_NO_VENDOR=1` plus an installed
+OpenSSL, see [Troubleshooting](TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows)):
 
 ```bash
 cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -91,7 +92,7 @@ PostgreSQL, or Redis.
 2. Open the store only after migrate — open refuses missing/incompatible schema.
 3. Pass the same vault key material into crypto composition.
 
-## Node + BFF + browser (0.8)
+## Node + BFF + browser
 
 Recommended composition is documented in
 [integrations/node-typescript.md](integrations/node-typescript.md):
@@ -137,12 +138,16 @@ done
 npm install ../path/to/tarballs/*.tgz
 ```
 
-Set `NAPI_RS_NATIVE_LIBRARY_PATH` to the `.node` file you built. Then this
-`node:http` server does sign-up, email verification, sign-in and
-`GET /auth/session` on `http://localhost:3000`, with SQLite and in-memory
-browser state:
+Save this as `app.mjs` in your app's folder (the one you ran `npm install` in).
+The `.mjs` extension makes Node load it as an ES module, with no
+`package.json` change and no TypeScript step, on Node 22 and later. It is a
+`node:http` server that does sign-up, email verification, sign-in and
+`GET /auth/session` on `http://localhost:3100`, with SQLite and in-memory
+browser state. The port is 3100 because 3000 is often taken; run it with
+`PORT=3200 node app.mjs` (or any free port) to change it, and the public
+origin follows.
 
-```ts
+```js
 import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { NodeAuthService, migrateSqlite } from '@sdk-auth/node'
@@ -153,8 +158,15 @@ import {
 import { createNodeAuthBackend, createNodeRegistrationBackend } from '@sdk-auth/bff/node'
 import { CLIENT_ADDRESS_HEADER, toNodeHandler } from '@sdk-auth/bff/adapters'
 
-const origin = 'http://localhost:3000'
+const port = Number(process.env.PORT ?? 3100)
+const origin = `http://localhost:${port}`
 const realmId = '018f47a2-97e5-7b68-a8f4-58c33d3a6f10'
+// DEV ONLY: prints the verification token instead of emailing it. The token
+// is a credential: a real app emails it and never logs it.
+const mailer = {
+  sendVerification: async (email, token) =>
+    console.log(`verification token for ${email}: ${token}`),
+}
 const vaultKey = randomBytes(32)   // development only: production keys come from a secret manager
 const networkKey = randomBytes(32)
 
@@ -189,8 +201,53 @@ createServer((req, res) => {
   if (req.url?.startsWith('/auth/')) return void handle(req, res)
   res.statusCode = 404
   res.end()
-}).listen(3000, '127.0.0.1')
+}).listen(port, '127.0.0.1', () => console.log(`listening on ${origin}`))
 ```
+
+Run it. The native binding must be found: set `NAPI_RS_NATIVE_LIBRARY_PATH` to
+the `.node` file you built, and on Windows put OpenSSL's `bin` folder on `PATH`
+(see [Troubleshooting](TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows)):
+
+```bash
+NAPI_RS_NATIVE_LIBRARY_PATH=/path/to/sdk-auth-node.<platform>.node node app.mjs
+```
+
+```powershell
+$env:NAPI_RS_NATIVE_LIBRARY_PATH = 'C:\path\to\sdk-auth-node.win32-x64-msvc.node'
+node app.mjs
+```
+
+### Testing without a front end
+
+With the server running, `curl` can do the whole sign-up and sign-in. Every
+`POST` carries the CSRF token from `GET /auth/csrf` in `x-csrf-token` and an
+`Origin` equal to the public origin. The cookie jar keeps the CSRF cookie and
+the session cookie. Replace the two placeholders: pick a long passphrase, and
+copy the verification token that `app.mjs` printed after the register call.
+
+```bash
+PORT=${PORT:-3100}
+BASE=http://127.0.0.1:$PORT
+ORIGIN=http://localhost:$PORT
+EMAIL=ada@example.com
+PASSPHRASE='<a long passphrase>'
+
+CSRF=$(curl -s -c jar "$BASE/auth/csrf" | sed -n 's/.*"csrfToken":"\([^"]*\)".*/\1/p')
+post() {
+  curl -s -b jar -c jar -H "x-csrf-token: $CSRF" -H "Origin: $ORIGIN" \
+    -H 'content-type: application/json' -w ' -> %{http_code}\n' -d "$2" "$BASE$1"
+}
+
+post /auth/register "{\"email\":\"$EMAIL\",\"password\":\"$PASSPHRASE\"}"   # -> 204
+# Read the token in the app's console, then:
+post /auth/email/verify '{"token":"<token printed by app.mjs>"}'              # -> 204
+post /auth/password "{\"email\":\"$EMAIL\",\"password\":\"$PASSPHRASE\"}"        # -> 204
+curl -s -b jar -H "Origin: $ORIGIN" "$BASE/auth/session"                      # -> {"authenticated":true,...}
+```
+
+The cookies are named `ska-dev-*` here because the origin is `http` on
+localhost; on a public `https` origin they use the `__Host-` prefix. Delete
+`jar` and `auth.db` when you are done.
 
 Serve your front end from the same origin, so the browser's `Origin` matches
 (see [Troubleshooting](TROUBLESHOOTING.md#403-request_rejected)). Before
@@ -225,6 +282,6 @@ backup; see [CONFIGURATION.md](CONFIGURATION.md).
 ## Next steps
 
 - Wire production secrets and OAuth callbacks → [CONFIGURATION.md](CONFIGURATION.md)
-- Upgrading from 0.7 → [MIGRATION-0.8.md](MIGRATION-0.8.md); older notes in [MIGRATION-0.7.md](MIGRATION-0.7.md)
+- Upgrading from 0.8 → [MIGRATION-0.9.md](MIGRATION-0.9.md); from 0.7 → [MIGRATION-0.8.md](MIGRATION-0.8.md); older notes in [MIGRATION-0.7.md](MIGRATION-0.7.md)
 - Threat model and security policy → [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](../SECURITY.md)
 - Contribute and run quality gates → [CONTRIBUTING.md](../CONTRIBUTING.md)

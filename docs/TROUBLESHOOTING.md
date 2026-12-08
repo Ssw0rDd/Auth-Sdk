@@ -73,7 +73,7 @@ default `cargo test` workspace members build without it. You have three routes:
 
 | Route | How | Needs |
 |---|---|---|
-| Link an installed OpenSSL | The plain build; set `OPENSSL_DIR`, or `OPENSSL_INCLUDE_DIR` and `OPENSSL_LIB_DIR`, when it is not found | OpenSSL 3 or later: headers and libraries to build, the shared libraries to run |
+| Link an installed OpenSSL | The plain build; when it is not found, set `OPENSSL_DIR` (a prefix with `include` and `lib`, as on Linux and macOS) or `OPENSSL_INCLUDE_DIR` and `OPENSSL_LIB_DIR`. The Windows installer keeps its libraries in `libVCdMD`, so it needs the second form: [steps](#could-not-find-directory-of-openssl-installation) | OpenSSL 3 or later: headers and libraries to build, the shared libraries to run |
 | Compile OpenSSL in | `--features vendored-openssl` (Node binding), `passkey-vendored-openssl` (`sdk-auth` crate) | Perl and a C compiler. On Windows: Strawberry Perl and the Visual Studio Build Tools C++ workload. NASM is optional |
 | No OpenSSL | `--no-default-features` (Node binding), or leave `passkey` off | Nothing, and you get no passkeys |
 
@@ -115,10 +115,19 @@ headers) is missing.
   ```
 
   `MD` holds the libraries for the dynamic C runtime, which the Rust MSVC
-  targets use. When the app runs, the same `bin` folder must be on `PATH`, or
+  targets use. `OPENSSL_DIR=C:Program FilesOpenSSL-Win64` alone fails with
+  `OpenSSL libdir ... does not contain the required files`, because that
+  folder's own `lib` has no library files, only the `VC` subfolders. When the app runs, the same `bin` folder must be on `PATH`, or
   its DLLs must sit next to the `.node` file. Otherwise the loader reports
   [`SDK_AUTH_NATIVE_BINDING_UNLOADABLE`](#sdk_auth_native_binding_unloadable).
   Building with `--features vendored-openssl` avoids both steps.
+
+- Any build that turns on a vendored feature (`--features vendored-openssl`,
+  `passkey-vendored-openssl`, or `--all-features`) compiles OpenSSL from
+  source, which needs Perl. To link the installed OpenSSL instead, keep the
+  variables above and add `OPENSSL_NO_VENDOR=1` (PowerShell:
+  `$env:OPENSSL_NO_VENDOR = '1'`; Git Bash: `export OPENSSL_NO_VENDOR=1`).
+  `openssl-sys` then skips the vendored build.
 
 ### `Command 'perl' not found. Is perl installed?`
 

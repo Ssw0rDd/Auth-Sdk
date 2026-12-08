@@ -43,6 +43,8 @@ docker compose ps        # sdk-auth becomes "healthy"
 curl -fsS http://127.0.0.1:8080/readyz
 ```
 
+The image is tagged `sdk-auth-server:example`, so a build here never replaces another `sdk-auth-server` tag you have.
+
 `.env` and `.env.keys` are ignored by git. `.env.keys` holds paths and the
 realm id, never a key.
 

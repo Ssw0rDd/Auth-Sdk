@@ -1,6 +1,6 @@
 # Integração Node.js + TypeScript
 
-Esta é a composição recomendada para 0.7: Rust cuida das regras e persistência,
+Esta é a composição recomendada: Rust cuida das regras e persistência,
 o binding N-API faz somente tradução, o BFF possui cookies/CSRF e TypeScript
 conecta o framework HTTP e a UI.
 

@@ -189,9 +189,10 @@ Production BFF stores must use `@sdk-auth/bff/stores` (`createEncryptedBffStores
 | [Local development](docs/LOCAL_DEVELOPMENT.md) | npm scripts, tests, Postgres/Redis, pentest |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Native binding and OpenSSL builds, cookies on http, 403/404/429/503, startup guards |
 | [Contributing](CONTRIBUTING.md) | Quality gates and PR expectations |
-| [Node + TypeScript integration](docs/integrations/node-typescript.md) | Recommended 0.8 stack |
+| [Node + TypeScript integration](docs/integrations/node-typescript.md) | Recommended stack |
 | [Browser + React](docs/integrations/browser-react.md) | Frontend wiring |
 | [Other languages](docs/integrations/other-languages.md) | Sidecar / proxy hosts |
+| [Migration 0.8 → 0.9](docs/MIGRATION-0.9.md) | Hardening breaking changes: Argon2 queue, headers, server and BFF guards |
 | [Migration 0.7 → 0.8](docs/MIGRATION-0.8.md) | Security and performance breaking changes, schema v14 |
 | [Migration 0.6 → 0.7](docs/MIGRATION-0.7.md) | Schema and ops migration |
 | [Architecture & audits](docs/) | ADR, threat model, version audits |

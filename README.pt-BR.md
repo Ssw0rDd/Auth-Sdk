@@ -189,9 +189,10 @@ Em produção, use `@sdk-auth/bff/stores` (`createEncryptedBffStores`) sobre um 
 | [Local development](docs/LOCAL_DEVELOPMENT.md) | Scripts npm, testes, Postgres/Redis, pentest |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Binding nativo e builds com OpenSSL, cookies em http, 403/404/429/503, guardas de inicialização (em inglês) |
 | [Contributing](CONTRIBUTING.md) | Quality gates e expectativas de PR |
-| [Integração Node + TypeScript](docs/integrations/node-typescript.md) | Stack recomendada 0.8 |
+| [Integração Node + TypeScript](docs/integrations/node-typescript.md) | Stack recomendada |
 | [Browser + React](docs/integrations/browser-react.md) | Wiring do frontend |
 | [Outras linguagens](docs/integrations/other-languages.md) | Host sidecar / proxy |
+| [Migração 0.8 → 0.9](docs/MIGRATION-0.9.md) | Quebras do endurecimento: fila do Argon2, cabeçalhos, guardas do servidor e do BFF |
 | [Migração 0.7 → 0.8](docs/MIGRATION-0.8.md) | Quebras de segurança e desempenho, esquema v14 |
 | [Migração 0.6 → 0.7](docs/MIGRATION-0.7.md) | Schema e operações |
 | [Arquitetura e auditorias](docs/) | ADR, threat model, audits por versão |
