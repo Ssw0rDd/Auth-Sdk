@@ -77,7 +77,11 @@ email_address = "0.2.9"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 http-body-util = "0.1.5"
 insta = { version = "1.43.2", features = ["json"] }
-napi = { version = "3.4.0", default-features = false, features = ["napi8", "tokio_rt"] }
+# `dyn-symbols` (napi's default, and the only mode on Windows) looks the N-API
+# functions up in the host process when the addon loads. Without it, Linux and
+# macOS link them as undefined symbols, which a cdylib may carry but the unit
+# test executable cannot: there is no Node process to provide them.
+napi = { version = "3.4.0", default-features = false, features = ["dyn-symbols", "napi8", "tokio_rt"] }
 napi-build = "2.2.3"
 napi-derive = "3.3.0"
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
