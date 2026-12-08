@@ -47,6 +47,7 @@ contract_tests! {
         account_contract::exercise_passwordless_account(store.clone(), store)
     };
     session_issued_after_floor => |store, database| auth_contract::restore_floor(store);
+    trusted_device_floor => |store, database| auth_contract::trusted_device_floor(store);
     auth_contract_core => |store, database| async {
         auth_contract::exercise_contract(auth_contract::service(shared(store))?).await
     };
@@ -88,6 +89,9 @@ contract_tests! {
         session_contract::exercise_parallel_refresh_single_winner(shared(store))
     };
     purge_expired => |store, database| session_contract::exercise_purge_expired(shared(store));
+    logout_with_expired_access => |store, database| {
+        session_contract::exercise_logout_with_expired_access(shared(store))
+    };
     federation => |store, database| federation_contract::federation_contract(store);
     flow => |store, database| flow_contract::exercise(store);
     flow_password => |store, database| async {

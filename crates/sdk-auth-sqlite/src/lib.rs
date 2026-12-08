@@ -1978,6 +1978,24 @@ impl SessionStore for SqliteAuthStore {
         Ok(Some(validation))
     }
 
+    async fn find_access_session(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(UserId, SessionId)>, AuthError> {
+        self.read(move |connection| {
+            let found = connection.query_row(
+                "SELECT s.user_id,s.id FROM access_tokens a JOIN sessions s ON s.realm_id=a.realm_id AND s.id=a.session_id WHERE a.realm_id=?1 AND a.digest=?2 AND s.revoked_at IS NULL AND s.expires_at>?3",
+                params![realm_id.to_string(), digest.as_bytes().as_slice(), ts(now)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional().map_err(storage)?;
+            found
+                .map(|(user_id, session_id)| Ok((UserId::parse(&user_id)?, SessionId::parse(&session_id)?)))
+                .transpose()
+        }).await
+    }
+
     async fn is_flow_receipt_refresh_active(
         &self,
         realm_id: RealmId,

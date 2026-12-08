@@ -310,6 +310,89 @@ pub async fn exercise_parallel_refresh_single_winner(
     Ok(())
 }
 
+/// Logout with an expired access token still ends its session. Only a
+/// genuine token of this realm does; a second logout changes nothing.
+pub async fn exercise_logout_with_expired_access(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(start()?));
+    let service = service(
+        store,
+        clock.clone(),
+        AuthConfig {
+            access_token_ttl: Duration::minutes(15),
+            ..AuthConfig::default()
+        },
+    )?;
+    let realm_id = RealmId::new();
+    let first = sign_in(&service, realm_id).await?;
+    let expired = access_token(&first);
+    clock.advance(Duration::minutes(16))?;
+    let logout = async |realm_id: RealmId, token: &SecretString| {
+        service
+            .logout(realm_id, token)
+            .await
+            .map_err(|error| error.code())
+    };
+    assert_eq!(
+        service
+            .validate_access(realm_id, &expired)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.code()),
+        Err(ErrorCode::TokenInvalid),
+        "the access token has expired"
+    );
+
+    // Another realm, a forged token and an empty one end nothing.
+    assert_eq!(
+        logout(RealmId::new(), &expired).await,
+        Err(ErrorCode::TokenInvalid)
+    );
+    assert_eq!(
+        logout(realm_id, &SecretString::new("forged-access-token-value")).await,
+        Err(ErrorCode::TokenInvalid)
+    );
+    assert_eq!(
+        logout(realm_id, &SecretString::new("")).await,
+        Err(ErrorCode::TokenInvalid)
+    );
+    let second = refresh(&service, realm_id, &refresh_token(&first))
+        .await
+        .map_err(unexpected)?;
+
+    // The genuine token of this realm ends the session after expiry, even
+    // an access token older than the latest rotation.
+    clock.advance(Duration::minutes(16))?;
+    assert_eq!(logout(realm_id, &expired).await, Ok(()));
+    assert_eq!(
+        refresh(&service, realm_id, &refresh_token(&second))
+            .await
+            .map(|_| ()),
+        Err(ErrorCode::SessionRevoked),
+        "the refresh token dies with the session"
+    );
+
+    // Idempotent: a second logout is refused and changes nothing.
+    assert_eq!(
+        logout(realm_id, &access_token(&second)).await,
+        Err(ErrorCode::TokenInvalid)
+    );
+    assert_eq!(
+        refresh(&service, realm_id, &refresh_token(&second))
+            .await
+            .map(|_| ()),
+        Err(ErrorCode::SessionRevoked)
+    );
+
+    // Other sessions of the account are untouched.
+    let other = login(&service, realm_id).await?;
+    service
+        .validate_access(realm_id, &access_token(&other))
+        .await?;
+    Ok(())
+}
+
 /// Purge removes what nobody can use and keeps live sessions working.
 pub async fn exercise_purge_expired(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
     let t0 = start()?;
@@ -423,4 +506,5 @@ session_tests! {
     reuse_without_grace => exercise_refresh_reuse_without_grace,
     parallel_refresh => exercise_parallel_refresh_single_winner,
     purge_expired => exercise_purge_expired,
+    logout_with_expired_access => exercise_logout_with_expired_access,
 }

@@ -150,14 +150,15 @@ impl AuthService {
                 policy: self.config.signup_network_attempts,
             });
         }
-        let decision = self
-            .record_keys(request.realm_id, &keys, self.clock.now())
-            .await?;
+        let now = self.clock.now();
+        let decision = self.record_keys(request.realm_id, &keys, now).await?;
         if matches!(decision, AttemptDecision::BlockedUntil(_)) {
             return Err(rate_limited());
         }
-        let now = self.clock.now();
-        let password_hash = self.hash_password(&request.password).await?;
+        let hashed = self.hash_password(&request.password).await;
+        let password_hash = self
+            .unless_hashing_busy(request.realm_id, &keys, now, hashed)
+            .await?;
         let token = self.token_generator.generate()?;
         let challenge = OneTimeChallenge {
             digest: digest_token(&token),
@@ -863,7 +864,9 @@ impl AuthService {
             .find_password_user_by_email(request.realm_id, email.normalized())
             .await?;
         let Some(stored) = stored else {
-            self.fake_verify_password(&request.password).await?;
+            let checked = self.fake_verify_password(&request.password).await;
+            self.unless_hashing_busy(request.realm_id, &keys, now, checked)
+                .await?;
             return Err(AuthError::invalid_credentials());
         };
         // Keep the revision read with the verified hash, including across rehash.
@@ -871,11 +874,14 @@ impl AuthService {
         let revision = stored.revision;
         let stored = stored.stored;
         let Some(password_hash) = stored.password_hash.as_deref() else {
-            self.fake_verify_password(&request.password).await?;
+            let checked = self.fake_verify_password(&request.password).await;
+            self.unless_hashing_busy(request.realm_id, &keys, now, checked)
+                .await?;
             return Err(AuthError::invalid_credentials());
         };
+        let checked = self.verify_password(&request.password, password_hash).await;
         if !self
-            .verify_password(&request.password, password_hash)
+            .unless_hashing_busy(request.realm_id, &keys, now, checked)
             .await?
         {
             return Err(AuthError::invalid_credentials());
@@ -1121,6 +1127,10 @@ impl AuthService {
             .as_ref()
             .filter(|token| !token.is_empty())
         {
+            // A grant issued before the session floor is revoked here, so the
+            // commit below finds it invalid and the second factor is asked.
+            self.revoke_grants_before_floor(request.realm_id, stored.user.id, now)
+                .await?;
             let prepared = self.prepare_session(
                 &stored.user,
                 device.clone(),
@@ -2034,24 +2044,43 @@ impl AuthService {
     }
 
     /// Revokes the session associated with an access token.
+    ///
+    /// An access token that expired, or whose session went idle, still ends
+    /// its session: a client that logs out late must not leave a live refresh
+    /// token behind. An unknown token, one of another realm, or one whose
+    /// session is already revoked or over stays `TOKEN_INVALID` and changes
+    /// nothing.
     #[tracing::instrument(name = "sdk_auth.logout", skip_all)]
     pub async fn logout(
         &self,
         realm_id: RealmId,
         access_token: &SecretString,
     ) -> Result<(), AuthError> {
-        let validated = self.validate_access(realm_id, access_token).await?;
+        let (user_id, session_id) = match self.validate_access(realm_id, access_token).await {
+            Ok(validated) => (validated.user.id, validated.session.id),
+            Err(error) if error.code() == ErrorCode::TokenInvalid && !access_token.is_empty() => {
+                self.store
+                    .find_access_session(
+                        realm_id,
+                        digest_token_text(access_token),
+                        self.clock.now(),
+                    )
+                    .await?
+                    .ok_or(error)?
+            }
+            Err(error) => return Err(error),
+        };
         let now = self.clock.now();
         let _revoked = self
             .store
             .revoke_session(
                 realm_id,
-                validated.user.id,
-                validated.session.id,
+                user_id,
+                session_id,
                 now,
                 AuditRecord::succeeded_user_action(
                     realm_id,
-                    validated.user.id,
+                    user_id,
                     AuthEventKind::SessionRevoked,
                     now,
                 )
@@ -2779,29 +2808,35 @@ impl AuthService {
         validated: &AccessValidation,
         password: &SecretString,
     ) -> Result<String, AuthError> {
+        let realm_id = validated.user.realm_id;
         let subject = format!("reauth:{}", validated.user.id);
+        let now = self.clock.now();
         let decision = self
-            .record_attempt(
-                validated.user.realm_id,
-                &subject,
-                None,
-                self.clock.now(),
-                self.config.login_attempts,
-            )
+            .record_attempt(realm_id, &subject, None, now, self.config.login_attempts)
             .await?;
         if matches!(decision, AttemptDecision::BlockedUntil(_)) {
             return Err(rate_limited());
         }
+        let keys = [AttemptKey {
+            subject: &subject,
+            policy: self.config.login_attempts,
+        }];
         let stored = self
             .store
-            .find_user_by_id(validated.user.realm_id, validated.user.id)
+            .find_user_by_id(realm_id, validated.user.id)
             .await?
             .ok_or_else(AuthError::invalid_credentials)?;
         let Some(password_hash) = stored.password_hash else {
-            self.fake_verify_password(password).await?;
+            let checked = self.fake_verify_password(password).await;
+            self.unless_hashing_busy(realm_id, &keys, now, checked)
+                .await?;
             return Err(AuthError::invalid_credentials());
         };
-        if !self.verify_password(password, &password_hash).await? {
+        let checked = self.verify_password(password, &password_hash).await;
+        if !self
+            .unless_hashing_busy(realm_id, &keys, now, checked)
+            .await?
+        {
             return Err(AuthError::invalid_credentials());
         }
         self.clear_attempts(validated.user.realm_id, &subject)
@@ -3145,6 +3180,26 @@ impl AuthService {
         }
     }
 
+    /// A hash refused because every hashing slot stayed busy checked
+    /// nothing, so it must not count as a failed attempt: releases this
+    /// attempt from `keys` and returns `result` unchanged. If the release
+    /// fails, the attempt stays counted, which is stricter but safe.
+    async fn unless_hashing_busy<T>(
+        &self,
+        realm_id: RealmId,
+        keys: &[AttemptKey<'_>],
+        attempted_at: DateTime<Utc>,
+        result: Result<T, AuthError>,
+    ) -> Result<T, AuthError> {
+        if let Err(error) = &result
+            && error.code() == ErrorCode::PoolExhausted
+            && let Err(release) = self.release_keys(realm_id, keys, attempted_at).await
+        {
+            tracing::warn!(code = ?release.code(), "attempt release failed after a busy hash");
+        }
+        result
+    }
+
     /// Releases `release` and deletes `clear` in one store call.
     async fn settle_keys(
         &self,
@@ -3243,7 +3298,48 @@ impl AuthService {
             .store
             .find_user_by_email(realm_id, email.normalized())
             .await?;
-        Ok(stored.is_some_and(|stored| stored.user.id == owner))
+        if !stored.is_some_and(|stored| stored.user.id == owner) {
+            return Ok(false);
+        }
+        if self.config.session_issued_after.is_none() {
+            return Ok(true);
+        }
+        // A grant issued before the floor vouches for nothing.
+        self.revoke_grants_before_floor(realm_id, owner, now)
+            .await?;
+        Ok(self
+            .store
+            .trusted_device_owner(realm_id, digest_token_text(token), now)
+            .await?
+            == Some(owner))
+    }
+
+    /// With a session floor set, revokes the user's trusted-device grants
+    /// issued before it. Like sessions, they may predate a restore or a key
+    /// compromise, so they must not skip the second factor.
+    async fn revoke_grants_before_floor(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        let Some(floor) = self.config.session_issued_after else {
+            return Ok(());
+        };
+        for grant in self.store.list_trusted_devices(realm_id, user_id).await? {
+            if grant.revoked_at.is_none() && grant.expires_at > now && grant.created_at < floor {
+                self.store
+                    .revoke_trusted_device(
+                        realm_id,
+                        user_id,
+                        grant.id,
+                        now,
+                        event(realm_id, user_id, AuthEventKind::TrustedDeviceRevoked, now),
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn clear_attempts(&self, realm_id: RealmId, subject: &str) -> Result<(), AuthError> {

@@ -64,6 +64,30 @@ impl SessionStore for PostgresAuthStore {
         Ok(Some(AccessValidation { session, user }))
     }
 
+    async fn find_access_session(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(UserId, SessionId)>, AuthError> {
+        let row = sqlx::query(
+            "SELECT s.user_id,s.id FROM access_tokens a JOIN sessions s ON s.realm_id=a.realm_id AND s.id=a.session_id WHERE a.realm_id=$1 AND a.digest=$2 AND s.revoked_at IS NULL AND s.expires_at>$3",
+        )
+        .bind(realm_id.as_uuid())
+        .bind(digest.as_bytes().as_slice())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(mapping::storage)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some((
+            UserId::from_uuid(row.try_get("user_id").map_err(mapping::storage)?),
+            SessionId::from_uuid(row.try_get("id").map_err(mapping::storage)?),
+        )))
+    }
+
     async fn is_flow_receipt_refresh_active(
         &self,
         realm_id: RealmId,

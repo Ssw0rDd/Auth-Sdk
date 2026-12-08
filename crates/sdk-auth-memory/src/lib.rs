@@ -1392,6 +1392,24 @@ impl SessionStore for MemoryAuthStore {
         }))
     }
 
+    async fn find_access_session(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(UserId, SessionId)>, AuthError> {
+        let state = self.state.lock().await;
+        let Some(link) = state.access.get(&(realm_id, digest)) else {
+            return Ok(None);
+        };
+        Ok(state
+            .sessions
+            .get(&(realm_id, link.session_id))
+            .map(|record| &record.session)
+            .filter(|session| session.revoked_at.is_none() && session.expires_at > now)
+            .map(|session| (session.user_id, session.id)))
+    }
+
     async fn is_flow_receipt_refresh_active(
         &self,
         realm_id: RealmId,

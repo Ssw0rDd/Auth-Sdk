@@ -1485,6 +1485,22 @@ pub trait SessionStore: Send + Sync {
         digest: TokenDigest,
         check: SessionCheck,
     ) -> Result<Option<AccessValidation>, AuthError>;
+    /// Finds the session an access digest belongs to even after the token
+    /// expired, for logout only. Returns the owner and session id when the
+    /// session is neither revoked nor past `now`, whatever the token's own
+    /// expiry, the idle timeout or the user's status; `None` for an unknown
+    /// digest or one of another realm.
+    ///
+    /// The default returns `None`: an adapter that does not implement it
+    /// keeps the 0.8 behavior, where an expired token cannot log out.
+    async fn find_access_session(
+        &self,
+        _realm_id: RealmId,
+        _digest: TokenDigest,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<(UserId, SessionId)>, AuthError> {
+        Ok(None)
+    }
     /// Checks whether a sealed Flow receipt still contains the active refresh
     /// token for its session. This check has no rotation or replay side effect;
     /// unsupported adapters must not re-emit a potentially consumed token.
