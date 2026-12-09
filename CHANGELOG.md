@@ -122,7 +122,8 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   tracing's fallback to the `log` crate, so log-only applications would lose
   every later event.
 - `PGHOSTADDR` is read again after sqlx builds the options; a change in between
-  refuses plaintext, so the address judged is the one dialed.
+  refuses plaintext, so the address judged is the one dialed, unless a change
+  is undone between the two reads.
 - A refresh or an access check keeps a session `last_seen_at` at most 2 s
   ahead of its own clock and replaces one further ahead with its own time, so
   once a correct node sees the session, a node whose clock runs far ahead no

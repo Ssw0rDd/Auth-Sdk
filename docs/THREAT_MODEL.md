@@ -279,10 +279,13 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     memória menor derruba o processo por OOM, sem login nem conta. Defina a
     variável e dimensione a memória (base + vagas × 20 MiB). A 0.10 limita o
     padrão por um orçamento de memória.
-  - **`PGHOSTADDR` trocado e restaurado durante a partida:** o SDK relê a
-    variável depois que o sqlx monta as opções e recusa uma mudança, mas uma
-    troca desfeita entre as duas leituras não aparece. Exige código do
-    próprio processo mudando o ambiente (no Node, `process.env`).
+  - **Ambiente trocado e restaurado durante a partida:** o SDK relê o
+    `PGHOSTADDR` depois que o sqlx monta as opções e recusa uma mudança. Um
+    endereço julgado fica fixado, mas um `PGHOSTADDR` que aparece e some
+    entre as duas leituras não aparece. O mesmo vale para `PGPASSWORD`,
+    `PGPASSFILE`, `HOME` e `APPDATA` entre a checagem do pgpass e a leitura do
+    sqlx. Exige código do próprio processo mudando o ambiente (no Node,
+    `process.env`).
   - **`PostgresConfig::connect_options()` público:** o `Debug` do
     `PgConnectOptions` do sqlx mostra a senha. Não registre o valor
     devolvido.

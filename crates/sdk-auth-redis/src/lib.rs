@@ -564,9 +564,6 @@ fn is_loopback(host: Option<&str>) -> bool {
     host.is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
 }
 
-/// TLS with certificate and hostname checks for `rediss`, plain TCP for
-/// `redis` (which `validate` admits only on loopback), to the URL host and
-/// port.
 const UNSUPPORTED_QUERY: &str = "Redis URL: the only query parameter supported is `protocol` (2, 3, resp2 or resp3); put the database number in the path";
 
 /// Whether every query parameter is one the redis crate reads from a TCP URL:
@@ -576,6 +573,9 @@ fn query_is_supported(url: &Url) -> bool {
         .all(|(key, value)| key == "protocol" && matches!(&*value, "2" | "3" | "resp2" | "resp3"))
 }
 
+/// TLS with certificate and hostname checks for `rediss`, plain TCP for
+/// `redis` (which `validate` admits only on loopback), to the URL host and
+/// port.
 fn transport(url: &Url) -> Option<ConnectionAddr> {
     let host = match url.host()? {
         Host::Domain(name) => name.to_owned(),
