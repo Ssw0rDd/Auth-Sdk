@@ -636,6 +636,10 @@ impl FlowOperation {
 const CLOCK_BEHIND_WARN_INTERVAL_MS: i64 = 60_000;
 const NEVER: i64 = i64::MIN;
 
+/// One per process, shared by every realm: a line names the realm of the
+/// refusal that got it out, while `skew_ms` is the latest refusal's in any
+/// realm and `suppressed` counts the refusals of every realm since the last
+/// line.
 struct ClockBehindWarning {
     /// How far behind the latest refused transition was, in ms.
     latest_skew_ms: AtomicI64,
@@ -684,6 +688,10 @@ fn process_millis() -> i64 {
 
 /// Logs that a flow transition met a clock too far behind the last writer.
 ///
+/// Either node may be wrong: when one node runs fast, the flows it touched
+/// are refused on every correct node, and the line goes out there. So it says
+/// the clocks differ, not which one is off.
+///
 /// Called once the store has returned, so the line is never written under a
 /// store lock. It carries time figures, the operation and the realm only:
 /// never the flow, the user, the request or the error.
@@ -707,7 +715,7 @@ pub(crate) fn warn_if_clock_behind<T>(
         operation = operation.name(),
         realm_id = %realm_id,
         suppressed,
-        "authentication flow clock is behind the last writer"
+        "authentication flow clock differs from the last writer"
     );
 }
 

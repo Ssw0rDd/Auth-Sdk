@@ -405,8 +405,8 @@ aceita até 2 s de diferença entre dois nós (`MAX_CLOCK_SKEW`, no core):
   sessão e o código do segundo fator ficam como estavam. O processo registra
   no máximo um aviso por minuto, só com números de tempo, a operação e o
   realm.
-- O refresh mantém um `last_seen_at` até 2 s à frente e troca um mais à
-  frente pelo próprio horário. Um `consumed_at` mais de 2 s no futuro fica
+- O refresh e a validação de acesso mantêm um `last_seen_at` até 2 s à
+  frente e trocam um mais à frente pelo próprio horário. Um `consumed_at` mais de 2 s no futuro fica
   fora da janela de reuso do refresh.
 - Ao conectar, o `PostgresAuthStore` compara uma vez o relógio do nó com o do
   banco. Ele avisa no log quando a diferença passa de 1 s mais metade da ida
@@ -417,7 +417,13 @@ aceita até 2 s de diferença entre dois nós (`MAX_CLOCK_SKEW`, no core):
 - Quem tratava pelo código o erro de um passo de Flow: nesse caso,
   `INVALID_INPUT` deixa de aparecer. No Node, o erro chega como
   `DEPENDENCY_UNAVAILABLE:authentication flow clock is behind`.
+- Quem implementa `SessionStore` por conta própria: o `authenticate_access`
+  também precisa reescrever um `last_seen_at` mais de 2 s à frente
+  (`SessionCheck::touches` faz a conta).
 
 **O que fazer.**
 - Rode NTP ou chrony em todos os nós que compartilham o store.
 - Trate `DEPENDENCY_UNAVAILABLE` com `retryable = true` como "tente de novo".
+- Um nó mais de 2 s adiantado faz os outros recusarem com `503` os Flows que
+  ele tocou, e o aviso aparece nos nós certos. Corrija o relógio do nó
+  adiantado: o aviso não diz qual dos dois está errado.

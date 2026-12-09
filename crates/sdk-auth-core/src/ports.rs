@@ -704,11 +704,32 @@ pub struct SessionCheck {
     pub now: DateTime<Utc>,
     /// A session last seen at or before this instant is idle and refused.
     pub idle_cutoff: Option<DateTime<Utc>>,
-    /// `last_seen_at` is written only when it is older than this instant.
+    /// `last_seen_at` is written when it is older than this instant, and when
+    /// it is further ahead than [`Self::latest_trusted_last_seen_at`].
     pub touch_before: DateTime<Utc>,
 }
 
 impl SessionCheck {
+    /// The latest `last_seen_at` trusted from another node's clock: `now` plus
+    /// [`MAX_CLOCK_SKEW`].
+    #[must_use]
+    pub fn latest_trusted_last_seen_at(&self) -> DateTime<Utc> {
+        self.now
+            .checked_add_signed(MAX_CLOCK_SKEW)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
+
+    /// Whether validation rewrites a stored `last_seen_at` to `now`: once per
+    /// touch interval, when it is older than [`Self::touch_before`], and
+    /// whenever it is more than [`MAX_CLOCK_SKEW`] ahead. A node whose clock
+    /// runs fast stamped that one; kept, it would stretch the idle timeout on
+    /// every correct node for as long as that clock was wrong. The same rule
+    /// as [`refreshed_last_seen_at`].
+    #[must_use]
+    pub fn touches(&self, last_seen_at: DateTime<Utc>) -> bool {
+        last_seen_at < self.touch_before || last_seen_at > self.latest_trusted_last_seen_at()
+    }
+
     /// A check that refuses nothing for idleness and always records use.
     #[must_use]
     pub const fn at(now: DateTime<Utc>) -> Self {
@@ -1512,8 +1533,10 @@ pub trait SessionStore: Send + Sync {
     /// Resolves an access digest to its active session and user in one read.
     ///
     /// Refuses expired, revoked and idle sessions and disabled users. Writes
-    /// `last_seen_at = check.now` only when the stored value is older than
-    /// `check.touch_before`; the returned session carries the value now stored.
+    /// `last_seen_at = check.now` only when [`SessionCheck::touches`] the
+    /// stored value: older than `check.touch_before`, or more than
+    /// [`MAX_CLOCK_SKEW`] ahead of `check.now`. The returned session carries
+    /// the value now stored.
     async fn authenticate_access(
         &self,
         realm_id: RealmId,

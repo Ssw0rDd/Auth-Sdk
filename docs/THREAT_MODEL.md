@@ -201,12 +201,17 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     conta como login recusado. Antes da 0.9, o mesmo caso dava `INVALID_INPUT`, não
     retentável.
   - A expiração do Flow não tem tolerância.
-  - Esse caso gera no máximo um aviso por minuto por processo. O aviso leva
-    só `skew_ms`, `tolerance_ms`, `operation`, `realm_id` e quantos
-    avisos foram suprimidos.
-  - O refresh mantém um `last_seen_at` até 2 s à frente, gravado por um nó
-    adiantado. Um valor mais à frente dá lugar ao horário de quem faz o
-    refresh, então um relógio errado não estica a ociosidade da sessão.
+  - Esse caso gera no máximo um aviso por minuto por processo ("authentication
+    flow clock differs from the last writer"). O aviso leva só `skew_ms`,
+    `tolerance_ms`, `operation`, `realm_id` e quantos avisos foram
+    suprimidos. Qualquer um dos dois nós pode estar errado: um nó adiantado
+    faz os nós certos recusarem os Flows que ele tocou, e é neles que o aviso
+    aparece. O limitador é um só por processo, para todos os realms: `skew_ms`
+    é o da última recusa e `suppressed` soma todos os realms.
+  - O refresh e a validação de acesso mantêm um `last_seen_at` até 2 s à
+    frente, gravado por um nó adiantado. Um valor mais à frente dá lugar ao
+    horário do nó que faz o refresh ou o acesso: assim que um nó certo vê a
+    sessão, o relógio errado deixa de esticar a ociosidade.
   - Um `consumed_at` mais de 2 s no futuro fica fora da janela de reuso do
     refresh. Reapresentar o token revoga a família, o lado seguro.
   - Ao conectar, o store PostgreSQL compara uma vez, em segundo plano, o
@@ -219,7 +224,8 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     (`a_node_within_the_skew_tolerance_keeps_the_later_time`,
     `a_node_further_behind_fails_retryably_and_changes_nothing`);
   - `flow_clock_skew_contract.rs`,
-    `exercise_refresh_last_seen_under_skew` e
+    `exercise_refresh_last_seen_under_skew`,
+    `exercise_access_touch_under_skew` e
     `exercise_refresh_reuse_grace_under_skew`, rodados na memória, no
     SQLite e no PostgreSQL;
   - `flow_clock_skew_log.rs` e `sdk-auth-postgres/src/clock_probe.rs`;
@@ -255,10 +261,24 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     - tentativas datadas por um nó adiantado ficam até S a mais na janela;
     - expiração de sessão, desafios e tokens, e os pisos, se deslocam do
       mesmo jeito.
+    - os carimbos do próprio nó adiantado (refresh e acesso) esticam a
+      ociosidade e a expiração absoluta em até S, até um nó certo ver a
+      sessão;
+    - num nó S > 2 s atrás, a janela de reuso do refresh abre S depois do
+      consumo, em [S − 2 s, S + graça]: um token consumido reapresentado ali,
+      nesse nó, recebe um par novo em vez de revogar a família, enquanto o
+      sucessor não foi usado.
 
     Só pesa com S perto dos intervalos (o menor cooldown é de segundos). Com
     NTP, S fica em milissegundos. Aceito; o requisito é NTP em todos os nós
     (ver "Responsabilidade do host").
+  - **Memória do hash por padrão:** sem `SDK_AUTH_MAX_CONCURRENT_HASHES`, o
+    número de hashes simultâneos é o de CPUs que o processo vê, cerca de
+    19 MiB cada. Num contêiner sem cota de CPU, é o número de CPUs do nó: 16
+    logins simultâneos num nó de 16 vCPU pedem uns 300 MiB, e um limite de
+    memória menor derruba o processo por OOM, sem login nem conta. Defina a
+    variável e dimensione a memória (base + vagas × 20 MiB). A 0.10 limita o
+    padrão por um orçamento de memória.
   - **`PGHOSTADDR` trocado e restaurado durante a partida:** o SDK relê a
     variável depois que o sqlx monta as opções e recusa uma mudança, mas uma
     troca desfeita entre as duas leituras não aparece. Exige código do
