@@ -4311,6 +4311,7 @@ describe('the password reset by code', () => {
     breached?: boolean
     breach?: boolean
     now?: () => number
+    unknownAccount?: boolean
   } = {}) {
     const store = new MemoryPendingFlowStore()
     const delivered: string[] = []
@@ -4318,7 +4319,8 @@ describe('the password reset by code', () => {
     const checkPassword = options.check === undefined ? undefined : vi.fn(options.check)
     const passwordResetCode = createPasswordResetCode({
       store, allowUnsealedStore: true, indexKey: new Uint8Array(32).fill(7),
-      issue: async () => ({ email: 'user@example.com', token: 'r'.repeat(43), expiresAt: new Date(Date.now() + 3_600_000).toISOString() }),
+      issue: async () => options.unknownAccount === true ? null
+        : ({ email: 'user@example.com', token: 'r'.repeat(43), expiresAt: new Date(Date.now() + 3_600_000).toISOString() }),
       deliver: async ({ code }) => { delivered.push(code) },
       complete,
       ...(checkPassword === undefined ? {} : { checkPassword }),
@@ -4332,7 +4334,8 @@ describe('the password reset by code', () => {
     const issued = await csrf(handle)
     const started = await handle(post('/auth/password/reset/code/request', { email: 'user@example.com' }, issued.token, issued.cookie))
     const selector = cookieValue(started, '__Host-ska-reset-code')
-    await vi.waitFor(() => expect(delivered).toHaveLength(1))
+    if (options.unknownAccount !== true) await vi.waitFor(() => expect(delivered).toHaveLength(1))
+    else delivered.push('12345678')
     const submit = async (code: string, newPassword: string, withSelector: string | null = selector) => {
       const response = await handle(post('/auth/password/reset/code/complete', { code, newPassword }, issued.token,
         withSelector === null ? issued.cookie : `${issued.cookie}; __Host-ska-reset-code=${withSelector}`))
@@ -4436,6 +4439,33 @@ describe('the password reset by code', () => {
     const reply = await t.submit(t.code, good)
     expect([reply.status, reply.body]).toEqual([400, JSON.stringify({ error: 'password_compromised', reason: 'compromised' })])
     expect(await t.store.get(t.selector)).toMatchObject({ attempts: 0 })
+  })
+
+  it('never names a context failure to a wrong code or an unknown account (V6, V8)', async () => {
+    const context = async (token: string) => { if (token) throw new InvalidInputError('context') }
+    const t = await setup({ check: async () => {}, complete: context })
+    const failed = JSON.stringify({ error: 'reset_failed' })
+    expect((await t.submit(t.wrong, 'maria.silva2026')).body).toBe(failed)
+    expect(await t.store.get(t.selector)).toMatchObject({ attempts: 1 })
+    const ghost = await setup({ check: async () => {}, complete: context, unknownAccount: true })
+    expect((await ghost.submit(ghost.code, 'maria.silva2026')).body).toBe(failed)
+    expect(ghost.complete).not.toHaveBeenCalled()
+  })
+
+  it('answers 503 with Retry-After when the pre-check reports a full queue (V9)', async () => {
+    const t = await setup({ check: async () => { throw new ServiceBusyError(1) } })
+    const reply = await t.submit(t.code, good)
+    expect([reply.status, reply.response.headers.get('retry-after')]).toEqual([503, '1'])
+    expect(t.isBreached).not.toHaveBeenCalled()
+    expect(await t.store.get(t.selector)).toMatchObject({ attempts: 0 })
+  })
+
+  it('burns the record after five wrong codes, so the right one fails too (V10)', async () => {
+    const t = await setup({ check: async () => {} })
+    for (let i = 0; i < 5; i += 1) await t.submit(t.wrong, good)
+    expect(await t.store.get(t.selector)).toBeNull()
+    expect((await t.submit(t.code, good)).body).toBe(JSON.stringify({ error: 'reset_failed' }))
+    expect(t.complete).not.toHaveBeenCalled()
   })
 
   it('answers a plain rejection of the core as reset_failed, not as a policy failure (V10)', async () => {
