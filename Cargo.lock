@@ -3153,6 +3153,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "etcetera",
+ "log",
  "sdk-auth-authorization",
  "sdk-auth-core",
  "sdk-auth-crypto",

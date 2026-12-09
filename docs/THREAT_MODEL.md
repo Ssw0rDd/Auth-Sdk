@@ -153,13 +153,24 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `an_unknown_key_is_reported_by_position_only`,
   `unsupported_keys_are_refused_by_name`,
   `sqlx_logs_the_value_of_a_key_it_does_not_read`).
+- **pgpass malformado.** Sem senha na URL, no parâmetro `password` e em
+  `PGPASSWORD`, o sqlx lê o pgpass (`PGPASSFILE` e depois o arquivo padrão) e
+  registra em WARN, com a senha, cada linha que não consegue ler. O SDK
+  confere antes cada arquivo que o sqlx leria, com as mesmas regras de linha,
+  e recusa com `MISCONFIGURED`; o log dá só o número da linha. Não há
+  dispatcher de tracing com escopo: qualquer um, mesmo temporário, desliga de
+  vez o repasse do tracing ao crate `log`. Prova:
+  `sdk-auth-postgres/src/pgpass.rs` (processo filho com canário; processo só
+  com `log` ainda recebe eventos depois do `connect_options`).
 - **Transporte do Redis montado pelo SDK.** Depois de validar a URL, o
   `sdk-auth-redis` e o blob store do axum montam o endereço eles mesmos:
   `rediss` sempre com verificação de certificado e de nome, e `redis` só em
   loopback. Nenhuma opção que o crate `redis` leia da URL, nesta versão ou
   numa futura, desliga a verificação. Sozinho, o crate a desligaria com
   `#insecure`. Fragmento, `valkey`, `valkeys` e esquemas de socket Unix
-  continuam recusados. Prova: `url_fragments_are_refused` e
+  continuam recusados, e a query só aceita `protocol` (o crate lê o banco só
+  do caminho, então `?db=` abria o banco 0).
+  Prova: `url_fragments_are_refused` e
   `the_transport_comes_from_the_validated_url`, em
   `sdk-auth-redis/src/lib.rs` e em `sdk-auth-axum/src/redis_store.rs`.
 - **Loaders nativos sem pacote de plataforma.** O `index.js` que o napi gera
@@ -248,18 +259,10 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     Só pesa com S perto dos intervalos (o menor cooldown é de segundos). Com
     NTP, S fica em milissegundos. Aceito; o requisito é NTP em todos os nós
     (ver "Responsabilidade do host").
-  - **Linha malformada do pgpass no log:** sem senha na URL e sem
-    `PGPASSWORD`, o sqlx lê o pgpass (`PGPASSFILE`, `~/.pgpass` ou
-    `%APPDATA%\postgresql\pgpass.conf`). Uma linha que ele não consegue ler
-    vai inteira, com a senha, para o log em WARN. Só ocorre com arquivo
-    malformado.
-  - **`PGHOSTADDR` alterado durante a partida:** o SDK e o sqlx leem a
-    variável em momentos diferentes. Se ela aparecer entre as duas leituras,
-    o endereço não fica fixado. Exige código do próprio processo mudando o
-    ambiente (no Node, `process.env`).
-  - **`?db=` ignorado no Redis:** o crate `redis` lê o banco só do caminho
-    (`/2`). Um `?db=2` cai no banco 0, e duas instalações com o mesmo
-    `namespace` passam a dividir contadores.
+  - **`PGHOSTADDR` trocado e restaurado durante a partida:** o SDK relê a
+    variável depois que o sqlx monta as opções e recusa uma mudança, mas uma
+    troca desfeita entre as duas leituras não aparece. Exige código do
+    próprio processo mudando o ambiente (no Node, `process.env`).
   - **`PostgresConfig::connect_options()` público:** o `Debug` do
     `PgConnectOptions` do sqlx mostra a senha. Não registre o valor
     devolvido.
