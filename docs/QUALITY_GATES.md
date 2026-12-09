@@ -68,7 +68,10 @@ Os pacotes nativos têm um gate de distribuição próprio, o workflow
   carregamento passando pelo loader e a checagem de versão ligada;
 - todo export declarado no `index.d.ts` presente no binário;
 - smoke tests contra os mesmos binários;
-- `cargo package --workspace`, checksums e SBOMs CycloneDX.
+- `cargo package --workspace`, checksums e SBOMs CycloneDX;
+- pacotes TypeScript montados por build explícito e empacotados com
+  `npm pack --ignore-scripts`; o `verify-ts-package` recusa um tarball sem
+  algum arquivo que o `package.json` declara.
 
 Os adapters distribuídos possuem contratos executados com PostgreSQL 16, 17 e
 18 e Redis 7 e 8. Teste sem URL configurada compila e pula; somente o job
@@ -620,8 +623,11 @@ npm run conformance
 docker buildx build --platform linux/amd64,linux/arm64 .
 ```
 
-No CI, os jobs `conformance` e `server-image` rodam isso. O segundo só
-constrói a imagem, sem push, e sobe a amd64 até o health check passar.
+No CI, os jobs `conformance` e `server-image` rodam isso. O segundo constrói
+a imagem sem push, com o binário montado por `cargo auditable`, e sobe a amd64
+até o health check passar. Depois o Trivy varre a imagem (vulnerabilidades e
+segredos) e falha em HIGH ou CRITICAL com correção disponível, e o Syft gera
+SBOMs CycloneDX e SPDX dela. As duas ferramentas têm versão e SHA-256 fixos.
 
 ### Fase 1.2 do plano v3: `sdk-auth-server` — 2026-12-07
 

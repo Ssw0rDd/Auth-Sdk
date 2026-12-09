@@ -380,10 +380,12 @@ carries:
 - its versions are not the expected sequence;
 - or a stored checksum differs from the build's copy of that migration.
 
-PostgreSQL migrations are checksummed as text. Before that is fixed, a binary
-built on Windows from a checkout with `core.autocrlf=true` (CRLF line endings)
-records different checksums than a Linux build, such as the Docker image. A
-database migrated by one is then refused by the other.
+PostgreSQL migrations are checksummed as text. Before 0.9, a binary built on
+Windows from a checkout with `core.autocrlf=true` (CRLF line endings) recorded
+different checksums than a Linux build, such as the Docker image, and each
+refused a database migrated by the other. Since 0.9 the checksum is taken over
+the text with LF line endings, and checksums recorded by CRLF builds stay
+accepted: upgrading both sides to 0.9 fixes it.
 
 **Fix.** Migrate and run every database with builds from the same platform
 and version. During development, start from a fresh database. Never edit

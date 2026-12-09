@@ -88,7 +88,11 @@ Detalhes e provas estão em [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
 - O SDK monta o transporte do Redis, e a URL não consegue desligar a
   verificação de certificado.
 - Os loaders nativos não tentam pacotes de plataforma não publicados
-  (dependency confusion).
+  (dependency confusion), e os pacotes nativos declaram `exports`: só a raiz
+  (o loader) e o `package.json` são importáveis.
+- O binário da imagem leva a própria lista de dependências (`cargo
+  auditable`). O CI varre a imagem com Trivy, que falha em HIGH ou CRITICAL
+  com correção e em segredo, e gera SBOMs dela.
 - O `cargo audit` está limpo, salvo as duas exceções do `deny.toml`.
 
 ## Controles do 0.8
