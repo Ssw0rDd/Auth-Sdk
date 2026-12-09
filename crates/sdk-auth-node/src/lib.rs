@@ -2,6 +2,7 @@
 //!
 //! N-API glue is a translation boundary only; authentication rules remain in
 //! `sdk-auth-core`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::sync::Arc;
 

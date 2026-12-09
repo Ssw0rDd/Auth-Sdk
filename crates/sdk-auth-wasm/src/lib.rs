@@ -2,6 +2,7 @@
 //!
 //! This crate intentionally exports no password hashing, tokens, session state,
 //! key material, or server-side authentication capability.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use sdk_auth_authorization::PermissionKey;
 use sdk_auth_validation::{

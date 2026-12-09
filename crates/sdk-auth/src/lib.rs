@@ -51,6 +51,7 @@
 //! (`identity()`, `authentication()`, `sessions()`, `recovery()`, `mfa()`,
 //! `federation()`, `passkeys()`, `iam()`, `authorization()`) is available on
 //! it directly.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod kit;
 

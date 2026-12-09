@@ -3,6 +3,7 @@
 //! The dangerous-sounding upstream state-serialization feature is enabled only
 //! so opaque ceremony state can be persisted server-side. Raw state must never
 //! be placed in a browser cookie, URL, or client-controlled session.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::collections::HashMap;
 

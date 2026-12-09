@@ -1,4 +1,5 @@
 //! Composable validation for untrusted boundary inputs.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{
     collections::{BTreeSet, HashSet},

@@ -1,4 +1,5 @@
 //! SQLite authentication adapter with transactional security transitions.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{
     path::Path,

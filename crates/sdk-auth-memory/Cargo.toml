@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-memory"
 description = "In-memory SDK-Auth adapter for tests and local development"
+readme = "README.md"
+keywords = ["authentication", "in-memory", "testing", "session"]
+categories = ["authentication", "development-tools"]
+documentation = "https://docs.rs/sdk-auth-memory"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -19,6 +23,10 @@ sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.9.0" }
 sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
 sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 tokio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

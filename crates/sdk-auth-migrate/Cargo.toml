@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-migrate"
 description = "Offline SDK-Auth storage migration tool"
+readme = "README.md"
+keywords = ["migration", "authentication", "postgres", "sqlite"]
+categories = ["command-line-utilities", "database"]
+documentation = "https://docs.rs/sdk-auth-migrate"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -26,6 +30,10 @@ uuid.workspace = true
 sdk-auth-testing = { path = "../sdk-auth-testing", version = "=0.9.0" }
 tempfile.workspace = true
 url.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

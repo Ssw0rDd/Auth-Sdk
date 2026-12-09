@@ -9,6 +9,7 @@
 //!   routes you add next to these (health checks, your own JSON API).
 //!
 //! Design and parity rules: `docs/adr/0020-rust-server-and-axum.md`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod api;
 pub mod browser;

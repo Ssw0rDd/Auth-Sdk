@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-mfa"
 description = "TOTP and recovery-code primitives for SDK-Auth"
+readme = "README.md"
+keywords = ["totp", "mfa", "2fa", "recovery-codes", "authentication"]
+categories = ["authentication", "cryptography"]
+documentation = "https://docs.rs/sdk-auth-mfa"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -19,6 +23,10 @@ sha1.workspace = true
 subtle.workspace = true
 url.workspace = true
 zeroize.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

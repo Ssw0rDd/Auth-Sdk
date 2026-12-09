@@ -1,4 +1,5 @@
 //! Domain types with invalid states excluded at construction boundaries.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::fmt;
 

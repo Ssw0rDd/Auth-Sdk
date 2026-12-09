@@ -2,6 +2,7 @@
 //!
 //! This adapter is process-local and intentionally non-durable. It implements
 //! the same atomic contract as persistent adapters and is suitable for tests.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 

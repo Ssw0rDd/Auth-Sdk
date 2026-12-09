@@ -2,6 +2,7 @@
 //!
 //! SHA-1 is used only inside HMAC for the interoperable TOTP profile. The
 //! collision attacks against standalone SHA-1 do not apply to this use.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use rand_core::{OsRng, RngCore as _};

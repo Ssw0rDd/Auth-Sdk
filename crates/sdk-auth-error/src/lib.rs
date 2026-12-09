@@ -1,4 +1,5 @@
 //! Stable error codes shared by the SDK-Auth crates and bindings.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
