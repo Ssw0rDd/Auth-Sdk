@@ -38,6 +38,10 @@ configMapGenerator:
       # that appends to X-Forwarded-For (README.md, "Client addresses").
       - SDK_AUTH_TRUSTED_PROXY_HOPS=1
       - SDK_AUTH_LOG_JSON=1
+      # Password hashes at once, ~20 MiB each. Set it explicitly: the default
+      # is one per CPU of the NODE, and sizes the memory by the machine
+      # instead of by the limit (README.md, "Memory").
+      - SDK_AUTH_MAX_CONCURRENT_HASHES=4
 
 # Every secret is a file under /run/secrets, read through a *_FILE variable.
 # ./secrets is created by scripts/init-secrets.sh and is in .gitignore: no
@@ -54,6 +58,7 @@ secretGenerator:
       - secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64
       - secrets/SDK_AUTH_DELIVERY_WEBHOOK_SECRET
       - secrets/postgres_url
+      - secrets/postgres_migrate_url
       - secrets/redis_url
       - secrets/webhook_url
       - secrets/ca.pem

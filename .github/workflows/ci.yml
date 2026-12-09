@@ -332,8 +332,9 @@ jobs:
           mkdir secrets
           for f in SDK_AUTH_VAULT_KEY_B64 SDK_AUTH_BFF_KEY_B64 SDK_AUTH_BFF_INDEX_KEY_B64 \
                    SDK_AUTH_NETWORK_HASH_KEY_B64 SDK_AUTH_REDIS_PRIVACY_KEY_B64 \
-                   SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_password redis_url \
-                   redis_password redis_auth.conf webhook_url ca.pem postgres_cert.pem \
+                   SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_migrate_url \
+                   postgres_password postgres_owner_password postgres_app_password \
+                   postgres_roles.sh redis_url redis_users.acl webhook_url ca.pem postgres_cert.pem \
                    postgres_key.pem redis_cert.pem redis_key.pem proxy_cert.pem proxy_key.pem; do
             echo placeholder > "secrets/${f}"
           done
@@ -358,7 +359,8 @@ jobs:
           mkdir secrets
           for f in SDK_AUTH_VAULT_KEY_B64 SDK_AUTH_BFF_KEY_B64 SDK_AUTH_BFF_INDEX_KEY_B64 \
                    SDK_AUTH_NETWORK_HASH_KEY_B64 SDK_AUTH_REDIS_PRIVACY_KEY_B64 \
-                   SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url redis_url webhook_url ca.pem; do
+                   SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_migrate_url redis_url \
+                   webhook_url ca.pem; do
             echo placeholder > "secrets/${f}"
           done
           kubectl kustomize . | kubeconform -strict -summary -kubernetes-version 1.33.0

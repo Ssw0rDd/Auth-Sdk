@@ -12,11 +12,12 @@
 # redis_cert.pem/redis_key.pem and proxy_cert.pem/proxy_key.pem. The proxy
 # certificate covers localhost, 127.0.0.1 and any host name given as argument.
 set -euo pipefail
+umask 077
 export MSYS_NO_PATHCONV=1   # Git Bash on Windows: keep -subj /CN=... as is
 
 cd "$(dirname "$0")/.."
 [ ! -e secrets/ca.pem ] || { echo "secrets/ca.pem exists: refusing to overwrite it" >&2; exit 1; }
-mkdir -p secrets
+mkdir -p -m 700 secrets
 # Relative path: a native Windows openssl cannot see a POSIX /tmp.
 work=$(mktemp -d ./.dev-certs.XXXXXX)
 trap 'rm -rf "$work"' EXIT
@@ -43,5 +44,5 @@ for host in "$@"; do san="$san,DNS:$host"; done
 leaf proxy localhost "$san"
 
 chmod 700 secrets
-chmod 644 secrets/*.pem
+chmod 600 secrets/*.pem
 echo "written: secrets/ca.pem and the postgres, redis and proxy certificates (valid 30 days)"

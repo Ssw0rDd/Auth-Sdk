@@ -48,7 +48,8 @@ spec:
         - { protocol: TCP, port: 5432 }
         - { protocol: TCP, port: 6379 }
     # The delivery webhook and the breached-password service, over https, to
-    # public addresses only (private, link-local and metadata ranges excluded).
+    # public addresses only (private, link-local, metadata, CGNAT, benchmarking and reserved
+    # ranges excluded).
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -57,11 +58,15 @@ spec:
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 169.254.0.0/16
+              - 0.0.0.0/8
+              - 192.0.0.0/24
+              - 198.18.0.0/15
+              - 240.0.0.0/4
               - 100.64.0.0/10   # shared address space (CGNAT), used for pods on some clusters
       ports:
         - { protocol: TCP, port: 443 }
 ---
-# The migration Job needs the database, DNS and nothing else.
+# The migration Job needs PostgreSQL, DNS and nothing else (no Redis).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -88,4 +93,3 @@ spec:
               kubernetes.io/metadata.name: data
       ports:
         - { protocol: TCP, port: 5432 }
-        - { protocol: TCP, port: 6379 }

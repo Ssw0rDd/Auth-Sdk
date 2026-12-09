@@ -31,19 +31,9 @@ spec:
         - name: migrate
           image: sdk-auth-server
           args: ["migrate"]
-          envFrom:
-            - configMapRef:
-                name: sdk-auth-config
+          # The owner role's URL and the CA: nothing else, not even the keys.
           env:
-            - { name: SDK_AUTH_VAULT_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_VAULT_KEY_B64 }
-            - { name: SDK_AUTH_BFF_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_BFF_KEY_B64 }
-            - { name: SDK_AUTH_BFF_INDEX_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_BFF_INDEX_KEY_B64 }
-            - { name: SDK_AUTH_NETWORK_HASH_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_NETWORK_HASH_KEY_B64 }
-            - { name: SDK_AUTH_REDIS_PRIVACY_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64 }
-            - { name: SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE, value: /run/secrets/SDK_AUTH_DELIVERY_WEBHOOK_SECRET }
             - { name: SDK_AUTH_POSTGRES_URL_FILE, value: /run/secrets/postgres_url }
-            - { name: SDK_AUTH_REDIS_URL_FILE, value: /run/secrets/redis_url }
-            - { name: SDK_AUTH_DELIVERY_WEBHOOK_URL_FILE, value: /run/secrets/webhook_url }
             - { name: SSL_CERT_FILE, value: /run/secrets/ca.pem }
           securityContext:
             allowPrivilegeEscalation: false
@@ -58,6 +48,7 @@ spec:
               cpu: 100m
               memory: 64Mi
             limits:
+              cpu: 500m
               memory: 128Mi
           volumeMounts:
             - { name: secrets, mountPath: /run/secrets, readOnly: true }
@@ -66,3 +57,6 @@ spec:
           secret:
             secretName: sdk-auth-secrets
             defaultMode: 0440
+            items:
+              - { key: postgres_migrate_url, path: postgres_url }
+              - { key: ca.pem, path: ca.pem }

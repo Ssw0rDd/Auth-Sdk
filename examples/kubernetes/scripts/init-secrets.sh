@@ -7,6 +7,7 @@
 # network. The URLs and the CA are placeholders: replace them (README.md).
 # Refuses to overwrite an existing ./secrets.
 set -euo pipefail
+umask 077
 export MSYS_NO_PATHCONV=1   # Git Bash on Windows
 
 cd "$(dirname "$0")/.."
@@ -21,16 +22,20 @@ trap cleanup EXIT
 docker volume create "$box" >/dev/null
 docker run --name "$box" --network none -v "$box:/var/lib/sdk-auth" "$image" \
   keygen --out /var/lib/sdk-auth/keys >"$out"
-mkdir -p secrets
+mkdir -p -m 700 secrets
 docker cp "$box:/var/lib/sdk-auth/keys/." secrets/
 realm=$(sed -n 's/^SDK_AUTH_REALM_ID=//p' "$out")
 
-printf '%s' 'postgres://sdk_auth:CHANGE-ME@postgres.data.svc:5432/sdk_auth?sslmode=verify-full&sslrootcert=/run/secrets/ca.pem' > secrets/postgres_url
-printf '%s' 'rediss://:CHANGE-ME@redis.data.svc:6379/0' > secrets/redis_url
-printf '%s' 'https://mailer.example.com/sdk-auth-webhook' > secrets/webhook_url
+# Two roles (README.md, "Database roles"): the runtime role reads and writes rows,
+# the owner role creates the schema and is used only by the migration Job.
+printf '%s' 'postgres://sdk_auth_app:CHANGE-ME@postgres.data.svc:5432/sdk_auth?sslmode=verify-full&sslrootcert=/run/secrets/ca.pem' > secrets/postgres_url
+printf '%s' 'postgres://sdk_auth_owner:CHANGE-ME@postgres.data.svc:5432/sdk_auth?sslmode=verify-full&sslrootcert=/run/secrets/ca.pem' > secrets/postgres_migrate_url
+printf '%s' 'rediss://sdk_auth:CHANGE-ME@redis.data.svc:6379/0' > secrets/redis_url
+printf '%s' 'https://mailer.invalid/sdk-auth-webhook' > secrets/webhook_url
 [ -e secrets/ca.pem ] || printf '%s\n' '# replace with the PEM of the CA that signed the PostgreSQL and Redis certificates' > secrets/ca.pem
 
 chmod 700 secrets
+chmod 600 secrets/*
 echo "keys written to ./secrets (git-ignored)"
 echo "set SDK_AUTH_REALM_ID=$realm in kustomization.yaml (configMapGenerator)"
-echo "then replace postgres_url, redis_url, webhook_url and ca.pem"
+echo "then replace postgres_url, postgres_migrate_url, redis_url, webhook_url and ca.pem"

@@ -74,8 +74,12 @@ spec:
           resources:
             requests:
               cpu: 250m
-              memory: 128Mi
+              memory: 256Mi
+            # Memory: ~25 MiB idle + 4 hashes x ~20 MiB = ~105 MiB peak (measured
+            # 101 MiB); 256Mi leaves 2.5x. Change the limit with the hash count
+            # (README.md, "Memory").
             limits:
+              cpu: "2"
               memory: 256Mi
           readinessProbe:
             httpGet: { path: /readyz, port: http }
@@ -98,3 +102,16 @@ spec:
           secret:
             secretName: sdk-auth-secrets
             defaultMode: 0440
+            # Only what the server needs: not the owner role's URL, which
+            # only the migration Job mounts.
+            items:
+              - { key: SDK_AUTH_VAULT_KEY_B64, path: SDK_AUTH_VAULT_KEY_B64 }
+              - { key: SDK_AUTH_BFF_KEY_B64, path: SDK_AUTH_BFF_KEY_B64 }
+              - { key: SDK_AUTH_BFF_INDEX_KEY_B64, path: SDK_AUTH_BFF_INDEX_KEY_B64 }
+              - { key: SDK_AUTH_NETWORK_HASH_KEY_B64, path: SDK_AUTH_NETWORK_HASH_KEY_B64 }
+              - { key: SDK_AUTH_REDIS_PRIVACY_KEY_B64, path: SDK_AUTH_REDIS_PRIVACY_KEY_B64 }
+              - { key: SDK_AUTH_DELIVERY_WEBHOOK_SECRET, path: SDK_AUTH_DELIVERY_WEBHOOK_SECRET }
+              - { key: postgres_url, path: postgres_url }
+              - { key: redis_url, path: redis_url }
+              - { key: webhook_url, path: webhook_url }
+              - { key: ca.pem, path: ca.pem }
