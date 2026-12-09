@@ -1964,12 +1964,12 @@ impl SessionStore for SqliteAuthStore {
         let Some(mut validation) = found else {
             return Ok(None);
         };
-        if validation.session.last_seen_at < check.touch_before {
+        if check.touches(validation.session.last_seen_at) {
             let session_id = validation.session.id;
             let touched = self.run(move |connection| {
                 connection.execute(
-                    "UPDATE sessions SET last_seen_at=? WHERE realm_id=? AND id=? AND last_seen_at<? AND revoked_at IS NULL",
-                    params![ts(check.now), realm_id.to_string(), session_id.to_string(), ts(check.touch_before)],
+                    "UPDATE sessions SET last_seen_at=? WHERE realm_id=? AND id=? AND (last_seen_at<? OR last_seen_at>?) AND revoked_at IS NULL",
+                    params![ts(check.now), realm_id.to_string(), session_id.to_string(), ts(check.touch_before), ts(check.latest_trusted_last_seen_at())],
                 ).map_err(storage)
             }).await?;
             if touched == 1 {

@@ -521,6 +521,7 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
     linha de aviso, só com os campos permitidos, e nenhum id, e-mail, senha
     ou chave de retentativa no log;
   - `session_contract.rs` (`exercise_refresh_last_seen_under_skew`,
+    `exercise_access_touch_under_skew`,
     `exercise_refresh_reuse_grace_under_skew`), nos três stores;
   - `sdk-auth-postgres/src/clock_probe.rs`: a conta do desvio; a sonda que
     falha ou expira dá uma linha DEBUG sem nada da URL; contra o servidor de

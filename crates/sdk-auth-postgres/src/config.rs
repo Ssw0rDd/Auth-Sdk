@@ -89,16 +89,22 @@ impl PostgresConfig {
     ///
     /// `INVALID_INPUT` for an unparsable URL or out-of-range pool settings, and
     /// `MISCONFIGURED` when plaintext is allowed but the connection would leave
-    /// loopback.
+    /// loopback, when `PGHOSTADDR` changed while sqlx read it, or when a pgpass
+    /// file sqlx would read has a line sqlx would log.
+    ///
+    /// # Security
+    ///
+    /// The options hold the database password, and their `Debug` output, from
+    /// sqlx, prints it: do not log them, `dbg!` them or put them in an error.
     pub fn connect_options(&self) -> Result<PgConnectOptions, AuthError> {
-        self.connect_options_with(std::env::var("PGHOSTADDR").ok().as_deref())
+        self.connect_options_with(|| std::env::var("PGHOSTADDR").ok())
     }
 
-    /// [`Self::connect_options`] with `PGHOSTADDR` passed in, so tests need not
-    /// change the process environment.
+    /// [`Self::connect_options`] with the `PGHOSTADDR` reader passed in, so
+    /// tests need not change the process environment.
     fn connect_options_with(
         &self,
-        env_hostaddr: Option<&str>,
+        mut env_hostaddr: impl FnMut() -> Option<String>,
     ) -> Result<PgConnectOptions, AuthError> {
         let parsed = Url::parse(self.database_url.expose_secret())
             .map_err(|_| AuthError::invalid_input())?;
@@ -108,10 +114,22 @@ impl PostgresConfig {
         let database_url = screened
             .as_ref()
             .map_or(self.database_url.expose_secret(), Url::as_str);
+        // sqlx would log a malformed pgpass line, password included.
+        crate::pgpass::check(screened.as_ref().unwrap_or(&parsed))?;
+        let judged_env = env_hostaddr();
         let mut options =
             PgConnectOptions::from_str(database_url).map_err(|_| AuthError::invalid_input())?;
         let ssl_mode = if self.allow_insecure_localhost {
-            let hostaddr = dialed_hostaddr(&parsed, env_hostaddr);
+            // sqlx read `PGHOSTADDR` on its own during the parse. A value that
+            // changed around that read may be the one sqlx took, unjudged.
+            if env_hostaddr() != judged_env {
+                return Err(AuthError::new(
+                    ErrorCode::Misconfigured,
+                    "PGHOSTADDR changed while the PostgreSQL options were built",
+                    false,
+                ));
+            }
+            let hostaddr = dialed_hostaddr(&parsed, judged_env.as_deref());
             if !plaintext_stays_on_loopback(&parsed, &options, hostaddr) {
                 return Err(AuthError::new(
                     ErrorCode::Misconfigured,
@@ -261,11 +279,16 @@ fn plaintext_stays_on_loopback(
 mod tests {
     use super::*;
 
+    /// A `PGHOSTADDR` reader that returns `value` every time.
+    fn env(value: Option<&str>) -> impl FnMut() -> Option<String> + '_ {
+        move || value.map(str::to_owned)
+    }
+
     /// Whether plaintext is allowed for `url` with this `PGHOSTADDR`.
     fn plaintext_allowed(url: &str, env_hostaddr: Option<&str>) -> bool {
         let mut config = PostgresConfig::new(SecretString::new(url));
         config.allow_insecure_localhost = true;
-        config.connect_options_with(env_hostaddr).is_ok()
+        config.connect_options_with(env(env_hostaddr)).is_ok()
     }
 
     #[test]
@@ -285,7 +308,7 @@ mod tests {
         ] {
             let config = PostgresConfig::new(SecretString::new(url));
             assert!(
-                config.connect_options_with(None).is_ok(),
+                config.connect_options_with(env(None)).is_ok(),
                 "{url}: TLS is always allowed"
             );
             assert_eq!(plaintext_allowed(url, None), loopback, "{url}");
@@ -356,11 +379,11 @@ mod tests {
         };
         let mut config = PostgresConfig::new(SecretString::new("postgres://sdk@[::1]:5432/db"));
         config.allow_insecure_localhost = true;
-        let pinned = config.connect_options_with(Some("127.0.0.1"))?;
+        let pinned = config.connect_options_with(env(Some("127.0.0.1")))?;
         assert!(matches!(pinned.get_ssl_mode(), PgSslMode::Disable));
         assert_eq!(hostaddr(&pinned).as_deref(), Some("127.0.0.1"));
         config.allow_insecure_localhost = false;
-        let tls = config.connect_options_with(Some("192.0.2.10"))?;
+        let tls = config.connect_options_with(env(Some("192.0.2.10")))?;
         assert!(matches!(tls.get_ssl_mode(), PgSslMode::VerifyFull));
         // The username decodes to `[::/x`, which `to_url_lossy` cannot put
         // back into a URL; the rule never calls it.
@@ -368,6 +391,41 @@ mod tests {
             "postgres://%5B%3A%3A%2Fx@localhost/db",
             None
         ));
+        Ok(())
+    }
+
+    /// sqlx reads `PGHOSTADDR` itself, after the read judged here: a value set
+    /// or cleared in between would be dialed in plaintext unjudged.
+    #[test]
+    fn pghostaddr_changed_during_the_parse_is_refused() -> Result<(), AuthError> {
+        let mut config = PostgresConfig::new(SecretString::new("postgres://sdk@localhost/db"));
+        config.allow_insecure_localhost = true;
+        for (before, after) in [
+            (None, Some("192.0.2.10")),
+            (Some("127.0.0.1"), Some("192.0.2.10")),
+            (Some("127.0.0.1"), None),
+        ] {
+            let mut reads = [before, after].into_iter();
+            let error = config
+                .connect_options_with(|| reads.next().flatten().map(str::to_owned))
+                .err();
+            assert_eq!(
+                error.as_ref().map(AuthError::code),
+                Some(ErrorCode::Misconfigured),
+                "{before:?} then {after:?}"
+            );
+            assert!(
+                error.is_some_and(|error| !error.message().contains("192.0.2.10")),
+                "{before:?} then {after:?}"
+            );
+        }
+        // A value that holds still is judged as before.
+        let mut reads = [Some("127.0.0.1"), Some("127.0.0.1")].into_iter();
+        config.connect_options_with(|| reads.next().flatten().map(str::to_owned))?;
+        // TLS checks the host name, whatever address sqlx dials.
+        config.allow_insecure_localhost = false;
+        let mut reads = [None, Some("192.0.2.10")].into_iter();
+        config.connect_options_with(|| reads.next().flatten().map(str::to_owned))?;
         Ok(())
     }
 

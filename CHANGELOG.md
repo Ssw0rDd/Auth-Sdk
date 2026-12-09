@@ -43,6 +43,19 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   of `INVALID_INPUT`, and changes nothing. Within 2 s it now succeeds and the
   flow keeps the later time. Run NTP on every node; see
   [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
+- Redis URLs accept only `protocol` (`2`, `3`, `resp2`, `resp3`) in the query,
+  in the rate limiter and the blob store. `?db=3` used to open database 0
+  without a word; any other key is now `MISCONFIGURED`. Put the database
+  number in the path (`/3`).
+- With no password in the PostgreSQL URL, in its `password` parameter or in
+  `PGPASSWORD`, a pgpass file sqlx would read (`PGPASSFILE`, then the
+  default one) with a malformed line refuses the configuration with
+  `MISCONFIGURED`; a warning gives the line number.
+- `SessionStore::authenticate_access` must also rewrite a stored
+  `last_seen_at` more than 2 s ahead to now (`SessionCheck::touches` and
+  `latest_trusted_last_seen_at` do the arithmetic). The built-in stores do; a
+  custom store that keeps the 0.8 rule fails the `session_contract` exercise
+  `exercise_access_touch_under_skew`.
 
 ### Security
 
@@ -102,9 +115,18 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   mistyped `pasword=...` in plain text). They are now refused or removed
   before sqlx parses the URL, and no SDK message repeats a value or an unknown
   parameter name.
-- A refresh keeps a session `last_seen_at` at most 2 s ahead of its own clock
-  and replaces one further ahead with its own time, so a node whose clock runs
-  far ahead cannot stretch the idle timeout. A refresh token `consumed_at` more
+- A malformed pgpass line no longer reaches the log: sqlx logs such a line at
+  WARN, password included. Every pgpass file sqlx would read is checked first
+  with sqlx's own line rules. Parsing under a scoped `NoSubscriber` was
+  rejected: any tracing dispatcher, even a scoped one, permanently ends
+  tracing's fallback to the `log` crate, so log-only applications would lose
+  every later event.
+- `PGHOSTADDR` is read again after sqlx builds the options; a change in between
+  refuses plaintext, so the address judged is the one dialed.
+- A refresh or an access check keeps a session `last_seen_at` at most 2 s
+  ahead of its own clock and replaces one further ahead with its own time, so
+  once a correct node sees the session, a node whose clock runs far ahead no
+  longer stretches the idle timeout. A refresh token `consumed_at` more
   than 2 s in the future is outside the reuse grace: presenting the token again
   revokes the family.
 

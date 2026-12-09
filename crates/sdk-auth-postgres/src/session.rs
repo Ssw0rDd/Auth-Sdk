@@ -29,7 +29,8 @@ impl SessionStore for PostgresAuthStore {
         check: SessionCheck,
     ) -> Result<Option<AccessValidation>, AuthError> {
         // One statement: read session and user, and record use at most once
-        // per touch interval. No row lock; a revoke that commits first wins.
+        // per touch interval, or at once over a `last_seen_at` stamped too far
+        // ahead. No row lock; a revoke that commits first wins.
         let row = sqlx::query(concat!(
             "WITH hit AS (SELECT s.id,s.user_id,s.device_name,s.network_hash,s.user_agent,s.authentication_method,",
             "s.second_factor_verified_at,s.created_at,s.last_seen_at,s.expires_at,s.revoked_at,",
@@ -39,7 +40,7 @@ impl SessionStore for PostgresAuthStore {
             "WHERE a.realm_id=$1 AND a.digest=$2 AND a.expires_at>$3 AND s.expires_at>$3 AND s.revoked_at IS NULL ",
             "AND u.disabled_at IS NULL AND ($4::timestamptz IS NULL OR s.last_seen_at>$4)), ",
             "touched AS (UPDATE sessions SET last_seen_at=$3 FROM hit WHERE sessions.realm_id=$1 AND sessions.id=hit.id ",
-            "AND sessions.last_seen_at<$5 AND sessions.revoked_at IS NULL RETURNING sessions.id) ",
+            "AND (sessions.last_seen_at<$5 OR sessions.last_seen_at>$6) AND sessions.revoked_at IS NULL RETURNING sessions.id) ",
             "SELECT hit.*, EXISTS(SELECT 1 FROM touched) AS touched FROM hit",
         ))
         .bind(realm_id.as_uuid())
@@ -47,6 +48,7 @@ impl SessionStore for PostgresAuthStore {
         .bind(check.now)
         .bind(check.idle_cutoff)
         .bind(check.touch_before)
+        .bind(check.latest_trusted_last_seen_at())
         .fetch_optional(&self.pool)
         .await
         .map_err(mapping::storage)?;

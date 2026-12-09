@@ -1383,7 +1383,7 @@ impl SessionStore for MemoryAuthStore {
         let Some(record) = state.sessions.get_mut(&(realm_id, link.session_id)) else {
             return Ok(None);
         };
-        if record.session.last_seen_at < check.touch_before {
+        if check.touches(record.session.last_seen_at) {
             record.session.last_seen_at = now;
         }
         Ok(Some(AccessValidation {

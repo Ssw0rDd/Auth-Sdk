@@ -26,7 +26,11 @@ tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+etcetera.workspace = true
+
 [dev-dependencies]
+log.workspace = true
 sdk-auth-mfa = { path = "../sdk-auth-mfa", version = "=0.9.0" }
 sdk-auth-testing = { path = "../sdk-auth-testing", version = "=0.9.0", features = ["contracts"] }
 tracing-subscriber.workspace = true

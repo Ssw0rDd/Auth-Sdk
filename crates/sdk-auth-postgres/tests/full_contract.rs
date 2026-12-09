@@ -88,6 +88,9 @@ contract_tests! {
     refresh_last_seen_under_skew => |store, database| {
         session_contract::exercise_refresh_last_seen_under_skew(shared(store))
     };
+    access_touch_under_skew => |store, database| {
+        session_contract::exercise_access_touch_under_skew(shared(store))
+    };
     refresh_reuse_grace_under_skew => |store, database| {
         session_contract::exercise_refresh_reuse_grace_under_skew(shared(store))
     };

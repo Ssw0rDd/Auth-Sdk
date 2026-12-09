@@ -74,9 +74,14 @@ chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "serde", "std"] }
 criterion = { version = "0.7.0", features = ["html_reports"] }
 email_address = "0.2.9"
+# The Windows directory sqlx-postgres reads the default pgpass file from,
+# found the way it finds it (the version it depends on).
+etcetera = "0.11.0"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 http-body-util = "0.1.5"
 insta = { version = "1.43.2", features = ["json"] }
+# Test-only: a `log` logger, to show tracing still reaches it.
+log = "0.4.33"
 # `dyn-symbols` (napi's default, and the only mode on Windows) looks the N-API
 # functions up in the host process when the addon loads. Without it, Linux and
 # macOS link them as undefined symbols, which a cdylib may carry but the unit

@@ -16,8 +16,11 @@ mod mfa;
 mod migrate;
 mod passkey;
 mod password_login;
+mod pgpass;
 mod rate_limit;
 mod session;
+#[cfg(test)]
+mod test_log;
 mod url_query;
 
 use sdk_auth_core::{UnitOfWorkCapabilities, UnitOfWorkStore};

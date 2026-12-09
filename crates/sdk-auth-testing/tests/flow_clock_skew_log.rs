@@ -165,7 +165,7 @@ async fn a_lagging_node_logs_one_line_with_time_figures_only() -> Result<(), Aut
             .clone(),
     )
     .map_err(|_| AuthError::invalid_input())?;
-    let message = "authentication flow clock is behind the last writer ";
+    let message = "authentication flow clock differs from the last writer ";
     let lines: Vec<&str> = logged
         .lines()
         .filter(|line| line.contains(message))

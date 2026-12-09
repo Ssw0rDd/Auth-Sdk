@@ -342,6 +342,36 @@ Vale para tudo que conecta pelo `sdk-auth-postgres`: `PostgresAuthStore`,
 **O que fazer.** Tire da URL os parâmetros que a mensagem citar. Para um
 `search_path` próprio, use `options=-c search_path=...` (codificado na URL).
 
+## Redis: só `protocol` na query da URL
+
+**O que muda.** O rate limiter Redis e o blob store do axum aceitam na query
+só `protocol` (`2`, `3`, `resp2` ou `resp3`). Qualquer outra chave dá
+`MISCONFIGURED`, sem repetir o nome dela. O crate `redis` lê o número do banco
+só do caminho: um `?db=3` abria o banco 0 sem aviso, e duas instalações com o
+mesmo `namespace` passavam a dividir contadores.
+
+**Quem é afetado.** URLs Redis com query, como `?db=3` ou `?ssl_cert_reqs=...`.
+
+**O que fazer.** Ponha o banco no caminho (`rediss://host:6380/3`) e tire as
+outras chaves. A verificação de certificado não se desliga pela URL.
+
+## PostgreSQL: pgpass com linha malformada recusa a configuração
+
+**O que muda.** Sem senha na URL, no parâmetro `password` e em `PGPASSWORD`, o
+sqlx lê o pgpass (`PGPASSFILE` e depois `~/.pgpass`, ou
+`%APPDATA%\postgresql\pgpass.conf` no Windows). Ele registrava em WARN, com a
+senha, cada linha que não conseguia ler. A 0.9 confere esses arquivos antes e
+recusa com `MISCONFIGURED` quando uma linha está malformada, mesmo uma de
+outro host. Um aviso no log dá o número da linha, nunca o texto. O
+`PGHOSTADDR` também é relido depois do parse: se mudar no meio, o texto puro é
+recusado.
+
+**Quem é afetado.** Quem usa pgpass com alguma linha fora do formato
+`host:porta:banco:usuário:senha` (com `\:` e `\\` como escapes).
+
+**O que fazer.** Corrija ou apague a linha indicada; comentários começam com
+`#` na primeira coluna.
+
 ## Dependências com advisories
 
 **O que muda.** O `Cargo.lock` da 0.9 sobe:
@@ -375,8 +405,8 @@ aceita até 2 s de diferença entre dois nós (`MAX_CLOCK_SKEW`, no core):
   sessão e o código do segundo fator ficam como estavam. O processo registra
   no máximo um aviso por minuto, só com números de tempo, a operação e o
   realm.
-- O refresh mantém um `last_seen_at` até 2 s à frente e troca um mais à
-  frente pelo próprio horário. Um `consumed_at` mais de 2 s no futuro fica
+- O refresh e a validação de acesso mantêm um `last_seen_at` até 2 s à
+  frente e trocam um mais à frente pelo próprio horário. Um `consumed_at` mais de 2 s no futuro fica
   fora da janela de reuso do refresh.
 - Ao conectar, o `PostgresAuthStore` compara uma vez o relógio do nó com o do
   banco. Ele avisa no log quando a diferença passa de 1 s mais metade da ida
@@ -387,7 +417,13 @@ aceita até 2 s de diferença entre dois nós (`MAX_CLOCK_SKEW`, no core):
 - Quem tratava pelo código o erro de um passo de Flow: nesse caso,
   `INVALID_INPUT` deixa de aparecer. No Node, o erro chega como
   `DEPENDENCY_UNAVAILABLE:authentication flow clock is behind`.
+- Quem implementa `SessionStore` por conta própria: o `authenticate_access`
+  também precisa reescrever um `last_seen_at` mais de 2 s à frente
+  (`SessionCheck::touches` faz a conta).
 
 **O que fazer.**
 - Rode NTP ou chrony em todos os nós que compartilham o store.
 - Trate `DEPENDENCY_UNAVAILABLE` com `retryable = true` como "tente de novo".
+- Um nó mais de 2 s adiantado faz os outros recusarem com `503` os Flows que
+  ele tocou, e o aviso aparece nos nós certos. Corrija o relógio do nó
+  adiantado: o aviso não diz qual dos dois está errado.

@@ -153,13 +153,24 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `an_unknown_key_is_reported_by_position_only`,
   `unsupported_keys_are_refused_by_name`,
   `sqlx_logs_the_value_of_a_key_it_does_not_read`).
+- **pgpass malformado.** Sem senha na URL, no parâmetro `password` e em
+  `PGPASSWORD`, o sqlx lê o pgpass (`PGPASSFILE` e depois o arquivo padrão) e
+  registra em WARN, com a senha, cada linha que não consegue ler. O SDK
+  confere antes cada arquivo que o sqlx leria, com as mesmas regras de linha,
+  e recusa com `MISCONFIGURED`; o log dá só o número da linha. Não há
+  dispatcher de tracing com escopo: qualquer um, mesmo temporário, desliga de
+  vez o repasse do tracing ao crate `log`. Prova:
+  `sdk-auth-postgres/src/pgpass.rs` (processo filho com canário; processo só
+  com `log` ainda recebe eventos depois do `connect_options`).
 - **Transporte do Redis montado pelo SDK.** Depois de validar a URL, o
   `sdk-auth-redis` e o blob store do axum montam o endereço eles mesmos:
   `rediss` sempre com verificação de certificado e de nome, e `redis` só em
   loopback. Nenhuma opção que o crate `redis` leia da URL, nesta versão ou
   numa futura, desliga a verificação. Sozinho, o crate a desligaria com
   `#insecure`. Fragmento, `valkey`, `valkeys` e esquemas de socket Unix
-  continuam recusados. Prova: `url_fragments_are_refused` e
+  continuam recusados, e a query só aceita `protocol` (o crate lê o banco só
+  do caminho, então `?db=` abria o banco 0).
+  Prova: `url_fragments_are_refused` e
   `the_transport_comes_from_the_validated_url`, em
   `sdk-auth-redis/src/lib.rs` e em `sdk-auth-axum/src/redis_store.rs`.
 - **Loaders nativos sem pacote de plataforma.** O `index.js` que o napi gera
@@ -190,12 +201,17 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     conta como login recusado. Antes da 0.9, o mesmo caso dava `INVALID_INPUT`, não
     retentável.
   - A expiração do Flow não tem tolerância.
-  - Esse caso gera no máximo um aviso por minuto por processo. O aviso leva
-    só `skew_ms`, `tolerance_ms`, `operation`, `realm_id` e quantos
-    avisos foram suprimidos.
-  - O refresh mantém um `last_seen_at` até 2 s à frente, gravado por um nó
-    adiantado. Um valor mais à frente dá lugar ao horário de quem faz o
-    refresh, então um relógio errado não estica a ociosidade da sessão.
+  - Esse caso gera no máximo um aviso por minuto por processo ("authentication
+    flow clock differs from the last writer"). O aviso leva só `skew_ms`,
+    `tolerance_ms`, `operation`, `realm_id` e quantos avisos foram
+    suprimidos. Qualquer um dos dois nós pode estar errado: um nó adiantado
+    faz os nós certos recusarem os Flows que ele tocou, e é neles que o aviso
+    aparece. O limitador é um só por processo, para todos os realms: `skew_ms`
+    é o da última recusa e `suppressed` soma todos os realms.
+  - O refresh e a validação de acesso mantêm um `last_seen_at` até 2 s à
+    frente, gravado por um nó adiantado. Um valor mais à frente dá lugar ao
+    horário do nó que faz o refresh ou o acesso: assim que um nó certo vê a
+    sessão, o relógio errado deixa de esticar a ociosidade.
   - Um `consumed_at` mais de 2 s no futuro fica fora da janela de reuso do
     refresh. Reapresentar o token revoga a família, o lado seguro.
   - Ao conectar, o store PostgreSQL compara uma vez, em segundo plano, o
@@ -208,7 +224,8 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     (`a_node_within_the_skew_tolerance_keeps_the_later_time`,
     `a_node_further_behind_fails_retryably_and_changes_nothing`);
   - `flow_clock_skew_contract.rs`,
-    `exercise_refresh_last_seen_under_skew` e
+    `exercise_refresh_last_seen_under_skew`,
+    `exercise_access_touch_under_skew` e
     `exercise_refresh_reuse_grace_under_skew`, rodados na memória, no
     SQLite e no PostgreSQL;
   - `flow_clock_skew_log.rs` e `sdk-auth-postgres/src/clock_probe.rs`;
@@ -244,22 +261,28 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     - tentativas datadas por um nó adiantado ficam até S a mais na janela;
     - expiração de sessão, desafios e tokens, e os pisos, se deslocam do
       mesmo jeito.
+    - os carimbos do próprio nó adiantado (refresh e acesso) esticam a
+      ociosidade e a expiração absoluta em até S, até um nó certo ver a
+      sessão;
+    - num nó S > 2 s atrás, a janela de reuso do refresh abre S depois do
+      consumo, em [S − 2 s, S + graça]: um token consumido reapresentado ali,
+      nesse nó, recebe um par novo em vez de revogar a família, enquanto o
+      sucessor não foi usado.
 
     Só pesa com S perto dos intervalos (o menor cooldown é de segundos). Com
     NTP, S fica em milissegundos. Aceito; o requisito é NTP em todos os nós
     (ver "Responsabilidade do host").
-  - **Linha malformada do pgpass no log:** sem senha na URL e sem
-    `PGPASSWORD`, o sqlx lê o pgpass (`PGPASSFILE`, `~/.pgpass` ou
-    `%APPDATA%\postgresql\pgpass.conf`). Uma linha que ele não consegue ler
-    vai inteira, com a senha, para o log em WARN. Só ocorre com arquivo
-    malformado.
-  - **`PGHOSTADDR` alterado durante a partida:** o SDK e o sqlx leem a
-    variável em momentos diferentes. Se ela aparecer entre as duas leituras,
-    o endereço não fica fixado. Exige código do próprio processo mudando o
-    ambiente (no Node, `process.env`).
-  - **`?db=` ignorado no Redis:** o crate `redis` lê o banco só do caminho
-    (`/2`). Um `?db=2` cai no banco 0, e duas instalações com o mesmo
-    `namespace` passam a dividir contadores.
+  - **Memória do hash por padrão:** sem `SDK_AUTH_MAX_CONCURRENT_HASHES`, o
+    número de hashes simultâneos é o de CPUs que o processo vê, cerca de
+    19 MiB cada. Num contêiner sem cota de CPU, é o número de CPUs do nó: 16
+    logins simultâneos num nó de 16 vCPU pedem uns 300 MiB, e um limite de
+    memória menor derruba o processo por OOM, sem login nem conta. Defina a
+    variável e dimensione a memória (base + vagas × 20 MiB). A 0.10 limita o
+    padrão por um orçamento de memória.
+  - **`PGHOSTADDR` trocado e restaurado durante a partida:** o SDK relê a
+    variável depois que o sqlx monta as opções e recusa uma mudança, mas uma
+    troca desfeita entre as duas leituras não aparece. Exige código do
+    próprio processo mudando o ambiente (no Node, `process.env`).
   - **`PostgresConfig::connect_options()` público:** o `Debug` do
     `PgConnectOptions` do sqlx mostra a senha. Não registre o valor
     devolvido.

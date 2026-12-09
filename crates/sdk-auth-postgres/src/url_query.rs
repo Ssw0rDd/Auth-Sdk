@@ -190,51 +190,16 @@ pub(crate) fn screen(url: &Url) -> Result<Option<Url>, AuthError> {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::str::FromStr as _;
-    use std::sync::{Arc, Mutex};
 
     use sdk_auth_types::SecretString;
     use sqlx::postgres::PgConnectOptions;
 
     use super::*;
     use crate::PostgresConfig;
+    use crate::test_log::logged;
 
     const CANARY: &str = "S3CR3T-CANARY";
-
-    /// Runs `body` and returns what it logged, at every level.
-    fn logged<T>(body: impl FnOnce() -> T) -> (T, String) {
-        #[derive(Clone, Default)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
-
-        impl io::Write for Sink {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0
-                    .lock()
-                    .map_err(|_| io::Error::other("log sink poisoned"))?
-                    .extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let sink = Sink::default();
-        let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        let result = tracing::subscriber::with_default(subscriber, body);
-        let text = sink
-            .0
-            .lock()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default();
-        (result, text)
-    }
 
     /// The query handed to sqlx: `None` when the URL is used as given.
     fn screened(query: &str) -> Result<Option<String>, AuthError> {
@@ -257,6 +222,40 @@ mod tests {
         ] {
             assert_eq!(screened(query)?, None, "{query}");
         }
+        Ok(())
+    }
+
+    /// Pins [`ACCEPTED`] to sqlx: each key, with a value sqlx takes, goes
+    /// through sqlx's own parse without the line sqlx logs for a key it does
+    /// not read. An upgrade that stops reading one fails here.
+    #[test]
+    fn sqlx_reads_every_accepted_key() -> Result<(), sqlx::Error> {
+        let value = |key: &str| match key {
+            "sslmode" | "ssl-mode" => "require",
+            "hostaddr" => "127.0.0.1",
+            "port" => "5433",
+            "statement-cache-capacity" => "10",
+            _ => "x",
+        };
+        let queries = ACCEPTED
+            .iter()
+            .copied()
+            .map(|key| format!("{key}={}", value(key)))
+            .chain(["options[statement_timeout]=5s".to_owned()]);
+        for query in queries {
+            let (result, log) = logged(|| {
+                PgConnectOptions::from_str(&format!("postgres://sdk@localhost/db?{query}"))
+            });
+            result?;
+            assert!(!log.contains("ignoring unrecognized"), "{query}: {log}");
+        }
+        // The line the loop looks for, from a key sqlx does not read.
+        let (_, log) =
+            logged(|| PgConnectOptions::from_str("postgres://sdk@localhost/db?mystery=1"));
+        assert!(
+            log.contains("ignoring unrecognized connect parameter"),
+            "{log}"
+        );
         Ok(())
     }
 
