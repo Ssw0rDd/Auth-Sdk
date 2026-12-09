@@ -463,6 +463,77 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
         '404': { description: Password-reset backend not configured. }
+  /password/reset/code/request:
+    post:
+      operationId: requestPasswordResetCode
+      description: >-
+        Starts a reset by an eight-digit code. The code goes to the address through the host's delivery,
+        never in a response. The answer is the same whether or not the address has an account, and a
+        selector cookie binds the redemption to this browser. Served by the TypeScript BFF; the Rust
+        server does not serve it yet (Phase 4).
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, maxLength: 320 }
+      responses:
+        '204':
+          description: Accepted. Sets the HttpOnly `__Host-ska-reset-code` selector cookie (about ten minutes), also for an unknown address.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '404': { description: Password-reset-by-code backend not configured. }
+  /password/reset/code/complete:
+    post:
+      operationId: completePasswordResetCode
+      description: >-
+        Redeems the code with the selector cookie and sets the new password. Whatever a wrong, expired
+        or absent code (or selector) can observe depends only on the password and the host's words, or
+        is `reset_failed`. In order: syntax (`invalid_request`); the password rules that need no
+        account (`password_rejected` with a `reason`); the breach check (`password_compromised`); the
+        code (`reset_failed`, and each wrong code spends one of five attempts, after which the record
+        is gone); then the account rules, where a refusal (`password_rejected`, or the
+        `password_compromised` alias) keeps the code usable for another password. Served by the
+        TypeScript BFF; the Rust server does not serve it yet (Phase 4).
+      security: [{ csrfCookie: [], csrfHeader: [], resetCodeCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, newPassword]
+              properties:
+                code: { type: string, pattern: '^[0-9]{8}$' }
+                newPassword: { type: string, minLength: 1, maxLength: 4096 }
+      responses:
+        '204':
+          description: >-
+            Password changed and the code consumed. Clears the selector cookie and, on this browser,
+            the browser session and any half-finished sign-in.
+        '400':
+          description: >-
+            `invalid_request` (malformed body, selector cookie missing or malformed, code not eight
+            digits, password empty or over 4096); `password_rejected` with a `reason`;
+            `password_compromised` with reason `compromised` (alias, kept for one release); or
+            `reset_failed` for a wrong, unknown or expired code.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '404': { description: Password-reset-by-code backend not configured. }
   /mfa/complete:
     post:
       operationId: completeSecondFactor
@@ -1252,6 +1323,10 @@ components:
       type: apiKey
       in: cookie
       name: __Host-ska-session
+    resetCodeCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-ska-reset-code
     csrfCookie:
       type: apiKey
       in: cookie

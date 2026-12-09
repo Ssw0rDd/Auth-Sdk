@@ -26,8 +26,10 @@ import {
   MemoryBrowserSessionStore,
   MemoryOAuthTransactionStore,
   MemoryPendingFlowStore,
+  InvalidInputError,
   MemoryTrustedDeviceStore,
   createAuthBff,
+  createPasswordResetCode,
 } from '../../packages/bff/src/index'
 import {
   createNodeAccountManagementBackend,
@@ -51,6 +53,12 @@ export interface Target {
   close(): Promise<void>
   /** Breach lookups made so far, when the target can count them. */
   breachLookups?: () => number
+  /**
+   * Present when the target serves the reset by code (`/password/reset/code/*`).
+   * The Rust server does not until Phase 4, so those cases skip there. `advance`
+   * moves the target's clock, to expire a code without waiting ten minutes.
+   */
+  resetByCode?: { advance(ms: number): void }
 }
 
 export type TargetName = 'typescript' | 'rust'
@@ -108,6 +116,8 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
     passwordContextWords: HOST_CONTEXT_WORDS,
   })
   let breachLookups = 0
+  let skew = 0
+  const resetBackend = createNodePasswordResetBackend({ realmId: REALM, service, deliverReset: async () => {} })
   const handle = createAuthBff({
     publicOrigin: ORIGIN,
     providers: {},
@@ -125,6 +135,26 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
         mailbox.deliver({ type: 'password_reset', recipient: email, token }),
     }),
     management: createNodeAccountManagementBackend({ realmId: REALM, service, totpIssuer: TOTP_ISSUER }),
+    passwordResetCode: createPasswordResetCode({
+      store: new MemoryPendingFlowStore(1024),
+      allowUnsealedStore: true,
+      indexKey: randomBytes(32),
+      issue: async (email) => {
+        const challenge = await service.requestPasswordResetDelivery(REALM, email)
+        return challenge === null || challenge === undefined
+          ? null
+          : { email: challenge.recipientEmail, token: challenge.token, expiresAt: challenge.expiresAt }
+      },
+      deliver: async ({ email, code }) => mailbox.deliver({ type: 'password_reset_code', recipient: email, token: code }),
+      complete: (token, newPassword) => resetBackend.complete({ token, newPassword }),
+      // Stands in for the native `check_password` (T71), which has no binding yet:
+      // the same rule the vectors name for a short password. Swap it for the
+      // native call when the binding exposes it.
+      checkPassword: async ({ newPassword }) => {
+        if ([...newPassword].length < 12) throw new InvalidInputError('too_short')
+      },
+      now: () => Date.now() + skew,
+    }),
     passwordBreach: { checker: { isBreached: async (password: string) => (breachLookups += 1, BREACHED.has(password)) } },
     transactions: new MemoryOAuthTransactionStore(1024),
     sessions: new MemoryBrowserSessionStore(1024),
@@ -139,6 +169,7 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
     base: new URL(`http://127.0.0.1:${port}`),
     path: '/auth',
     breachLookups: () => breachLookups,
+    resetByCode: { advance: (ms) => { skew += ms } },
     async close() {
       server.closeAllConnections()
       await new Promise<void>((done) => server.close(() => done()))

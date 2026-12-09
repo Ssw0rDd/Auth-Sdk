@@ -8,7 +8,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
 export interface Letter {
-  type: 'email_verification' | 'password_reset'
+  type: 'email_verification' | 'password_reset' | 'password_reset_code'
   recipient: string
   token: string
 }
