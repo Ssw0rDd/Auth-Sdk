@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { AccountConstraintError, InvalidInputError, ServiceBusyError } from './index.js'
+import {
+  AccountConstraintError,
+  InvalidInputError,
+  MemoryBrowserSessionStore,
+  MemoryOAuthTransactionStore,
+  MemoryPendingFlowStore,
+  ServiceBusyError,
+  createAuthBff,
+} from './index.js'
 import {
   createNativeOAuthAdapter,
   createNodeAccountManagementBackend,
@@ -902,6 +910,44 @@ describe('password policy errors from the binding', () => {
         expect((error as InvalidInputError).passwordReason).toBeUndefined()
       }
     }
+  })
+})
+
+describe('a breached password from the binding', () => {
+  it('keeps the old code, with the new reason, for one release', async () => {
+    const service = {
+      register: vi.fn(async () => {
+        throw new Error('INVALID_INPUT:password_rejected:compromised')
+      }),
+    } as unknown as Parameters<typeof createNodeRegistrationBackend>[0]['service']
+    const handle = createAuthBff({
+      publicOrigin: 'https://app.example.com',
+      providers: {},
+      backend: createNodeAuthBackend({
+        realmId: 'realm-1',
+        service: service as unknown as Parameters<typeof createNodeAuthBackend>[0]['service'],
+      }),
+      registration: createNodeRegistrationBackend({ realmId: 'realm-1', service, deliverVerification: async () => {} }),
+      allowInMemoryStoresInProduction: true,
+      transactions: new MemoryOAuthTransactionStore(),
+      sessions: new MemoryBrowserSessionStore(),
+      pendingFlows: new MemoryPendingFlowStore(),
+    })
+    const csrf = await handle(new Request('https://app.example.com/auth/csrf'))
+    const token = (await csrf.json()).csrfToken as string
+    const cookie = csrf.headers.getSetCookie().map((line) => line.split(';')[0]).join('; ')
+    const response = await handle(new Request('https://app.example.com/auth/register', {
+      method: 'POST',
+      headers: {
+        origin: 'https://app.example.com',
+        'content-type': 'application/json',
+        'x-csrf-token': token,
+        cookie,
+      },
+      body: JSON.stringify({ email: 'new@example.com', password: 'whatever long enough' }),
+    }))
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({ error: 'password_compromised', reason: 'compromised' })
   })
 })
 

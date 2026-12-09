@@ -1,0 +1,39 @@
+# Migração 0.9 → 0.10
+
+A série 0.x aceita quebras quando elas fecham uma falha. Cada item diz o que
+muda, quem é afetado e o que fazer. Este arquivo cresce com a 0.10.
+
+## Senha recusada com um motivo (`password_rejected`)
+
+**O que muda.** Quando a política recusa uma senha nova, o BFF e o
+`sdk-auth-axum` respondem `400 {"error":"password_rejected","reason":"<motivo>"}`,
+com `reason` num conjunto fechado: `too_short`, `too_long`, `pattern`,
+`too_common`, `context`, `compromised`. Um motivo por resposta, na ordem dessa
+lista. Nada além do motivo sai: nunca a senha, o endereço, a palavra de contexto
+nem a origem dela.
+
+Por uma versão, a senha vazada (HIBP) continua com o código antigo e ganha o
+motivo: `{"error":"password_compromised","reason":"compromised"}`. Na 0.11 ela
+passa para `password_rejected`.
+
+**Quem é afetado e o que fazer.**
+
+- **Hosts que ramificam em `code === 'invalid_request'` para falhas de
+  política** (cadastro, redefinição, troca ou definição de senha): essas falhas
+  agora chegam como `password_rejected`. Trate os dois códigos, ou o código novo
+  primeiro. `invalid_request` continua para corpo malformado e outras entradas
+  inválidas.
+- **Clientes estritos gerados do `bff.yaml` da 0.9:** o schema `Problem` tem
+  `additionalProperties: false`, então um corpo com `reason` falha na validação
+  desse cliente. Regenere o cliente a partir do `docs/openapi/bff.yaml` da 0.10,
+  que declara `reason` e `password_rejected`.
+- **`@sdk-auth/browser`:** `BrowserAuthError` ganha `reason` (o tipo
+  `PasswordRejectedReason` é exportado). `code` pode ser `password_rejected`.
+- **`@sdk-auth/ui`:** os componentes mostram um texto por motivo; quem passou
+  mensagens próprias continua com elas.
+- **Backends próprios:** lance `new InvalidInputError(reason)` para escolher o
+  motivo. Se o backend tiver `checkPassword`, o BFF o chama antes do HIBP (veja
+  os tipos `RegistrationBackend`, `PasswordResetBackend` e
+  `AccountManagementBackend`): ele não pode ler conta nem token, e um erro que
+  não seja de política faz o BFF recusar (429 ou 503) sem consultar o HIBP nem
+  executar a mutação.

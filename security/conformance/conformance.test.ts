@@ -5,7 +5,7 @@
  * contract promises, so the TypeScript BFF and the Rust server must answer
  * the same. A divergence fails here before it reaches a browser.
  */
-import { createHmac, randomUUID } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
@@ -330,9 +330,39 @@ describe.each(selectedTargets())('%s target', (name) => {
         reason: vector.expected_reason,
       })
       // Only the reason leaves: nothing of the password, the address or the host's words.
-      for (const secret of [vector.password, vector.email.split('@')[0]!, ...vector.context_words]) {
+      for (const secret of [vector.password, vector.email.split('@')[0]!, vector.email.split('@')[1]!.split('.')[0]!, ...vector.context_words]) {
         expect(reply.body).not.toContain(secret)
       }
+    })
+  })
+
+  describe('the password policy on the reset and change routes', () => {
+    const REFUSED = 'short'
+    const refusal = { error: 'password_rejected', reason: 'too_short' }
+
+    it('answers a reset the same for a live and an unknown token, before any breach lookup', async () => {
+      const email = await verifiedAccount()
+      const session = await browser()
+      expect((await mutate(session, '/password/reset/request', { email })).status).toBe(204)
+      const letter = await mailbox.take('password_reset', email)
+      const lookups = target.breachLookups?.()
+      const live = await mutate(session, '/password/reset/complete', { token: letter.token, newPassword: REFUSED })
+      const unknown = await mutate(session, '/password/reset/complete', { token: randomBytes(32).toString('base64url'), newPassword: REFUSED })
+      expect([live.status, live.json()]).toEqual([400, refusal])
+      expect([unknown.status, unknown.body]).toEqual([live.status, live.body])
+      if (lookups !== undefined) expect(target.breachLookups?.()).toBe(lookups)
+      // The refused attempt did not spend the link.
+      expect((await mutate(session, '/password/reset/complete', { token: letter.token, newPassword: NEW_PASSWORD })).status).toBe(204)
+    })
+
+    it('names the reason when a signed-in account changes to a refused password', async () => {
+      const email = await verifiedAccount()
+      const session = await browser()
+      expect((await mutate(session, '/password', { email, password: PASSWORD })).status).toBe(204)
+      const lookups = target.breachLookups?.()
+      const reply = await mutate(session, '/password/change', { currentPassword: PASSWORD, newPassword: REFUSED })
+      expect([reply.status, reply.json()]).toEqual([400, refusal])
+      if (lookups !== undefined) expect(target.breachLookups?.()).toBe(lookups)
     })
   })
 

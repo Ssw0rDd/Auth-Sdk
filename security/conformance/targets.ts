@@ -49,6 +49,8 @@ export interface Target {
   /** Mount point of the browser routes. */
   path: string
   close(): Promise<void>
+  /** Breach lookups made so far, when the target can count them. */
+  breachLookups?: () => number
 }
 
 export type TargetName = 'typescript' | 'rust'
@@ -105,6 +107,7 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
     vaultKeys: [{ keyId: 'conformance', material: randomBytes(32) }],
     passwordContextWords: HOST_CONTEXT_WORDS,
   })
+  let breachLookups = 0
   const handle = createAuthBff({
     publicOrigin: ORIGIN,
     providers: {},
@@ -122,7 +125,7 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
         mailbox.deliver({ type: 'password_reset', recipient: email, token }),
     }),
     management: createNodeAccountManagementBackend({ realmId: REALM, service, totpIssuer: TOTP_ISSUER }),
-    passwordBreach: { checker: { isBreached: async (password: string) => BREACHED.has(password) } },
+    passwordBreach: { checker: { isBreached: async (password: string) => (breachLookups += 1, BREACHED.has(password)) } },
     transactions: new MemoryOAuthTransactionStore(1024),
     sessions: new MemoryBrowserSessionStore(1024),
     pendingFlows: new MemoryPendingFlowStore(1024),
@@ -135,6 +138,7 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
     name: 'typescript',
     base: new URL(`http://127.0.0.1:${port}`),
     path: '/auth',
+    breachLookups: () => breachLookups,
     async close() {
       server.closeAllConnections()
       await new Promise<void>((done) => server.close(() => done()))

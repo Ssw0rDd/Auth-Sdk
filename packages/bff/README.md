@@ -52,6 +52,14 @@ from access logs, traces, replay tools, and error reporting. Trusted-device
 bearers are stored in `TrustedDeviceStore`; the browser receives only a random
 opaque `HttpOnly` identifier.
 
+A refused password answers `400 password_rejected` with one `reason` from a
+closed set (`too_short`, `too_long`, `pattern`, `too_common`, `context`;
+`compromised` keeps the old `password_compromised` code for one release). The
+host's context words (the `passwordContextWords` option, or
+`SDK_AUTH_PASSWORD_CONTEXT_WORDS` on the server) are not secret: the 400 comes
+before `register()` and its per-network limit, so anyone can confirm a guess
+through `/register`. Keep nothing confidential in that list.
+
 This package is an alpha and is not yet approved for production-critical use.
 The additive account-security capabilities expose stored MFA/password state,
 paginated owned sessions, owned-session revocation and authenticated password

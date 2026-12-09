@@ -770,7 +770,6 @@ function linkDelivery(delivery: NodeEmailDeliveryLike): AccountLinkDelivery {
   }
 }
 
-/** The code of a native error (`CODE:message`), or empty. */
 const PASSWORD_REASON = /^INVALID_INPUT:password_rejected:(too_short|too_long|pattern|too_common|context|compromised)$/u
 
 /** The closed reason of a native `password_rejected` error; anything else, native text included, is dropped. */
@@ -779,6 +778,7 @@ function passwordReason(error: unknown): PasswordRejectedReason | undefined {
   return reason as PasswordRejectedReason | undefined
 }
 
+/** The code of a native error (`CODE:message`), or empty. */
 function nativeCode(error: unknown): string {
   return error instanceof Error ? /^([A-Z_]+):/u.exec(error.message)?.[1] ?? '' : ''
 }

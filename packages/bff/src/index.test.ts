@@ -454,7 +454,7 @@ describe('authenticated account management', () => {
     expect((await get(`?cursor=${accountSessionId}`)).status).toBe(200)
     expect(management.listSessions).toHaveBeenCalledWith(expect.any(Object), accountSessionId)
     // A cursor the backend no longer knows is a bad request, not a sign-in failure.
-    vi.mocked(management.listSessions!).mockRejectedValueOnce(new InvalidInputError())
+    vi.mocked(management.listSessions!).mockRejectedValueOnce(new InvalidInputError('compromised'))
     const stale = await get(`?cursor=${accountSessionId}`)
     expect([stale.status, await stale.json()]).toEqual([400, { error: 'invalid_request' }])
     expect(stale.headers.get('set-cookie')).toBeNull()
@@ -538,6 +538,10 @@ describe('authenticated account management', () => {
     expect(response.headers.get('set-cookie')).toBeNull()
     vi.mocked(management.revokeOtherSessions!).mockResolvedValueOnce({ revoked: -1 })
     expect((await handle(post('/auth/sessions/revoke-others', {}, issued.token, cookies))).status).toBe(503)
+    // The catch-all for the other management routes drops a reason too.
+    vi.mocked(management.revokeOtherSessions!).mockRejectedValueOnce(new InvalidInputError('pattern'))
+    const reasoned = await handle(post('/auth/sessions/revoke-others', {}, issued.token, cookies))
+    expect([reasoned.status, await reasoned.json()]).toEqual([400, { error: 'invalid_request' }])
   })
 
   it('signs out everywhere and clears this browser too', async () => {
@@ -564,6 +568,10 @@ describe('authenticated account management', () => {
     expect(management.requestEmailChange).toHaveBeenLastCalledWith(expect.any(Object), { newEmail: 'new@example.com', proof })
     vi.mocked(management.requestEmailChange!).mockRejectedValueOnce(new InvalidInputError())
     expect((await handle(post('/auth/account/email/change', { newEmail: 'owner@example.com', proof }, issued.token, cookies))).status).toBe(400)
+    // Only the password routes carry a reason: here it is dropped, not sent.
+    vi.mocked(management.requestEmailChange!).mockRejectedValueOnce(new InvalidInputError('too_short'))
+    const reasoned = await handle(post('/auth/account/email/change', { newEmail: 'owner@example.com', proof }, issued.token, cookies))
+    expect([reasoned.status, await reasoned.json()]).toEqual([400, { error: 'invalid_request' }])
     vi.mocked(management.requestEmailChange!).mockRejectedValueOnce(new AuthenticationRejectedError())
     expect((await handle(post('/auth/account/email/change', { newEmail: 'new@example.com', proof }, issued.token, cookies))).status).toBe(401)
     expect(await sessions.get(id)).not.toBeNull()
@@ -4102,6 +4110,83 @@ describe('hardening from the T48 review', () => {
   })
 })
 
+describe('the password pre-check', () => {
+  const registrationWith = (checkPassword: () => Promise<void>) => ({
+    register: vi.fn(async () => {}),
+    requestEmailVerification: vi.fn(async () => {}),
+    verifyEmail: vi.fn(async () => {}),
+    checkPassword: vi.fn(checkPassword),
+  })
+  const breached = () => ({ isBreached: vi.fn(async () => true) })
+  const signUp = async (handle: ReturnType<typeof minimalBff>) => {
+    const issued = await csrf(handle)
+    const response = await handle(post('/auth/register', { email: 'new@example.com', password: 'a long unique passphrase' },
+      issued.token, issued.cookie))
+    return response
+  }
+
+  it('says nothing about a reset link: the pre-check takes no token and the answer does not depend on it', async () => {
+    const checker = breached()
+    const checkPassword = vi.fn(async (_input: { newPassword: string }) => {
+      throw new InvalidInputError('too_short')
+    })
+    const passwordReset = { request: vi.fn(async () => {}), complete: vi.fn(async () => {}), checkPassword }
+    const handle = minimalBff({ passwordReset, passwordBreach: { checker } })
+    const issued = await csrf(handle)
+    const answers = []
+    for (const token of ['v'.repeat(40), 'i'.repeat(40)]) {
+      const response = await handle(post('/auth/password/reset/complete', { token, newPassword: '123456' },
+        issued.token, issued.cookie))
+      answers.push({ status: response.status, body: await response.text() })
+    }
+    expect(answers[0]).toEqual(answers[1])
+    expect(answers[0]).toEqual({ status: 400, body: JSON.stringify({ error: 'password_rejected', reason: 'too_short' }) })
+    expect(checkPassword.mock.calls.every(([input]) => Object.keys(input).join() === 'newPassword')).toBe(true)
+    expect(checker.isBreached).not.toHaveBeenCalled()
+    expect(passwordReset.complete).not.toHaveBeenCalled()
+  })
+
+  it('fails closed: a pre-check that cannot answer stops the breach source and the mutation', async () => {
+    for (const [error, status, retryAfter] of [
+      [new ServiceBusyError(), 503, '1'],
+      [new Error('backend down'), 503, null],
+      [new RateLimitedError(30), 429, '30'],
+    ] as Array<[Error, number, string | null]>) {
+      const checker = breached()
+      const registration = registrationWith(async () => { throw error })
+      const response = await signUp(minimalBff({ registration, passwordBreach: { checker } }))
+      expect(response.status).toBe(status)
+      expect(response.headers.get('retry-after')).toBe(retryAfter)
+      expect(checker.isBreached).not.toHaveBeenCalled()
+      expect(registration.register).not.toHaveBeenCalled()
+    }
+  })
+
+  it('runs only when a breach source is configured', async () => {
+    const registration = registrationWith(async () => { throw new InvalidInputError('too_common') })
+    const response = await signUp(minimalBff({ registration }))
+    expect(registration.checkPassword).not.toHaveBeenCalled()
+    expect(response.status).toBe(204)
+    expect(registration.register).toHaveBeenCalledTimes(1)
+  })
+
+  it('counts toward the response floor on sign-up', async () => {
+    const registration = registrationWith(() => new Promise((done) => setTimeout(done, 60)))
+    const handle = minimalBff({
+      registration,
+      genericResponseFloorMs: 120,
+      passwordBreach: { checker: { isBreached: async () => false } },
+    })
+    const startedAt = performance.now()
+    const response = await signUp(handle)
+    const elapsed = performance.now() - startedAt
+    expect(response.status).toBe(204)
+    // The 60 ms pre-check sits inside the 120 ms floor instead of adding to it.
+    expect(elapsed).toBeGreaterThanOrEqual(115)
+    expect(elapsed).toBeLessThan(175)
+  })
+})
+
 describe('password_rejected', () => {
   const registrationWith = (overrides: Record<string, unknown> = {}) => ({
     register: vi.fn(async () => {}),
@@ -4119,9 +4204,10 @@ describe('password_rejected', () => {
     'answers 400 with the reason %s from a backend',
     async (reason) => {
       const registration = registrationWith({ register: vi.fn(async () => { throw new InvalidInputError(reason) }) })
+      // For one release a breached password keeps its old code, with the same reason.
       expect(await submit(minimalBff({ registration }))).toEqual({
         status: 400,
-        body: JSON.stringify({ error: 'password_rejected', reason }),
+        body: JSON.stringify({ error: reason === 'compromised' ? 'password_compromised' : 'password_rejected', reason }),
       })
     },
   )
@@ -4140,6 +4226,18 @@ describe('password_rejected', () => {
       status: 400,
       body: JSON.stringify({ error: 'invalid_request' }),
     })
+  })
+
+  it('reads the reason once, so a getter cannot change it between the check and the body', async () => {
+    let reads = 0
+    const error = new InvalidInputError()
+    Object.defineProperty(error, 'passwordReason', { get: () => (reads += 1) === 1 ? 'too_short' : 'owner@example.com' })
+    const registration = registrationWith({ register: vi.fn(async () => { throw error }) })
+    expect(await submit(minimalBff({ registration }))).toEqual({
+      status: 400,
+      body: JSON.stringify({ error: 'password_rejected', reason: 'too_short' }),
+    })
+    expect(reads).toBe(1)
   })
 
   it('does not call the breach source when the backend policy check refuses the password', async () => {

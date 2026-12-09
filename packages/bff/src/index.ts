@@ -274,10 +274,11 @@ export interface AccountManagementBackend {
   revokeAllSessions?(session: BackendSession): Promise<{ revoked: number }>
   changePassword?(session: BackendSession, request: PasswordChangeInput): Promise<void>
   /**
-   * Runs only the realm's password policy for `setPassword` and
-   * `changePassword`, with no side effect, and throws `InvalidInputError`
-   * with a `passwordReason` when it refuses. The BFF calls it before the
-   * breach source, so a refused password never leaves the process.
+   * The realm's password policy for `setPassword` and `changePassword`, ahead
+   * of the breach source, so a refused password never leaves the process. It
+   * must not read account or token state and has no side effect. It resolves,
+   * or throws `InvalidInputError(reason)`, `RateLimitedError` or an
+   * infrastructure error; the BFF fails closed on the last two.
    */
   checkPassword?(session: BackendSession, request: { newPassword: string }): Promise<void>
   /**
@@ -345,7 +346,13 @@ export interface AccountManagementBackend {
 export interface RegistrationBackend {
   /** `device` feeds the backend's per-network sign-up limit; pass it through. */
   register(request: { email: string; password: string; device?: DeviceMetadata }): Promise<void>
-  /** Policy check only, no side effect; see `AccountManagementBackend.checkPassword`. */
+  /**
+   * Policy check only, no side effect; it must not read account state (the
+   * email only feeds the context words, which are not secret: this answers
+   * before `register()` and its per-network limit, so anyone can confirm a
+   * guess through `/register`). Resolves, or throws
+   * `InvalidInputError(reason)`, `RateLimitedError` or an infrastructure error.
+   */
   checkPassword?(request: { email: string; password: string }): Promise<void>
   requestEmailVerification(request: { email: string }): Promise<void>
   verifyEmail(request: { token: string }): Promise<void>
@@ -355,8 +362,13 @@ export interface PasswordResetBackend {
   /** Always generic; delivery occurs only through the trusted host. */
   request(request: { email: string }): Promise<void>
   complete(request: { token: string; newPassword: string }): Promise<void>
-  /** Policy check only, no side effect; see `AccountManagementBackend.checkPassword`. */
-  checkPassword?(request: { token: string; newPassword: string }): Promise<void>
+  /**
+   * Token-independent rules only (length, pattern, common passwords, host
+   * words): it takes no token and reads no token or account state, so its
+   * answer says nothing about the reset link. Resolves, or throws
+   * `InvalidInputError(reason)`, `RateLimitedError` or an infrastructure error.
+   */
+  checkPassword?(request: { newPassword: string }): Promise<void>
 }
 
 export interface PasswordResetCodeBackend {
@@ -1435,8 +1447,10 @@ async function humanNetworkKey(config: ResolvedConfig, request: Request): Promis
  */
 function invalidInput(error: InvalidInputError): Response {
   // A plain JavaScript backend can pass any string: only the closed set leaves.
-  return typeof error.passwordReason === 'string' && /^(?:too_short|too_long|pattern|too_common|context|compromised)$/u.test(error.passwordReason)
-    ? json(400, { error: 'password_rejected', reason: error.passwordReason })
+  const reason: unknown = error.passwordReason
+  if (reason === 'compromised') return json(400, { error: 'password_compromised', reason })
+  return typeof reason === 'string' && /^(?:too_short|too_long|pattern|too_common|context)$/u.test(reason)
+    ? json(400, { error: 'password_rejected', reason })
     : problem(400, 'invalid_request')
 }
 
@@ -1449,13 +1463,16 @@ async function passwordGate(
   request: Request,
   password: string,
   preflight?: () => Promise<void>,
+  hold: (response: Response) => Promise<Response> = async (response) => response,
 ): Promise<Response | null> {
-  if (preflight !== undefined) {
+  // Only worth running when a breach source would otherwise see the password.
+  if (preflight !== undefined && config.guards.breach !== undefined) {
     try {
       await preflight()
     } catch (error) {
       if (error instanceof InvalidInputError) return invalidInput(error)
-      // Anything else is left to the real call, which repeats the check.
+      // Fail closed: neither the breach source nor the mutation runs.
+      return hold(error instanceof RateLimitedError ? rateLimited(error) : unavailable(error))
     }
   }
   return breachResponse(config, request, password)
@@ -1776,12 +1793,13 @@ async function registerAccount(config: ResolvedConfig, request: Request): Promis
   if (email.length < 3 || email.length > 320 || password.length < 1 || password.length > 4_096) {
     return problem(400, 'invalid_request')
   }
+  const startedAt = performance.now()
   const breached = await passwordGate(config, request, password,
     config.registration.checkPassword === undefined
       ? undefined
-      : () => config.registration!.checkPassword!({ email, password }))
+      : () => config.registration!.checkPassword!({ email, password }),
+    (response) => floored(config, startedAt, response))
   if (breached !== null) return breached
-  const startedAt = performance.now()
   try {
     const device = await requestDevice(config, request)
     await config.registration.register({ email, password, ...(device === undefined ? {} : { device }) })
@@ -2186,7 +2204,7 @@ async function completePasswordReset(config: ResolvedConfig, request: Request): 
   const breached = await passwordGate(config, request, newPassword,
     config.passwordReset.checkPassword === undefined
       ? undefined
-      : () => config.passwordReset!.checkPassword!({ token, newPassword }))
+      : () => config.passwordReset!.checkPassword!({ newPassword }))
   if (breached !== null) return breached
   try {
     await config.passwordReset.complete({ token, newPassword })
@@ -2302,7 +2320,7 @@ async function listAccountSessions(config: ResolvedConfig, request: Request): Pr
     } catch (error) {
       // A cursor the backend no longer knows (that session ended between
       // pages) is a bad request, not a failed sign-in.
-      if (error instanceof InvalidInputError) return invalidInput(error)
+      if (error instanceof InvalidInputError) return problem(400, 'invalid_request')
       throw error
     }
     if (!isRecord(page) || !Array.isArray(page.sessions) || page.sessions.length > 32 ||
@@ -2381,7 +2399,7 @@ async function requestEmailChange(config: ResolvedConfig, request: Request): Pro
     try {
       await management.requestEmailChange!(session, { newEmail, proof })
     } catch (error) {
-      if (error instanceof InvalidInputError) return invalidInput(error)
+      if (error instanceof InvalidInputError) return problem(400, 'invalid_request')
       throw error
     }
     return json(204, undefined)
@@ -2873,7 +2891,7 @@ async function withManagementSession(
       // A policy or syntax failure (a new password too short, a malformed
       // id) is the request's fault, not a refused proof. It only concerns the
       // signed-in account, so naming it leaks nothing about others.
-      if (error instanceof InvalidInputError) return invalidInput(error)
+      if (error instanceof InvalidInputError) return problem(400, 'invalid_request')
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
         : unavailable(error)
