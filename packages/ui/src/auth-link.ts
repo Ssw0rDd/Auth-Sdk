@@ -2,6 +2,9 @@ import { LitElement, css, html, nothing, type PropertyValues, type TemplateResul
 
 import type { ChallengeMethod } from './auth-challenge.js'
 import { LocaleController, msg } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** Proof relayed to `POST /link/complete`. Secrets leave only through the event. */
 export type LinkProof =

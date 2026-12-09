@@ -24,6 +24,12 @@ export interface PasswordResetCodeOptions {
   /** Runs in the background; the request answers before it finishes. */
   deliver(payload: { email: string; code: string; expiresAt: string }): Promise<void>
   complete(token: string, password: string): Promise<void>
+  /**
+   * The realm's password rules, with no token or account state. When set, the
+   * BFF runs it on every completion before the selector or code is looked at,
+   * so a wrong code and a right one get the same answer for the same password.
+   */
+  checkPassword?(request: { newPassword: string }): Promise<void>
   /** Receives background delivery failures. Defaults to a generic `console.error`. */
   onDeliveryError?: DeliveryErrorHandler
   /** Accepts a store that keeps records in plaintext. Tests and loopback development only. */
@@ -65,6 +71,7 @@ export function createPasswordResetCode(options: PasswordResetCodeOptions) {
   }
   const now = options.now ?? Date.now
   return {
+    ...(options.checkPassword === undefined ? {} : { checkPassword: (request: { newPassword: string }) => options.checkPassword!(request) }),
     async request(selector: string, email: string): Promise<void> {
       if (!SELECTOR.test(selector)) throw new Error('invalid selector')
       const challenge = await options.issue(email)

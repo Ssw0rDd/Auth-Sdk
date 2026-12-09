@@ -5,14 +5,19 @@ import { SdkAuthSessions, type AccountSessionView } from './auth-sessions.js'
 import { connectAuthLogin } from './controller.js'
 import { failureText } from './connect-shared.js'
 import {
-  en,
   errorMessage,
   getSdkAuthLocale,
   msg,
-  ptBR,
+  ptBRBase,
   setSdkAuthLocale,
   type SdkAuthMessages,
 } from './i18n.js'
+import { enBase } from './i18n-en.js'
+import { enExtra } from './i18n-en-extra.js'
+import { ptBRExtra } from './i18n-extra.js'
+
+const ptBR: SdkAuthMessages = { ...ptBRBase, ...ptBRExtra } as SdkAuthMessages
+const en: SdkAuthMessages = { ...enBase, ...enExtra }
 
 afterEach(() => {
   setSdkAuthLocale('pt-BR')
@@ -52,6 +57,17 @@ describe('catalogs', () => {
 })
 
 describe('setSdkAuthLocale', () => {
+  it('applies pt-BR at once and English once its catalog has loaded', async () => {
+    const pending = setSdkAuthLocale('en')
+    await pending
+    expect(getSdkAuthLocale()).toBe('en')
+    expect(msg('sessions.heading')).toBe('Active sessions')
+    expect(msg('login.error')).toBe(en['login.error'])
+    setSdkAuthLocale('pt-BR')
+    expect(getSdkAuthLocale()).toBe('pt-BR')
+    expect(msg('sessions.heading')).toBe('Sessões ativas')
+  })
+
   it('re-renders mounted components and keeps host-set properties', async () => {
     const element = new SdkAuthSessions()
     element.sessions = [session]
@@ -61,7 +77,7 @@ describe('setSdkAuthLocale', () => {
     await Promise.all([element.updateComplete, custom.updateComplete])
     expect(heading(element)).toBe('Sessões ativas')
 
-    setSdkAuthLocale('en')
+    await setSdkAuthLocale('en')
     await Promise.all([element.updateComplete, custom.updateComplete])
     expect(getSdkAuthLocale()).toBe('en')
     expect(element.heading).toBe('Active sessions')
@@ -81,7 +97,7 @@ describe('setSdkAuthLocale', () => {
     await element.updateComplete
     element.remove()
 
-    setSdkAuthLocale('en')
+    await setSdkAuthLocale('en')
     document.body.append(element)
     await element.updateComplete
     expect(heading(element)).toBe('Active sessions')
@@ -97,13 +113,13 @@ describe('setSdkAuthLocale', () => {
       'not.a.key': 'ignored',
       'sessions.lede': 42,
     }
-    setSdkAuthLocale('en', fromUntypedJson as Partial<SdkAuthMessages>)
+    await setSdkAuthLocale('en', fromUntypedJson as Partial<SdkAuthMessages>)
     await element.updateComplete
     expect(heading(element)).toBe('Your devices')
     expect(msg('sessions.lede')).toBe(en['sessions.lede'])
     expect(msg('sessions.empty')).toBe('No sessions listed.')
 
-    setSdkAuthLocale('en')
+    await setSdkAuthLocale('en')
     await element.updateComplete
     expect(heading(element)).toBe('Active sessions')
   })
@@ -115,7 +131,7 @@ describe('setSdkAuthLocale', () => {
 })
 
 describe('errorMessage', () => {
-  it('maps known codes in the current locale and falls back to a generic text', () => {
+  it('maps known codes in the current locale and falls back to a generic text', async () => {
     expect(errorMessage('rate_limited')).toBe(ptBR['error.rate_limited'])
     expect(errorMessage('last_access_method')).toContain('única forma de entrar')
     expect(errorMessage('authentication_failed')).toBe(ptBR['error.authentication_failed'])
@@ -123,7 +139,7 @@ describe('errorMessage', () => {
       expect(errorMessage(unknown), unknown).toBe(ptBR['error.generic'])
     }
 
-    setSdkAuthLocale('en')
+    await setSdkAuthLocale('en')
     expect(errorMessage('password_compromised')).toBe(en['error.password_compromised'])
     expect(errorMessage('human_verification_required')).toBe(en['error.human_verification_required'])
     expect(errorMessage('database_down')).toBe('Something went wrong. Try again.')
@@ -151,7 +167,7 @@ describe('errorMessage', () => {
     expect(await attempt('authentication_failed')).toBe(ptBR['login.error'])
     expect(await attempt('not_found')).toBe(ptBR['login.error'])
 
-    setSdkAuthLocale('en')
+    await setSdkAuthLocale('en')
     expect(await attempt('rate_limited')).toBe(en['error.rate_limited'])
     expect(await attempt('authentication_failed')).toBe(en['login.error'])
 
@@ -171,9 +187,9 @@ describe('errorMessage', () => {
 describe('password_rejected texts', () => {
   const reasons = ['too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised'] as const
 
-  it('has one text per reason in both locales, and failureText picks it from the error', () => {
+  it('has one text per reason in both locales, and failureText picks it from the error', async () => {
     for (const locale of ['pt-BR', 'en'] as const) {
-      setSdkAuthLocale(locale)
+      await setSdkAuthLocale(locale)
       const seen = new Set<string>()
       for (const reason of reasons) {
         const text = errorMessage(reason === 'compromised' ? 'password_compromised' : `password_rejected.${reason}`)

@@ -1,6 +1,9 @@
 import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
 import { LocaleController, formatDateTime, msg } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** One device session as the BFF exposes it. IDs are public handles, not bearers. */
 export interface AccountSessionView {

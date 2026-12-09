@@ -2,6 +2,9 @@ import { LitElement, css, html, nothing, type PropertyValues, type TemplateResul
 
 import type { UnlinkProof } from './auth-identities.js'
 import { LocaleController, formatDate, msg } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** One passkey as the BFF exposes it. The credential itself never leaves the authenticator. */
 export interface PasskeyView {

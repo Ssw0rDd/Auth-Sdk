@@ -1,6 +1,9 @@
 import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
 import { LocaleController, msg, msgParts } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 export interface RegisterSubmitDetail {
   email: string

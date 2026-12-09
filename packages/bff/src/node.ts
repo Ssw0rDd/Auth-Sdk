@@ -1,10 +1,5 @@
 import {
-  AccountConstraintError,
-  AuthenticationRejectedError,
-  InvalidInputError,
   type PasswordRejectedReason,
-  RateLimitedError,
-  ServiceBusyError,
   type AccountManagementBackend,
   type AccountSecurityView,
   type AccountSessionPage,
@@ -32,6 +27,13 @@ import {
   type RegistrationBackend,
   type SecondFactorMethod,
 } from './index.js'
+import {
+  AccountConstraintError,
+  AuthenticationRejectedError,
+  InvalidInputError,
+  RateLimitedError,
+  ServiceBusyError,
+} from './errors.js'
 import { dispatchDelivery, type DeliveryErrorHandler } from './delivery.js'
 
 type AssuranceLevel = PublicSession['assuranceLevel']

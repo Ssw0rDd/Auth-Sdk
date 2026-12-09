@@ -2,6 +2,9 @@ import { LitElement, css, html, nothing, type PropertyValues, type TemplateResul
 
 import type { ChallengeMethod } from './auth-challenge.js'
 import { LocaleController, formatDate, msg } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** One active external identity as the BFF exposes it. The subject is an opaque handle. */
 export interface LinkedIdentityView {

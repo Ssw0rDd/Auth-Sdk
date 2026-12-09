@@ -1,6 +1,9 @@
 import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
 import { LocaleController, msg, msgParts } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /**
  * Fresh owner proof, built from the fields the screen shows: the current

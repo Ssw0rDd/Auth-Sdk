@@ -1,6 +1,9 @@
 import type { RegisterSubmitDetail, ResendVerificationDetail, SdkAuthRegister } from './auth-register.js'
 import type { RecoveryRequestDetail, RecoveryResetDetail, SdkAuthRecovery } from './auth-recovery.js'
 import { run, validPassword, type Failure } from './connect-shared.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** Client surface for registration; `@sdk-auth/browser` satisfies it. */
 export interface TokenBlindRegisterClient {

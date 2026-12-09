@@ -2,6 +2,9 @@ import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
 import type { ChallengeMethod } from './auth-challenge.js'
 import { LocaleController, formatDate, msg } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** Password plus the current second factor; the strong proof every MFA mutation requires. */
 export interface StrongMfaProof {

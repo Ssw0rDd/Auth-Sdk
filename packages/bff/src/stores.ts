@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 
-import { SealedRecordUnreadableError, assertAuthFlowBindingUpdate } from './index.js'
+import { SealedRecordUnreadableError } from './errors.js'
+import { assertAuthFlowBindingUpdate } from './flow-binding.js'
 import type {
   AuthFlowBindingTransaction,
   BrowserSessionStore,

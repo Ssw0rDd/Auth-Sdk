@@ -42,6 +42,9 @@ import {
   type Failure,
 } from './connect-shared.js'
 import { errorMessage as codeMessage, getSdkAuthLocale, msg } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** Client surface the identities screen needs; `@sdk-auth/browser` satisfies it. */
 export interface TokenBlindIdentitiesClient {

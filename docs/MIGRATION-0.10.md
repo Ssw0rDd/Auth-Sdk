@@ -37,3 +37,21 @@ passa para `password_rejected`.
   `AccountManagementBackend`): ele não pode ler conta nem token, e um erro que
   não seja de política faz o BFF recusar (429 ou 503) sem consultar o HIBP nem
   executar a mutação.
+
+## Pacotes menores (divisão em chunks)
+
+Os pacotes TypeScript ficaram menores no carregamento inicial; nenhuma
+exportação mudou de lugar.
+
+- **`@sdk-auth/ui`:** `setSdkAuthLocale('en')` agora devolve `Promise<void>`. O
+  catálogo em inglês deixou o pacote inicial e carrega sob demanda; o idioma
+  muda quando ele chega (as telas montadas re-renderizam nesse momento). `pt-BR`
+  continua imediato. Quem lê `msg()` ou `getSdkAuthLocale()` logo depois de
+  trocar para `en` deve fazer `await setSdkAuthLocale('en')`.
+- **`@sdk-auth/bff`:** as rotas de conta, MFA, passkeys, Flow, OAuth/vínculo e
+  cadastro/recuperação ficam em módulos carregados por `import()` na primeira
+  requisição de cada grupo. Comportamento e API iguais; a primeira chamada de
+  cada grupo paga um carregamento de módulo.
+- **`@sdk-auth/browser`:** os métodos de conta, MFA, passkeys e sessões do
+  `BrowserAuthClient` carregam seu código na primeira chamada. Todos já eram
+  assíncronos; as assinaturas não mudam.

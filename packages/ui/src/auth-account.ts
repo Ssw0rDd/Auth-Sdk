@@ -6,6 +6,9 @@ import { SdkAuthIdentities } from './auth-identities.js'
 import { SdkAuthSessions } from './auth-sessions.js'
 import { SdkAuthProfile } from './auth-profile.js'
 import { LocaleController, msg, type SdkAuthMessageKey } from './i18n.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /**
  * The account screens, in the order the Account Center shows them. `profile`
