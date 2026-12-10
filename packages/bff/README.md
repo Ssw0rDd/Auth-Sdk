@@ -49,8 +49,9 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
   normalized.
 - An `SDK_AUTH_*` variable this host does not read is an error, so a typo does
   not silently turn a setting off. Only the standalone server's own variables
-  (listener, admin address, logs, `_DELIVERY_WEBHOOK_*`, `_POSTGRES_MAX_CONNECTIONS`)
-  and the test suites' variables may share the file.
+  (listener, admin address, logs and `_DELIVERY_WEBHOOK_*`) and the test suites'
+  variables may share the file, and `NAME_FILE` is accepted only for secrets
+  (for them, the webhook URL and secret).
 - A bad or missing variable throws `MisconfiguredError` (`code`
   `MISCONFIGURED`, `variable` the name). The message never holds a value.
 - Read: the store (`SDK_AUTH_STORE`, `_SQLITE_PATH`, `_POSTGRES_URL` and its
@@ -71,7 +72,7 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
 - Not read: the listener, admin address and logs (the server's own);
   `_DELIVERY_WEBHOOK_*` (you pass `deliverVerification`, `deliverReset` and
   `deliverEmailOtp`; without them the matching routes are not offered);
-  `_POSTGRES_MAX_CONNECTIONS` (the native pool is fixed).
+  `_POSTGRES_MAX_CONNECTIONS` is refused, not ignored: the native pool size is fixed.
 - `options.bff` takes anything else `createAuthBff` does (providers, flows,
   observe, ...). What the environment owns (`publicOrigin`, `basePath`, the
   stores, `backend`, `device`) is refused there with a `MisconfiguredError`.
@@ -110,6 +111,12 @@ const hono = await createSdkAuthFromEnv(process.env, {
 })
 app.all('/auth/*', honoHandler(hono.handler))
 ```
+
+Derive the address from the request's headers or from the connection, not from
+the identity of the `Request` object: `fetchClientAddress` receives the very
+object your route handler passed in (also when a client wrote the internal
+header and the adapter had to copy the request), so a host `WeakMap` or
+`getConnInfo` keyed on it keeps working.
 
 An answer that is not an IP address counts as unknown. A handler built by hand
 with `createAuthBff` and `toNodeHandler` keeps working as before; there, the

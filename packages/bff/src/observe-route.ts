@@ -16,7 +16,8 @@ const OBSERVED_POST = [
   '/passkey/register/complete', '/passkeys/rename', '/passkeys/revoke', '/identities/unlink', '/register',
   '/email/verify', '/email/verification/request', '/oauth/{provider}/start', '/oauth/{provider}/callback',
 ]
-const OBSERVED_METHODS: ReadonlyMap<string, ReadonlySet<string>> = (() => {
+/** Every route and method counted by name; a test keeps it equal to bff.yaml. */
+export const OBSERVED_METHODS: ReadonlyMap<string, ReadonlySet<string>> = (() => {
   const methods = new Map<string, Set<string>>()
   const add = (method: string, routes: readonly string[]) => {
     for (const route of routes) methods.set(route, (methods.get(route) ?? new Set()).add(method))

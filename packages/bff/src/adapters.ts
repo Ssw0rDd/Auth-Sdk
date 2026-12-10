@@ -183,10 +183,19 @@ export function honoHandler(handler: FetchHandler): (context: { req: { raw: Requ
   return (context) => handler(withoutClientAddress(context.req.raw))
 }
 
+const ORIGINAL = new WeakMap<Request, Request>()
+
+/** The request the host handed to the adapter, before the client's address header was dropped. */
+export function originalRequest(request: Request): Request {
+  return ORIGINAL.get(request) ?? request
+}
+
 /** The client address header is ours to set; whatever arrived under that name came from the client. */
 function withoutClientAddress(request: Request): Request {
   if (!request.headers.has(CLIENT_ADDRESS_HEADER)) return request
   const headers = new Headers(request.headers)
   headers.delete(CLIENT_ADDRESS_HEADER)
-  return new Request(request, { headers })
+  const clean = new Request(request, { headers })
+  ORIGINAL.set(clean, request)
+  return clean
 }

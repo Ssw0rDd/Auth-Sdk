@@ -414,6 +414,9 @@ describe('the variables env.ts reads match docs/config/env.schema.json', () => {
       .map((variable) => variable.name)
       .sort()
     expect(left).toEqual([...SERVER_ONLY_VARIABLES].sort())
+    // `_FILE` is accepted for exactly the server-only secrets the schema marks as files.
+    const files = schema.variables.filter((variable) => left.includes(variable.name) && variable.file).map((variable) => variable.name)
+    expect(files.sort()).toEqual(['SDK_AUTH_DELIVERY_WEBHOOK_SECRET', 'SDK_AUTH_DELIVERY_WEBHOOK_URL'])
   })
 })
 
@@ -518,6 +521,20 @@ describe('the client address', () => {
     } finally {
       for (const server of servers) await new Promise((resolve) => server.close(resolve))
     }
+  })
+
+  it('hands fetchClientAddress the request the host passed in, with or without a forged header', async () => {
+    const { native, devices } = recorder()
+    const known = new WeakMap<Request, string>()
+    const auth = await createSdkAuthFromEnv(production, { native, fetchClientAddress: (request) => known.get(request) })
+    const next = nextRouteHandlers(auth.handler)
+    const hono = honoHandler(auth.handler)
+    const remember = (request: Request) => { known.set(request, '198.51.100.7'); return request }
+    await signIn((request) => next.POST(remember(request)))
+    await signIn((request) => next.POST(remember(request)), { [FORGED]: '203.0.113.9' })
+    await signIn((request) => hono({ req: { raw: remember(request) } }), { [FORGED]: '203.0.113.9' })
+    const expected = await networkHash('198.51.100.7', Buffer.alloc(32, 5))
+    expect(devices.map(hashOf)).toEqual([expected, expected, expected])
   })
 
   it('sends a clean user agent, as the Rust server does', async () => {
@@ -641,6 +658,16 @@ describe('secret files and values', () => {
 })
 
 describe('every SDK_AUTH_* variable is read or refused', () => {
+  it('refuses the pool size, which the native pool does not take, and _FILE on anything but a secret', async () => {
+    expect((await reason({ ...production, SDK_AUTH_POSTGRES_MAX_CONNECTIONS: '10' })).variable).toBe('SDK_AUTH_POSTGRES_MAX_CONNECTIONS')
+    for (const name of ['SDK_AUTH_LOG_FILE', 'SDK_AUTH_LISTEN_ADDR_FILE', 'SDK_AUTH_ADMIN_ADDR_FILE', 'SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST_FILE']) {
+      expect((await reason({ ...production, [name]: '/run/secrets/x' })).variable, name).toBe(name)
+    }
+    await expect(createSdkAuthFromEnv({
+      ...production, SDK_AUTH_DELIVERY_WEBHOOK_URL_FILE: '/run/secrets/hook', SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE: '/run/secrets/s',
+    }, { native: fakeNative().native })).resolves.toBeDefined()
+  })
+
   it('refuses a variable it does not read, and _FILE where it is not allowed', async () => {
     expect((await reason({ ...production, SDK_AUTH_PASSWORD_MIN_LENGHT: '12' })).variable).toBe('SDK_AUTH_PASSWORD_MIN_LENGHT')
     expect((await reason({ ...production, SDK_AUTH_REALM_ID_FILE: '/run/secrets/realm' })).variable).toBe('SDK_AUTH_REALM_ID_FILE')

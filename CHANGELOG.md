@@ -283,6 +283,12 @@ each one below has upgrade steps in
   (it was 2 MB) and read line by line without trimming; `createSdkAuthFromEnv`
   takes `SDK_AUTH_BREACH_CHECK` case-sensitively. A conformance case runs the
   `strict` outage on both targets.
+- `@sdk-auth/bff/env`: `fetchClientAddress` receives the `Request` the host passed
+  in, also when a forged address header made the adapter copy it;
+  `SDK_AUTH_POSTGRES_MAX_CONNECTIONS` is refused (the native pool is fixed) and
+  `NAME_FILE` is accepted only for secrets. `docs/openapi/bff.yaml` documents
+  `GET` and `DELETE /account-pair`, and a test checks that every route the
+  observer names is in it.
 - `docs/openapi/bff.yaml`: descriptions with `: ` were unquoted and parsed as
   keys (`/sessions/revoke` 404, `/email/verify` 400); `/account/export` listed
   `required` properties it never defined; `/csrf`, `/capabilities`, `/session`

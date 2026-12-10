@@ -22,6 +22,7 @@ export const ENV_VARIABLES = {
   SDK_AUTH_STORE: ['enum', false],
   SDK_AUTH_POSTGRES_URL: ['url', true],
   SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST: ['flag', false],
+  SDK_AUTH_POSTGRES_MAX_CONNECTIONS: ['integer', false],
   SDK_AUTH_SQLITE_PATH: ['path', false],
   SDK_AUTH_REDIS_URL: ['url', true],
   SDK_AUTH_REDIS_PRIVACY_KEY_B64: ['base64-32', true],
@@ -67,7 +68,6 @@ export const SERVER_ONLY_VARIABLES = [
   'SDK_AUTH_LISTEN_ADDR',
   'SDK_AUTH_LOG',
   'SDK_AUTH_LOG_JSON',
-  'SDK_AUTH_POSTGRES_MAX_CONNECTIONS',
 ] as const
 
 /** Variables of the test suites; they sit in the same CI environment. */

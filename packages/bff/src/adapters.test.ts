@@ -2,7 +2,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { CLIENT_ADDRESS_HEADER, honoHandler, nextRouteHandlers, toNodeHandler, type FetchHandler } from './adapters.js'
+import { CLIENT_ADDRESS_HEADER, honoHandler, nextRouteHandlers, originalRequest, toNodeHandler, type FetchHandler } from './adapters.js'
 
 const ORIGIN = 'https://app.example.com'
 
@@ -162,6 +162,23 @@ describe('fetch-native adapters', () => {
     const handlers = nextRouteHandlers(echo)
     expect((await handlers.GET(request)).status).toBe(201)
     expect((await honoHandler(echo)({ req: { raw: request.clone() } })).status).toBe(201)
+  })
+
+  it('let the host find the request it passed in, even after the forged header made a copy', async () => {
+    const seen: Request[] = []
+    const spy: FetchHandler = async (request) => { seen.push(request); return new Response(null, { status: 204 }) }
+    const plain = new Request('https://app.example.com/auth/session')
+    const forged = new Request('https://app.example.com/auth/session', { headers: { [CLIENT_ADDRESS_HEADER]: '203.0.113.9' } })
+    await nextRouteHandlers(spy).GET(plain)
+    await nextRouteHandlers(spy).GET(forged)
+    await honoHandler(spy)({ req: { raw: forged } })
+    expect(seen[0]).toBe(plain)
+    expect(seen[1]).not.toBe(forged)
+    expect(seen[1]?.headers.has(CLIENT_ADDRESS_HEADER)).toBe(false)
+    expect([originalRequest(seen[0]!), originalRequest(seen[1]!), originalRequest(seen[2]!)]).toEqual([plain, forged, forged])
+    expect(originalRequest(seen[1]!)).toBe(forged)
+    const stranger = new Request('https://app.example.com/')
+    expect(originalRequest(stranger)).toBe(stranger)
   })
 
   it('discard the client address header a client wrote, keeping the rest of the request', async () => {

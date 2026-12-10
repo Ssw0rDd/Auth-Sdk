@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs'
 import { isIP } from 'node:net'
 
-import { CLIENT_ADDRESS_HEADER, toNodeHandler } from './adapters.js'
+import { CLIENT_ADDRESS_HEADER, originalRequest, toNodeHandler } from './adapters.js'
 import {
   MemoryBrowserSessionStore,
   MemoryOAuthTransactionStore,
@@ -310,7 +310,7 @@ function refuseUnknownVariables(env: Env): void {
         if (!ENV_VARIABLES[base as Name][1]) fail(name, 'cannot be read from a file')
         continue
       }
-      if (serverOnly.includes(base)) continue
+      if (serverOnly.includes(base) && /^SDK_AUTH_DELIVERY_WEBHOOK_(URL|SECRET)$/u.test(base)) continue
     }
     fail(name, 'is not a variable this host reads')
   }
@@ -434,6 +434,9 @@ export async function buildSdkAuthFromEnv(
   }
   const postgresUrl = url(env, 'SDK_AUTH_POSTGRES_URL', ['postgres', 'postgresql'])
   const postgresInsecure = flag(env, 'SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST')
+  if (plain(env, 'SDK_AUTH_POSTGRES_MAX_CONNECTIONS') !== undefined) {
+    fail('SDK_AUTH_POSTGRES_MAX_CONNECTIONS', 'has no equivalent in the Node host: the native pool size is fixed')
+  }
   const sqlitePath = plain(env, 'SDK_AUTH_SQLITE_PATH')
 
   const networkKey = key(env, 'SDK_AUTH_NETWORK_HASH_KEY_B64')
@@ -493,7 +496,7 @@ export async function buildSdkAuthFromEnv(
     let reported = addresses.get(request)
     if (reported === undefined && options.fetchClientAddress !== undefined) {
       try {
-        reported = (await options.fetchClientAddress(request)) ?? undefined
+        reported = (await options.fetchClientAddress(originalRequest(request))) ?? undefined
       } catch {
         reported = undefined
       }

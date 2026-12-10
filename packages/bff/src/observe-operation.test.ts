@@ -10,7 +10,7 @@ import {
   createAuthBff,
   type AuthBffObservation,
 } from './index.js'
-import { observedOperation } from './observe-route.js'
+import { OBSERVED_METHODS, observedOperation } from './observe-route.js'
 
 const origin = 'https://app.example.com'
 
@@ -74,6 +74,23 @@ describe('observe.operation is a route model, never request text', () => {
       checked += 1
     }
     expect(checked).toBeGreaterThan(50)
+  })
+
+  it('names no route that bff.yaml does not document', () => {
+    const yaml = readFileSync(join(import.meta.dirname, '../../../docs/openapi/bff.yaml'), 'utf8').replaceAll('\r\n', '\n')
+    const paths = yaml.slice(yaml.indexOf('\npaths:'), yaml.indexOf('\ncomponents:'))
+    const documented = new Map<string, Set<string>>()
+    let path = ''
+    for (const line of paths.split('\n')) {
+      const route = /^ {2}(\/\S*):$/u.exec(line)?.[1]
+      if (route !== undefined) path = route
+      const method = /^ {4}(get|post|delete):$/u.exec(line)?.[1]
+      if (method !== undefined) documented.set(path, (documented.get(path) ?? new Set()).add(method.toUpperCase()))
+    }
+    for (const [route, methods] of OBSERVED_METHODS) {
+      for (const method of methods) expect(documented.get(route)?.has(method), `${method} ${route}`).toBe(true)
+    }
+    expect(OBSERVED_METHODS.size).toBeGreaterThan(50)
   })
 
   it('reaches the observer through the handler, for hits, misses and wrong methods', async () => {
