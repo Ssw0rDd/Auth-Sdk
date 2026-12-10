@@ -77,10 +77,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
-        if: ${{ !matrix.image }}
-        with:
-          tool: cargo-auditable@0.7.8
       - name: Build with the runner's toolchain
         if: ${{ !matrix.image }}
         shell: bash
@@ -93,6 +89,10 @@ jobs:
             export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
           fi
           rustup target add "$TARGET"
+          # Built, not downloaded, as the container legs do: the same path on every
+          # runner, and no dependence on tools the image happens to carry (the
+          # windows-2025 image has no `unzip`, which taiki-e/install-action needs).
+          cargo install --locked --version 0.7.8 cargo-auditable
           cargo auditable build --locked --release --target "$TARGET" -p sdk-auth-oauth-node
           cargo auditable build --locked --release --target "$TARGET" -p sdk-auth-node --features vendored-openssl
       - name: Build in ${{ matrix.image }}
