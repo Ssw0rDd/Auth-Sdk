@@ -387,6 +387,77 @@ describe('password reset code endpoints', () => {
   })
 })
 
+describe('password reset code routes under attack', () => {
+  function codeBff(floor = 0) {
+    const reset = { request: vi.fn(async () => {}), complete: vi.fn(async () => true) }
+    const handle = createAuthBff({ publicOrigin: origin, providers: {}, backend: new FakeBackend(),
+      transactions: new MemoryOAuthTransactionStore(), sessions: new MemoryBrowserSessionStore(),
+      pendingFlows: new MemoryPendingFlowStore(), passwordResetCode: reset, genericResponseFloorMs: floor })
+    return { handle, reset }
+  }
+  const complete = (handle: ReturnType<typeof createAuthBff>, issued: { token: string; cookie: string }, extra?: HeadersInit,
+    token = issued.token) =>
+    handle(post('/auth/password/reset/code/complete', { code: '12345678', newPassword: 'a-long-new-password' },
+      token, `${issued.cookie}; __Host-ska-reset-code=${'s'.repeat(43)}`, extra))
+
+  it('refuses a completion without a valid Origin or CSRF token, before any store work', async () => {
+    const { handle, reset } = codeBff()
+    const issued = await csrf(handle)
+    const crossOrigin = await complete(handle, issued, { origin: 'https://attacker.example' })
+    expect(crossOrigin.status).toBe(403)
+    expect(await crossOrigin.json()).toEqual({ error: 'request_rejected' })
+    const crossSite = await complete(handle, issued, { 'sec-fetch-site': 'cross-site' })
+    expect(crossSite.status).toBe(403)
+    const wrongToken = await complete(handle, issued, undefined, 'x'.repeat(43))
+    expect(wrongToken.status).toBe(403)
+    const noToken = await complete(handle, issued, { 'x-csrf-token': '' })
+    expect(noToken.status).toBe(403)
+    expect(reset.complete).not.toHaveBeenCalled()
+    expect((await complete(handle, issued)).status).toBe(204)
+  })
+
+  it('answers a request the same way whether or not the address has an account, and holds the floor', async () => {
+    const { handle, reset } = codeBff(120)
+    const issued = await csrf(handle)
+    const ask = async (email: string) => {
+      const startedAt = performance.now()
+      const response = await handle(post('/auth/password/reset/code/request', { email }, issued.token, issued.cookie))
+      return { response, elapsed: performance.now() - startedAt }
+    }
+    const known = await ask('known@example.com')
+    // The core swallows an unknown address and a failed delivery alike; a throw here must not show either.
+    reset.request.mockRejectedValueOnce(new Error('no such account'))
+    const unknown = await ask('unknown@example.com')
+    for (const { response, elapsed } of [known, unknown]) {
+      expect(response.status).toBe(204)
+      expect(await response.text()).toBe('')
+      expect(elapsed).toBeGreaterThanOrEqual(115)
+    }
+    const shape = (response: Response) =>
+      response.headers.get('set-cookie')!.replace(/=[^;]+/u, '=<selector>')
+    expect(shape(unknown.response)).toBe(shape(known.response))
+    expect(cookieValue(known.response, '__Host-ska-reset-code')).not.toBe(cookieValue(unknown.response, '__Host-ska-reset-code'))
+  })
+
+  it('does not turn an infrastructure failure into reset_failed', async () => {
+    const { handle, reset } = codeBff()
+    const issued = await csrf(handle)
+    reset.complete.mockRejectedValueOnce(new Error('database down'))
+    const outage = await complete(handle, issued)
+    expect(outage.status).toBe(503)
+    expect(await outage.json()).toEqual({ error: 'temporarily_unavailable' })
+    expect(outage.headers.get('set-cookie')).toBeNull()
+
+    reset.complete.mockRejectedValueOnce(new AuthenticationRejectedError())
+    const rejected = await complete(handle, issued)
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toEqual({ error: 'reset_failed' })
+
+    reset.complete.mockResolvedValueOnce(false)
+    expect((await (await complete(handle, issued)).json())).toEqual({ error: 'reset_failed' })
+  })
+})
+
 describe('capabilities', () => {
   it('lists installed providers and mechanisms without session, secrets or caching', async () => {
     const { handle } = createFixture()

@@ -89,7 +89,16 @@ export function createPasswordResetCode(options: PasswordResetCodeOptions) {
           'password_reset_code',
           () => options.deliver(payload),
           options.onDeliveryError,
-          () => options.store.delete(selector),
+          // Neutralise, never delete: a missing record would answer a wrong
+          // code with one store read where an address without an account costs
+          // the same three as a live code, and that difference tells them apart.
+          () => options.store.runExclusive(selector, async () => {
+            const record = await options.store.get(selector)
+            if (record?.kind === 'password_reset_code') {
+              await options.store.delete(selector)
+              await options.store.put(selector, { ...record, resetToken: null })
+            }
+          }),
         )
       }
     },
@@ -98,16 +107,18 @@ export function createPasswordResetCode(options: PasswordResetCodeOptions) {
       return options.store.runExclusive(selector, async () => {
         const record = await options.store.get(selector)
         if (record === null || record.kind !== 'password_reset_code' || record.expiresAt <= now()) return false
-        const correct = sameDigest(record.codeDigest, await digest(selector, code))
-        if (!correct) {
+        // A neutralised record (the delivery failed) has no token to redeem: the
+        // right code counts as a wrong one, with the same store operations.
+        const token = record.resetToken
+        const matches = sameDigest(record.codeDigest, await digest(selector, code))
+        if (!matches || token === null) {
           await options.store.delete(selector)
           if (record.attempts + 1 < MAX_ATTEMPTS) {
             await options.store.put(selector, { ...record, attempts: record.attempts + 1 })
           }
           return false
         }
-        if (record.resetToken === null) return false
-        await options.complete(record.resetToken, password)
+        await options.complete(token, password)
         await options.store.delete(selector)
         return true
       })

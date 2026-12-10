@@ -164,6 +164,11 @@ each one below has upgrade steps in
   and `/flow` now say what is public; the OAuth callbacks require the
   `oauthFlowCookie` scheme; every operation has a summary and the file carries
   its license.
+- `@sdk-auth/bff`: a failed background delivery of a reset code no longer
+  deletes the pending record. It is neutralised (the reset token is dropped),
+  so a wrong code costs the same three store operations as for an address
+  without an account, and the right code on it is not redeemed. Deleting it
+  let a timing difference tell the two apart (since 0.8).
 
 ## [0.9.0] - Unreleased (not published)
 
