@@ -26,7 +26,6 @@ import {
   MemoryBrowserSessionStore,
   MemoryOAuthTransactionStore,
   MemoryPendingFlowStore,
-  InvalidInputError,
   MemoryTrustedDeviceStore,
   createAuthBff,
   createPasswordResetCode,
@@ -59,6 +58,11 @@ export interface Target {
    * moves the target's clock, to expire a code without waiting ten minutes.
    */
   resetByCode?: { advance(ms: number): void }
+  /**
+   * Present when the target checks passwords against a breach source. The Rust
+   * server has none until T102, so the `compromised` vector skips there.
+   */
+  breachSource?: true
 }
 
 export type TargetName = 'typescript' | 'rust'
@@ -147,12 +151,8 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
       },
       deliver: async ({ email, code }) => mailbox.deliver({ type: 'password_reset_code', recipient: email, token: code }),
       complete: (token, newPassword) => resetBackend.complete({ token, newPassword }),
-      // Stands in for the native `check_password` (T71), which has no binding yet:
-      // the same rule the vectors name for a short password. Swap it for the
-      // native call when the binding exposes it.
-      checkPassword: async ({ newPassword }) => {
-        if ([...newPassword].length < 12) throw new InvalidInputError('too_short')
-      },
+      // The native policy pre-check, through the same adapter a host uses.
+      checkPassword: (request) => resetBackend.checkPassword!(request),
       now: () => Date.now() + skew,
     }),
     passwordBreach: { checker: { isBreached: async (password: string) => (breachLookups += 1, BREACHED.has(password)) } },
@@ -169,6 +169,7 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
     base: new URL(`http://127.0.0.1:${port}`),
     path: '/auth',
     breachLookups: () => breachLookups,
+    breachSource: true,
     resetByCode: { advance: (ms) => { skew += ms } },
     async close() {
       server.closeAllConnections()

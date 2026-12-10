@@ -316,7 +316,11 @@ describe.each(selectedTargets())('%s target', (name) => {
   describe('a refused password names one reason from a closed set', () => {
     // The Rust core applies the policy. Until it sends `INVALID_INPUT:password_rejected:<reason>`
     // (and reads the host's context words), the vectors that expect a reason fail on both targets.
-    it.each(PASSWORD_VECTORS)('$name', async (vector) => {
+    it.for(PASSWORD_VECTORS)('$name', async (vector, context) => {
+      // Skipped, not dropped: the vector stays in the file for the target that gains a source.
+      if (vector.expected_reason === 'compromised' && target.breachSource === undefined) {
+        return context.skip('the target has no breach source (Rust server: T102)')
+      }
       const session = await browser()
       const reply = await mutate(session, '/register', { email: vector.email, password: vector.password })
       if (vector.expected_reason === null) {
@@ -756,7 +760,7 @@ describe.each(selectedTargets())('%s target', (name) => {
         ...(proof === undefined ? {} : { method: 'recovery_code', proof }),
       })
       const weak = await mutate(session, '/password/change', change('short', codes[0]))
-      expect([weak.status, weak.json()]).toEqual([400, { error: 'invalid_request' }])
+      expect([weak.status, weak.json()]).toEqual([400, { error: 'password_rejected', reason: 'too_short' }])
       expect(await signedOut(session)).toBe(false)
       expect((await mutate(session, '/password/change', change(NEW_PASSWORD))).status).toBe(401)
       expect((await mutate(session, '/password/change', change(NEW_PASSWORD, codes[0]))).status).toBe(204)

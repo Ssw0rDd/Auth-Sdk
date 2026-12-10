@@ -913,6 +913,49 @@ describe('password policy errors from the binding', () => {
   })
 })
 
+describe('the native checkPassword pre-check', () => {
+  const reject = (reason: string) =>
+    vi.fn(async () => {
+      throw new Error(`INVALID_INPUT:password_rejected:${reason}`)
+    })
+
+  it('is exposed only when the binding has it', () => {
+    const service = {} as Parameters<typeof createNodeRegistrationBackend>[0]['service']
+    expect(createNodeRegistrationBackend({ realmId: 'realm-1', service, deliverVerification: async () => {} }).checkPassword).toBeUndefined()
+    expect(createNodePasswordResetBackend({ realmId: 'realm-1', service: {} as never, deliverReset: async () => {} }).checkPassword).toBeUndefined()
+  })
+
+  it('passes the address at sign-up, null for a reset and for the account routes, and keeps the reason', async () => {
+    const checkPassword = reject('too_common')
+    const registration = createNodeRegistrationBackend({
+      realmId: 'realm-1',
+      service: { checkPassword } as unknown as Parameters<typeof createNodeRegistrationBackend>[0]['service'],
+      deliverVerification: async () => {},
+    })
+    const error = await registration.checkPassword!({ email: 'owner@example.com', password: 'pw' }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(InvalidInputError)
+    expect((error as InvalidInputError).passwordReason).toBe('too_common')
+    expect(checkPassword).toHaveBeenCalledWith('realm-1', 'owner@example.com', 'pw')
+
+    const ok = vi.fn(async () => {})
+    const reset = createNodePasswordResetBackend({
+      realmId: 'realm-1',
+      service: { checkPassword: ok } as unknown as Parameters<typeof createNodePasswordResetBackend>[0]['service'],
+      deliverReset: async () => {},
+    })
+    await reset.checkPassword!({ newPassword: 'pw2' })
+    expect(ok).toHaveBeenCalledWith('realm-1', null, 'pw2')
+
+    const management = createNodeAccountManagementBackend({
+      realmId: 'realm-1',
+      totpIssuer: 'Example',
+      service: { checkPassword: ok } as unknown as Parameters<typeof createNodeAccountManagementBackend>[0]['service'],
+    })
+    await management.checkPassword!({ accessToken: 't' } as never, { newPassword: 'pw3' })
+    expect(ok).toHaveBeenCalledWith('realm-1', null, 'pw3')
+  })
+})
+
 describe('a breached password from the binding', () => {
   it('keeps the old code, with the new reason, for one release', async () => {
     const service = {
