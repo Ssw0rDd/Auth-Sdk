@@ -105,7 +105,7 @@ fn received(inbox: &Inbox) -> Vec<Received> {
 
 /// A kit whose outbox holds the events of one sign-up and one sign-in.
 async fn kit_with_events() -> Result<AuthKit, AuthError> {
-    kit_with_events_from(AuthKit::builder()).await
+    kit_with_events_from(AuthKit::builder().breach_check_off()).await
 }
 
 async fn kit_with_events_from(builder: AuthKitBuilder) -> Result<AuthKit, AuthError> {
@@ -384,6 +384,7 @@ async fn debug_output_never_shows_signing_secrets() -> Result<(), AuthError> {
     let endpoint = WebhookEndpoint::new("https://hooks.example.com/auth", signing)?;
     let config = WebhookConfig::new(vec![endpoint.clone()])?;
     let auth = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
         .build()
@@ -582,7 +583,8 @@ impl sdk_auth::Clock for ManualClock {
 /// and runs a pass against a receiver that accepts.
 async fn fail_then_retry(max_attempts: u32) -> Result<(DispatchReport, DispatchReport), AuthError> {
     let clock = Arc::new(ManualClock(Mutex::new(sdk_auth::chrono::Utc::now())));
-    let auth = kit_with_events_from(AuthKit::builder().clock(clock.clone())).await?;
+    let auth =
+        kit_with_events_from(AuthKit::builder().breach_check_off().clock(clock.clone())).await?;
     let (failing, _) = receiver("HTTP/1.1 500 Internal Server Error").await?;
     let first = WebhookDispatcher::new(
         auth.outbox().clone(),

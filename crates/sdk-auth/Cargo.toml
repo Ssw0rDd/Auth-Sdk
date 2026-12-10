@@ -20,7 +20,9 @@ categories = ["authentication", "web-programming"]
 # add adapters with their own dependency trees, so disabling one really removes
 # code and transitive crates from the build.
 [features]
-default = ["memory"]
+# The breached-password check is on by default; build without default
+# features, or call `AuthKitBuilder::breach_check_off`, to leave it out.
+default = ["memory", "breach-check"]
 
 # --- Login methods -----------------------------------------------------------
 # Passwordless 8-digit code delivered by email.
@@ -61,8 +63,14 @@ tokio = ["dep:tokio", "sdk-auth-crypto/tokio"]
 # SSRF guard. Pulls reqwest with Rustls.
 webhooks = ["tokio", "tokio/net", "dep:reqwest", "dep:hmac", "dep:sha2", "dep:serde_json", "dep:tracing", "dep:url"]
 
+# Looks new passwords up in HIBP Pwned Passwords (k-anonymity range API, or an
+# operator's mirror), resolving and pinning the host on every lookup; the
+# default of `AuthKitBuilder`, in `api` mode. Pulls reqwest with Rustls and
+# Tokio's timer and resolver, without turning on the `tokio` hashing queue.
+breach-check = ["dep:tokio", "tokio?/net", "dep:async-trait", "dep:reqwest", "dep:tracing", "dep:url"]
+
 # Everything that builds without native system libraries.
-portable-full = ["email-otp", "social", "memory", "sqlite", "postgres", "redis", "tokio", "webhooks"]
+portable-full = ["email-otp", "social", "memory", "sqlite", "postgres", "redis", "tokio", "webhooks", "breach-check"]
 # Everything, including the OpenSSL-backed passkey adapter.
 full = ["portable-full", "passkey"]
 
@@ -84,6 +92,7 @@ sdk-auth-redis = { path = "../sdk-auth-redis", version = "=0.9.0", optional = tr
 sdk-auth-sqlite = { path = "../sdk-auth-sqlite", version = "=0.9.0", optional = true }
 sdk-auth-webauthn = { path = "../sdk-auth-webauthn", version = "=0.9.0", optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
+async-trait = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"], optional = true }
 serde_json = { workspace = true, optional = true }

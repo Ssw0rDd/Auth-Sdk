@@ -1654,6 +1654,62 @@ pub trait ChallengeStore: Send + Sync {
     ) -> Result<Option<UserId>, AuthError>;
 }
 
+/// A breach source that could not answer: unreachable, too slow, or an
+/// answer that failed validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BreachUnavailable;
+
+/// Looks a new password up in a corpus of breached passwords.
+///
+/// It receives the SHA-1 of the password exactly as received, never the
+/// password. The core calls it after every local rule passed and before the
+/// password reaches the hashing queue, on sign-up, set, change and reset.
+#[async_trait]
+pub trait PasswordBreachChecker: Send + Sync {
+    /// Whether the corpus reports the password whose SHA-1 is `sha1`.
+    async fn check(&self, sha1: &zeroize::Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable>;
+
+    /// The host the lookups go to, for the startup log: a host name or
+    /// address, never a URL with a path or credentials. `None` for a source
+    /// that is not a remote host.
+    fn source_host(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// What a password mutation does when the breach source cannot answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BreachCheckMode {
+    /// Accept the password. The outage is logged once per window and
+    /// counted.
+    #[default]
+    Api,
+    /// Refuse with the retryable `DEPENDENCY_UNAVAILABLE`.
+    Strict,
+}
+
+impl BreachCheckMode {
+    /// `api` or `strict`, as `SDK_AUTH_BREACH_CHECK` names it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Strict => "strict",
+        }
+    }
+}
+
+/// Breach lookups since the service was built, by outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BreachCheckCounts {
+    /// The source answered and the password is not in it.
+    pub clean: u64,
+    /// The source reports the password.
+    pub breached: u64,
+    /// The source could not answer.
+    pub unavailable: u64,
+}
+
 /// Authentication attempt throttling operations.
 #[async_trait]
 pub trait RateLimitStore: Send + Sync {

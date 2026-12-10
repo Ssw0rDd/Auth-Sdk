@@ -52,6 +52,7 @@ async fn guarded(user: AuthUser, permission: &'static str) -> Response {
 async fn api() -> TestResult<Api> {
     let kit = Arc::new(
         AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .build()

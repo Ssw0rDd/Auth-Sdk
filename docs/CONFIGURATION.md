@@ -148,6 +148,48 @@ In code, the same values are set by:
 
 The limits and the `MISCONFIGURED` error are the same.
 
+### Breached-password check
+
+With the `sdk-auth` feature `breach-check`, a default feature that
+`sdk-auth-server` also enables, every kit (`AuthKit::from_env()` and
+`AuthKit::builder()`) looks every new password (sign-up, set, change and
+reset) up in [HIBP Pwned Passwords](https://haveibeenpwned.com/Passwords)
+after the policy above and before it is hashed. Only the first 5 hex digits
+of the password's SHA-1 leave the process, with `Add-Padding: true`; the rest
+is compared locally. A password the policy already refuses is never looked
+up.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_BREACH_CHECK` | `api` (default), `strict` or `off`. When the source does not answer in time, or answers anything but a valid range, `api` accepts the password and `strict` refuses it with `503 {"error":"temporarily_unavailable"}` and `Retry-After: 5`. `off` makes no request, and `/capabilities` answers `"passwordBreachCheck": false`. |
+| `SDK_AUTH_BREACH_CHECK_URL` | The range API, default `https://api.pwnedpasswords.com/range/`, or an operator's mirror that serves `GET <url><PREFIX>` the same way. `https`, without user, query or fragment, ending in `/`. A private address is allowed. Link-local addresses (`169.254.169.254` among them), the cloud metadata addresses `fd00:ec2::254`, `fd20:ce::254` and `100.100.100.200`, unspecified and multicast addresses never are. The host is resolved and pinned on every lookup, and redirects and proxy variables are ignored. |
+| `SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST` | `1` allows an `http` source, and only on a loopback host: a mirror on the same machine or a test stand-in. |
+| `SDK_AUTH_BREACH_CHECK_TIMEOUT_MS` | One lookup, name resolution included: 500 to 5000, default 1500. One attempt, no retry. |
+| `SDK_AUTH_BREACH_CHECK_MIN_COUNT` | Fewest times the source must report a password for it to count as breached: 1 to 1000, default 1. |
+
+A value out of range stops startup with `MISCONFIGURED`. Without the feature,
+any of these variables other than `SDK_AUTH_BREACH_CHECK=off` stops startup
+too, rather than running without the check.
+
+A breached password is refused as above:
+`{"error":"password_compromised","reason":"compromised"}`. At startup the kit
+logs one INFO line, `password breach check`, with the mode and the source's
+host (never a URL). The first lookup that fails after a good one logs one
+warning, and the next good answer logs that the source is back, so an outage
+is one line, not one per request.
+`RecoveryService::breach_check_counts()` returns the lookups by outcome
+(clean, breached, unavailable) since startup. The last 64 validated answers
+are kept for five minutes, by prefix; no password, full hash or verdict is
+stored.
+
+In code, a kit starts with `HibpBreachChecker` at the default URL in `api`
+mode. `AuthKitBuilder::breach_check(checker, mode)` replaces it with any
+`PasswordBreachChecker`, such as `sdk_auth::breach::HibpBreachChecker` on a
+mirror, and `AuthKitBuilder::breach_check_off()` turns it off. Without the
+feature, a kit makes no lookup unless `breach_check` is called. The core
+(`sdk-auth-core`) makes no network call itself: `AuthService` looks a
+password up only through the source it is given.
+
 ### Standalone server (`sdk-auth-server`)
 
 `sdk-auth-server` reads the store, vault and Redis variables above plus these.

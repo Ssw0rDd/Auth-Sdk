@@ -112,6 +112,60 @@ passa para `password_rejected`.
     recusa por `context` não gasta o link.
   - Os stores de memória, SQLite e PostgreSQL já o implementam.
 
+## Senhas vazadas no servidor Rust (HIBP)
+
+**O que muda.**
+
+- O `sdk-auth-server` e todo kit do crate `sdk-auth` passam a consultar o
+  HIBP Pwned Passwords a cada senha nova (cadastro, definição, troca e
+  redefinição), depois das regras locais e antes do hash. Sai só o prefixo de
+  5 dígitos hex do SHA-1, com `Add-Padding`; o resto é comparado no processo.
+- Uma senha vazada recebe
+  `400 {"error":"password_compromised","reason":"compromised"}`, como no BFF.
+- O padrão é `api`: se a fonte não responder em 1,5 s, a senha é aceita e sai
+  um único aviso no log por queda.
+- A feature `breach-check` entrou nas features padrão do `sdk-auth`. Com ela,
+  tanto o `AuthKit::from_env` quanto o `AuthKit::builder()` começam com o HIBP
+  em `api`. Desligar é explícito: `SDK_AUTH_BREACH_CHECK=off` ou
+  `AuthKitBuilder::breach_check_off()`. Quem compila sem as features padrão
+  não consulta nada até chamar `AuthKitBuilder::breach_check`.
+- Ao subir, o kit escreve uma linha INFO, `password breach check`, com o modo
+  e o host da fonte (nunca a URL).
+- O `sdk-auth-core` não faz chamada de rede: o `AuthService` só consulta a
+  fonte que recebe pelo builder.
+
+**Quem é afetado e o que fazer.**
+
+- **Servidor ou aplicação sem saída para a internet** (NetworkPolicy que nega
+  egress, rede isolada): no modo `api`, nada quebra. Cada senha nova espera o
+  timeout (1,5 s por padrão) e é aceita, e o log mostra um único WARN por
+  queda, não um por pedido. Para não pagar essa espera, escolha um:
+  - libere HTTPS para `api.pwnedpasswords.com`;
+  - aponte `SDK_AUTH_BREACH_CHECK_URL` (ou `HibpBreachChecker::with_url` no
+    código) para um espelho interno da API de faixas (https, terminando em
+    `/`; endereço privado é aceito, link-local e metadata de nuvem não);
+  - desligue com `SDK_AUTH_BREACH_CHECK=off` ou `.breach_check_off()`.
+- **Quem monta o kit em código** (`AuthKit::builder()`): passa a consultar o
+  HIBP sem mudar uma linha. Para manter o comportamento da 0.9, chame
+  `.breach_check_off()` ou compile o `sdk-auth` com
+  `default-features = false`.
+- **Testes que montam kit em código:** chame `.breach_check_off()` ou passe
+  uma fonte local em `.breach_check(...)`, para não depender da rede.
+- **Quem quer recusar quando a fonte cai:** `SDK_AUTH_BREACH_CHECK=strict`. A
+  rota responde `503 temporarily_unavailable` com `Retry-After: 5`, e o
+  cadastro recusado assim não gasta o limite de tentativas.
+- **Testes de integração que sobem o servidor:** use `off` ou um servidor
+  local com `SDK_AUTH_BREACH_CHECK_URL=http://127.0.0.1:<porta>/range/` e
+  `SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST=1`, para não depender da
+  rede.
+- **Quem trata o `/capabilities`:** `passwordBreachCheck` passa a ser `true`
+  quando há fonte.
+- **Fonte própria:** implemente `PasswordBreachChecker`. Ela recebe o SHA-1
+  em `Zeroizing<[u8; 20]>`, nunca a senha, e devolve `Ok(true)` para vazada
+  ou `Err(BreachUnavailable)` quando não sabe.
+
+Veja [CONFIGURATION.md](CONFIGURATION.md#breached-password-check).
+
 ## Pacotes menores (divisão em chunks)
 
 Os pacotes TypeScript ficaram menores no carregamento inicial; nenhuma

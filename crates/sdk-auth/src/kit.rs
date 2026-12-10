@@ -5,8 +5,9 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use sdk_auth_core::{
-    AuthConfig, AuthorizationConfig, Clock, EmailOtpMode, EmailOtpStore, FederationConfig,
-    PasskeyStore, RateLimitStore, SdkAuth, SdkAuthBuilder, SdkStore, SecondFactorMethod,
+    AuthConfig, AuthorizationConfig, BreachCheckMode, Clock, EmailOtpMode, EmailOtpStore,
+    FederationConfig, PasskeyStore, PasswordBreachChecker, RateLimitStore, SdkAuth, SdkAuthBuilder,
+    SdkStore, SecondFactorMethod,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, SoftwareCryptoProvider,
@@ -289,6 +290,38 @@ pub type HealthProbe = Arc<
         + Sync,
 >;
 
+/// The breach source a kit gets: the default of its features, none, or the
+/// host's.
+#[derive(Default)]
+enum BreachSetting {
+    /// HIBP Pwned Passwords in `api` mode with the feature `breach-check`;
+    /// none without it.
+    #[default]
+    Default,
+    Off,
+    Source(Arc<dyn PasswordBreachChecker>, BreachCheckMode),
+}
+
+type BreachSource = (Arc<dyn PasswordBreachChecker>, BreachCheckMode);
+
+impl BreachSetting {
+    /// The checker and mode to inject, if any. Makes no request.
+    fn resolve(self) -> Result<Option<BreachSource>, AuthError> {
+        Ok(match self {
+            Self::Off => None,
+            Self::Source(checker, mode) => Some((checker, mode)),
+            #[cfg(feature = "breach-check")]
+            Self::Default => {
+                let checker: Arc<dyn PasswordBreachChecker> =
+                    Arc::new(crate::breach::HibpBreachChecker::new()?);
+                Some((checker, BreachCheckMode::Api))
+            }
+            #[cfg(not(feature = "breach-check"))]
+            Self::Default => None,
+        })
+    }
+}
+
 /// Builder for [`AuthKit`].
 ///
 /// Required: one vault key ([`Self::vault_key`] or [`Self::ephemeral_dev_keys`])
@@ -313,6 +346,7 @@ pub struct AuthKitBuilder {
     password_min_length: Option<usize>,
     password_context_words: Vec<String>,
     app_name: Option<String>,
+    breach_check: BreachSetting,
     deferred_error: Option<AuthError>,
     health: Vec<HealthProbe>,
     #[cfg(feature = "email-otp")]
@@ -500,6 +534,34 @@ impl AuthKitBuilder {
     /// either. Survives a later [`Self::auth_config`].
     pub fn app_name(mut self, name: impl Into<String>) -> Self {
         self.app_name = Some(name.into());
+        self
+    }
+
+    /// Looks every new password up in `checker` (sign-up, set, change and
+    /// reset), after the local rules and before hashing, so a breached
+    /// password is refused with `password_rejected:compromised`. `mode`
+    /// decides what an outage of the source does: [`BreachCheckMode::Api`]
+    /// accepts the password, [`BreachCheckMode::Strict`] refuses it with the
+    /// retryable `DEPENDENCY_UNAVAILABLE`.
+    ///
+    /// Without this call, a kit built with the feature `breach-check` (a
+    /// default feature) uses `sdk_auth::breach::HibpBreachChecker` against
+    /// the Pwned Passwords API in `api` mode; without the feature, it makes
+    /// no lookup. [`Self::breach_check_off`] turns the lookup off.
+    pub fn breach_check(
+        mut self,
+        checker: Arc<dyn PasswordBreachChecker>,
+        mode: BreachCheckMode,
+    ) -> Self {
+        self.breach_check = BreachSetting::Source(checker, mode);
+        self
+    }
+
+    /// Looks no password up: no request leaves for a breach source. Tests
+    /// and hosts without internet access use it, or point
+    /// [`Self::breach_check`] at a local source.
+    pub fn breach_check_off(mut self) -> Self {
+        self.breach_check = BreachSetting::Off;
         self
     }
 
@@ -789,6 +851,20 @@ impl AuthKitBuilder {
         if let Some(clock) = self.clock {
             builder = builder.clock(clock);
         }
+        let breach = self.breach_check.resolve()?;
+        // One line at startup: the mode and the source's host, never a URL.
+        #[cfg(feature = "breach-check")]
+        match &breach {
+            Some((checker, mode)) => tracing::info!(
+                mode = mode.as_str(),
+                source = checker.source_host().unwrap_or("custom"),
+                "password breach check"
+            ),
+            None => tracing::info!(mode = "off", "password breach check"),
+        }
+        if let Some((checker, mode)) = breach {
+            builder = builder.password_breach_checker(checker, mode);
+        }
         #[cfg(feature = "tokio")]
         if !self.inline_hashing {
             let mut executor = match self.max_concurrent_hashes {
@@ -910,4 +986,67 @@ async fn register_providers(
 
 fn misconfigured(message: &'static str) -> AuthError {
     AuthError::new(ErrorCode::Misconfigured, message, false)
+}
+
+#[cfg(test)]
+mod breach_default_tests {
+    use super::*;
+
+    /// Without `.breach_check(...)`, the feature `breach-check` gives the kit
+    /// HIBP Pwned Passwords at the default URL in `api` mode. Resolving it
+    /// makes no request.
+    #[cfg(feature = "breach-check")]
+    #[test]
+    fn the_default_source_is_hibp_in_api_mode() -> Result<(), AuthError> {
+        let builder = AuthKitBuilder::default();
+        assert!(matches!(builder.breach_check, BreachSetting::Default));
+        let (checker, mode) = builder
+            .breach_check
+            .resolve()?
+            .ok_or_else(|| misconfigured("no default breach source"))?;
+        assert_eq!(mode, BreachCheckMode::Api);
+        assert_eq!(checker.source_host(), Some("api.pwnedpasswords.com"));
+        assert_eq!(
+            crate::breach::DEFAULT_BREACH_CHECK_URL,
+            "https://api.pwnedpasswords.com/range/"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "breach-check"))]
+    #[test]
+    fn without_the_feature_there_is_no_default_source() -> Result<(), AuthError> {
+        assert!(BreachSetting::Default.resolve()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn off_turns_the_source_off() -> Result<(), AuthError> {
+        let builder = AuthKitBuilder::default().breach_check_off();
+        assert!(builder.breach_check.resolve()?.is_none());
+        Ok(())
+    }
+
+    /// The built kit has the default source and has not used it.
+    #[cfg(all(feature = "breach-check", feature = "memory"))]
+    #[tokio::test]
+    async fn a_kit_starts_with_the_source_unused() -> Result<(), AuthError> {
+        let kit = AuthKit::builder()
+            .ephemeral_dev_keys()
+            .store(crate::storage::memory())
+            .build()
+            .await?;
+        assert_eq!(
+            kit.recovery().breach_check_counts(),
+            Some(sdk_auth_core::BreachCheckCounts::default())
+        );
+        let off = AuthKit::builder()
+            .ephemeral_dev_keys()
+            .store(crate::storage::memory())
+            .breach_check_off()
+            .build()
+            .await?;
+        assert_eq!(off.recovery().breach_check_counts(), None);
+        Ok(())
+    }
 }

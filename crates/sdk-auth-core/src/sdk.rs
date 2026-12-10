@@ -11,10 +11,10 @@ use sdk_auth_error::{AuthError, ErrorCode};
 use crate::{
     AuditService, AuditStore, AuthConfig, AuthFlowService, AuthFlowStore, AuthService, AuthStore,
     AuthenticationService, AuthenticatorService, AuthorizationConfig, AuthorizationService,
-    BlockingExecutor, Clock, EmailOtpStore, FederationConfig, FederationService, FederationStore,
-    IamService, IamStore, IdentityService, LeasedEventStore, OutboxService, PasskeyService,
-    PasskeyStore, RateLimitStore, RecoveryService, SessionService, SystemClock,
-    UnitOfWorkCapabilities, UnitOfWorkStore, WebAuthnEngine,
+    BlockingExecutor, BreachCheckMode, Clock, EmailOtpStore, FederationConfig, FederationService,
+    FederationStore, IamService, IamStore, IdentityService, LeasedEventStore, OutboxService,
+    PasskeyService, PasskeyStore, PasswordBreachChecker, RateLimitStore, RecoveryService,
+    SessionService, SystemClock, UnitOfWorkCapabilities, UnitOfWorkStore, WebAuthnEngine,
 };
 
 /// Composite adapter implemented by production and test storage crates.
@@ -228,6 +228,7 @@ pub struct SdkAuthBuilder {
     authorization_config: Option<AuthorizationConfig>,
     passkey_store: Option<Arc<dyn PasskeyStore>>,
     webauthn_engine: Option<Arc<dyn WebAuthnEngine>>,
+    breach: Option<(Arc<dyn PasswordBreachChecker>, BreachCheckMode)>,
 }
 
 impl SdkAuthBuilder {
@@ -287,6 +288,18 @@ impl SdkAuthBuilder {
     #[must_use]
     pub fn blocking_executor(mut self, executor: Arc<dyn BlockingExecutor>) -> Self {
         self.blocking = Some(executor);
+        self
+    }
+
+    /// Looks every new password up in `checker`; see
+    /// [`AuthServiceBuilder::password_breach_checker`](crate::AuthServiceBuilder::password_breach_checker).
+    #[must_use]
+    pub fn password_breach_checker(
+        mut self,
+        checker: Arc<dyn PasswordBreachChecker>,
+        mode: BreachCheckMode,
+    ) -> Self {
+        self.breach = Some((checker, mode));
         self
     }
 
@@ -437,6 +450,9 @@ impl SdkAuthBuilder {
         }
         if let Some(store) = self.email_otp_store {
             authentication_builder = authentication_builder.email_otp_store(store);
+        }
+        if let Some((checker, mode)) = self.breach {
+            authentication_builder = authentication_builder.password_breach_checker(checker, mode);
         }
         let legacy_authentication = Arc::new(authentication_builder.build()?);
         let federation = FederationService::with_clock(

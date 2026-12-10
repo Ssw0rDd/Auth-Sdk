@@ -192,6 +192,7 @@ pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
     let adjust = setup.auth;
     let kit = Arc::new(
         AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .configure(adjust)

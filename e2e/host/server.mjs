@@ -131,6 +131,8 @@ if (target === 'ts') {
     SDK_AUTH_DELIVERY_WEBHOOK_URL: webhook,
     SDK_AUTH_DELIVERY_WEBHOOK_SECRET: webhookSecret,
     SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST: '1',
+    // The journey must not reach the Pwned Passwords API.
+    SDK_AUTH_BREACH_CHECK: 'off',
     SDK_AUTH_LOG: 'info',
     SDK_AUTH_LOG_JSON: '1',
   })

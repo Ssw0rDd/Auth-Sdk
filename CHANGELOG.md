@@ -37,6 +37,16 @@ each one below has upgrade steps in
 - `ChallengeStore` has a new required method, `find_password_reset_owner`. It
   reads the owner of a live reset token without consuming it. The memory,
   SQLite and PostgreSQL stores implement it.
+- `sdk-auth-server` looks every new password up in HIBP Pwned Passwords by
+  default (`SDK_AUTH_BREACH_CHECK=api`): one HTTPS request to
+  `api.pwnedpasswords.com` per new password, carrying the first 5 hex digits
+  of its SHA-1. Without that egress the lookup times out after 1.5 s and the
+  password is accepted; allow it, point `SDK_AUTH_BREACH_CHECK_URL` at a
+  mirror, or set `SDK_AUTH_BREACH_CHECK=off`.
+- `breach-check` is a default feature of `sdk-auth`, and a kit built with
+  `AuthKit::builder()` starts with the same HIBP lookup in `api` mode. Call
+  `AuthKitBuilder::breach_check_off()` (or build without default features) to
+  keep the 0.9 behaviour; tests that build a kit should call it too.
 - `setSdkAuthLocale('en')` in `@sdk-auth/ui` returns `Promise<void>`: the
   English catalog loads on demand and applies when it arrives. `pt-BR` is still
   immediate. `await` it before reading `msg()` or `getSdkAuthLocale()`.
@@ -82,6 +92,43 @@ each one below has upgrade steps in
   - A reset checks the rules that only look at the password first, then the
     token, then the account's email. A `context` refusal leaves the link
     usable.
+- Rust core: the breached-password check.
+  - The port `PasswordBreachChecker`, which gets the SHA-1 of a new password
+    and never the password, with `BreachUnavailable`, `BreachCheckMode`
+    (`Api`, `Strict`) and `BreachCheckCounts`.
+    `AuthServiceBuilder::password_breach_checker`, the same on
+    `SdkAuthBuilder`, and `AuthKitBuilder::breach_check` and
+    `breach_check_off`. The core makes no network call: `AuthService` looks a
+    password up only in the source it is given.
+  - Sign-up, set, change and reset look the password up after the local rules
+    and before the hashing queue, so neither a breached password nor one the
+    rules refuse takes a hashing slot, and a `too_short` password is never
+    looked up. Sign-up asks before any account lookup; a reset asks for a live
+    and an unknown token alike.
+  - A breached password is `password_rejected:compromised`. An outage accepts
+    the password in `Api` and is `AuthError::breach_check_unavailable()`
+    (retryable `DEPENDENCY_UNAVAILABLE`) in `Strict`. It logs one warning per
+    outage, and a sign-up refused by it does not spend the sign-up budget.
+    `breach_check_counts()` on `AuthService` and `RecoveryService` counts the
+    lookups by outcome.
+  - Feature `breach-check` of `sdk-auth` (default, and on in
+    `sdk-auth-server`): `sdk_auth::breach::HibpBreachChecker` for the range
+    API or a mirror, with `Add-Padding`, status exactly 200, at most 256 KiB,
+    every line checked, padding ignored, a minimum count, one attempt within
+    the timeout, and the last 64 answers kept for five minutes by prefix. The
+    host is resolved and pinned on every lookup; link-local addresses, the
+    cloud metadata addresses `fd00:ec2::254`, `fd20:ce::254` and
+    `100.100.100.200`, unspecified and multicast addresses are refused,
+    loopback only when allowed, and redirects and proxies are not followed.
+    The kit logs one INFO line at startup with the mode and the source's host.
+  - The variables `SDK_AUTH_BREACH_CHECK` (`api`, `strict`, `off`),
+    `SDK_AUTH_BREACH_CHECK_URL`,
+    `SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST`,
+    `SDK_AUTH_BREACH_CHECK_TIMEOUT_MS` (500 to 5000, default 1500) and
+    `SDK_AUTH_BREACH_CHECK_MIN_COUNT` (1 to 1000, default 1).
+  - `sdk-auth-axum`: `503 temporarily_unavailable` with `Retry-After: 5` in
+    `strict` mode when the source does not answer, and
+    `/capabilities.passwordBreachCheck` says whether the kit has a source.
 - `@sdk-auth/browser`: `BrowserAuthError.reason` and the exported
   `PasswordRejectedReason`, filled only from the closed set.
 - `@sdk-auth/bff`: `checkPassword` on the registration, reset, management and

@@ -20,7 +20,7 @@ use super::{
     request_rejected, unavailable,
 };
 use crate::delivery::{Delivery, DeliveryKind, OutboundMessage, dispatch};
-use crate::response::{busy, empty, problem, rate_limited};
+use crate::response::{breach_unavailable, busy, empty, problem, rate_limited};
 
 fn send(delivery: &Arc<dyn Delivery>, kind: DeliveryKind, challenge: &ChallengeDispatch) {
     dispatch(
@@ -83,6 +83,7 @@ pub(super) async fn register(Extract(state): Extract<Shared>, request: Request) 
             // an inbox that never receives a message.
             Failure::InvalidInput => return invalid_input(&error),
             Failure::Busy => return state.floored(started, busy()).await,
+            Failure::SourceDown => return state.floored(started, breach_unavailable()).await,
             Failure::Unavailable => return state.floored(started, unavailable()).await,
             // An address already registered answers like a new account.
             Failure::Rejected => {}
@@ -124,7 +125,7 @@ pub(super) async fn request_verification(
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
             Failure::Busy => return state.floored(started, busy()).await,
-            Failure::InvalidInput | Failure::Unavailable => {
+            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -159,7 +160,7 @@ pub(super) async fn verify_email(Extract(state): Extract<Shared>, request: Reque
             Failure::RateLimited => rate_limited(1),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "verification_failed"),
             Failure::Busy => busy(),
-            Failure::InvalidInput | Failure::Unavailable => unavailable(),
+            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
         },
     }
 }
@@ -193,7 +194,7 @@ pub(super) async fn request_reset(Extract(state): Extract<Shared>, request: Requ
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
             Failure::Busy => return state.floored(started, busy()).await,
-            Failure::InvalidInput | Failure::Unavailable => {
+            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -235,6 +236,7 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
             Failure::InvalidInput => invalid_input(&error),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "reset_failed"),
             Failure::Busy => busy(),
+            Failure::SourceDown => breach_unavailable(),
             Failure::Unavailable => unavailable(),
         };
     }

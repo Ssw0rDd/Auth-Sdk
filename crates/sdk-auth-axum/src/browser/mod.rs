@@ -438,6 +438,9 @@ enum Failure {
     Busy,
     /// The decision could not be made: `503`.
     Unavailable,
+    /// The breach source could not look a new password up and the check is
+    /// `strict`: `503` with `Retry-After: 5`.
+    SourceDown,
 }
 
 fn failure(error: &AuthError) -> Failure {
@@ -445,6 +448,7 @@ fn failure(error: &AuthError) -> Failure {
         ErrorCode::RateLimited => Failure::RateLimited,
         ErrorCode::InvalidInput => Failure::InvalidInput,
         ErrorCode::PoolExhausted => Failure::Busy,
+        _ if error.is_breach_check_unavailable() => Failure::SourceDown,
         _ if rejected(error) => Failure::Rejected,
         _ => Failure::Unavailable,
     }
@@ -581,5 +585,25 @@ mod failure_tests {
         );
         assert!(matches!(failure(&behind), Failure::Unavailable));
         assert!(!rejected(&behind));
+    }
+
+    /// Only the breach source's outage asks the browser to come back in
+    /// five seconds; a breached password is a policy refusal.
+    #[test]
+    fn a_breach_source_outage_is_its_own_failure() {
+        assert!(matches!(
+            failure(&AuthError::breach_check_unavailable()),
+            Failure::SourceDown
+        ));
+        assert!(matches!(
+            failure(&AuthError::dependency_unavailable()),
+            Failure::Unavailable
+        ));
+        assert!(matches!(
+            failure(&AuthError::password_rejected(
+                sdk_auth::PasswordRejectedReason::Compromised
+            )),
+            Failure::InvalidInput
+        ));
     }
 }

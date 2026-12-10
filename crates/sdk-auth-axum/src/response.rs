@@ -123,6 +123,17 @@ pub(crate) fn busy() -> Response {
     response
 }
 
+/// `503 temporarily_unavailable` with `Retry-After: 5`, for a new password
+/// the breach source could not look up while the check is `strict`. The
+/// TypeScript BFF sends the same answer.
+pub(crate) fn breach_unavailable() -> Response {
+    let mut response = problem(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    response
+}
+
 /// `405 method_not_allowed` with `Allow`.
 pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
     let mut response = problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");

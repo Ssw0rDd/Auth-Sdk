@@ -68,7 +68,7 @@ fn login_failure(error: &AuthError) -> Response {
         Failure::RateLimited => rate_limited(1),
         Failure::Rejected => authentication_failed(),
         Failure::Busy => busy(),
-        Failure::InvalidInput | Failure::Unavailable => unavailable(),
+        Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
     }
 }
 

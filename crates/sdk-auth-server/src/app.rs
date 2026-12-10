@@ -315,6 +315,7 @@ pub async fn start(
     tracing::info!(
         listen = %public_address,
         admin = %admin_address.map_or_else(|| "off".to_owned(), |address| address.to_string()),
+        breach_check = kit.recovery().breach_check_counts().is_some(),
         "sdk-auth-server ready"
     );
 

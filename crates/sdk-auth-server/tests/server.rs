@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sdk_auth::AuthError;
@@ -29,6 +30,9 @@ fn env(extra: &[(&str, &str)]) -> HashMap<String, String> {
         ("SDK_AUTH_NETWORK_HASH_KEY_B64", KEY_D),
         ("SDK_AUTH_LISTEN_ADDR", "127.0.0.1:0"),
         ("SDK_AUTH_ADMIN_ADDR", "127.0.0.1:0"),
+        // No test reaches the real Pwned Passwords API; the breach tests
+        // point the server at a local stand-in.
+        ("SDK_AUTH_BREACH_CHECK", "off"),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -356,6 +360,181 @@ async fn a_sign_up_password_must_not_be_the_service_name() -> Result<(), AuthErr
         server.wait().await?;
     }
     Ok(())
+}
+
+/// The upper-case SHA-1 of `BREACHED` is `208B2` followed by this suffix.
+const BREACHED: &str = "Breached-Canary-2026!";
+const BREACHED_SUFFIX: &str = "9B63082481921FAF28765DC06799FDDCBAF";
+
+type Lookups = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// A loopback stand-in for the Pwned Passwords range API. Every request is
+/// answered with `BREACHED`'s suffix (count 3) and one padding line, and its
+/// request line and `Add-Padding` header are kept.
+async fn breach_stub() -> Result<(SocketAddr, Lookups), AuthError> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| broken("stub bind"))?;
+    let address = listener.local_addr().map_err(|_| broken("stub address"))?;
+    let lookups: Lookups = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&lookups);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => head.extend_from_slice(chunk.get(..read).unwrap_or_default()),
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let mut lines = head.split("\r\n");
+            let request = lines.next().unwrap_or_default().to_owned();
+            let padding = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("add-padding"))
+                .map(|(_, value)| value.trim().to_owned());
+            if let Ok(mut seen) = seen.lock() {
+                seen.push((request, padding));
+            }
+            let body = format!("{BREACHED_SUFFIX}:3\r\n0018A45C4D1DEF81644B54AB7F969B88D65:0\r\n");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    Ok((address, lookups))
+}
+
+fn lookups(seen: &Lookups) -> Vec<(String, Option<String>)> {
+    seen.lock().map(|seen| seen.clone()).unwrap_or_default()
+}
+
+/// `POST /auth/register` with a fresh CSRF pair.
+async fn sign_up(public: SocketAddr, password: &str) -> Result<Reply, AuthError> {
+    let csrf = call(public, "GET", "/auth/csrf", &[], "").await?;
+    let token = csrf.json()["csrfToken"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| broken("csrf token"))?;
+    let cookie = csrf
+        .header("set-cookie")
+        .and_then(|cookie| cookie.split(';').next())
+        .map(str::to_owned)
+        .ok_or_else(|| broken("csrf cookie"))?;
+    let body =
+        serde_json::json!({ "email": "pat.reis@example.com", "password": password }).to_string();
+    call(
+        public,
+        "POST",
+        "/auth/register",
+        &[
+            ("Origin", ORIGIN),
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", &token),
+            ("Content-Type", "application/json"),
+        ],
+        &body,
+    )
+    .await
+}
+
+const DELIVERY: [(&str, &str); 3] = [
+    (
+        "SDK_AUTH_DELIVERY_WEBHOOK_URL",
+        "https://mailer.example/hooks/auth",
+    ),
+    (
+        "SDK_AUTH_DELIVERY_WEBHOOK_SECRET",
+        "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    ),
+    ("SDK_AUTH_ADMIN_ADDR", "off"),
+];
+
+/// A sign-up password the breach source reports is refused as
+/// `password_compromised`; the source sees five upper-case hex digits and
+/// `Add-Padding`, and a password the local rules refuse never reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_breached_sign_up_password_is_refused() -> Result<(), AuthError> {
+    let (stub, seen) = breach_stub().await?;
+    let url = format!("http://{stub}/range/");
+    let mut extra = DELIVERY.to_vec();
+    extra.extend([
+        ("SDK_AUTH_BREACH_CHECK", "api"),
+        ("SDK_AUTH_BREACH_CHECK_URL", url.as_str()),
+        ("SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST", "1"),
+    ]);
+    let (server, stop) = running(&extra).await?;
+    let capabilities = call(server.public, "GET", "/auth/capabilities", &[], "").await?;
+    assert_eq!(capabilities.json()["passwordBreachCheck"], true);
+
+    let refused = sign_up(server.public, BREACHED).await?;
+    assert_eq!(
+        (refused.status, refused.body.as_str()),
+        (
+            400,
+            r#"{"error":"password_compromised","reason":"compromised"}"#
+        )
+    );
+    assert_eq!(
+        lookups(&seen),
+        [(
+            "GET /range/208B2 HTTP/1.1".to_owned(),
+            Some("true".to_owned())
+        )]
+    );
+
+    let short = sign_up(server.public, "Short-1").await?;
+    assert_eq!(
+        (short.status, short.body.as_str()),
+        (400, r#"{"error":"password_rejected","reason":"too_short"}"#)
+    );
+    assert_eq!(lookups(&seen).len(), 1, "too_short reached the source");
+
+    let accepted = sign_up(server.public, "Unlisted harbor lantern 58").await?;
+    assert_eq!(accepted.status, 204, "{}", accepted.body);
+    assert_eq!(lookups(&seen).len(), 2);
+    let _ = stop.send(());
+    server.wait().await
+}
+
+/// A source that does not answer: `api` accepts the password, `strict`
+/// answers `503` with `Retry-After: 5`, and `off` says so in the
+/// capabilities.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_breach_source_follows_the_mode() -> Result<(), AuthError> {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| broken("bind"))?
+        .local_addr()
+        .map_err(|_| broken("address"))?;
+    let url = format!("http://{closed}/range/");
+    for (mode, status) in [("api", 204), ("strict", 503)] {
+        let mut extra = DELIVERY.to_vec();
+        extra.extend([
+            ("SDK_AUTH_BREACH_CHECK", mode),
+            ("SDK_AUTH_BREACH_CHECK_URL", url.as_str()),
+            ("SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST", "1"),
+            ("SDK_AUTH_BREACH_CHECK_TIMEOUT_MS", "500"),
+        ]);
+        let (server, stop) = running(&extra).await?;
+        let reply = sign_up(server.public, "Unlisted harbor lantern 58").await?;
+        assert_eq!(reply.status, status, "{mode}: {}", reply.body);
+        if status == 503 {
+            assert_eq!(reply.header("retry-after"), Some("5"));
+            assert_eq!(reply.json()["error"], "temporarily_unavailable");
+        }
+        let _ = stop.send(());
+        server.wait().await?;
+    }
+    let (server, stop) = running(&DELIVERY).await?;
+    let capabilities = call(server.public, "GET", "/auth/capabilities", &[], "").await?;
+    assert_eq!(capabilities.json()["passwordBreachCheck"], false);
+    let _ = stop.send(());
+    server.wait().await
 }
 
 #[tokio::test]

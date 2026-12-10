@@ -1,0 +1,351 @@
+//! The breach source of the password mutations: it gets the SHA-1 and never
+//! the password, runs after the local rules and before the hashing queue on
+//! sign-up, set, change and reset, and an outage follows the mode, with one
+//! warning per outage.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use sdk_auth_core::{
+    AuthConfig, AuthService, AuthenticatorManagementProof, BlockingExecutor, BlockingFuture,
+    BlockingJob, BreachCheckCounts, BreachCheckMode, BreachUnavailable, ChangePasswordRequest,
+    LoginOutcome, LoginRequest, PasswordBreachChecker, RegisterRequest, ResetPasswordRequest,
+    SetPasswordRequest,
+};
+use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
+use sdk_auth_error::{AuthError, ErrorCode, PasswordRejectedReason};
+use sdk_auth_memory::MemoryAuthStore;
+use sdk_auth_types::{DeviceContext, RealmId, SecretBytes, SecretString};
+use sha1::Digest as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use zeroize::Zeroizing;
+
+const BREACHED: &str = "Breached-Canary-2026!";
+const STRONG: &str = "Unlisted harbor lantern 58";
+const EMAIL: &str = "pat.reis@example.com";
+const OUTAGE: &str = "the password breach source is unavailable";
+
+/// Reports `BREACHED`, or nothing while `down`; counts its calls.
+struct Source {
+    breached: [u8; 20],
+    down: AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl Source {
+    fn new() -> Arc<Self> {
+        let mut breached = [0_u8; 20];
+        breached.copy_from_slice(&sha1::Sha1::digest(BREACHED.as_bytes()));
+        Arc::new(Self {
+            breached,
+            down: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl PasswordBreachChecker for Source {
+    async fn check(&self, sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err(BreachUnavailable);
+        }
+        Ok(**sha1 == self.breached)
+    }
+}
+
+/// Runs every hash inline and counts them: the hashing queue.
+#[derive(Default)]
+struct Hashes(AtomicUsize);
+
+impl Hashes {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl BlockingExecutor for Hashes {
+    fn execute(&self, job: BlockingJob) -> BlockingFuture {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            job();
+            Ok(())
+        })
+    }
+}
+
+fn service(
+    source: Arc<Source>,
+    mode: BreachCheckMode,
+    hashes: Arc<Hashes>,
+) -> Result<AuthService, AuthError> {
+    AuthService::builder()
+        .store(Arc::new(MemoryAuthStore::new()))
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(Arc::new(XChaCha20Vault::new(
+            "breach",
+            vec![VaultKey::new("breach", SecretBytes::new(vec![0x42; 32]))?],
+        )?))
+        .blocking_executor(hashes)
+        .password_breach_checker(source, mode)
+        .config(AuthConfig::default())
+        .build()
+}
+
+fn register(realm_id: RealmId, email: &str, password: &str) -> RegisterRequest {
+    RegisterRequest {
+        realm_id,
+        email: email.to_owned(),
+        password: SecretString::new(password),
+        device: DeviceContext::default(),
+    }
+}
+
+fn reason<T>(outcome: Result<T, AuthError>) -> Option<PasswordRejectedReason> {
+    outcome
+        .err()
+        .and_then(|error| error.password_rejected_reason())
+}
+
+#[tokio::test]
+async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), AuthError> {
+    let source = Source::new();
+    let hashes = Arc::new(Hashes::default());
+    let service = service(
+        Arc::clone(&source),
+        BreachCheckMode::Api,
+        Arc::clone(&hashes),
+    )?;
+    let realm = RealmId::new();
+
+    // Sign-up: the local rules first, so `too_short` never asks the source.
+    assert_eq!(
+        reason(service.register(register(realm, EMAIL, "Short-1")).await),
+        Some(PasswordRejectedReason::TooShort)
+    );
+    assert_eq!(source.calls(), 0);
+    assert_eq!(
+        reason(service.register(register(realm, EMAIL, BREACHED)).await),
+        Some(PasswordRejectedReason::Compromised)
+    );
+    assert_eq!((source.calls(), hashes.count()), (1, 0));
+    let registration = service.register(register(realm, EMAIL, STRONG)).await?;
+    assert_eq!((source.calls(), hashes.count()), (2, 1));
+    // A taken address gets the same refusal as a free one.
+    assert_eq!(
+        reason(service.register(register(realm, EMAIL, BREACHED)).await),
+        Some(PasswordRejectedReason::Compromised)
+    );
+    service
+        .verify_email(
+            realm,
+            &SecretString::new(registration.verification.token.expose_secret()),
+        )
+        .await?;
+    let LoginOutcome::Authenticated(signed_in) = service
+        .login(LoginRequest {
+            realm_id: realm,
+            email: EMAIL.to_owned(),
+            password: SecretString::new(STRONG),
+            remember_me: false,
+            trusted_device_token: None,
+            device: DeviceContext::default(),
+        })
+        .await?
+    else {
+        return Err(AuthError::invalid_credentials());
+    };
+    let access = signed_in.tokens.access_token.expose_secret().to_owned();
+    let hashed = hashes.count();
+
+    // Change: before the current password is verified, which hashes.
+    let change = service
+        .change_password(ChangePasswordRequest {
+            realm_id: realm,
+            access_token: SecretString::new(&access),
+            current_password: SecretString::new(STRONG),
+            second_factor: None,
+            new_password: SecretString::new(BREACHED),
+        })
+        .await;
+    assert_eq!(reason(change), Some(PasswordRejectedReason::Compromised));
+    // Set: before the proof is verified.
+    let set = service
+        .set_password(SetPasswordRequest {
+            realm_id: realm,
+            access_token: SecretString::new(&access),
+            new_password: SecretString::new(BREACHED),
+            proof: AuthenticatorManagementProof::RecentSignIn {
+                second_factor: None,
+            },
+        })
+        .await;
+    assert_eq!(reason(set), Some(PasswordRejectedReason::Compromised));
+    assert_eq!(hashes.count(), hashed);
+
+    // Reset: a live and an unknown token get the same refusal, and the live
+    // one stays usable.
+    let reset = service
+        .request_password_reset(realm, EMAIL.to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let reset_with = |token: &str, password: &str| ResetPasswordRequest {
+        realm_id: realm,
+        reset_token: SecretString::new(token),
+        new_password: SecretString::new(password),
+    };
+    for token in [reset.token.expose_secret(), "unknown-reset"] {
+        assert_eq!(
+            reason(service.reset_password(reset_with(token, BREACHED)).await),
+            Some(PasswordRejectedReason::Compromised),
+            "{token}"
+        );
+    }
+    assert_eq!(hashes.count(), hashed);
+    service
+        .reset_password(reset_with(
+            reset.token.expose_secret(),
+            "Another unlisted passphrase 31",
+        ))
+        .await?;
+
+    assert_eq!(
+        service.breach_check_counts(),
+        Some(BreachCheckCounts {
+            clean: 2,
+            breached: 6,
+            unavailable: 0,
+        })
+    );
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("log sink poisoned"))?
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink {
+    fn outages(&self) -> usize {
+        self.0.lock().map_or(0, |logged| {
+            String::from_utf8_lossy(&logged).matches(OUTAGE).count()
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_outage_follows_the_mode_with_one_warning_per_outage() -> Result<(), AuthError> {
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let _logging = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .without_time()
+        .finish()
+        .set_default();
+    let source = Source::new();
+    let hashes = Arc::new(Hashes::default());
+    let api = service(
+        Arc::clone(&source),
+        BreachCheckMode::Api,
+        Arc::clone(&hashes),
+    )?;
+    let realm = RealmId::new();
+
+    source.down.store(true, Ordering::SeqCst);
+    for attempt in 0..100 {
+        let email = format!("person{attempt}@example.com");
+        api.register(register(realm, &email, STRONG)).await?;
+    }
+    assert_eq!(
+        api.breach_check_counts(),
+        Some(BreachCheckCounts {
+            clean: 0,
+            breached: 0,
+            unavailable: 100,
+        })
+    );
+    assert_eq!(sink.outages(), 1);
+    // A good answer ends the outage; the next one warns again.
+    source.down.store(false, Ordering::SeqCst);
+    api.register(register(realm, "back@example.com", STRONG))
+        .await?;
+    source.down.store(true, Ordering::SeqCst);
+    api.register(register(realm, "again@example.com", STRONG))
+        .await?;
+    assert_eq!(sink.outages(), 2);
+    let logged = sink
+        .0
+        .lock()
+        .map(|logged| String::from_utf8_lossy(&logged).into_owned())
+        .unwrap_or_default();
+    assert!(!logged.contains(STRONG), "the password leaked");
+
+    // Strict refuses with the retryable outage, before hashing.
+    let strict = service(
+        Arc::clone(&source),
+        BreachCheckMode::Strict,
+        Arc::clone(&hashes),
+    )?;
+    let hashed = hashes.count();
+    let error = strict
+        .register(register(realm, EMAIL, STRONG))
+        .await
+        .err()
+        .ok_or_else(AuthError::invalid_input)?;
+    assert!(error.is_breach_check_unavailable());
+    assert_eq!(error.code(), ErrorCode::DependencyUnavailable);
+    assert!(error.retryable());
+    assert_eq!(hashes.count(), hashed);
+    // An outage checked nothing, so it does not use up the sign-up budget.
+    for _ in 0..20 {
+        let error = strict
+            .register(register(realm, EMAIL, STRONG))
+            .await
+            .err()
+            .ok_or_else(AuthError::invalid_input)?;
+        assert!(error.is_breach_check_unavailable(), "{error:?}");
+    }
+    source.down.store(false, Ordering::SeqCst);
+    strict.register(register(realm, EMAIL, STRONG)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_a_source_nothing_is_looked_up() -> Result<(), AuthError> {
+    let service = AuthService::builder()
+        .store(Arc::new(MemoryAuthStore::new()))
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(Arc::new(XChaCha20Vault::new(
+            "breach",
+            vec![VaultKey::new("breach", SecretBytes::new(vec![0x42; 32]))?],
+        )?))
+        .config(AuthConfig::default())
+        .build()?;
+    assert_eq!(service.breach_check_counts(), None);
+    service
+        .register(register(RealmId::new(), EMAIL, BREACHED))
+        .await?;
+    Ok(())
+}

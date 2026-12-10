@@ -172,7 +172,7 @@ pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
             "identities": false,
         },
         "humanVerification": null,
-        "passwordBreachCheck": false,
+        "passwordBreachCheck": state.kit.recovery().breach_check_counts().is_some(),
     });
     let mut response = json(StatusCode::OK, &body);
     response.headers_mut().insert(

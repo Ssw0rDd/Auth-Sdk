@@ -25,7 +25,7 @@ use super::{
     Failure, LEASE, Shared, State, failure, invalid_input, invalid_request, not_found_response,
     request_rejected, unavailable,
 };
-use crate::response::{busy, empty, json, problem, rate_limited};
+use crate::response::{breach_unavailable, busy, empty, json, problem, rate_limited};
 use crate::store::Lease;
 
 /// Sessions per page, as in the TypeScript BFF.
@@ -53,6 +53,7 @@ pub(super) fn answer(error: &AuthError) -> Response {
         Failure::InvalidInput => invalid_input(error),
         Failure::Rejected => problem(StatusCode::UNAUTHORIZED, "authentication_failed"),
         Failure::Busy => busy(),
+        Failure::SourceDown => breach_unavailable(),
         Failure::Unavailable => unavailable(),
     }
 }

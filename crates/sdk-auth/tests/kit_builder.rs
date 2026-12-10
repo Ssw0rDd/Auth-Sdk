@@ -76,6 +76,7 @@ fn access(authentication: &Authentication) -> SecretString {
 
 fn dev_builder() -> AuthKitBuilder {
     AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
 }
@@ -151,6 +152,7 @@ async fn the_kit_hands_over_the_sdk_it_dereferences_to() -> Result<(), AuthError
 #[tokio::test]
 async fn debug_output_lists_methods_and_never_key_material() -> Result<(), AuthError> {
     let auth = AuthKit::builder()
+        .breach_check_off()
         .vault_key(VaultKey::new(
             "debug-key",
             SecretBytes::new(vec![0x42_u8; 32]),
@@ -407,6 +409,7 @@ async fn a_custom_password_engine_handles_every_password() -> Result<(), AuthErr
 async fn a_custom_store_can_borrow_the_optional_ports() -> Result<(), AuthError> {
     let ports = sdk_auth::storage::memory();
     let builder = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .custom_store(sdk_auth::storage::memory())
         .email_otp_store(Arc::clone(&ports) as Arc<dyn sdk_auth::EmailOtpStore>)
@@ -521,7 +524,7 @@ mod providers {
     /// A builder without a store: a provider that passed validation lets the
     /// build reach the store check, before any discovery request.
     fn storeless() -> AuthKitBuilder {
-        AuthKit::builder().ephemeral_dev_keys()
+        AuthKit::builder().breach_check_off().ephemeral_dev_keys()
     }
 
     async fn accepted(builder: AuthKitBuilder) -> Option<ErrorCode> {

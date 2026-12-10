@@ -29,6 +29,7 @@
 //! | `postgres` | multi-instance store | PostgreSQL 16–18 |
 //! | `redis` | distributed login rate limiting | Redis 7/8 |
 //! | `tokio` | Argon2 off the async worker threads | multi-thread runtimes |
+//! | `breach-check` *(default)* | new passwords looked up in HIBP Pwned Passwords | Rustls HTTP client; [`AuthKitBuilder::breach_check_off`] turns it off |
 //! | `portable-full` | everything that needs no native library | |
 //! | `full` | `portable-full` + `passkey` | |
 //!
@@ -55,6 +56,8 @@
 
 mod kit;
 
+#[cfg(feature = "breach-check")]
+pub mod breach;
 pub mod env;
 pub mod keys;
 pub mod storage;

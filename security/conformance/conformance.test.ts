@@ -319,7 +319,7 @@ describe.each(selectedTargets())('%s target', (name) => {
     it.for(PASSWORD_VECTORS)('$name', async (vector, context) => {
       // Skipped, not dropped: the vector stays in the file for the target that gains a source.
       if (vector.expected_reason === 'compromised' && target.breachSource === undefined) {
-        return context.skip('the target has no breach source (Rust server: T102)')
+        return context.skip('the target has no breach source')
       }
       const session = await browser()
       const reply = await mutate(session, '/register', { email: vector.email, password: vector.password })

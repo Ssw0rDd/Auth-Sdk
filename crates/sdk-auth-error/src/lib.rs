@@ -138,6 +138,8 @@ pub struct AuthError {
     retryable: bool,
 }
 
+const BREACH_CHECK_UNAVAILABLE: &str = "the password breach source is unavailable";
+
 impl AuthError {
     /// Creates a new sanitized SDK error.
     #[must_use]
@@ -264,6 +266,25 @@ impl AuthError {
             "cryptographic operation failed",
             false,
         )
+    }
+
+    /// Creates the failure for a new password that could not be looked up
+    /// because the breach source did not answer and the check is `strict`.
+    /// Retryable, with `DEPENDENCY_UNAVAILABLE`: HTTP adapters answer `503`
+    /// with `Retry-After: 5`.
+    #[must_use]
+    pub const fn breach_check_unavailable() -> Self {
+        Self::new(
+            ErrorCode::DependencyUnavailable,
+            BREACH_CHECK_UNAVAILABLE,
+            true,
+        )
+    }
+
+    /// Whether this error was made by [`Self::breach_check_unavailable`].
+    #[must_use]
+    pub fn is_breach_check_unavailable(&self) -> bool {
+        self.code == ErrorCode::DependencyUnavailable && self.message == BREACH_CHECK_UNAVAILABLE
     }
 
     /// Creates the refusal of a new password, with `INVALID_INPUT`.
@@ -430,6 +451,23 @@ mod tests {
         assert!(codes.into_iter().all(|code| !code.as_str().is_empty()));
         assert!(AuthError::storage_unavailable().retryable());
         assert!(!AuthError::new(ErrorCode::Internal, "internal", false).retryable());
+    }
+
+    #[test]
+    fn a_breach_source_outage_is_told_apart_from_other_dependencies() {
+        let down = AuthError::breach_check_unavailable();
+        assert_eq!(down.code(), ErrorCode::DependencyUnavailable);
+        assert!(down.retryable());
+        assert!(down.is_breach_check_unavailable());
+        assert_eq!(down.password_rejected_reason(), None);
+        for other in [
+            AuthError::dependency_unavailable(),
+            AuthError::storage_unavailable(),
+            AuthError::password_rejected(PasswordRejectedReason::Compromised),
+            AuthError::new(ErrorCode::Internal, down.message(), false),
+        ] {
+            assert!(!other.is_breach_check_unavailable(), "{other:?}");
+        }
     }
 
     #[test]

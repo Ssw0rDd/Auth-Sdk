@@ -41,6 +41,7 @@ mod sqlite {
             let realm = RealmId::new();
             {
                 let auth = AuthKit::builder()
+                    .breach_check_off()
                     .ephemeral_dev_keys()
                     .store(sdk_auth::storage::sqlite(&path)?)
                     .build()
@@ -63,6 +64,7 @@ mod sqlite {
             }
             // Opening the same file again migrates nothing and finds the account.
             let reopened = AuthKit::builder()
+                .breach_check_off()
                 .ephemeral_dev_keys()
                 .store(sdk_auth::storage::sqlite(&path)?)
                 .build()

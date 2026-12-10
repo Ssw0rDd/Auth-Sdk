@@ -1,13 +1,14 @@
 //! Authentication and MFA use-case orchestration.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_crypto::{
     EmailOtpCodeEngine, KeyedFingerprint, PasswordEngine, SecretVault, TokenDigest, TokenGenerator,
     digest_token, digest_token_text,
 };
-use sdk_auth_error::{AuthError, ErrorCode};
+use sdk_auth_error::{AuthError, ErrorCode, PasswordRejectedReason};
 use sdk_auth_mfa::{
     generate_recovery_codes, generate_totp_enrollment, matching_totp_counter,
     normalize_recovery_code,
@@ -33,15 +34,16 @@ use crate::{
     SecondFactorProof, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
     ports::{
         AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuthFlowMutation, AuthStore,
-        Clock, CompleteEmailChange, CompleteEmailOtp, CompleteMfaLogin, CreateSession,
-        CreateTrustedDevice, CreateUser, DeleteAccount, DisableAccount, EmailChangeChallenge,
-        EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome, EmailOtpLookup,
-        EmailOtpStore, EnableAccount, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
-        FlowBoundPasswordLogin, FlowReceiptGrant, FlowReceiptOperation, MfaChallengeLookup,
-        MfaCompletionOutcome, MfaEnrollmentOutcome, MfaFlowBinding, MutateAuthFlow,
-        OneTimeChallenge, OneTimeOutcome, PasswordLoginCommit, PasswordLoginGrant,
-        PasswordLoginGuard, PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore,
-        RefreshRotation, RotateRefresh, RotateTrustedLogin, SessionCheck, SetInitialPassword,
+        BreachCheckCounts, BreachCheckMode, BreachUnavailable, Clock, CompleteEmailChange,
+        CompleteEmailOtp, CompleteMfaLogin, CreateSession, CreateTrustedDevice, CreateUser,
+        DeleteAccount, DisableAccount, EmailChangeChallenge, EmailChangeKind, EmailChangeOutcome,
+        EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore, EnableAccount,
+        FlowBoundMfaCompletion, FlowBoundPasswordChallenge, FlowBoundPasswordLogin,
+        FlowReceiptGrant, FlowReceiptOperation, MfaChallengeLookup, MfaCompletionOutcome,
+        MfaEnrollmentOutcome, MfaFlowBinding, MutateAuthFlow, OneTimeChallenge, OneTimeOutcome,
+        PasswordBreachChecker, PasswordLoginCommit, PasswordLoginGrant, PasswordLoginGuard,
+        PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
+        RotateRefresh, RotateTrustedLogin, SessionCheck, SetInitialPassword,
         StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge, StoredTotpFactor,
         SystemClock, TrustedLoginOutcome, VerifiedManagementProof, VerifiedMfaProof,
         validate_device,
@@ -73,7 +75,95 @@ struct OpenedAuthentication {
     session_expires_at: DateTime<Utc>,
 }
 
+/// The breach source of the password mutations, its mode and what it
+/// answered so far.
+struct BreachGuard {
+    checker: Arc<dyn PasswordBreachChecker>,
+    mode: BreachCheckMode,
+    /// Set by the first unavailable answer, cleared by the next good one: one
+    /// warning per outage, not one per request.
+    down: AtomicBool,
+    clean: AtomicU64,
+    breached: AtomicU64,
+    unavailable: AtomicU64,
+}
+
+impl BreachGuard {
+    fn new(checker: Arc<dyn PasswordBreachChecker>, mode: BreachCheckMode) -> Self {
+        Self {
+            checker,
+            mode,
+            down: AtomicBool::new(false),
+            clean: AtomicU64::new(0),
+            breached: AtomicU64::new(0),
+            unavailable: AtomicU64::new(0),
+        }
+    }
+
+    /// Looks the password up. A breached password is
+    /// `password_rejected:compromised`; an outage is accepted in `api` and
+    /// refused with the retryable `DEPENDENCY_UNAVAILABLE` in `strict`.
+    async fn check(&self, password: &SecretString) -> Result<(), AuthError> {
+        let digest = password_sha1(password);
+        match self.checker.check(&digest).await {
+            Ok(breached) => {
+                if self.down.swap(false, Ordering::Relaxed) {
+                    tracing::info!(stage = "set", "the password breach source answers again");
+                }
+                if breached {
+                    self.breached.fetch_add(1, Ordering::Relaxed);
+                    Err(AuthError::password_rejected(
+                        PasswordRejectedReason::Compromised,
+                    ))
+                } else {
+                    self.clean.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            }
+            Err(BreachUnavailable) => {
+                self.unavailable.fetch_add(1, Ordering::Relaxed);
+                if !self.down.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        stage = "set",
+                        mode = self.mode.as_str(),
+                        "the password breach source is unavailable"
+                    );
+                }
+                match self.mode {
+                    BreachCheckMode::Api => Ok(()),
+                    BreachCheckMode::Strict => Err(AuthError::breach_check_unavailable()),
+                }
+            }
+        }
+    }
+
+    fn counts(&self) -> BreachCheckCounts {
+        BreachCheckCounts {
+            clean: self.clean.load(Ordering::Relaxed),
+            breached: self.breached.load(Ordering::Relaxed),
+            unavailable: self.unavailable.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The SHA-1 of the password exactly as received: the only thing a breach
+/// source gets.
+fn password_sha1(password: &SecretString) -> Zeroizing<[u8; 20]> {
+    use sha1::Digest as _;
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(password.expose_secret().as_bytes());
+    let mut digest = Zeroizing::new([0_u8; 20]);
+    digest.copy_from_slice(&hasher.finalize());
+    digest
+}
+
 /// Authentication application service.
+///
+/// The core makes no network call of its own. A breach source for new
+/// passwords is injected with
+/// [`AuthServiceBuilder::password_breach_checker`]; without one, no password
+/// is looked up. The `sdk-auth` crate's `AuthKitBuilder` injects HIBP Pwned
+/// Passwords by default when its feature `breach-check` is on.
 pub struct AuthService {
     store: Arc<dyn AuthStore>,
     rate_limit_store: Option<Arc<dyn RateLimitStore>>,
@@ -85,6 +175,7 @@ pub struct AuthService {
     secret_vault: Arc<dyn SecretVault>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
+    breach: Option<BreachGuard>,
 }
 
 impl AuthService {
@@ -166,6 +257,23 @@ impl AuthService {
         self.check_new_password(email.map(str::trim), password)
     }
 
+    /// Looks a new password up in the breach source, when there is one. Runs
+    /// after every local rule and before the hashing queue, so a breached
+    /// password never takes a hashing slot.
+    async fn check_breach(&self, password: &SecretString) -> Result<(), AuthError> {
+        match &self.breach {
+            Some(guard) => guard.check(password).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Breach lookups since the service was built, by outcome, or `None`
+    /// when no breach source is configured.
+    #[must_use]
+    pub fn breach_check_counts(&self) -> Option<BreachCheckCounts> {
+        self.breach.as_ref().map(BreachGuard::counts)
+    }
+
     /// Registers a unique email and returns a verification secret to the trusted host.
     #[tracing::instrument(name = "sdk_auth.register", skip_all)]
     pub async fn register(&self, request: RegisterRequest) -> Result<Registration, AuthError> {
@@ -197,6 +305,18 @@ impl AuthService {
         if matches!(decision, AttemptDecision::BlockedUntil(_)) {
             return Err(rate_limited());
         }
+        // Still before any account lookup: a breached password gets the same
+        // answer whether the address is taken or not. A source that could not
+        // answer checked nothing, so the attempt is released, as for a busy
+        // hash.
+        let breach = self.check_breach(&request.password).await;
+        if let Err(error) = &breach
+            && error.is_breach_check_unavailable()
+            && let Err(release) = self.release_keys(request.realm_id, &keys, now).await
+        {
+            tracing::warn!(code = ?release.code(), "attempt release failed after a breach outage");
+        }
+        breach?;
         let hashed = self.hash_password(&request.password).await;
         let password_hash = self
             .unless_hashing_busy(request.realm_id, &keys, now, hashed)
@@ -2532,6 +2652,7 @@ impl AuthService {
             .validate_access(request.realm_id, &request.access_token)
             .await?;
         self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
+        self.check_breach(&request.new_password).await?;
         self.verify_authenticator_management(&validated, &request.proof, &self.config)
             .await?;
         let now = self.clock.now();
@@ -2727,6 +2848,7 @@ impl AuthService {
             .validate_access(request.realm_id, &request.access_token)
             .await?;
         self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
+        self.check_breach(&request.new_password).await?;
         let expected = self
             .verify_current_password(&validated, &request.current_password)
             .await?;
@@ -2771,10 +2893,12 @@ impl AuthService {
     /// Changes a password, closes pending MFA, revokes access, and preserves active MFA.
     ///
     /// The order is fixed: the rules that only look at the password, then
-    /// the token, then the account's email, then the reset. A refusal before
-    /// the token cannot tell whether the token is valid; the email check
-    /// runs only for a live token and leaves it usable. Routes that check a
-    /// reset code before calling here rely on the same order.
+    /// the token, then the account's email, then the breach source, then the
+    /// reset. A refusal before the token cannot tell whether the token is
+    /// valid; the email check runs only for a live token and leaves it
+    /// usable. The breach source runs for any token, so a breached password
+    /// gets the same answer with a live and an unknown one. Routes that check
+    /// a reset code before calling here rely on the same order.
     #[tracing::instrument(name = "sdk_auth.reset_password", skip_all)]
     pub async fn reset_password(&self, request: ResetPasswordRequest) -> Result<(), AuthError> {
         self.check_new_password(None, &request.new_password)?;
@@ -2791,6 +2915,7 @@ impl AuthService {
                 self.check_new_password(Some(stored.user.email.as_str()), &request.new_password)?;
             }
         }
+        self.check_breach(&request.new_password).await?;
         let hash = self.hash_password(&request.new_password).await?;
         let outcome = self
             .store
@@ -3674,9 +3799,23 @@ pub struct AuthServiceBuilder {
     secret_vault: Option<Arc<dyn SecretVault>>,
     clock: Option<Arc<dyn Clock>>,
     config: Option<AuthConfig>,
+    breach: Option<(Arc<dyn PasswordBreachChecker>, BreachCheckMode)>,
 }
 
 impl AuthServiceBuilder {
+    /// Looks every new password up in `checker` after the local rules and
+    /// before hashing: sign-up, set, change and reset. `mode` decides what an
+    /// outage of the source does. Without it, no breach lookup is made.
+    #[must_use]
+    pub fn password_breach_checker(
+        mut self,
+        checker: Arc<dyn PasswordBreachChecker>,
+        mode: BreachCheckMode,
+    ) -> Self {
+        self.breach = Some((checker, mode));
+        self
+    }
+
     /// Supplies the composite persistence adapter.
     #[must_use]
     pub fn store(mut self, store: Arc<dyn AuthStore>) -> Self {
@@ -3767,6 +3906,9 @@ impl AuthServiceBuilder {
             secret_vault: self.secret_vault.ok_or_else(misconfigured)?,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             config,
+            breach: self
+                .breach
+                .map(|(checker, mode)| BreachGuard::new(checker, mode)),
         })
     }
 }

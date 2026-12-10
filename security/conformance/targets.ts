@@ -11,7 +11,7 @@
  * selected target that cannot start fails the run; nothing is skipped.
  */
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -59,8 +59,9 @@ export interface Target {
    */
   resetByCode?: { advance(ms: number): void }
   /**
-   * Present when the target checks passwords against a breach source. The Rust
-   * server has none until T102, so the `compromised` vector skips there.
+   * Present when the target checks passwords against a breach source: an
+   * in-process checker on the TypeScript target, a loopback stand-in for the
+   * Pwned Passwords range API on the Rust server.
    */
   breachSource?: true
 }
@@ -185,10 +186,45 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
   }
 }
 
+/**
+ * A loopback stand-in for the Pwned Passwords range API. `GET /range/<PREFIX>`
+ * with `Add-Padding: true` answers the suffixes of `passwords` under that
+ * prefix (count 3) and one padding line (count 0); anything else is a 400.
+ * `lookups` counts the answered requests; the Rust client caches a prefix for
+ * five minutes, so a repeated prefix may not count again.
+ */
+async function rangeStub(passwords: Set<string>) {
+  const hashes = [...passwords].map((password) => createHash('sha1').update(password, 'utf8').digest('hex').toUpperCase())
+  let lookups = 0
+  const server = createServer((request, response) => {
+    const prefix = /^\/range\/([0-9A-F]{5})$/.exec(request.url ?? '')?.[1]
+    if (request.method !== 'GET' || prefix === undefined || request.headers['add-padding'] !== 'true') {
+      response.writeHead(400).end()
+      return
+    }
+    lookups += 1
+    const lines = hashes.filter((hash) => hash.startsWith(prefix)).map((hash) => `${hash.slice(5)}:3`)
+    lines.push('0018A45C4D1DEF81644B54AB7F969B88D65:0')
+    response.writeHead(200, { 'content-type': 'text/plain' }).end(lines.join('\r\n'))
+  })
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()))
+  const { port } = server.address() as AddressInfo
+  return {
+    url: `http://127.0.0.1:${port}/range/`,
+    lookups: () => lookups,
+    close: () =>
+      new Promise<void>((done) => {
+        server.closeAllConnections()
+        server.close(() => done())
+      }),
+  }
+}
+
 async function rust(mailbox: Mailbox): Promise<Target> {
   const executable = process.platform === 'win32' ? 'sdk-auth-server.exe' : 'sdk-auth-server'
   const binary = resolve(ROOT, process.env.SDK_AUTH_CONFORMANCE_SERVER_BIN ?? join('target', 'debug', executable))
   const webhook = await mailbox.listen()
+  const breach = await rangeStub(BREACHED)
   const env: Record<string, string> = {}
   for (const [name, value] of Object.entries(process.env)) {
     if (value !== undefined && !name.startsWith('SDK_AUTH_')) env[name] = value
@@ -208,6 +244,9 @@ async function rust(mailbox: Mailbox): Promise<Target> {
     SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_TOTP_ISSUER: TOTP_ISSUER,
     SDK_AUTH_PASSWORD_CONTEXT_WORDS: HOST_CONTEXT_WORDS.join(','),
+    SDK_AUTH_BREACH_CHECK: 'api',
+    SDK_AUTH_BREACH_CHECK_URL: breach.url,
+    SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_LOG: 'info',
     SDK_AUTH_LOG_JSON: '1',
   })
@@ -236,13 +275,19 @@ async function rust(mailbox: Mailbox): Promise<Target> {
         }
       }
     })
+  }).catch(async (error: unknown) => {
+    await breach.close()
+    throw error
   })
   return {
     name: 'rust',
     base: new URL(`http://${listen}`),
     path: '/auth',
+    breachLookups: breach.lookups,
+    breachSource: true,
     async close() {
       child.kill()
+      await breach.close()
       await mailbox.close()
     },
   }

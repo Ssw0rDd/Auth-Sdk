@@ -409,6 +409,13 @@ impl RecoveryService {
         self.service.check_password(realm_id, email, password)
     }
 
+    /// Breach lookups since the service was built, by outcome, or `None`
+    /// when no breach source is configured.
+    #[must_use]
+    pub fn breach_check_counts(&self) -> Option<crate::BreachCheckCounts> {
+        self.service.breach_check_counts()
+    }
+
     /// Sets the first password of an account that has none.
     pub async fn set_password(&self, request: crate::SetPasswordRequest) -> Result<(), AuthError> {
         self.service.set_password(request).await

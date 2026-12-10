@@ -22,6 +22,11 @@
 //! | `SDK_AUTH_PASSWORD_MIN_LENGTH` | fewest characters a new password may have, 8 to 64, default 12 |
 //! | `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | comma-separated words a new password must not be (product, company, brand): at most 100, each of 3 to 64 characters |
 //! | `SDK_AUTH_APP_NAME` | name users see for the service, which a new password must not be either |
+//! | `SDK_AUTH_BREACH_CHECK` | `api` (default), `strict` or `off`: look new passwords up in HIBP Pwned Passwords (feature `breach-check`) |
+//! | `SDK_AUTH_BREACH_CHECK_URL` | the range API or an operator's mirror, `https`, ending in `/` |
+//! | `SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST` | `1` allows `http` and loopback for the URL above |
+//! | `SDK_AUTH_BREACH_CHECK_TIMEOUT_MS` | one lookup, resolution included, 500 to 5000, default 1500 |
+//! | `SDK_AUTH_BREACH_CHECK_MIN_COUNT` | fewest reports that make a password breached, 1 to 1000, default 1 |
 //!
 //! The memory store is never chosen implicitly: it needs
 //! `SDK_AUTH_STORE=memory` and loses every account on restart.
@@ -68,6 +73,19 @@ pub const PASSWORD_MIN_LENGTH_ENV: &str = "SDK_AUTH_PASSWORD_MIN_LENGTH";
 pub const PASSWORD_CONTEXT_WORDS_ENV: &str = "SDK_AUTH_PASSWORD_CONTEXT_WORDS";
 /// Name users see for the service, which a new password must not be either.
 pub const APP_NAME_ENV: &str = "SDK_AUTH_APP_NAME";
+/// `api`, `strict` or `off`: whether and how new passwords are looked up in
+/// the breach source. `api` by default when the feature `breach-check` is
+/// compiled in.
+pub const BREACH_CHECK_ENV: &str = "SDK_AUTH_BREACH_CHECK";
+/// The breach source: the Pwned Passwords range API or a mirror of it.
+pub const BREACH_CHECK_URL_ENV: &str = "SDK_AUTH_BREACH_CHECK_URL";
+/// `1` allows an `http` or loopback breach source (a local mirror or a stub).
+pub const BREACH_CHECK_INSECURE_LOCALHOST_ENV: &str =
+    "SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST";
+/// Time one breach lookup may take in milliseconds, 500 to 5000.
+pub const BREACH_CHECK_TIMEOUT_MS_ENV: &str = "SDK_AUTH_BREACH_CHECK_TIMEOUT_MS";
+/// Fewest reports that make a password breached, 1 to 1000.
+pub const BREACH_CHECK_MIN_COUNT_ENV: &str = "SDK_AUTH_BREACH_CHECK_MIN_COUNT";
 
 /// Where configuration values come from. The process environment by default;
 /// tests pass a map instead of mutating global state.
@@ -228,6 +246,7 @@ impl AuthKitBuilder {
         }
         builder = with_hashing(builder, env)?;
         builder = with_password_policy(builder, env)?;
+        builder = with_breach_check(builder, env)?;
         builder = with_store(builder, env).await?;
         builder = with_redis(builder, env).await?;
         with_email_otp(builder, env)
@@ -452,6 +471,73 @@ fn with_password_policy(
     }
     if let Some(name) = plain(env, APP_NAME_ENV) {
         builder = builder.app_name(name);
+    }
+    Ok(builder)
+}
+
+/// The breach source: on by default with the feature `breach-check`, in
+/// `api` mode against the Pwned Passwords API.
+#[cfg(feature = "breach-check")]
+fn with_breach_check(
+    builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    use crate::breach::{BREACH_CHECK_MIN_COUNT, BREACH_CHECK_TIMEOUT_MS, HibpBreachChecker};
+    let mode = match plain(env, BREACH_CHECK_ENV).as_deref() {
+        None | Some("api") => sdk_auth_core::BreachCheckMode::Api,
+        Some("strict") => sdk_auth_core::BreachCheckMode::Strict,
+        Some("off") => return Ok(builder.breach_check_off()),
+        Some(_) => {
+            return Err(misconfigured(
+                "SDK_AUTH_BREACH_CHECK must be api, strict or off",
+            ));
+        }
+    };
+    let allow_insecure = flag(env, BREACH_CHECK_INSECURE_LOCALHOST_ENV)?;
+    let mut checker = match plain(env, BREACH_CHECK_URL_ENV) {
+        Some(url) => HibpBreachChecker::with_url(&url, allow_insecure)?,
+        None => HibpBreachChecker::new()?,
+    };
+    if let Some(value) = plain(env, BREACH_CHECK_TIMEOUT_MS_ENV) {
+        let millis = value
+            .parse::<u64>()
+            .ok()
+            .filter(|millis| BREACH_CHECK_TIMEOUT_MS.contains(millis))
+            .ok_or_else(|| misconfigured("SDK_AUTH_BREACH_CHECK_TIMEOUT_MS must be 500 to 5000"))?;
+        checker = checker.timeout(std::time::Duration::from_millis(millis))?;
+    }
+    if let Some(value) = plain(env, BREACH_CHECK_MIN_COUNT_ENV) {
+        let count = value
+            .parse::<u32>()
+            .ok()
+            .filter(|count| BREACH_CHECK_MIN_COUNT.contains(count))
+            .ok_or_else(|| misconfigured("SDK_AUTH_BREACH_CHECK_MIN_COUNT must be 1 to 1000"))?;
+        checker = checker.min_count(count)?;
+    }
+    Ok(builder.breach_check(std::sync::Arc::new(checker), mode))
+}
+
+/// Without the feature, asking for a breach source is an error rather than
+/// a silent lack of one; `off` is accepted.
+#[cfg(not(feature = "breach-check"))]
+fn with_breach_check(
+    builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    let mode = plain(env, BREACH_CHECK_ENV);
+    let asked = mode.is_some()
+        || [
+            BREACH_CHECK_URL_ENV,
+            BREACH_CHECK_INSECURE_LOCALHOST_ENV,
+            BREACH_CHECK_TIMEOUT_MS_ENV,
+            BREACH_CHECK_MIN_COUNT_ENV,
+        ]
+        .into_iter()
+        .any(|name| plain(env, name).is_some());
+    if asked && mode.as_deref() != Some("off") {
+        return Err(misconfigured(
+            "the breach check is not compiled in (feature breach-check)",
+        ));
     }
     Ok(builder)
 }
@@ -780,5 +866,90 @@ mod tests {
             assert!(!message.contains(value), "{message}");
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "breach-check", feature = "memory"))]
+    #[tokio::test]
+    async fn the_breach_check_is_on_by_default_and_bounded() -> Result<(), AuthError> {
+        let kit = |pairs: &[(&str, &str)]| {
+            let mut vars = env(&[(STORE_ENV, "memory"), (keys::VAULT_KEY_ENV, KEY)]);
+            vars.extend(env(pairs));
+            async move { AuthKitBuilder::from_env_source(&vars).await?.build().await }
+        };
+        let checks = |kit: &AuthKit| kit.recovery().breach_check_counts().is_some();
+        assert!(checks(&kit(&[]).await?));
+        assert!(checks(&kit(&[(BREACH_CHECK_ENV, "strict")]).await?));
+        assert!(checks(
+            &kit(&[
+                (BREACH_CHECK_URL_ENV, "http://127.0.0.1:8080/range/"),
+                (BREACH_CHECK_INSECURE_LOCALHOST_ENV, "1"),
+                (BREACH_CHECK_TIMEOUT_MS_ENV, "500"),
+                (BREACH_CHECK_MIN_COUNT_ENV, "1000"),
+            ])
+            .await?
+        ));
+        // `off` makes no lookup and ignores the rest.
+        assert!(!checks(
+            &kit(&[
+                (BREACH_CHECK_ENV, "off"),
+                (BREACH_CHECK_TIMEOUT_MS_ENV, "1"),
+            ])
+            .await?
+        ));
+
+        let secret_url = "https://user:hunter2@mirror.internal.example/range/";
+        for (name, value) in [
+            (BREACH_CHECK_ENV, "on"),
+            (BREACH_CHECK_TIMEOUT_MS_ENV, "499"),
+            (BREACH_CHECK_TIMEOUT_MS_ENV, "5001"),
+            (BREACH_CHECK_TIMEOUT_MS_ENV, "1.5s"),
+            (BREACH_CHECK_MIN_COUNT_ENV, "0"),
+            (BREACH_CHECK_MIN_COUNT_ENV, "1001"),
+            (BREACH_CHECK_URL_ENV, secret_url),
+            (
+                BREACH_CHECK_URL_ENV,
+                "http://mirror.internal.example/range/",
+            ),
+            (BREACH_CHECK_URL_ENV, "https://169.254.169.254/range/"),
+        ] {
+            let error = kit(&[(name, value)]).await.err();
+            assert_eq!(
+                error.as_ref().map(AuthError::code),
+                Some(ErrorCode::Misconfigured),
+                "{name}={value}"
+            );
+            let message = error.map(|error| error.message()).unwrap_or_default();
+            assert!(message.contains(name), "{message}");
+            assert!(
+                !message.contains("hunter2") && !message.contains("internal"),
+                "{message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "breach-check"))]
+    #[test]
+    fn the_breach_check_needs_its_feature() {
+        let result = |pairs: &[(&str, &str)]| {
+            with_breach_check(AuthKitBuilder::default(), &env(pairs)).map(|_| ())
+        };
+        assert!(result(&[]).is_ok());
+        assert!(result(&[(BREACH_CHECK_ENV, "off")]).is_ok());
+        for pairs in [
+            &[(BREACH_CHECK_ENV, "api")][..],
+            &[(BREACH_CHECK_ENV, "strict")][..],
+            &[(
+                BREACH_CHECK_URL_ENV,
+                "https://mirror.internal.example/range/",
+            )][..],
+            &[(BREACH_CHECK_MIN_COUNT_ENV, "3")][..],
+        ] {
+            assert_eq!(
+                result(pairs).err().map(|error| error.code()),
+                Some(ErrorCode::Misconfigured),
+                "{pairs:?}"
+            );
+        }
     }
 }
