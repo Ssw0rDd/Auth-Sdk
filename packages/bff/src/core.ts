@@ -1301,8 +1301,26 @@ export async function passwordGate(
  * and adds the `reason` of `password_rejected`; 0.11 moves it to that code.
  */
 export async function breachResponse(config: ResolvedConfig, request: Request, password: string): Promise<Response | null> {
-  const outcome = await passwordBreachCheck(config.guards, password)
-  if (outcome === 'breached') return json(400, { error: 'password_compromised', reason: 'compromised' })
+  const budget = config.guards.breach?.budget
+  // A network that already had its refusals gets no more lookups; one that
+  // cannot be told apart is not limited, so nobody can spend a shared budget.
+  const network = budget === undefined ? undefined : await requestDevice(config, request).then((device) => device?.networkHash, () => undefined)
+  const wait = budget?.wait(network) ?? 0
+  if (wait > 0) return rateLimited(new RateLimitedError(wait))
+  if (budget?.enter() === false) {
+    markGuardUnavailable(request, 'breach_check')
+    return unavailable(new ServiceBusyError(5))
+  }
+  let outcome: Awaited<ReturnType<typeof passwordBreachCheck>>
+  try {
+    outcome = await passwordBreachCheck(config.guards, password)
+  } finally {
+    budget?.leave()
+  }
+  if (outcome === 'breached') {
+    budget?.spend(network)
+    return json(400, { error: 'password_compromised', reason: 'compromised' })
+  }
   if (outcome === 'ok') return null
   markGuardUnavailable(request, 'breach_check')
   // Strict mode: like the Rust server, ask the client to retry in 5 seconds.

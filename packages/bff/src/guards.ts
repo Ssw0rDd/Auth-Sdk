@@ -168,6 +168,52 @@ export function hibpBreachChecker(options: HibpOptions = {}): PasswordBreachChec
   }
 }
 
+/**
+ * What one process lets the breach source see, so the BFF is no open proxy to
+ * it: 5 refusals per network per hour, and 32 lookups at once. Nothing is
+ * cached: a cache would answer faster for a password someone else tried.
+ */
+export interface BreachBudget {
+  /** Seconds until this network may look up again; 0 when it may. Unknown networks are never limited. */
+  wait(network: string | undefined): number
+  /** Takes one of the places for lookups in flight; false when all are taken. */
+  enter(): boolean
+  leave(): void
+  /** A password of this network was refused as breached. */
+  spend(network: string | undefined): void
+}
+
+function breachBudget(): BreachBudget {
+  const spent = new Map<string, { count: number; until: number }>()
+  let inFlight = 0
+  const live = (network: string, now: number) => {
+    const entry = spent.get(network)
+    if (entry !== undefined && entry.until <= now) spent.delete(network)
+    return spent.get(network)
+  }
+  return {
+    wait(network) {
+      const now = Date.now()
+      const entry = network === undefined ? undefined : live(network, now)
+      return entry !== undefined && entry.count >= 5 ? Math.ceil((entry.until - now) / 1000) : 0
+    },
+    enter: () => inFlight < 32 && ++inFlight > 0,
+    leave: () => { inFlight -= 1 },
+    spend(network) {
+      if (network === undefined) return
+      const now = Date.now()
+      const entry = live(network, now)
+      if (entry !== undefined) {
+        entry.count += 1
+        return
+      }
+      // Bounded: the oldest entry, the one that expires first, makes room.
+      if (spent.size >= 10_000) spent.delete(spent.keys().next().value as string)
+      spent.set(network, { count: 1, until: now + 3_600_000 })
+    },
+  }
+}
+
 /** Normalized guard settings, resolved once per BFF. */
 export interface ResolvedGuards {
   human?: {
@@ -177,7 +223,7 @@ export interface ResolvedGuards {
     rememberSeconds: number
     memory: HumanChallengeMemory
   }
-  breach?: { checker: PasswordBreachChecker; onUnavailable: 'allow' | 'reject' }
+  breach?: { checker: PasswordBreachChecker; onUnavailable: 'allow' | 'reject'; budget: BreachBudget }
 }
 
 export function resolveGuards(
@@ -199,7 +245,7 @@ export function resolveGuards(
     }
   }
   if (breach !== undefined) {
-    resolved.breach = { checker: breach.checker, onUnavailable: breach.onUnavailable ?? 'allow' }
+    resolved.breach = { checker: breach.checker, onUnavailable: breach.onUnavailable ?? 'allow', budget: breachBudget() }
   }
   return resolved
 }

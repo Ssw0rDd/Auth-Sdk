@@ -66,6 +66,12 @@ each one below has upgrade steps in
   unchanged. `Argon2Settings::meets_asvs_appendix_c()` is false for the last
   two rows, which ASVS 5.0 appendix C does not list. Shared vectors:
   `security/conformance/argon2-floor.json`.
+- `@sdk-auth/bff`: the breach check is no open proxy to the source. A password
+  refused as breached spends one of 5 per network and hour (in memory, per
+  process); after that, `429 rate_limited` with `Retry-After` and no lookup. At
+  most 32 lookups run at once; the next is `503` with `Retry-After: 5`, never
+  "let it pass". A request whose network is unknown is not limited per network.
+  Nothing is cached, so no answer depends on an earlier lookup.
 
 ### Added
 

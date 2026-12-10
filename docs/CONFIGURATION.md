@@ -192,8 +192,18 @@ strict line format, and `503` with `Retry-After: 5` in `strict` mode. It does
 not read `_URL` or `_ALLOW_INSECURE_LOCALHOST` (the BFF cannot pin the resolved
 address); pass `bff: { passwordBreach }` with your own checker for a mirror.
 One difference remains: the Rust core looks the password up inside sign-up, so
-a breached password spends the 5-per-hour sign-up budget, while the BFF checks
-before it calls the native `register`, so a refused password spends none.
+a breached password spends the 5-per-hour sign-up budget. The BFF checks before
+it calls the native `register`, so it keeps its own budget for the source: a
+password refused as breached spends one of 5 per network per hour, and with
+the budget spent the BFF answers `429 rate_limited` with `Retry-After` before it
+asks the source. A password that is not breached spends nothing here and goes on
+to the native budget. At most 32 lookups run at once per process; with all 32
+taken the next one is `503` with `Retry-After: 5` (busy, not "source down")
+and the source is not asked, so `allow` mode does not open under load. Both
+limits live in memory, per process and per replica, and nothing is cached: an
+answer that came faster for a password someone else tried would be a timing
+oracle. The network is the one `fetchClientAddress` (or `nodeHandler()`) gives;
+without it there is no per-network limit, so configure one to have it.
 
 In code, a kit starts with `HibpBreachChecker` at the default URL in `api`
 mode. `AuthKitBuilder::breach_check(checker, mode)` replaces it with any

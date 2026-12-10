@@ -4658,3 +4658,80 @@ describe('Clear-Site-Data', () => {
     expect(build(['cache'])).not.toThrow()
   })
 })
+
+describe('what the breach source is shown', () => {
+  const registration = () => ({
+    register: vi.fn(async () => {}),
+    requestEmailVerification: vi.fn(async () => {}),
+    verifyEmail: vi.fn(async () => {}),
+  })
+  const networkOf = (request: Request) => {
+    const named = request.headers.get('x-net')
+    return named === null ? {} : { networkHash: named.padEnd(24, 'x') }
+  }
+  async function setup(isBreached: (password: string) => Promise<boolean>, extra: object = {}) {
+    let lookups = 0
+    const handle = minimalBff({
+      registration: registration(),
+      passwordBreach: { checker: { isBreached: async (password) => (lookups += 1, isBreached(password)) } },
+      device: async (request) => networkOf(request),
+      genericResponseFloorMs: 0,
+      ...extra,
+    })
+    const issued = await csrf(handle)
+    const signUp = (net?: string) => handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
+      issued.token, issued.cookie, net === undefined ? {} : { 'x-net': net }))
+    return { signUp, lookups: () => lookups }
+  }
+
+  it('spends one of five refusals per network and hour, then answers 429 without a lookup', async () => {
+    const { signUp, lookups } = await setup(async () => true)
+    for (let attempt = 0; attempt < 5; attempt += 1) expect((await signUp('net-a')).status).toBe(400)
+    expect(lookups()).toBe(5)
+    const limited = await signUp('net-a')
+    expect([limited.status, await limited.json()]).toEqual([429, { error: 'rate_limited' }])
+    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(3_500)
+    expect(lookups()).toBe(5)
+    // Another network has its own budget, and the first lookup of the other is still made.
+    expect((await signUp('net-b')).status).toBe(400)
+    expect(lookups()).toBe(6)
+  })
+
+  it('opens again an hour later, and keeps no memory of what it was told before', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const { signUp, lookups } = await setup(async () => true)
+      for (let attempt = 0; attempt < 5; attempt += 1) await signUp('net-a')
+      expect((await signUp('net-a')).status).toBe(429)
+      vi.setSystemTime(Date.now() + 3_600_001)
+      expect((await signUp('net-a')).status).toBe(400)
+      expect(lookups()).toBe(6)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('spends nothing on a password that is not breached, and limits no network it cannot tell', async () => {
+    const clean = await setup(async () => false)
+    for (let attempt = 0; attempt < 9; attempt += 1) expect((await clean.signUp('net-a')).status).toBe(204)
+    expect(clean.lookups()).toBe(9)
+    const unknown = await setup(async () => true)
+    for (let attempt = 0; attempt < 9; attempt += 1) expect((await unknown.signUp()).status).toBe(400)
+    expect(unknown.lookups()).toBe(9)
+  })
+
+  it('takes at most 32 lookups at once; the next one is busy, not "source down", and makes no lookup', async () => {
+    let open: () => void = () => {}
+    const blocked = new Promise<void>((resolve) => { open = resolve })
+    const { signUp, lookups } = await setup(async () => { await blocked; return false })
+    const pending = Array.from({ length: 32 }, () => signUp('net-a'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(lookups()).toBe(32)
+    const busy = await signUp('net-a')
+    expect([busy.status, busy.headers.get('retry-after')]).toEqual([503, '5'])
+    expect(lookups()).toBe(32)
+    open()
+    expect((await Promise.all(pending)).map((response) => response.status)).toEqual(Array(32).fill(204))
+    expect((await signUp('net-a')).status).toBe(204)
+  })
+})
