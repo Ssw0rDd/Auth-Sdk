@@ -7,6 +7,8 @@
 //
 // `npm pack` each directory afterwards. The main package never carries a
 // binary, so `npm install` fetches only the one that matches the machine.
+// Until the @sdk-auth scope is owned the shipped loaders do not look the platform
+// package up (see docs/RELEASE.md); consumer-check.mjs loads it by path.
 //
 //   node scripts/release/npm-packages.mjs <crate-dir> <native-dir> <out-dir> [--allow-missing]
 //

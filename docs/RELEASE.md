@@ -11,7 +11,7 @@ maintainer explicitly turns publishing on.
 |---|---|---|
 | Native binaries for 8 platforms | `native` | `cargo build --locked --release --target <triple>`, OpenSSL built from source and linked statically (`vendored-openssl`) |
 | npm layout | `npm-packages` | One package per platform plus a main package with the loader and exact `optionalDependencies`; the main package carries no binary |
-| Install as a consumer | `consumer` | On a machine of each platform, the tarballs are unpacked as npm would, loaded through `index.js` with the loader's version check on, and every export in `index.d.ts` must exist; then the smoke tests run against the same binaries |
+| Install as a consumer | `consumer` | On a machine of each platform, both tarballs are unpacked as npm would. The check refuses a main tarball that carries a binary or whose loader names an `@sdk-auth/` package, and requires the platform package to match the main one (exact `optionalDependencies` pin, same version, `os`, `cpu`, `libc`). The `.node` from the platform tarball is then loaded through the main package's shipped loader (via `NAPI_RS_NATIVE_LIBRARY_PATH`, see below) and every export in `index.d.ts` must exist; then the smoke tests run against the same binaries |
 | Old Linux | `consumer` | gnu binaries are built on Debian 11 (glibc 2.31) and loaded on Debian 11; musl ones on Alpine |
 | Crates | `crates` | `cargo package --workspace` verifies each crate against the packaged versions of the others, as crates.io would |
 | Public API | `crates` | `cargo semver-checks` against the base branch on pull requests (report only: 0.x allows breaking changes, which go to the migration guide) |
@@ -19,11 +19,21 @@ maintainer explicitly turns publishing on.
 
 **Until the first npm publish.** Since 0.9 the committed loaders try no
 platform package (dependency confusion: none of those names is owned yet), so
-the `consumer` job of a dry run cannot load a main package from the platform
-tarballs and fails with `SDK_AUTH_NATIVE_BINDING_MISSING`. That is expected.
-Before the first publish: own the `@sdk-auth` npm scope, bring the platform
-fallback back limited to the exact names in `optionalDependencies`, and drop
-`scripts/release/strip-platform-requires.mjs`. The server image gets its own
+a main package cannot find its platform package by itself, and a plain
+`require` of it from a clean install fails with
+`SDK_AUTH_NATIVE_BINDING_MISSING`. The `consumer` job does not rely on that
+lookup: `scripts/release/consumer-check.mjs` unpacks both tarballs and points
+`NAPI_RS_NATIVE_LIBRARY_PATH` at the `.node` inside the platform tarball, so
+the dry run proves the layout, the binary and the shipped loader without
+putting an `@sdk-auth/` `require` back. Two things are weaker than before:
+the napi version check (`NAPI_RS_ENFORCE_VERSION_CHECK`) lived in the
+platform-package branch of the generated loader and no longer exists, so the
+check compares the manifests instead; and the dry run does not exercise npm's
+own optional-dependency resolution. Before the first publish: own the
+`@sdk-auth` npm scope, bring the platform fallback back limited to the exact
+names in `optionalDependencies`, drop `scripts/release/strip-platform-requires.mjs`,
+and have `consumer-check.mjs` install the tarballs with `npm install` instead of
+setting the path. The server image gets its own
 CycloneDX and SPDX SBOMs in the CI `server-image` job.
 
 Platforms (`napi.targets` in each native `package.json`):
@@ -82,6 +92,8 @@ Before turning it on:
 ## Versioning
 
 One version for everything: the workspace `version` in `Cargo.toml`, the five
-npm packages, the BFF OpenAPI `info.version`, and the version the native
-loaders (`index.js`) expect from their platform packages. The `consumer` job
-fails when a main package and a platform package disagree.
+npm packages, the BFF OpenAPI `info.version`, and the version of the native
+platform packages. The loaders no longer check that version themselves (see
+above); the `consumer` job fails when a main package and a platform package
+disagree on name, version, `os`, `cpu` or `libc`, or when the main package does not
+pin the platform one exactly.
