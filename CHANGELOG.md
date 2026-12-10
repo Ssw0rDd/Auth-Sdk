@@ -251,6 +251,12 @@ each one below has upgrade steps in
   the per-network limits off; the server runs as a DML-only database role, with
   the owner URL only in the migration; secret files are 0600 on the host and
   0400 for the service that reads them; Redis has no `default` user.
+- Rust `NAME_FILE` secrets (`sdk_auth::env::secret_var`, so `from_env` and
+  `sdk-auth-server`): the file is opened once, without blocking on Unix, and
+  judged through that handle after links are followed. A directory, a FIFO or
+  a device is `MISCONFIGURED` without a read, and so is a file over 64 KiB.
+  Before, the whole file was read first: a wrong path to a large file filled
+  memory, and `/dev/zero` or a FIFO hung startup.
 
 ### Fixed
 

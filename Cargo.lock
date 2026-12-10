@@ -2941,6 +2941,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hmac 0.13.0",
+ "libc",
  "rand_core 0.6.4",
  "reqwest",
  "sdk-auth-core",

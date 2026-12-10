@@ -2,6 +2,8 @@
 //!
 //! Every secret may instead come from a file named by the same variable with
 //! a `_FILE` suffix (Docker and Kubernetes secrets). Setting both is an error.
+//! The file must be a regular file of at most 64 KiB; a link to one is
+//! followed.
 //!
 //! | Variable | Meaning |
 //! |---|---|
@@ -141,10 +143,17 @@ fn flag(env: &dyn EnvSource, name: &str) -> Result<bool, AuthError> {
     }
 }
 
+/// Largest secret file [`secret_var`] reads. A key, a URL or a webhook
+/// secret is far smaller.
+const SECRET_FILE_MAX_BYTES: u64 = 64 * 1024;
+
 /// Reads a secret from `name` or from the file named by `name_FILE`.
 ///
 /// Empty values count as unset. Both set, or an unreadable file, is an
-/// error, never a silent fallback.
+/// error, never a silent fallback. The file must be a regular file of at
+/// most 64 KiB, checked through the open handle after links are followed (a
+/// Kubernetes secret mount is a link); a directory, a FIFO or a device is
+/// refused without being read.
 pub fn secret_var(env: &dyn EnvSource, name: &str) -> Result<Option<Zeroizing<String>>, AuthError> {
     let direct = env
         .var(name)
@@ -157,10 +166,7 @@ pub fn secret_var(env: &dyn EnvSource, name: &str) -> Result<Option<Zeroizing<St
         )),
         (Some(value), None) => Ok(Some(Zeroizing::new(value.trim().to_owned()))),
         (None, Some(path)) => {
-            let content = Zeroizing::new(
-                std::fs::read_to_string(path)
-                    .map_err(|_| misconfigured("an SDK-Auth secret file cannot be read"))?,
-            );
+            let content = read_secret_file(&path)?;
             let trimmed = content.trim();
             if trimmed.is_empty() {
                 return Err(misconfigured("an SDK-Auth secret file is empty"));
@@ -169,6 +175,51 @@ pub fn secret_var(env: &dyn EnvSource, name: &str) -> Result<Option<Zeroizing<St
         }
         (None, None) => Ok(None),
     }
+}
+
+/// The UTF-8 content of the secret file at `path`, measured and read through
+/// one handle.
+fn read_secret_file(path: &str) -> Result<Zeroizing<String>, AuthError> {
+    use std::io::Read as _;
+
+    let unreadable = || misconfigured("an SDK-Auth secret file cannot be read");
+    let not_regular = || misconfigured("an SDK-Auth secret file is not a regular file");
+    let too_large = || misconfigured("an SDK-Auth secret file is larger than 64 KiB");
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Without O_NONBLOCK, opening a FIFO waits for a writer and startup hangs
+    // before the handle can be checked. Reads of a regular file ignore it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        // Windows does not open a directory as a file.
+        Err(_) if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) => {
+            return Err(not_regular());
+        }
+        Err(_) => return Err(unreadable()),
+    };
+    let metadata = file.metadata().map_err(|_| unreadable())?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    if metadata.len() > SECRET_FILE_MAX_BYTES {
+        return Err(too_large());
+    }
+    // One allocation the bounded read never outgrows, so no reallocation
+    // leaves a copy of the secret behind.
+    let capacity = usize::try_from(SECRET_FILE_MAX_BYTES + 1).map_err(|_| unreadable())?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
+    file.take(SECRET_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable())?;
+    // The file may have grown since it was measured.
+    if bytes.len() >= capacity {
+        return Err(too_large());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| unreadable())?;
+    Ok(Zeroizing::new(text.to_owned()))
 }
 
 fn required_secret(env: &dyn EnvSource, name: &str) -> Result<Zeroizing<String>, AuthError> {
@@ -673,6 +724,113 @@ mod tests {
             .is_none()
         );
         let _removed = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    /// The vault key read through `SDK_AUTH_VAULT_KEY_B64_FILE=path`.
+    fn vault_key_file(path: &str) -> Result<Option<Zeroizing<String>>, AuthError> {
+        secret_var(
+            &env(&[("SDK_AUTH_VAULT_KEY_B64_FILE", path)]),
+            keys::VAULT_KEY_ENV,
+        )
+    }
+
+    /// The `MISCONFIGURED` message for `path`, or `None` when it is accepted.
+    fn vault_key_file_refusal(path: &str) -> Option<&'static str> {
+        vault_key_file(path).err().map(|error| {
+            assert_eq!(error.code(), ErrorCode::Misconfigured);
+            error.message()
+        })
+    }
+
+    #[test]
+    fn a_secret_file_is_a_regular_file_of_at_most_64_kib() -> Result<(), AuthError> {
+        let path = std::env::temp_dir().join(format!("sdk-auth-env-size-{}", uuid_like()));
+        let name = path.to_string_lossy().into_owned();
+        let write =
+            |content: &[u8]| std::fs::write(&path, content).map_err(|_| misconfigured("test"));
+
+        // Exactly 64 KiB: the key, then blanks the trim removes.
+        let mut content = format!("{KEY}\n").into_bytes();
+        content.resize(64 * 1024, b' ');
+        write(&content)?;
+        assert_eq!(
+            vault_key_file(&name)?.as_deref().map(String::as_str),
+            Some(KEY)
+        );
+        content.push(b' ');
+        write(&content)?;
+        assert_eq!(
+            vault_key_file_refusal(&name),
+            Some("an SDK-Auth secret file is larger than 64 KiB")
+        );
+        write(&vec![b'A'; 1024 * 1024])?;
+        assert_eq!(
+            vault_key_file_refusal(&name),
+            Some("an SDK-Auth secret file is larger than 64 KiB")
+        );
+        write(b" \n\t")?;
+        assert_eq!(
+            vault_key_file_refusal(&name),
+            Some("an SDK-Auth secret file is empty")
+        );
+        write(&[0xff, 0xfe, b'A'])?;
+        assert_eq!(
+            vault_key_file_refusal(&name),
+            Some("an SDK-Auth secret file cannot be read")
+        );
+        let _removed = std::fs::remove_file(&path);
+
+        let directory = std::env::temp_dir();
+        assert_eq!(
+            vault_key_file_refusal(&directory.to_string_lossy()),
+            Some("an SDK-Auth secret file is not a regular file")
+        );
+        assert_eq!(
+            vault_key_file_refusal("does/not/exist"),
+            Some("an SDK-Auth secret file cannot be read")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_a_fifo_and_a_link_are_judged_by_the_open_handle() -> Result<(), AuthError> {
+        let harness = |_| misconfigured("test harness failed");
+        // `/dev/zero` never ends: refused without a read.
+        assert_eq!(
+            vault_key_file_refusal("/dev/zero"),
+            Some("an SDK-Auth secret file is not a regular file")
+        );
+
+        // A FIFO with no writer: a blocking open would hang startup.
+        let fifo = std::env::temp_dir().join(format!("sdk-auth-env-fifo-{}", uuid_like()));
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map_err(harness)?;
+        assert!(made.success(), "mkfifo failed");
+        let fifo_name = fifo.to_string_lossy().into_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _sent = sender.send(vault_key_file_refusal(&fifo_name));
+        });
+        let outcome = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        let _removed = std::fs::remove_file(&fifo);
+        assert_eq!(
+            outcome.ok().flatten(),
+            Some("an SDK-Auth secret file is not a regular file")
+        );
+
+        // A link to a regular file, as Kubernetes mounts a secret, is followed.
+        let target = std::env::temp_dir().join(format!("sdk-auth-env-target-{}", uuid_like()));
+        let link = std::env::temp_dir().join(format!("sdk-auth-env-link-{}", uuid_like()));
+        std::fs::write(&target, format!("{KEY}\n")).map_err(harness)?;
+        std::os::unix::fs::symlink(&target, &link).map_err(harness)?;
+        let read = vault_key_file(&link.to_string_lossy());
+        let _removed = std::fs::remove_file(&link);
+        let _removed = std::fs::remove_file(&target);
+        assert_eq!(read?.as_deref().map(String::as_str), Some(KEY));
         Ok(())
     }
 
