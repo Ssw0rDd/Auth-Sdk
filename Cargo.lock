@@ -3034,6 +3034,8 @@ dependencies = [
  "rand_core 0.6.4",
  "sdk-auth-error",
  "sdk-auth-types",
+ "serde",
+ "serde_json",
  "subtle",
  "tokio",
  "zeroize",

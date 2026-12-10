@@ -31,6 +31,8 @@ zeroize.workspace = true
 tokio = ["dep:tokio"]
 
 [dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [package.metadata.docs.rs]

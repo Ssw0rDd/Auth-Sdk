@@ -649,6 +649,65 @@ impl Default for Argon2Settings {
     }
 }
 
+/// The Argon2id configurations the OWASP Password Storage Cheat Sheet lists as
+/// equivalent: minimum memory in KiB and minimum iterations, from the cheapest
+/// in CPU to the cheapest in memory. The first three are the ones the OWASP
+/// ASVS 5.0 appendix C approves; the last two are not in that appendix.
+const ARGON2_EQUIVALENCE: [(u32, u32); 5] = [
+    (47_104, 1),
+    (19_456, 2),
+    (12_288, 3),
+    (9_216, 4),
+    (7_168, 5),
+];
+/// Ceilings against a typing mistake (a byte count for KiB) and self-inflicted
+/// denial of service: 1 GiB, ten passes, eight lanes.
+const ARGON2_MAX_MEMORY_KIB: u32 = 1_048_576;
+const ARGON2_MAX_ITERATIONS: u32 = 10;
+const ARGON2_MAX_PARALLELISM: u32 = 8;
+
+impl Argon2Settings {
+    /// Checks the parameters against the OWASP equivalence table.
+    ///
+    /// Accepted when some row has `memory_kib` and `iterations` at least as large
+    /// as its pair, `parallelism` is between 1 and 8, memory is at most 1 GiB and
+    /// iterations at most 10. The degree of parallelism does not count toward the
+    /// floor. There is no clamp and no fallback to the default.
+    ///
+    /// # Errors
+    ///
+    /// `Misconfigured` when the parameters are below the table or above a ceiling.
+    pub fn validate(&self) -> Result<(), AuthError> {
+        let on_table = ARGON2_EQUIVALENCE
+            .iter()
+            .any(|&(memory, passes)| self.memory_kib >= memory && self.iterations >= passes);
+        if !on_table
+            || self.memory_kib > ARGON2_MAX_MEMORY_KIB
+            || self.iterations > ARGON2_MAX_ITERATIONS
+            || self.parallelism == 0
+            || self.parallelism > ARGON2_MAX_PARALLELISM
+        {
+            return Err(AuthError::new(
+                sdk_auth_error::ErrorCode::Misconfigured,
+                "argon2id parameters are outside the OWASP equivalence table",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the parameters also meet one of the three configurations of the
+    /// OWASP ASVS 5.0 appendix C (requirement 11.4.2). The two cheapest-in-memory
+    /// rows of the equivalence table do not, and a host that runs them should say so.
+    #[must_use]
+    pub fn meets_asvs_appendix_c(&self) -> bool {
+        ARGON2_EQUIVALENCE
+            .iter()
+            .take(3)
+            .any(|&(memory, passes)| self.memory_kib >= memory && self.iterations >= passes)
+    }
+}
+
 /// Argon2id password engine with a precomputed dummy credential.
 pub struct Argon2PasswordEngine {
     settings: Argon2Settings,
@@ -661,15 +720,10 @@ impl Argon2PasswordEngine {
         Self::new(Argon2Settings::default())
     }
 
-    /// Creates an engine after enforcing minimum safe parameters.
+    /// Creates an engine after checking the parameters with
+    /// [`Argon2Settings::validate`].
     pub fn new(settings: Argon2Settings) -> Result<Self, AuthError> {
-        if settings.memory_kib < 19_456 || settings.iterations < 2 || settings.parallelism == 0 {
-            return Err(AuthError::new(
-                sdk_auth_error::ErrorCode::Misconfigured,
-                "argon2id parameters are below the supported security floor",
-                false,
-            ));
-        }
+        settings.validate()?;
         let mut engine = Self {
             settings,
             dummy_hash: String::new(),

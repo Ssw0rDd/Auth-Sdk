@@ -225,3 +225,35 @@ exportação mudou de lugar.
   versão no mesmo caminho, e garanta que a CSP (`script-src`) permita essas
   URLs. Com bundler (Vite, webpack, Rollup) os chunks saem no build do app e
   entram na sua CSP e no seu SRI como o resto.
+
+## Parâmetros do Argon2 pela tabela da OWASP
+
+O piso deixou de ser fixo (19456 KiB e 2 passadas, sem teto). Agora vale a
+tabela de equivalência da OWASP, com tetos:
+
+| Passadas (t) | Memória mínima (KiB) |
+|---|---|
+| 1 | 47104 |
+| 2 | 19456 |
+| 3 | 12288 |
+| 4 | 9216 |
+| 5 a 10 | 7168 |
+
+Tetos: 1 GiB (1048576 KiB), 10 passadas e de 1 a 8 lanes (p).
+
+- **Quem usa o padrão (19456 × 2 × 1):** nada muda.
+- **Configurações que passam a ser recusadas:** p acima de 8, memória acima de
+  1 GiB ou mais de 10 passadas. Antes elas geravam hash; agora o processo não
+  sobe e o erro é `MISCONFIGURED` (`argon2id parameters are outside the OWASP
+  equivalence table`). Escolha uma linha da tabela.
+- **Configurações que passam a ser aceitas:** menos memória com mais passadas,
+  como 7168 × 5 (o padrão do Keycloak) ou 12288 × 3. As linhas de 4 e 5
+  passadas não aparecem no apêndice C do ASVS 5.0;
+  `Argon2Settings::meets_asvs_appendix_c()` diz quando é o caso.
+- **Hashes já gravados:** continuam verificando. O `needs_rehash` não mudou:
+  um hash com memória, passadas ou lanes abaixo do configurado é refeito no
+  próximo login. Trocar de linha (de 19456 × 2 para 7168 × 5, por exemplo)
+  deixa um dos parâmetros abaixo do novo valor, então os hashes vão sendo
+  refeitos conforme cada usuário entra.
+- **Valor em bytes no lugar de KiB** (por exemplo, 19456000): agora é recusado
+  pelo teto de memória, em vez de pedir 18 GiB ao alocador.

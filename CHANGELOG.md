@@ -56,6 +56,16 @@ each one below has upgrade steps in
 - `setSdkAuthLocale('en')` in `@sdk-auth/ui` returns `Promise<void>`: the
   English catalog loads on demand and applies when it arrives. `pt-BR` is still
   immediate. `await` it before reading `msg()` or `getSdkAuthLocale()`.
+- Argon2id parameters are judged against the OWASP equivalence table (memory
+  and passes: 47104 KiB × 1, 19456 × 2, 12288 × 3, 9216 × 4, 7168 × 5) with
+  ceilings of 1 GiB, 10 passes and 8 lanes, through the new public
+  `Argon2Settings::validate()`. The 0.9 floor was 19456 KiB and 2 passes with no
+  ceiling: less memory with more passes (Keycloak's 7168 × 5) is now accepted,
+  and more than 8 lanes, more than 1 GiB or more than 10 passes is now
+  `MISCONFIGURED` at start instead of hashing. The default (19456 × 2 × 1) is
+  unchanged. `Argon2Settings::meets_asvs_appendix_c()` is false for the last
+  two rows, which ASVS 5.0 appendix C does not list. Shared vectors:
+  `security/conformance/argon2-floor.json`.
 
 ### Added
 
