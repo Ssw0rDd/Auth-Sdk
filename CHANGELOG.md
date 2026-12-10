@@ -2,6 +2,120 @@
 
 Todas as mudanças relevantes são registradas neste arquivo.
 
+## [0.10.0] - Unreleased (not published)
+
+The TypeScript side of the password policy answer, smaller TypeScript bundles,
+production templates, and a linted browser contract. Breaking changes are
+accepted in the 0.x line when they close a gap; each one below has upgrade
+steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
+
+### Breaking
+
+- A refused new password answers `400` with
+  `{"error":"password_rejected","reason":"<reason>"}` from the BFF, `reason`
+  being `too_short`, `too_long`, `pattern`, `too_common`, `context` or
+  `compromised`. A host that branches on `invalid_request` for policy
+  failures (sign-up, reset, change or set password) must handle the new code
+  too. Clients generated from the 0.9 `bff.yaml` reject the new `reason`
+  property (`Problem` is closed): regenerate them.
+- The reset by code (`/password/reset/code/complete`) no longer answers
+  `reset_failed` when the password breaks the policy: it answers
+  `password_rejected` with the reason, or `invalid_request` when the error
+  carries no reason. `reset_failed` stays for a wrong, expired or unknown code.
+  The code is not spent by a policy failure.
+- `setSdkAuthLocale('en')` in `@sdk-auth/ui` returns `Promise<void>`: the
+  English catalog loads on demand and applies when it arrives. `pt-BR` is still
+  immediate. `await` it before reading `msg()` or `getSdkAuthLocale()`.
+
+### Added
+
+- Production templates. `examples/production` runs `sdk-auth-server` behind
+  Caddy with PostgreSQL and Redis over TLS 1.3 (verified by name), Docker
+  secrets read through `*_FILE`, read-only containers with every capability
+  dropped, and images pinned by digest. `examples/kubernetes` is a kustomize
+  base with restricted Pod Security fields, a default-deny NetworkPolicy, a
+  migrate Job, a PodDisruptionBudget and an HPA. The READMEs give the sizing
+  (`SDK_AUTH_MAX_CONCURRENT_HASHES=4` with 256 MiB) and the steps to run them.
+- CI job `templates`: `docker compose config -q` on the Compose file, and
+  `kubectl kustomize` piped to kubeconform 0.8.0 (`-strict`, Kubernetes
+  1.33.0, SHA-256 checked) on the Kubernetes one.
+- `@sdk-auth/browser`: `BrowserAuthError.reason` and the exported
+  `PasswordRejectedReason`, filled only from the closed set.
+- `@sdk-auth/bff`: `checkPassword` on the registration, reset, management and
+  reset-by-code backends (`PasswordResetCodeOptions` too), a pre-check with no
+  side effects. When a breach source is set, it runs first, so no SHA-1 prefix
+  leaves for a password the policy already refused. The reset-by-code route
+  runs it with or without a breach source. The Node adapter maps only
+  `INVALID_INPUT:password_rejected:<reason>` with a known reason; any other
+  native text is dropped and answers `invalid_request`.
+- `@sdk-auth/ui`: a text per reason, in `pt-BR` and `en`, that says what to do
+  and never repeats the word that matched.
+- `@sdk-auth/ui`: one entry per screen, so an app loads only the screens it
+  uses: `/login` (10.6 kB gzip), `/challenge`, `/register`, `/recovery`,
+  `/account`, `/account/identities` (9.1 kB), `/account/sessions`,
+  `/account/passkeys`, `/account/mfa` and `/account/profile`, with `/react`
+  beside each (none for the profile). The old entries (`.`, `/entry`, `/link`,
+  `/identities`) work as before, and mixing old and new entries registers each
+  element once.
+- `docs/openapi/bff.yaml` documents `/password/reset/code/request` and
+  `/password/reset/code/complete`, which the BFF has served since 0.8, with the
+  `resetCodeCookie` scheme. The Rust server does not serve them yet.
+- `npm run openapi:lint` lints `bff.yaml` with Redocly's recommended rules
+  (pinned in `tools/openapi-lint`, outside the root workspaces) and runs in CI.
+- Conformance: `security/conformance/password-rejected.json` (10 shared
+  vectors: 8 refusals, 2 acceptances), reset-by-code cases (syntax first, the
+  same bytes for a right, a wrong and an unknown code, burn after five wrong
+  codes, success) and a `resetByCode` target flag. Only the TypeScript target
+  runs the reset-by-code cases.
+
+### Changed
+
+- The TypeScript packages load less up front (gzip; ceilings in
+  `scripts/bundle-budget.json` follow the measured sizes):
+  `@sdk-auth/browser` 7.01 to 4.57 kB, `@sdk-auth/bff` 20.46 to 12.97 kB,
+  `@sdk-auth/ui` login 18.40 to 12.37 kB and identities 20.46 to 17.27 kB.
+  No export moved.
+  - BFF: account, MFA, passkey, Flow, OAuth and registration/recovery routes
+    load with `import()` on the first request of each group, so the first call
+    of a group pays one module load.
+  - Browser: the account, MFA, passkey and session methods of
+    `BrowserAuthClient` load on the first call; they were already async.
+  - UI: English and the texts of screens past login load on demand.
+- `@sdk-auth/bff` keeps the `password_compromised` body for a breached
+  password and adds `"reason":"compromised"`. 0.11 is planned to move it to
+  `password_rejected`.
+
+### Security
+
+- Reset by link: `PasswordResetBackend.checkPassword` takes only
+  `{ newPassword }`. Before, a valid and an unknown token answered
+  differently (and one of them made a breach lookup), which told an attacker
+  whether a link was live without spending it. Now both get the same status
+  and body, with no breach lookup.
+- The password pre-check fails closed. Anything but the policy error stops the
+  request before the breach source and the mutation: `RateLimitedError` is a
+  `429` with its `Retry-After`, `ServiceBusyError` a `503` with
+  `Retry-After: 1`, anything else a `503`. On change and set password, a
+  session that died during the pre-check is a `401`.
+- On reset by code, a wrong, expired or unknown code or an unknown address
+  never sees a `context` refusal: the policy check comes before any store
+  read, so the answer depends on the password alone.
+- Templates: hash slots capped (`SDK_AUTH_MAX_CONCURRENT_HASHES=4`) so random
+  logins cannot OOM-kill every replica; Caddy resolves the client address
+  itself and sends one `X-Forwarded-For`, so a CDN in front does not switch
+  the per-network limits off; the server runs as a DML-only database role, with
+  the owner URL only in the migration; secret files are 0600 on the host and
+  0400 for the service that reads them; Redis has no `default` user.
+
+### Fixed
+
+- `docs/openapi/bff.yaml`: descriptions with `: ` were unquoted and parsed as
+  keys (`/sessions/revoke` 404, `/email/verify` 400); `/account/export` listed
+  `required` properties it never defined; `/csrf`, `/capabilities`, `/session`
+  and `/flow` now say what is public; the OAuth callbacks require the
+  `oauthFlowCookie` scheme; every operation has a summary and the file carries
+  its license.
+
 ## [0.9.0] - Unreleased (not published)
 
 Hardening on top of 0.8. Breaking changes are accepted in the 0.x line when they

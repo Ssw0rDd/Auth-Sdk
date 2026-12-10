@@ -23,6 +23,12 @@ passa para `password_rejected`.
   agora chegam como `password_rejected`. Trate os dois códigos, ou o código novo
   primeiro. `invalid_request` continua para corpo malformado e outras entradas
   inválidas.
+- **Redefinição por código (`/password/reset/code/complete`):** uma senha que
+  quebra a política deixou de responder `reset_failed`. Agora responde
+  `password_rejected` com o `reason`, ou `invalid_request` quando o erro não
+  traz motivo. `reset_failed` continua para código errado, expirado ou
+  desconhecido. A falha de política não gasta o código. Se o seu cliente
+  tratava `reset_failed` como "senha ruim", trate `password_rejected`.
 - **Clientes estritos gerados do `bff.yaml` da 0.9:** o schema `Problem` tem
   `additionalProperties: false`, então um corpo com `reason` falha na validação
   desse cliente. Regenere o cliente a partir do `docs/openapi/bff.yaml` da 0.10,
