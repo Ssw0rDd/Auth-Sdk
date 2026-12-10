@@ -59,6 +59,14 @@ each one below has upgrade steps in
 
 ### Added
 
+- Reproducible, signed server image. `scripts/release/check-reproducible.sh`
+  builds the image twice from a clean export of a ref, each build with its own
+  cache, and fails if the server binary or the image digest differ (two builds
+  of linux/amd64 gave the same binary and digest). CI runs it weekly and on
+  demand. A `publish-image` job, behind the same gate as `publish`, pushes the
+  image to GHCR, signs it by digest with cosign (keyless), checks the signature
+  as a consumer would and attaches a build provenance attestation;
+  `docs/RELEASE.md` has the commands to verify both.
 - `@sdk-auth/bff/env`: `createSdkAuthFromEnv(env = process.env, options)` builds
   the native service (SQLite or PostgreSQL) and the BFF from the `SDK_AUTH_*`
   variables of `docs/config/env.schema.json`, so the `.env` of

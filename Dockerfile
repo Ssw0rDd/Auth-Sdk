@@ -22,6 +22,9 @@ ARG BUILDARCH
 # Fewer parallel jobs use less memory: `--build-arg BUILD_JOBS=2` on a small
 # builder.
 ARG BUILD_JOBS
+# A cache mount survives `--no-cache`. scripts/release/check-reproducible.sh gives
+# each build its own id, so the two builds it compares share no target directory.
+ARG TARGET_CACHE_ID=sdk-auth-server-target
 WORKDIR /src
 # The toolchain file also asks for wasm, clippy and rustfmt; the image's
 # toolchain (the same version) is all this build needs.
@@ -56,7 +59,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 COPY . .
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/src/target,id=sdk-auth-server-target-${TARGETARCH},sharing=locked \
+    --mount=type=cache,target=/src/target,id=${TARGET_CACHE_ID}-${TARGETARCH},sharing=locked \
     set -eu; \
     triple="$(sed -n 1p /target)"; \
     cross="$(sed -n 2p /target)"; \
