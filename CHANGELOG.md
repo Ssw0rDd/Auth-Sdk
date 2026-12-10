@@ -59,9 +59,10 @@ callers or operators is described, with upgrade steps, in
   custom store that keeps the 0.8 rule fails the `session_contract` exercise
   `exercise_access_touch_under_skew`.
 - Inputs that the security fixes below now refuse: a Redis URL with a
-  fragment (`MISCONFIGURED`), an IPv6 address with an unbracketed port in
-  `networkHash` (`invalid network address`), and a `verifyWebhook`
-  `toleranceSeconds` outside 0 to 3600 or a non-finite `now()` (`TypeError`).
+  fragment (`MISCONFIGURED`); in `networkHash`, an unbracketed IPv6 address
+  and port that do not parse as an address (`invalid network address`; write
+  `[v6]:port`); and a `verifyWebhook` `toleranceSeconds` that is not an
+  integer from 0 to 3600, or a non-finite `now()` (`TypeError`).
 
 ### Security
 
