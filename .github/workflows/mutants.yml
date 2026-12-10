@@ -1,0 +1,67 @@
+name: mutants
+
+# Weekly mutation run on the security functions: cargo-mutants changes the code
+# (a `<` for a `<=`, a body for `Ok(())`) and runs the tests; a change the tests
+# do not notice is a check that is missing. Each crate fails the job when fewer
+# than 80% of the mutants it tested were caught. It never runs on a pull request:
+# a run takes hours. See docs/QUALITY_GATES.md.
+on:
+  schedule:
+    - cron: "41 4 * * 0"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  mutants:
+    name: mutants (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: validation
+            package: sdk-auth-validation
+            test-package: ""
+            functions: "validate_with_context|canonical_password|canonical_token|edge_bytes|email_tokens|digit_runs|is_repeated_unit|is_sequential_run|is_keyboard_walk|with_context_words|with_app_name"
+          - name: crypto
+            package: sdk-auth-crypto
+            test-package: ""
+            functions: "validate_key_id|parse_api_key|needs_rehash|from_versioned_parts|constant_time_eq|from_parts|AeadAlgorithm::parse|XChaCha20Vault>::open|Blake3EmailOtpEngine>::generate"
+          - name: core
+            package: sdk-auth-core
+            test-package: sdk-auth-testing
+            functions: "check_password|check_new_password|reset_password|set_password|change_password"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo install cargo-mutants --version 27.1.0 --locked
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      # The default target directory: a CARGO_TARGET_DIR shared with other runs can
+      # hold a mutant's artifacts and fail the baseline of this one.
+      - name: Run cargo-mutants
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TEST_PACKAGE: ${{ matrix.test-package }}
+          FUNCTIONS: ${{ matrix.functions }}
+        run: |
+          extra=()
+          if [ -n "$TEST_PACKAGE" ]; then extra+=(--test-package "$TEST_PACKAGE"); fi
+          cargo mutants --package "$PACKAGE" "${extra[@]}" --timeout 300 --jobs 2 \
+            --re "$FUNCTIONS" --output mutants-report
+      - name: Gate on the share caught
+        run: node scripts/mutants-gate.mjs mutants-report/mutants.out/outcomes.json 80
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mutants-${{ matrix.name }}
+          path: mutants-report/mutants.out/
+          if-no-files-found: warn

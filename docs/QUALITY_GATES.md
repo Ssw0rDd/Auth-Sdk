@@ -739,3 +739,39 @@ mesmo tempo: cada login concorrente virava uma thread de bloqueio com ~19 MiB.
 - **Onde liga.** `AuthKit` (feature `tokio`, padrão ligado;
   `max_concurrent_hashes(n)` ajusta o limite) e o binding Node. O
   `OffloadedPasswordEngine` ficou obsoleto (`#[deprecated]`).
+
+## Testes de mutação (cargo-mutants) — 2026-12-10
+
+O `cargo-mutants` troca partes do código (um `<` por `<=`, um corpo por `Ok(())`) e roda os testes: um mutante que passa nos testes, o "perdido", é uma verificação que falta ou uma troca sem efeito. Rodada sobre o código novo da política de senha, no HEAD 3092914, com a versão 27.1.0:
+
+| Crate (funções) | Mutantes | Pegos | Perdidos | Sem efeito | Timeout |
+|---|---|---|---|---|---|
+| `sdk-auth-validation` (`validate_with_context`, `canonical_password`, `canonical_token`, `edge_bytes`, `email_tokens`, `digit_runs`, os três detectores de padrão, `with_context_words`, `with_app_name`) | 97 | 93 | 1 (equivalente) | 3 | 0 |
+| `sdk-auth-error` (`password_rejected`, `password_rejected_reason`, `PasswordRejectedReason`) | 10 | 8 | 0 | 2 | 0 |
+| `sdk-auth-core` (`check_password`, `check_new_password`, `reset_password`) | 5 | 5 | 0 | 0 | 0 |
+
+Os pegos nas funções-alvo ficam em 98,9% em `sdk-auth-validation` (93 de 94 que compilam) e em 100% nos outros dois crates. O perdido de `validation` é equivalente: `is_sequential_run` com `< 4` trocado por `<= 4` não muda nada, porque um valor de 4 caracteres tem sempre menos de 5 caracteres distintos e a regra de caracteres distintos o marca com o mesmo código. Os cinco que sobraram da primeira rodada morrem com `crates/sdk-auth-validation/tests/password_mutants.rs` e `crates/sdk-auth-testing/tests/recovery_facade_policy.rs`. Os "sem efeito" são mutantes que não compilam.
+
+Como rodar (a partir de uma cópia limpa do repositório, nunca na árvore de trabalho):
+
+```sh
+cargo mutants -p sdk-auth-validation -j 2 --re 'validate_with_context|canonical_password|email_tokens|is_keyboard_walk'
+cargo mutants -p sdk-auth-core --test-package sdk-auth-testing -j 2 --timeout 300 --re 'check_password|check_new_password|reset_password'
+```
+
+Três cuidados, todos aprendidos nesta rodada:
+
+- **Não aponte `CARGO_TARGET_DIR` para um target compartilhado com outras execuções.** Um artefato de mutante pode ficar nele, e o `cargo test` falha numa árvore sem mutação ("cargo test failed in an unmutated tree") ou o resultado conta mutantes que não rodaram. Use o target que o próprio `cargo-mutants` cria.
+- **A cobertura do `sdk-auth-core` está em `sdk-auth-testing`.** Sem `--test-package sdk-auth-testing`, os 5 mutantes do core passam sem que nenhum teste falhe, porque os testes do próprio core não chamam essas funções.
+- **Use `--timeout 300`.** O limite automático de 20 s mata mutantes que só travam o teste mais lento e os conta como "timeout", e um mutante perdido pode ficar escondido atrás disso.
+
+### Contrato da senha com o endereço da conta (T113)
+
+`set_password` e `change_password` conferem a política com o e-mail da própria conta, e não só no cadastro. O pré-check do BFF não conhece o endereço (passa `null`); quem barra uma senha feita do endereço é o core. Provas:
+
+- `crates/sdk-auth-testing/tests/set_password_context.rs`: 4 testes (memória e SQLite). Uma conta sem senha (entrou por código no e-mail) recusa `Otp_Only____2026` com o motivo `context`, antes de olhar a prova, e aceita uma boa logo depois. Uma conta com senha recusa `ana..costa____2026` na troca e mantém a senha atual. Com o e-mail trocado por `None` em `set_password`, 2 dos 4 falham; com o e-mail trocado em `change_password`, os outros 2 falham.
+- `e2e/tests/password-context-api.spec.ts`: o mesmo caminho pelo navegador, BFF TypeScript sobre o binding e `sdk-auth-server` (HTTP, `POST /auth/password/change`): `400 {"error":"password_rejected","reason":"context"}`, sem o endereço no corpo, e a senha atual continua valendo.
+
+### Rodada semanal (T128)
+
+`.github/workflows/mutants.yml` roda o cargo-mutants 27.1.0 aos domingos (e por `workflow_dispatch`), nunca em pull request, em três jobs: `sdk-auth-validation`, `sdk-auth-crypto` e `sdk-auth-core` (este com `--test-package sdk-auth-testing`), sempre com `--timeout 300` e o target padrão, e só nas funções de segurança do filtro `--re` de cada job. `scripts/mutants-gate.mjs` lê o `outcomes.json` e falha o job quando pegos / (pegos + perdidos + timeout) fica abaixo de 80%; mutantes que não compilam ficam fora da conta. O `mutants.out/` de cada job (com o `outcomes.json`) sobe como artefato `mutants-<crate>`, mesmo com falha. O workflow nunca rodou no GitHub Actions: foi validado só por actionlint e pelo gate sobre um `outcomes.json` real.
