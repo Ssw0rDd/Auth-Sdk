@@ -3649,10 +3649,10 @@ describe('abuse guards', () => {
     await expect(down.isBreached('password123')).rejects.toThrow()
   })
 
-  it('stops reading a HIBP body as soon as it passes 2 MB', async () => {
+  it('stops reading a HIBP body as soon as it passes 256 KiB', async () => {
     let pulled = 0
     let cancelled = false
-    const chunk = new Uint8Array(512 * 1024).fill(65)
+    const chunk = new Uint8Array(128 * 1024).fill(65)
     const body = new ReadableStream<Uint8Array>({
       pull(controller) {
         pulled += 1
@@ -3666,6 +3666,34 @@ describe('abuse guards', () => {
     await expect(checker.isBreached('password123')).rejects.toThrow()
     expect(cancelled).toBe(true)
     expect(pulled).toBeLessThan(10)
+  })
+
+  it('reads a HIBP answer as strictly as the Rust parser: one trailing CR, no other space, 256 KiB', async () => {
+    const hash = await sha1Hex('password123')
+    const answer = (body: string) => hibpBreachChecker({ fetch: (async () => new Response(body, { status: 200 })) as unknown as typeof fetch })
+    const line = `${hash.slice(5)}:42`
+    const valid = `${'A'.repeat(35)}:1`
+    expect(await answer(`${line}\r\n\n`).isBreached('password123')).toBe(true)
+    // A lone CR at the end of the body is a line ending too.
+    expect(await answer(`${line}\r`).isBreached('password123')).toBe(true)
+    for (const bad of [` ${line}`, `${line} `, `${line}\t`, `${line}\r\r`, line.toLowerCase()]) {
+      await expect(answer(`${valid}\n${bad}\n`).isBreached('password123'), JSON.stringify(bad)).rejects.toThrow()
+    }
+    const filler = `${valid}\n`
+    const fits = Math.floor((256 * 1024) / filler.length)
+    expect(await answer(filler.repeat(fits)).isBreached('password123')).toBe(false)
+    await expect(answer(filler.repeat(fits + 2)).isBreached('password123')).rejects.toThrow()
+  })
+
+  it('answers 503 with Retry-After: 5 when the strict policy meets an outage, like the Rust server', async () => {
+    const registration = { register: vi.fn(async () => {}), requestEmailVerification: vi.fn(async () => {}), verifyEmail: vi.fn(async () => {}) }
+    const outage = (async () => { throw new Error('down') }) as unknown as typeof fetch
+    for (const [onUnavailable, status] of [['reject', 503], ['allow', 204]] as const) {
+      const handle = minimalBff({ registration, passwordBreach: { checker: hibpBreachChecker({ fetch: outage }), onUnavailable } })
+      const issued = await csrf(handle)
+      const response = await handle(post('/auth/register', { email: 'new@example.com', password: 'password123' }, issued.token, issued.cookie))
+      expect([response.status, response.headers.get('retry-after')]).toEqual([status, status === 503 ? '5' : null])
+    }
   })
 
   it('checks Turnstile hostname and action', async () => {

@@ -29,6 +29,7 @@ import {
   MemoryTrustedDeviceStore,
   createAuthBff,
   createPasswordResetCode,
+  hibpBreachChecker,
 } from '../../packages/bff/src/index'
 import {
   createNodeAccountManagementBackend,
@@ -104,7 +105,24 @@ const BREACHED = new Set(
   PASSWORD_VECTORS.filter((vector) => vector.expected_reason === 'compromised').map((vector) => vector.password),
 )
 
-async function typescript(mailbox: Mailbox): Promise<Target> {
+/** What a target is started with. */
+export interface StartOptions {
+  /**
+   * The breach source is down and the policy is strict: the target is pointed
+   * at a loopback port nothing listens on, with a refusing (not a fail-open) policy.
+   */
+  breachOutage?: true
+}
+
+/** A loopback URL of the range API shape on a port nothing listens on. */
+async function closedRangeUrl(): Promise<string> {
+  const stub = await rangeStub(new Set())
+  await stub.close()
+  return stub.url
+}
+
+async function typescript(mailbox: Mailbox, options: StartOptions): Promise<Target> {
+  const outageUrl = options.breachOutage === true ? await closedRangeUrl() : undefined
   const require = createRequire(import.meta.url)
   const binding = resolve(ROOT, process.env.SDK_AUTH_CONFORMANCE_NODE_BINDING ?? 'crates/sdk-auth-node/index.js')
   const native = require(binding) as {
@@ -156,7 +174,9 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
       checkPassword: (request) => resetBackend.checkPassword!(request),
       now: () => Date.now() + skew,
     }),
-    passwordBreach: { checker: { isBreached: async (password: string) => (breachLookups += 1, BREACHED.has(password)) } },
+    passwordBreach: outageUrl === undefined
+      ? { checker: { isBreached: async (password: string) => (breachLookups += 1, BREACHED.has(password)) } }
+      : { checker: hibpBreachChecker({ endpoint: outageUrl, timeoutMs: 2_000 }), onUnavailable: 'reject' },
     transactions: new MemoryOAuthTransactionStore(1024),
     sessions: new MemoryBrowserSessionStore(1024),
     pendingFlows: new MemoryPendingFlowStore(1024),
@@ -220,11 +240,12 @@ async function rangeStub(passwords: Set<string>) {
   }
 }
 
-async function rust(mailbox: Mailbox): Promise<Target> {
+async function rust(mailbox: Mailbox, options: StartOptions): Promise<Target> {
   const executable = process.platform === 'win32' ? 'sdk-auth-server.exe' : 'sdk-auth-server'
   const binary = resolve(ROOT, process.env.SDK_AUTH_CONFORMANCE_SERVER_BIN ?? join('target', 'debug', executable))
   const webhook = await mailbox.listen()
   const breach = await rangeStub(BREACHED)
+  const outageUrl = options.breachOutage === true ? await closedRangeUrl() : undefined
   const env: Record<string, string> = {}
   for (const [name, value] of Object.entries(process.env)) {
     if (value !== undefined && !name.startsWith('SDK_AUTH_')) env[name] = value
@@ -244,8 +265,8 @@ async function rust(mailbox: Mailbox): Promise<Target> {
     SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_TOTP_ISSUER: TOTP_ISSUER,
     SDK_AUTH_PASSWORD_CONTEXT_WORDS: HOST_CONTEXT_WORDS.join(','),
-    SDK_AUTH_BREACH_CHECK: 'api',
-    SDK_AUTH_BREACH_CHECK_URL: breach.url,
+    SDK_AUTH_BREACH_CHECK: outageUrl === undefined ? 'api' : 'strict',
+    SDK_AUTH_BREACH_CHECK_URL: outageUrl ?? breach.url,
     SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_LOG: 'info',
     SDK_AUTH_LOG_JSON: '1',
@@ -293,6 +314,6 @@ async function rust(mailbox: Mailbox): Promise<Target> {
   }
 }
 
-export function start(name: TargetName, mailbox: Mailbox): Promise<Target> {
-  return name === 'typescript' ? typescript(mailbox) : rust(mailbox)
+export function start(name: TargetName, mailbox: Mailbox, options: StartOptions = {}): Promise<Target> {
+  return name === 'typescript' ? typescript(mailbox, options) : rust(mailbox, options)
 }

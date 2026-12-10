@@ -788,3 +788,43 @@ describe.each(selectedTargets())('%s target', (name) => {
     expect(mailbox.forged).toBe(0)
   })
 })
+
+describe.each(selectedTargets())('%s target with a strict policy and the breach source down', (name) => {
+  const mailbox = new Mailbox()
+  let target: Target
+
+  beforeAll(async () => {
+    target = await start(name, mailbox, { breachOutage: true })
+  })
+  afterAll(async () => {
+    await target?.close()
+  })
+
+  it('answers a sign-up 503 with Retry-After: 5 and registers nothing', async () => {
+    const csrf = await send(target.base, 'GET', `${target.path}/csrf`)
+    const jar = new CookieJar()
+    jar.absorb(csrf)
+    const email = address()
+    const attempt = () =>
+      send(
+        target.base,
+        'POST',
+        `${target.path}/register`,
+        [
+          ['Origin', ORIGIN],
+          ['Sec-Fetch-Site', 'same-origin'],
+          ['Cookie', jar.header()],
+          ['X-CSRF-Token', csrf.json().csrfToken],
+          ['Content-Type', 'application/json'],
+        ],
+        JSON.stringify({ email, password: PASSWORD }),
+      )
+    const reply = await attempt()
+    expect(reply.status).toBe(503)
+    expect(reply.header('retry-after')).toBe('5')
+    expect(reply.json()).toEqual({ error: 'temporarily_unavailable' })
+    expect(reply.body).not.toContain(PASSWORD)
+    // A second try meets the same refusal: no account was created behind it.
+    expect((await attempt()).status).toBe(503)
+  })
+})

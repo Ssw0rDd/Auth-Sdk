@@ -696,6 +696,7 @@ describe('every SDK_AUTH_* variable is read or refused', () => {
       ['SDK_AUTH_BREACH_CHECK_URL', 'https://mirror.example.com/range/'],
       ['SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST', '1'],
       ['SDK_AUTH_BREACH_CHECK', 'sometimes'],
+      ['SDK_AUTH_BREACH_CHECK', 'API'],
       ['SDK_AUTH_BREACH_CHECK_TIMEOUT_MS', '499'],
       ['SDK_AUTH_BREACH_CHECK_MIN_COUNT', '1001'],
     ] as const) {

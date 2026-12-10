@@ -1305,7 +1305,8 @@ export async function breachResponse(config: ResolvedConfig, request: Request, p
   if (outcome === 'breached') return json(400, { error: 'password_compromised', reason: 'compromised' })
   if (outcome === 'ok') return null
   markGuardUnavailable(request, 'breach_check')
-  return outcome === 'unavailable' ? unavailable() : null
+  // Strict mode: like the Rust server, ask the client to retry in 5 seconds.
+  return outcome === 'unavailable' ? unavailable(new ServiceBusyError(5)) : null
 }
 
 async function handleRequest(config: ResolvedConfig, request: Request): Promise<Response> {

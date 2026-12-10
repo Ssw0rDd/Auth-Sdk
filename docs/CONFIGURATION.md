@@ -185,6 +185,16 @@ is one line, not one per request.
 are kept for five minutes, by prefix; no password, full hash or verdict is
 stored.
 
+The Node host (`createSdkAuthFromEnv`, `@sdk-auth/bff/env`) reads
+`SDK_AUTH_BREACH_CHECK` (case-sensitive, so `API` stops startup), `_TIMEOUT_MS`
+and `_MIN_COUNT`, and answers like this server: the same 256 KiB cap, the same
+strict line format, and `503` with `Retry-After: 5` in `strict` mode. It does
+not read `_URL` or `_ALLOW_INSECURE_LOCALHOST` (the BFF cannot pin the resolved
+address); pass `bff: { passwordBreach }` with your own checker for a mirror.
+One difference remains: the Rust core looks the password up inside sign-up, so
+a breached password spends the 5-per-hour sign-up budget, while the BFF checks
+before it calls the native `register`, so a refused password spends none.
+
 In code, a kit starts with `HibpBreachChecker` at the default URL in `api`
 mode. `AuthKitBuilder::breach_check(checker, mode)` replaces it with any
 `PasswordBreachChecker`, such as `sdk_auth::breach::HibpBreachChecker` on a

@@ -336,7 +336,7 @@ function breachCheck(env: Env, host: AuthBffConfig['passwordBreach']): AuthBffCo
     'SDK_AUTH_BREACH_CHECK_TIMEOUT_MS',
     'SDK_AUTH_BREACH_CHECK_MIN_COUNT',
   ] as const
-  const mode = plain(env, 'SDK_AUTH_BREACH_CHECK')?.toLowerCase()
+  const mode = plain(env, 'SDK_AUTH_BREACH_CHECK')
   if (mode !== undefined && mode !== 'api' && mode !== 'strict' && mode !== 'off') {
     fail('SDK_AUTH_BREACH_CHECK', 'must be api, strict or off')
   }

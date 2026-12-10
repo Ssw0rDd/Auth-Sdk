@@ -278,6 +278,11 @@ each one below has upgrade steps in
 
 ### Fixed
 
+- `@sdk-auth/bff` breach check, in line with the Rust server: the `503` of the
+  `strict` policy carries `Retry-After: 5`; the HIBP answer is capped at 256 KiB
+  (it was 2 MB) and read line by line without trimming; `createSdkAuthFromEnv`
+  takes `SDK_AUTH_BREACH_CHECK` case-sensitively. A conformance case runs the
+  `strict` outage on both targets.
 - `docs/openapi/bff.yaml`: descriptions with `: ` were unquoted and parsed as
   keys (`/sessions/revoke` 404, `/email/verify` 400); `/account/export` listed
   `required` properties it never defined; `/csrf`, `/capabilities`, `/session`
