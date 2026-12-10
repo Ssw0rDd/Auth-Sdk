@@ -1,11 +1,16 @@
 
 
-const loadAccount = () => import('./account.js')
+// A failed chunk (offline, 404 after a deploy, CSP) reads as a network error,
+// and the rejection is not kept: the next call imports again.
+const loadAccount = () =>
+  import('./account.js').catch(() => {
+    throw new BrowserAuthError(0, 'network_error')
+  })
 
 /** @internal */
 export interface BrowserContext {
-  mutation(path: string, body?: unknown): Promise<Response>
-  request(path: string, init: RequestInit): Promise<Response>
+  mutation(path: string, body?: unknown, options?: BrowserRequestOptions): Promise<Response>
+  request(path: string, init: RequestInit, options?: BrowserRequestOptions): Promise<Response>
   credentials: BrowserCredentialContainer | null
   resetCsrf(): void
 }
@@ -19,6 +24,16 @@ export type KnownAuthProvider =
   | 'discord'
   | 'linkedin'
   | 'gitlab'
+
+/** Per-call options every client method accepts as its last argument. */
+export interface BrowserRequestOptions {
+  /**
+   * Cancels the call. It rejects with a {@link BrowserAuthError} whose code is
+   * `aborted`, which is not a network failure. A mutation already sent may
+   * still have taken effect on the server.
+   */
+  signal?: AbortSignal
+}
 
 export interface BrowserAuthClientOptions {
   /** Absolute BFF base URL. Defaults to `${window.location.origin}/auth`. */
@@ -34,6 +49,13 @@ export interface BrowserAuthClientOptions {
    * its token; the request is retried once with it. Resolve `null` to give up.
    */
   humanVerification?: (action: BrowserHumanVerificationAction) => Promise<string | null>
+  /**
+   * Milliseconds each HTTP request may take until the response headers arrive;
+   * a timeout rejects with `network_error`. Defaults to 30000; `0` turns it
+   * off. A call that needs a fresh CSRF token or a human check makes more than
+   * one request, each with its own limit.
+   */
+  timeoutMs?: number
 }
 
 /** Action names the BFF binds a human-verification token to. */
@@ -41,6 +63,7 @@ export type BrowserHumanVerificationAction = 'register' | 'login' | 'email_otp' 
 
 /** Every error code this client can raise: the BFF's plus the client-side ones. */
 export type BrowserAuthErrorCode =
+  | 'aborted'
   | 'account_pair_unavailable'
   | 'authentication_failed'
   | 'authentication_required'
@@ -92,6 +115,7 @@ const PASSWORD_REASONS: ReadonlySet<string> = new Set<PasswordRejectedReason>([
 ])
 
 const ERROR_CODES: ReadonlySet<string> = new Set<BrowserAuthErrorCode>([
+  'aborted',
   'account_pair_unavailable', 'authentication_failed', 'authentication_required', 'email_change_failed',
   'flow_in_progress', 'flow_not_available', 'flow_step_conflict', 'human_verification_required',
   'invalid_oauth_response', 'invalid_request', 'last_access_method', 'method_not_allowed',
@@ -323,13 +347,20 @@ export class BrowserAuthError extends Error {
   readonly code: BrowserAuthErrorCode
   /** Only with `password_rejected` (and `password_compromised`): which rule refused the password. */
   readonly reason: PasswordRejectedReason | undefined
+  /**
+   * Seconds the server asked to wait (`Retry-After`) on a 429 or 503: a whole
+   * number from 0 to 3600, larger values capped. `undefined` when the header
+   * is absent or not a plain number of seconds.
+   */
+  readonly retryAfter: number | undefined
 
-  constructor(status: number, code: BrowserAuthErrorCode, reason?: PasswordRejectedReason) {
+  constructor(status: number, code: BrowserAuthErrorCode, reason?: PasswordRejectedReason, retryAfter?: number) {
     super(`${code} (${status})`)
     this.name = 'BrowserAuthError'
     this.status = status
     this.code = code
     this.reason = reason
+    this.retryAfter = retryAfter
   }
 }
 
@@ -347,6 +378,7 @@ export class BrowserAuthClient {
   readonly #fetch: typeof fetch
   readonly #credentials: BrowserCredentialContainer | null
   readonly #humanVerification: BrowserAuthClientOptions['humanVerification']
+  readonly #timeoutMs: number
   #csrfPromise: Promise<string> | null = null
   readonly #ctx: BrowserContext
 
@@ -381,9 +413,12 @@ export class BrowserAuthClient {
     this.#credentials = options.credentials ??
       (typeof navigator === 'undefined' ? null : navigator.credentials)
     this.#humanVerification = options.humanVerification
+    const timeoutMs = options.timeoutMs ?? 30_000
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('timeoutMs must be 0 or a positive number')
+    this.#timeoutMs = timeoutMs
     this.#ctx = {
-      mutation: (path, body) => this.#mutation(path, body),
-      request: (path, init) => this.#request(path, init),
+      mutation: (path, body, options) => this.#mutation(path, body, options),
+      request: (path, init, options) => this.#request(path, init, options),
       credentials: this.#credentials,
       resetCsrf: () => {
         this.#csrfPromise = null
@@ -391,7 +426,7 @@ export class BrowserAuthClient {
     }
   }
 
-  async password(credentials: PasswordCredentials): Promise<PasswordLoginProgress> {
+  async password(credentials: PasswordCredentials, options?: BrowserRequestOptions): Promise<PasswordLoginProgress> {
     const email = credentials.email.trim()
     if (email.length < 3 || email.length > 320) throw new BrowserAuthError(0, 'invalid_request')
     if (credentials.password.length < 1 || credentials.password.length > 4_096) {
@@ -401,7 +436,7 @@ export class BrowserAuthClient {
       email,
       password: credentials.password,
       ...(credentials.rememberMe === undefined ? {} : { rememberMe: credentials.rememberMe }),
-    })
+    }, options)
     if (response.status === 204) return { status: 'authenticated' }
     if (response.status !== 202) throw await responseError(response)
     const body = await responseJson(response)
@@ -418,16 +453,16 @@ export class BrowserAuthClient {
     return { status: 'second_factor_required', methods, expiresAt }
   }
 
-  async requestEmailOtp(email: string): Promise<void> {
+  async requestEmailOtp(email: string, options?: BrowserRequestOptions): Promise<void> {
     const normalized = email.trim()
     if (normalized.length < 3 || normalized.length > 320) {
       throw new BrowserAuthError(0, 'invalid_request')
     }
-    const response = await this.#mutation('/email-otp/request', { email: normalized })
+    const response = await this.#mutation('/email-otp/request', { email: normalized }, options)
     await expectStatus(response, 204)
   }
 
-  async emailOtp(credentials: EmailOtpCredentials): Promise<void> {
+  async emailOtp(credentials: EmailOtpCredentials, options?: BrowserRequestOptions): Promise<void> {
     const email = credentials.email.trim()
     if (email.length < 3 || email.length > 320 || !/^\d{8}$/u.test(credentials.code)) {
       throw new BrowserAuthError(0, 'invalid_request')
@@ -436,11 +471,11 @@ export class BrowserAuthClient {
       email,
       code: credentials.code,
       ...(credentials.rememberMe === undefined ? {} : { rememberMe: credentials.rememberMe }),
-    })
+    }, options)
     await expectStatus(response, 204)
   }
 
-  async completeSecondFactor(request: CompleteSecondFactorRequest): Promise<void> {
+  async completeSecondFactor(request: CompleteSecondFactorRequest, options?: BrowserRequestOptions): Promise<void> {
     if (
       !isSecondFactorMethod(request.method) ||
       request.proof.length < 1 ||
@@ -452,32 +487,32 @@ export class BrowserAuthClient {
       method: request.method,
       proof: request.proof,
       trustDevice: request.trustDevice === true,
-    })
+    }, options)
     await expectStatus(response, 204)
   }
 
-  async completeFederatedLink(request: CompleteFederatedLinkRequest): Promise<void> {
+  async completeFederatedLink(request: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
     if (!validFederatedLinkRequest(request)) throw new BrowserAuthError(0, 'invalid_request')
-    const response = await this.#mutation('/link/complete', request)
+    const response = await this.#mutation('/link/complete', request, options)
     await expectStatus(response, 204)
   }
 
-  async startFlow(intent: BrowserAuthFlowIntent): Promise<BrowserAuthFlow> {
+  async startFlow(intent: BrowserAuthFlowIntent, options?: BrowserRequestOptions): Promise<BrowserAuthFlow> {
     if (!isBrowserAuthFlowIntent(intent)) throw new BrowserAuthError(0, 'invalid_request')
-    const response = await this.#mutation('/flow', { intent })
+    const response = await this.#mutation('/flow', { intent }, options)
     if (response.status !== 201) throw await responseError(response)
     return parseBrowserAuthFlow(await responseJson(response))
   }
 
-  async flow(): Promise<BrowserAuthFlow | null> {
-    const response = await this.#request('/flow', { method: 'GET' })
+  async flow(options?: BrowserRequestOptions): Promise<BrowserAuthFlow | null> {
+    const response = await this.#request('/flow', { method: 'GET' }, options)
     if (response.status === 204) return null
     if (response.status !== 200) throw await responseError(response)
     return parseBrowserAuthFlow(await responseJson(response))
   }
 
   /** Uses the server-owned Flow binding. No Flow ID or retry key is sent by JavaScript. */
-  async submitFlowPassword(credentials: PasswordCredentials): Promise<FlowPasswordProgress> {
+  async submitFlowPassword(credentials: PasswordCredentials, options?: BrowserRequestOptions): Promise<FlowPasswordProgress> {
     const email = credentials.email.trim()
     if (email.length < 3 || email.length > 320 ||
         credentials.password.length < 1 || credentials.password.length > 4_096 ||
@@ -488,7 +523,7 @@ export class BrowserAuthClient {
       email,
       password: credentials.password,
       ...(credentials.rememberMe === undefined ? {} : { rememberMe: credentials.rememberMe }),
-    })
+    }, options)
     if (response.status === 204) return { status: 'authenticated' }
     if (response.status !== 200) throw await responseError(response)
     const flow = parseBrowserAuthFlow(await responseJson(response))
@@ -499,7 +534,7 @@ export class BrowserAuthClient {
   }
 
   /** Completes a Flow-bound challenge; trusted-device enrollment is not part of this retry contract. */
-  async submitFlowSecondFactor(request: Pick<CompleteSecondFactorRequest, 'method' | 'proof'>): Promise<void> {
+  async submitFlowSecondFactor(request: Pick<CompleteSecondFactorRequest, 'method' | 'proof'>, options?: BrowserRequestOptions): Promise<void> {
     if (!isSecondFactorMethod(request.method) ||
         request.proof.length < 1 || request.proof.length > 512) {
       throw new BrowserAuthError(0, 'invalid_request')
@@ -507,22 +542,22 @@ export class BrowserAuthClient {
     const response = await this.#mutation('/flow/mfa', {
       method: request.method,
       proof: request.proof,
-    })
+    }, options)
     await expectStatus(response, 204)
   }
 
-  async cancelFlow(): Promise<void> {
-    const response = await this.#mutation('/flow/cancel')
+  async cancelFlow(options?: BrowserRequestOptions): Promise<void> {
+    const response = await this.#mutation('/flow/cancel', undefined, options)
     await expectStatus(response, 204)
   }
 
   /** @deprecated Use `cancelFlow`; this alias remains for the 0.7 API. */
-  async cancelPendingFlow(): Promise<void> {
-    await this.cancelFlow()
+  async cancelPendingFlow(options?: BrowserRequestOptions): Promise<void> {
+    await this.cancelFlow(options)
   }
 
-  async passkey(request: PasskeyLoginRequest): Promise<void> {
-    return (await loadAccount()).passkey(this.#ctx, request)
+  async passkey(request: PasskeyLoginRequest, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).passkey(this.#ctx, request, options)
   }
 
   /**
@@ -534,21 +569,21 @@ export class BrowserAuthClient {
     newPassword: string
     method?: SecondFactorMethod
     proof?: string
-  }): Promise<void> {
-    return (await loadAccount()).changePassword(this.#ctx, request)
+  }, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).changePassword(this.#ctx, request, options)
   }
 
   /** Omit `password` on an account without one, right after signing in. */
-  async beginTotpEnrollment(request: { password?: string }): Promise<TotpEnrollment> {
-    return (await loadAccount()).beginTotpEnrollment(this.#ctx, request)
+  async beginTotpEnrollment(request: { password?: string }, options?: BrowserRequestOptions): Promise<TotpEnrollment> {
+    return (await loadAccount()).beginTotpEnrollment(this.#ctx, request, options)
   }
 
   async beginTotpReplacement(request: {
     password: string
     method: SecondFactorMethod
     proof: string
-  }): Promise<TotpEnrollment> {
-    return (await loadAccount()).beginTotpReplacement(this.#ctx, request)
+  }, options?: BrowserRequestOptions): Promise<TotpEnrollment> {
+    return (await loadAccount()).beginTotpReplacement(this.#ctx, request, options)
   }
 
   /** Recovery codes are returned once; the caller should immediately offer a secure download. */
@@ -556,139 +591,140 @@ export class BrowserAuthClient {
     enrollmentId: string
     code: string
     trustCurrentDevice?: boolean
-  }): Promise<string[]> {
-    return (await loadAccount()).confirmTotpEnrollment(this.#ctx, request)
+  }, options?: BrowserRequestOptions): Promise<string[]> {
+    return (await loadAccount()).confirmTotpEnrollment(this.#ctx, request, options)
   }
 
   async regenerateRecoveryCodes(request: {
     password: string
     method: SecondFactorMethod
     proof: string
-  }): Promise<string[]> {
-    return (await loadAccount()).regenerateRecoveryCodes(this.#ctx, request)
+  }, options?: BrowserRequestOptions): Promise<string[]> {
+    return (await loadAccount()).regenerateRecoveryCodes(this.#ctx, request, options)
   }
 
   async disableMfa(request: {
     password: string
     method: SecondFactorMethod
     proof: string
-  }): Promise<void> {
-    return (await loadAccount()).disableMfa(this.#ctx, request)
+  }, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).disableMfa(this.#ctx, request, options)
   }
 
-  async trustedDevices(): Promise<TrustedDevice[]> {
-    return (await loadAccount()).trustedDevices(this.#ctx)
+  async trustedDevices(options?: BrowserRequestOptions): Promise<TrustedDevice[]> {
+    return (await loadAccount()).trustedDevices(this.#ctx, options)
   }
 
-  async revokeTrustedDevice(id: string): Promise<void> {
-    return (await loadAccount()).revokeTrustedDevice(this.#ctx, id)
+  async revokeTrustedDevice(id: string, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).revokeTrustedDevice(this.#ctx, id, options)
   }
 
   async registerPasskey(request: {
     label: string
     proof: CompleteFederatedLinkRequest
-  }): Promise<Passkey> {
-    return (await loadAccount()).registerPasskey(this.#ctx, request)
+  }, options?: BrowserRequestOptions): Promise<Passkey> {
+    return (await loadAccount()).registerPasskey(this.#ctx, request, options)
   }
 
-  async passkeys(): Promise<Passkey[]> {
-    return (await loadAccount()).passkeys(this.#ctx)
+  async passkeys(options?: BrowserRequestOptions): Promise<Passkey[]> {
+    return (await loadAccount()).passkeys(this.#ctx, options)
   }
 
-  async renamePasskey(id: string, label: string): Promise<void> {
-    return (await loadAccount()).renamePasskey(this.#ctx, id, label)
+  async renamePasskey(id: string, label: string, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).renamePasskey(this.#ctx, id, label, options)
   }
 
-  async revokePasskey(id: string, proof: CompleteFederatedLinkRequest): Promise<void> {
-    return (await loadAccount()).revokePasskey(this.#ctx, id, proof)
+  async revokePasskey(id: string, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).revokePasskey(this.#ctx, id, proof, options)
   }
 
   /** Reads installed providers and mechanisms so the UI shows only what the BFF accepts. */
-  async capabilities(): Promise<BffCapabilities> {
-    return (await loadAccount()).capabilities(this.#ctx)
+  async capabilities(options?: BrowserRequestOptions): Promise<BffCapabilities> {
+    return (await loadAccount()).capabilities(this.#ctx, options)
   }
 
-  async accountSecurity(): Promise<AccountSecurity> {
-    return (await loadAccount()).accountSecurity(this.#ctx)
+  async accountSecurity(options?: BrowserRequestOptions): Promise<AccountSecurity> {
+    return (await loadAccount()).accountSecurity(this.#ctx, options)
   }
 
-  async sessions(cursor?: string): Promise<AccountSessionPage> {
-    return (await loadAccount()).sessions(this.#ctx, cursor)
+  async sessions(cursor?: string, options?: BrowserRequestOptions): Promise<AccountSessionPage> {
+    return (await loadAccount()).sessions(this.#ctx, cursor, options)
   }
 
   /** Revokes one session. Revoking the current one also clears the browser session cookie. */
-  async revokeSession(id: string): Promise<void> {
-    return (await loadAccount()).revokeSession(this.#ctx, id)
+  async revokeSession(id: string, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).revokeSession(this.#ctx, id, options)
   }
 
   /** Ends every other session of the account and keeps this one. Returns how many ended. */
-  async revokeOtherSessions(): Promise<number> {
-    return (await loadAccount()).revokeOtherSessions(this.#ctx)
+  async revokeOtherSessions(options?: BrowserRequestOptions): Promise<number> {
+    return (await loadAccount()).revokeOtherSessions(this.#ctx, options)
   }
 
   /**
    * Sends a confirmation link to `newEmail`. Resolves the same when the
    * address is taken, so it cannot be used to discover accounts.
    */
-  async requestEmailChange(newEmail: string, proof: CompleteFederatedLinkRequest): Promise<void> {
-    return (await loadAccount()).requestEmailChange(this.#ctx, newEmail, proof)
+  async requestEmailChange(newEmail: string, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).requestEmailChange(this.#ctx, newEmail, proof, options)
   }
 
   /** Completes an email change with the token from the link. Every session ends. */
-  async confirmEmailChange(token: string): Promise<void> {
-    return (await loadAccount()).confirmEmailChange(this.#ctx, token)
+  async confirmEmailChange(token: string, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).confirmEmailChange(this.#ctx, token, options)
   }
 
   /** Undoes an email change with the token sent to the previous address. Every session ends. */
-  async revertEmailChange(token: string): Promise<void> {
-    return (await loadAccount()).revertEmailChange(this.#ctx, token)
+  async revertEmailChange(token: string, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).revertEmailChange(this.#ctx, token, options)
   }
 
   /** Schedules the account deletion and signs out. Returns when it becomes final. */
-  async deleteAccount(proof: CompleteFederatedLinkRequest): Promise<{ deleteAt: string }> {
-    return (await loadAccount()).deleteAccount(this.#ctx, proof)
+  async deleteAccount(proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<{ deleteAt: string }> {
+    return (await loadAccount()).deleteAccount(this.#ctx, proof, options)
   }
 
   /** Undoes a scheduled deletion with the token from the restore link. */
-  async restoreAccount(token: string): Promise<void> {
-    return (await loadAccount()).restoreAccount(this.#ctx, token)
+  async restoreAccount(token: string, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).restoreAccount(this.#ctx, token, options)
   }
 
   /**
    * Everything the SDK stores about the account, without secrets, as the
    * BFF returned it (`format_version` 1). Offer it to the owner as a file.
    */
-  async exportAccountData(proof: CompleteFederatedLinkRequest): Promise<Record<string, unknown>> {
-    return (await loadAccount()).exportAccountData(this.#ctx, proof)
+  async exportAccountData(proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<Record<string, unknown>> {
+    return (await loadAccount()).exportAccountData(this.#ctx, proof, options)
   }
 
   /** Sets the first password of an account that has none. */
-  async setPassword(newPassword: string, proof: CompleteFederatedLinkRequest): Promise<void> {
-    return (await loadAccount()).setPassword(this.#ctx, newPassword, proof)
+  async setPassword(newPassword: string, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).setPassword(this.#ctx, newPassword, proof, options)
   }
 
   /** Ends every session of the account, this one included, and clears the browser cookie. */
-  async logoutEverywhere(): Promise<void> {
-    return (await loadAccount()).logoutEverywhere(this.#ctx)
+  async logoutEverywhere(options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).logoutEverywhere(this.#ctx, options)
   }
 
-  async linkedIdentities(): Promise<LinkedIdentity[]> {
-    return (await loadAccount()).linkedIdentities(this.#ctx)
+  async linkedIdentities(options?: BrowserRequestOptions): Promise<LinkedIdentity[]> {
+    return (await loadAccount()).linkedIdentities(this.#ctx, options)
   }
 
   /** Revokes one external identity after fresh proof. The BFF refuses the last access method. */
-  async unlinkIdentity(identity: Pick<LinkedIdentity, 'issuer' | 'subject'>, proof: CompleteFederatedLinkRequest): Promise<void> {
-    return (await loadAccount()).unlinkIdentity(this.#ctx, identity, proof)
+  async unlinkIdentity(identity: Pick<LinkedIdentity, 'issuer' | 'subject'>, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
+    return (await loadAccount()).unlinkIdentity(this.#ctx, identity, proof, options)
   }
 
   async startProvider(
     provider: KnownAuthProvider | string,
-    options: { rememberMe?: boolean } = {},
+    options: BrowserRequestOptions & { rememberMe?: boolean } = {},
   ): Promise<string> {
     if (!PROVIDER_PATTERN.test(provider)) throw new BrowserAuthError(0, 'invalid_provider')
     const response = await this.#mutation(
       `/oauth/${provider}/start`,
       options.rememberMe === undefined ? {} : { rememberMe: options.rememberMe },
+      options,
     )
     if (!response.ok) throw await responseError(response)
     const body = await responseJson(response)
@@ -716,8 +752,8 @@ export class BrowserAuthClient {
     return authorizationUrl.href
   }
 
-  async session(): Promise<BrowserSession> {
-    const response = await this.#request('/session', { method: 'GET' })
+  async session(options?: BrowserRequestOptions): Promise<BrowserSession> {
+    const response = await this.#request('/session', { method: 'GET' }, options)
     if (!response.ok) throw await responseError(response)
     const body = await responseJson(response)
     if (body?.authenticated === false) return { authenticated: false }
@@ -751,8 +787,8 @@ export class BrowserAuthClient {
     }
   }
 
-  async logout(): Promise<void> {
-    const response = await this.#mutation('/logout')
+  async logout(options?: BrowserRequestOptions): Promise<void> {
+    const response = await this.#mutation('/logout', undefined, options)
     await expectStatus(response, 204)
     this.#csrfPromise = null
   }
@@ -762,7 +798,7 @@ export class BrowserAuthClient {
    * the BFF; the host delivers it out-of-band. Completes with 204 even when the
    * address is already registered (anti-enumeration).
    */
-  async register(credentials: { email: string; password: string }): Promise<void> {
+  async register(credentials: { email: string; password: string }, options?: BrowserRequestOptions): Promise<void> {
     const email = credentials.email.trim()
     if (email.length < 3 || email.length > 320) throw new BrowserAuthError(0, 'invalid_request')
     if (credentials.password.length < 1 || credentials.password.length > 4_096) {
@@ -771,33 +807,33 @@ export class BrowserAuthClient {
     const response = await this.#mutation('/register', {
       email,
       password: credentials.password,
-    })
+    }, options)
     await expectStatus(response, 204)
   }
 
   /** Consumes an email-verification token from the delivery channel. */
-  async verifyEmail(request: { token: string }): Promise<void> {
+  async verifyEmail(request: { token: string }, options?: BrowserRequestOptions): Promise<void> {
     const token = request.token.trim()
     if (!TOKEN_PATTERN.test(token)) throw new BrowserAuthError(0, 'invalid_request')
-    const response = await this.#mutation('/email/verify', { token })
+    const response = await this.#mutation('/email/verify', { token }, options)
     await expectStatus(response, 204)
   }
 
-  async requestEmailVerification(request: { email: string }): Promise<void> {
+  async requestEmailVerification(request: { email: string }, options?: BrowserRequestOptions): Promise<void> {
     const email = request.email.trim()
     if (email.length < 3 || email.length > 320) throw new BrowserAuthError(0, 'invalid_request')
-    const response = await this.#mutation('/email/verification/request', { email })
+    const response = await this.#mutation('/email/verification/request', { email }, options)
     await expectStatus(response, 204)
   }
 
-  async requestPasswordReset(request: { email: string }): Promise<void> {
+  async requestPasswordReset(request: { email: string }, options?: BrowserRequestOptions): Promise<void> {
     const email = request.email.trim()
     if (email.length < 3 || email.length > 320) throw new BrowserAuthError(0, 'invalid_request')
-    const response = await this.#mutation('/password/reset/request', { email })
+    const response = await this.#mutation('/password/reset/request', { email }, options)
     await expectStatus(response, 204)
   }
 
-  async resetPassword(request: { token: string; newPassword: string }): Promise<void> {
+  async resetPassword(request: { token: string; newPassword: string }, options?: BrowserRequestOptions): Promise<void> {
     const token = request.token.trim()
     if (
       !TOKEN_PATTERN.test(token) ||
@@ -809,21 +845,23 @@ export class BrowserAuthClient {
     const response = await this.#mutation('/password/reset/complete', {
       token,
       newPassword: request.newPassword,
-    })
+    }, options)
     await expectStatus(response, 204)
   }
 
-  async #mutation(path: string, body?: unknown): Promise<Response> {
-    let csrf = await this.#csrf()
-    let response = await this.#request(path, mutationInit(csrf, body))
+  async #mutation(path: string, body?: unknown, options?: BrowserRequestOptions): Promise<Response> {
+    let csrf = await abortable(this.#csrf(), options?.signal)
+    let response = await this.#request(path, mutationInit(csrf, body), options)
     if (await isCsrfRejection(response)) {
       this.#csrfPromise = null
-      csrf = await this.#csrf()
-      response = await this.#request(path, mutationInit(csrf, body))
+      csrf = await abortable(this.#csrf(), options?.signal)
+      response = await this.#request(path, mutationInit(csrf, body), options)
     }
     return response
   }
 
+  // Shared by every caller, so it never takes one caller's signal: a caller
+  // that cancels stops waiting (see `abortable`) without failing the others.
   #csrf(): Promise<string> {
     this.#csrfPromise ??= this.#request('/csrf', { method: 'GET' })
       .then(async (response) => {
@@ -841,20 +879,26 @@ export class BrowserAuthClient {
     return this.#csrfPromise
   }
 
-  async #request(path: string, init: RequestInit): Promise<Response> {
-    const response = await this.#send(path, init)
+  async #request(path: string, init: RequestInit, options?: BrowserRequestOptions): Promise<Response> {
+    const response = await this.#send(path, init, options?.signal)
     if (response.status !== 403 || this.#humanVerification === undefined) return response
     const action = await humanAction(response.clone())
     if (action === null) return response
-    const token = await this.#humanVerification(action)
+    const token = await abortable(this.#humanVerification(action), options?.signal)
     if (token === null || token.length < 1 || token.length > 4_096) return response
-    return this.#send(path, { ...init, headers: { ...headersObject(init.headers), 'x-human-verification': token } })
+    return this.#send(path, { ...init, headers: { ...headersObject(init.headers), 'x-human-verification': token } }, options?.signal)
   }
 
-  async #send(path: string, init: RequestInit): Promise<Response> {
+  async #send(path: string, init: RequestInit, caller?: AbortSignal): Promise<Response> {
+    if (callerAborted(caller)) throw new BrowserAuthError(0, 'aborted')
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    caller?.addEventListener('abort', cancel, { once: true })
+    const timer = this.#timeoutMs > 0 ? setTimeout(cancel, this.#timeoutMs) : undefined
     try {
       return await this.#fetch(`${this.#baseUrl}${path}`, {
         ...init,
+        signal: controller.signal,
         cache: 'no-store',
         credentials: 'same-origin',
         mode: 'same-origin',
@@ -867,9 +911,25 @@ export class BrowserAuthClient {
       })
     } catch (error) {
       if (error instanceof BrowserAuthError) throw error
-      throw new BrowserAuthError(0, 'network_error')
+      throw new BrowserAuthError(0, callerAborted(caller) ? 'aborted' : 'network_error')
+    } finally {
+      clearTimeout(timer)
+      caller?.removeEventListener('abort', cancel)
     }
   }
+}
+
+const callerAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true
+
+/** Stops waiting for `promise` when `signal` aborts; the promise itself keeps running for others. */
+function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return promise
+  if (signal.aborted) return Promise.reject(new BrowserAuthError(0, 'aborted'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new BrowserAuthError(0, 'aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
 }
 
 function parseSessionAssurance(value: unknown): BrowserSessionAssurance | undefined {
@@ -1073,7 +1133,16 @@ async function humanAction(response: Response): Promise<BrowserHumanVerification
   }
 }
 
+/** `Retry-After` as whole seconds in 0-3600; only a plain number of seconds counts. */
+function retryAfterSeconds(response: Response): number | undefined {
+  if (response.status !== 429 && response.status !== 503) return undefined
+  const header = response.headers.get('retry-after')?.trim()
+  if (header === undefined || !/^\d{1,20}$/u.test(header)) return undefined
+  return Math.min(Number(header), 3_600)
+}
+
 export async function responseError(response: Response): Promise<BrowserAuthError> {
+  const retryAfter = retryAfterSeconds(response)
   try {
     const body = await responseJson(response)
     const code = typeof body?.error === 'string' && ERROR_CODES.has(body.error)
@@ -1083,9 +1152,9 @@ export async function responseError(response: Response): Promise<BrowserAuthErro
       (code === 'password_rejected' || code === 'password_compromised')
       ? (body.reason as PasswordRejectedReason)
       : undefined
-    return new BrowserAuthError(response.status, code, reason)
+    return new BrowserAuthError(response.status, code, reason, retryAfter)
   } catch {
-    return new BrowserAuthError(response.status, 'request_failed')
+    return new BrowserAuthError(response.status, 'request_failed', undefined, retryAfter)
   }
 }
 

@@ -1,16 +1,16 @@
 
 import { BrowserAuthError, PROVIDER_PATTERN, TOKEN_PATTERN, expectStatus, isRecord, isSecondFactorMethod, parseDate, responseError, responseJson, validFederatedLinkRequest } from './core.js'
-import type { AccountSecurity, AccountSession, AccountSessionPage, BffCapabilities, BrowserContext, CompleteFederatedLinkRequest, LinkedIdentity, Passkey, PasskeyLoginRequest, SecondFactorMethod, TotpEnrollment, TrustedDevice } from './core.js'
+import type { AccountSecurity, AccountSession, AccountSessionPage, BffCapabilities, BrowserContext, BrowserRequestOptions, CompleteFederatedLinkRequest, LinkedIdentity, Passkey, PasskeyLoginRequest, SecondFactorMethod, TotpEnrollment, TrustedDevice } from './core.js'
 
 
-export async function passkey(ctx: BrowserContext, request: PasskeyLoginRequest): Promise<void> {
+export async function passkey(ctx: BrowserContext, request: PasskeyLoginRequest, options?: BrowserRequestOptions): Promise<void> {
   const email = request.email.trim()
   if (email.length < 3 || email.length > 320) throw new BrowserAuthError(0, 'invalid_request')
   if (ctx.credentials?.get === undefined) throw new BrowserAuthError(0, 'passkey_unavailable')
   const started = await ctx.mutation('/passkey/login/start', {
     email,
     ...(request.rememberMe === undefined ? {} : { rememberMe: request.rememberMe }),
-  })
+  }, options)
   if (!started.ok) throw await responseError(started)
   const body = await responseJson(started)
   if (!isRecord(body?.publicKey)) throw new BrowserAuthError(502, 'invalid_response')
@@ -18,12 +18,13 @@ export async function passkey(ctx: BrowserContext, request: PasskeyLoginRequest)
 
   let credential: unknown
   try {
-    credential = await ctx.credentials.get({ publicKey })
+    credential = await ctx.credentials.get({ publicKey, ...(options?.signal === undefined ? {} : { signal: options.signal }) })
   } catch {
+    if (options?.signal?.aborted === true) throw new BrowserAuthError(0, 'aborted')
     throw new BrowserAuthError(0, 'ceremony_cancelled')
   }
   const serialized = serializeAssertion(credential)
-  const completed = await ctx.mutation('/passkey/login/complete', { credential: serialized })
+  const completed = await ctx.mutation('/passkey/login/complete', { credential: serialized }, options)
   await expectStatus(completed, 204)
 }
 
@@ -37,7 +38,7 @@ export async function changePassword(ctx: BrowserContext, request: {
     newPassword: string
     method?: SecondFactorMethod
     proof?: string
-  }): Promise<void> {
+  }, options?: BrowserRequestOptions): Promise<void> {
   validatePassword(request.currentPassword)
   validatePassword(request.newPassword)
   const hasMethod = request.method !== undefined
@@ -50,18 +51,19 @@ export async function changePassword(ctx: BrowserContext, request: {
     currentPassword: request.currentPassword,
     newPassword: request.newPassword,
     ...(hasMethod ? { method: request.method, proof: request.proof } : {}),
-  })
+  }, options)
   await expectStatus(response, 204)
   ctx.resetCsrf()
 }
 
 
 /** Omit `password` on an account without one, right after signing in. */
-export async function beginTotpEnrollment(ctx: BrowserContext, request: { password?: string }): Promise<TotpEnrollment> {
+export async function beginTotpEnrollment(ctx: BrowserContext, request: { password?: string }, options?: BrowserRequestOptions): Promise<TotpEnrollment> {
   if (request.password !== undefined) validatePassword(request.password)
   const response = await ctx.mutation(
     '/mfa/totp/enrollment/start',
     request.password === undefined ? {} : { password: request.password },
+    options,
   )
   if (!response.ok) throw await responseError(response)
   return parseTotpEnrollment(await responseJson(response))
@@ -72,9 +74,9 @@ export async function beginTotpReplacement(ctx: BrowserContext, request: {
     password: string
     method: SecondFactorMethod
     proof: string
-  }): Promise<TotpEnrollment> {
+  }, options?: BrowserRequestOptions): Promise<TotpEnrollment> {
   validateStrongMfaInput(request)
-  const response = await ctx.mutation('/mfa/totp/replacement/start', request)
+  const response = await ctx.mutation('/mfa/totp/replacement/start', request, options)
   if (!response.ok) throw await responseError(response)
   return parseTotpEnrollment(await responseJson(response))
 }
@@ -85,7 +87,7 @@ export async function confirmTotpEnrollment(ctx: BrowserContext, request: {
     enrollmentId: string
     code: string
     trustCurrentDevice?: boolean
-  }): Promise<string[]> {
+  }, options?: BrowserRequestOptions): Promise<string[]> {
   if (
     request.enrollmentId.length < 1 ||
     request.enrollmentId.length > 255 ||
@@ -96,7 +98,7 @@ export async function confirmTotpEnrollment(ctx: BrowserContext, request: {
     enrollmentId: request.enrollmentId,
     code: request.code,
     trustCurrentDevice: request.trustCurrentDevice === true,
-  })
+  }, options)
   if (!response.ok) throw await responseError(response)
   return parseRecoveryCodes((await responseJson(response))?.recoveryCodes)
 }
@@ -106,9 +108,9 @@ export async function regenerateRecoveryCodes(ctx: BrowserContext, request: {
     password: string
     method: SecondFactorMethod
     proof: string
-  }): Promise<string[]> {
+  }, options?: BrowserRequestOptions): Promise<string[]> {
   validateStrongMfaInput(request)
-  const response = await ctx.mutation('/mfa/recovery-codes/regenerate', request)
+  const response = await ctx.mutation('/mfa/recovery-codes/regenerate', request, options)
   if (!response.ok) throw await responseError(response)
   return parseRecoveryCodes((await responseJson(response))?.recoveryCodes)
 }
@@ -118,16 +120,16 @@ export async function disableMfa(ctx: BrowserContext, request: {
     password: string
     method: SecondFactorMethod
     proof: string
-  }): Promise<void> {
+  }, options?: BrowserRequestOptions): Promise<void> {
   validateStrongMfaInput(request)
-  const response = await ctx.mutation('/mfa/disable', request)
+  const response = await ctx.mutation('/mfa/disable', request, options)
   await expectStatus(response, 204)
   ctx.resetCsrf()
 }
 
 
-export async function trustedDevices(ctx: BrowserContext): Promise<TrustedDevice[]> {
-  const response = await ctx.request('/mfa/trusted-devices', { method: 'GET' })
+export async function trustedDevices(ctx: BrowserContext, options?: BrowserRequestOptions): Promise<TrustedDevice[]> {
+  const response = await ctx.request('/mfa/trusted-devices', { method: 'GET' }, options)
   if (!response.ok) throw await responseError(response)
   const devices = (await responseJson(response))?.devices
   if (!Array.isArray(devices) || devices.length > 128) {
@@ -137,9 +139,9 @@ export async function trustedDevices(ctx: BrowserContext): Promise<TrustedDevice
 }
 
 
-export async function revokeTrustedDevice(ctx: BrowserContext, id: string): Promise<void> {
+export async function revokeTrustedDevice(ctx: BrowserContext, id: string, options?: BrowserRequestOptions): Promise<void> {
   validateResourceId(id)
-  const response = await ctx.mutation('/mfa/trusted-devices/revoke', { id })
+  const response = await ctx.mutation('/mfa/trusted-devices/revoke', { id }, options)
   await expectStatus(response, 204)
 }
 
@@ -147,7 +149,7 @@ export async function revokeTrustedDevice(ctx: BrowserContext, id: string): Prom
 export async function registerPasskey(ctx: BrowserContext, request: {
     label: string
     proof: CompleteFederatedLinkRequest
-  }): Promise<Passkey> {
+  }, options?: BrowserRequestOptions): Promise<Passkey> {
   const label = request.label.trim()
   if (
     label.length < 1 ||
@@ -155,27 +157,28 @@ export async function registerPasskey(ctx: BrowserContext, request: {
     !validFederatedLinkRequest(request.proof)
   ) throw new BrowserAuthError(0, 'invalid_request')
   if (ctx.credentials?.create === undefined) throw new BrowserAuthError(0, 'passkey_unavailable')
-  const started = await ctx.mutation('/passkey/register/start', { label, proof: request.proof })
+  const started = await ctx.mutation('/passkey/register/start', { label, proof: request.proof }, options)
   if (!started.ok) throw await responseError(started)
   const body = await responseJson(started)
   if (!isRecord(body?.publicKey)) throw new BrowserAuthError(502, 'invalid_response')
   const publicKey = passkeyCreationOptions(body.publicKey)
   let credential: unknown
   try {
-    credential = await ctx.credentials.create({ publicKey })
+    credential = await ctx.credentials.create({ publicKey, ...(options?.signal === undefined ? {} : { signal: options.signal }) })
   } catch {
+    if (options?.signal?.aborted === true) throw new BrowserAuthError(0, 'aborted')
     throw new BrowserAuthError(0, 'ceremony_cancelled')
   }
   const completed = await ctx.mutation('/passkey/register/complete', {
     credential: serializeAttestation(credential),
-  })
+  }, options)
   if (!completed.ok) throw await responseError(completed)
   return parsePasskey((await responseJson(completed))?.passkey)
 }
 
 
-export async function passkeys(ctx: BrowserContext): Promise<Passkey[]> {
-  const response = await ctx.request('/passkeys', { method: 'GET' })
+export async function passkeys(ctx: BrowserContext, options?: BrowserRequestOptions): Promise<Passkey[]> {
+  const response = await ctx.request('/passkeys', { method: 'GET' }, options)
   if (!response.ok) throw await responseError(response)
   const passkeys = (await responseJson(response))?.passkeys
   if (!Array.isArray(passkeys) || passkeys.length > 128) {
@@ -185,28 +188,28 @@ export async function passkeys(ctx: BrowserContext): Promise<Passkey[]> {
 }
 
 
-export async function renamePasskey(ctx: BrowserContext, id: string, label: string): Promise<void> {
+export async function renamePasskey(ctx: BrowserContext, id: string, label: string, options?: BrowserRequestOptions): Promise<void> {
   validateResourceId(id)
   const normalized = label.trim()
   if (normalized.length < 1 || normalized.length > 128) {
     throw new BrowserAuthError(0, 'invalid_request')
   }
-  const response = await ctx.mutation('/passkeys/rename', { id, label: normalized })
+  const response = await ctx.mutation('/passkeys/rename', { id, label: normalized }, options)
   await expectStatus(response, 204)
 }
 
 
-export async function revokePasskey(ctx: BrowserContext, id: string, proof: CompleteFederatedLinkRequest): Promise<void> {
+export async function revokePasskey(ctx: BrowserContext, id: string, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
   validateResourceId(id)
   if (!validFederatedLinkRequest(proof)) throw new BrowserAuthError(0, 'invalid_request')
-  const response = await ctx.mutation('/passkeys/revoke', { id, proof })
+  const response = await ctx.mutation('/passkeys/revoke', { id, proof }, options)
   await expectStatus(response, 204)
 }
 
 
 /** Reads installed providers and mechanisms so the UI shows only what the BFF accepts. */
-export async function capabilities(ctx: BrowserContext): Promise<BffCapabilities> {
-  const response = await ctx.request('/capabilities', { method: 'GET' })
+export async function capabilities(ctx: BrowserContext, options?: BrowserRequestOptions): Promise<BffCapabilities> {
+  const response = await ctx.request('/capabilities', { method: 'GET' }, options)
   if (!response.ok) throw await responseError(response)
   const body = await responseJson(response)
   const providers = body?.providers
@@ -249,8 +252,8 @@ export async function capabilities(ctx: BrowserContext): Promise<BffCapabilities
 }
 
 
-export async function accountSecurity(ctx: BrowserContext): Promise<AccountSecurity> {
-  const response = await ctx.request('/account/security', { method: 'GET' })
+export async function accountSecurity(ctx: BrowserContext, options?: BrowserRequestOptions): Promise<AccountSecurity> {
+  const response = await ctx.request('/account/security', { method: 'GET' }, options)
   if (!response.ok) throw await responseError(response)
   const body = await responseJson(response)
   if (
@@ -265,12 +268,12 @@ export async function accountSecurity(ctx: BrowserContext): Promise<AccountSecur
 }
 
 
-export async function sessions(ctx: BrowserContext, cursor?: string): Promise<AccountSessionPage> {
+export async function sessions(ctx: BrowserContext, cursor?: string, options?: BrowserRequestOptions): Promise<AccountSessionPage> {
   if (cursor !== undefined && !SESSION_ID_PATTERN.test(cursor)) {
     throw new BrowserAuthError(0, 'invalid_request')
   }
   const path = cursor === undefined ? '/sessions' : `/sessions?cursor=${encodeURIComponent(cursor)}`
-  const response = await ctx.request(path, { method: 'GET' })
+  const response = await ctx.request(path, { method: 'GET' }, options)
   if (!response.ok) throw await responseError(response)
   const body = await responseJson(response)
   const sessions = body?.sessions
@@ -286,16 +289,16 @@ export async function sessions(ctx: BrowserContext, cursor?: string): Promise<Ac
 
 
 /** Revokes one session. Revoking the current one also clears the browser session cookie. */
-export async function revokeSession(ctx: BrowserContext, id: string): Promise<void> {
+export async function revokeSession(ctx: BrowserContext, id: string, options?: BrowserRequestOptions): Promise<void> {
   if (!SESSION_ID_PATTERN.test(id)) throw new BrowserAuthError(0, 'invalid_request')
-  const response = await ctx.mutation('/sessions/revoke', { id })
+  const response = await ctx.mutation('/sessions/revoke', { id }, options)
   await expectStatus(response, 204)
 }
 
 
 /** Ends every other session of the account and keeps this one. Returns how many ended. */
-export async function revokeOtherSessions(ctx: BrowserContext): Promise<number> {
-  const response = await ctx.mutation('/sessions/revoke-others')
+export async function revokeOtherSessions(ctx: BrowserContext, options?: BrowserRequestOptions): Promise<number> {
+  const response = await ctx.mutation('/sessions/revoke-others', undefined, options)
   if (response.status !== 200) throw await responseError(response)
   const revoked = (await responseJson(response))?.revoked
   if (typeof revoked !== 'number' || !Number.isSafeInteger(revoked) || revoked < 0) {
@@ -309,32 +312,32 @@ export async function revokeOtherSessions(ctx: BrowserContext): Promise<number> 
  * Sends a confirmation link to `newEmail`. Resolves the same when the
  * address is taken, so it cannot be used to discover accounts.
  */
-export async function requestEmailChange(ctx: BrowserContext, newEmail: string, proof: CompleteFederatedLinkRequest): Promise<void> {
+export async function requestEmailChange(ctx: BrowserContext, newEmail: string, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
   const email = newEmail.trim()
   if (email.length < 3 || email.length > 320 || !validFederatedLinkRequest(proof)) {
     throw new BrowserAuthError(0, 'invalid_request')
   }
-  const response = await ctx.mutation('/account/email/change', { newEmail: email, proof })
+  const response = await ctx.mutation('/account/email/change', { newEmail: email, proof }, options)
   await expectStatus(response, 204)
 }
 
 
 /** Completes an email change with the token from the link. Every session ends. */
-export async function confirmEmailChange(ctx: BrowserContext, token: string): Promise<void> {
-  await accountLink(ctx, '/account/email/confirm', token)
+export async function confirmEmailChange(ctx: BrowserContext, token: string, options?: BrowserRequestOptions): Promise<void> {
+  await accountLink(ctx, '/account/email/confirm', token, options)
 }
 
 
 /** Undoes an email change with the token sent to the previous address. Every session ends. */
-export async function revertEmailChange(ctx: BrowserContext, token: string): Promise<void> {
-  await accountLink(ctx, '/account/email/revert', token)
+export async function revertEmailChange(ctx: BrowserContext, token: string, options?: BrowserRequestOptions): Promise<void> {
+  await accountLink(ctx, '/account/email/revert', token, options)
 }
 
 
 /** Schedules the account deletion and signs out. Returns when it becomes final. */
-export async function deleteAccount(ctx: BrowserContext, proof: CompleteFederatedLinkRequest): Promise<{ deleteAt: string }> {
+export async function deleteAccount(ctx: BrowserContext, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<{ deleteAt: string }> {
   if (!validFederatedLinkRequest(proof)) throw new BrowserAuthError(0, 'invalid_request')
-  const response = await ctx.mutation('/account/delete', { proof })
+  const response = await ctx.mutation('/account/delete', { proof }, options)
   if (response.status !== 200) throw await responseError(response)
   const deleteAt = (await responseJson(response))?.deleteAt
   if (typeof deleteAt !== 'string' || !Number.isFinite(Date.parse(deleteAt))) {
@@ -346,9 +349,9 @@ export async function deleteAccount(ctx: BrowserContext, proof: CompleteFederate
 
 
 /** Undoes a scheduled deletion with the token from the restore link. */
-export async function restoreAccount(ctx: BrowserContext, token: string): Promise<void> {
+export async function restoreAccount(ctx: BrowserContext, token: string, options?: BrowserRequestOptions): Promise<void> {
   if (!TOKEN_PATTERN.test(token)) throw new BrowserAuthError(0, 'invalid_request')
-  const response = await ctx.mutation('/account/restore', { token })
+  const response = await ctx.mutation('/account/restore', { token }, options)
   await expectStatus(response, 204)
 }
 
@@ -357,9 +360,9 @@ export async function restoreAccount(ctx: BrowserContext, token: string): Promis
  * Everything the SDK stores about the account, without secrets, as the
  * BFF returned it (`format_version` 1). Offer it to the owner as a file.
  */
-export async function exportAccountData(ctx: BrowserContext, proof: CompleteFederatedLinkRequest): Promise<Record<string, unknown>> {
+export async function exportAccountData(ctx: BrowserContext, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<Record<string, unknown>> {
   if (!validFederatedLinkRequest(proof)) throw new BrowserAuthError(0, 'invalid_request')
-  const response = await ctx.mutation('/account/export', { proof })
+  const response = await ctx.mutation('/account/export', { proof }, options)
   if (response.status !== 200) throw await responseError(response)
   const body = await responseJson(response)
   if (!isRecord(body) || body.format_version !== 1) throw new BrowserAuthError(502, 'invalid_response')
@@ -368,32 +371,32 @@ export async function exportAccountData(ctx: BrowserContext, proof: CompleteFede
 
 
 /** Sets the first password of an account that has none. */
-export async function setPassword(ctx: BrowserContext, newPassword: string, proof: CompleteFederatedLinkRequest): Promise<void> {
+export async function setPassword(ctx: BrowserContext, newPassword: string, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
   validatePassword(newPassword)
   if (!validFederatedLinkRequest(proof)) throw new BrowserAuthError(0, 'invalid_request')
-  const response = await ctx.mutation('/password/set', { newPassword, proof })
+  const response = await ctx.mutation('/password/set', { newPassword, proof }, options)
   await expectStatus(response, 204)
 }
 
 
-async function accountLink(ctx: BrowserContext, path: string, token: string): Promise<void> {
+async function accountLink(ctx: BrowserContext, path: string, token: string, options?: BrowserRequestOptions): Promise<void> {
   if (!TOKEN_PATTERN.test(token)) throw new BrowserAuthError(0, 'invalid_request')
-  const response = await ctx.mutation(path, { token })
+  const response = await ctx.mutation(path, { token }, options)
   await expectStatus(response, 204)
   ctx.resetCsrf()
 }
 
 
 /** Ends every session of the account, this one included, and clears the browser cookie. */
-export async function logoutEverywhere(ctx: BrowserContext): Promise<void> {
-  const response = await ctx.mutation('/logout/all')
+export async function logoutEverywhere(ctx: BrowserContext, options?: BrowserRequestOptions): Promise<void> {
+  const response = await ctx.mutation('/logout/all', undefined, options)
   await expectStatus(response, 204)
   ctx.resetCsrf()
 }
 
 
-export async function linkedIdentities(ctx: BrowserContext): Promise<LinkedIdentity[]> {
-  const response = await ctx.request('/identities', { method: 'GET' })
+export async function linkedIdentities(ctx: BrowserContext, options?: BrowserRequestOptions): Promise<LinkedIdentity[]> {
+  const response = await ctx.request('/identities', { method: 'GET' }, options)
   if (!response.ok) throw await responseError(response)
   const identities = (await responseJson(response))?.identities
   if (!Array.isArray(identities) || identities.length > 128) {
@@ -404,7 +407,7 @@ export async function linkedIdentities(ctx: BrowserContext): Promise<LinkedIdent
 
 
 /** Revokes one external identity after fresh proof. The BFF refuses the last access method. */
-export async function unlinkIdentity(ctx: BrowserContext, identity: Pick<LinkedIdentity, 'issuer' | 'subject'>, proof: CompleteFederatedLinkRequest): Promise<void> {
+export async function unlinkIdentity(ctx: BrowserContext, identity: Pick<LinkedIdentity, 'issuer' | 'subject'>, proof: CompleteFederatedLinkRequest, options?: BrowserRequestOptions): Promise<void> {
   if (!validExternalIdentity(identity.issuer, identity.subject)) {
     throw new BrowserAuthError(0, 'invalid_request')
   }
@@ -413,7 +416,7 @@ export async function unlinkIdentity(ctx: BrowserContext, identity: Pick<LinkedI
     issuer: identity.issuer,
     subject: identity.subject,
     proof,
-  })
+  }, options)
   await expectStatus(response, 204)
 }
 

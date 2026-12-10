@@ -17,6 +17,7 @@ export type {
   BrowserAuthenticationEvidence,
   BrowserCredentialContainer,
   BrowserHumanVerificationAction,
+  BrowserRequestOptions,
   BrowserPrimaryAuthMethod,
   BrowserSession,
   BrowserSessionAssurance,

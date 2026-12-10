@@ -1,5 +1,5 @@
 {
-  "browser": { "file": "packages/browser/dist/index.js", "maxGzipBytes": 4710 },
+  "browser": { "file": "packages/browser/dist/index.js", "maxGzipBytes": 5100 },
   "bff": { "file": "packages/bff/dist/index.js", "platform": "node", "maxGzipBytes": 13300 },
   "bff/node": { "file": "packages/bff/dist/node.js", "platform": "node", "maxGzipBytes": 5870 },
   "bff/stores": { "file": "packages/bff/dist/stores.js", "platform": "node", "maxGzipBytes": 3880 },

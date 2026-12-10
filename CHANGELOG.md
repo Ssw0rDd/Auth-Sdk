@@ -67,6 +67,15 @@ steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
   same bytes for a right, a wrong and an unknown code, burn after five wrong
   codes, success) and a `resetByCode` target flag. Only the TypeScript target
   runs the reset-by-code cases.
+- `@sdk-auth/browser`: every method takes `{ signal?: AbortSignal }` as its
+  last argument, and the constructor takes `timeoutMs` (default 30000, `0`
+  turns it off). A caller's cancel rejects with the new code `aborted`, apart
+  from `network_error` (which a timeout still raises). `BrowserAuthError.retryAfter`
+  carries the `Retry-After` seconds of a 429 or 503, a whole number capped at
+  3600, `undefined` when absent or not a plain number. Nothing is retried
+  automatically: a mutation is sent once, and the host decides about a GET.
+  The account chunk that fails to load now rejects with `BrowserAuthError`
+  (`network_error`) instead of a bare `Error`.
 
 ### Changed
 

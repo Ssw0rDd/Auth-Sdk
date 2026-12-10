@@ -80,6 +80,36 @@ Changing the password revokes every session, including this browser's; send the
 user back to sign in. Subjects and IDs returned here are public handles, never
 bearers.
 
+Cancellation, timeouts and rate limits. Every method takes
+`{ signal?: AbortSignal }` as its last argument, and the client takes
+`timeoutMs` (milliseconds per HTTP request until the headers arrive; default
+30000, `0` turns it off):
+
+```ts
+const controller = new AbortController()
+const auth = new BrowserAuthClient({ timeoutMs: 10_000 })
+try {
+  await auth.sessions(undefined, { signal: controller.signal })
+} catch (error) {
+  if (isBrowserAuthError(error, 'aborted')) return // you cancelled; not an outage
+  if (isBrowserAuthError(error, 'network_error')) showOffline() // includes a timeout
+  if (isBrowserAuthError(error) && error.retryAfter !== undefined) wait(error.retryAfter)
+}
+```
+
+- `aborted` is raised only for a cancel by the caller. A mutation that was
+  already sent may still have taken effect on the server.
+- `retryAfter` is the `Retry-After` of a `429` or `503`, in whole seconds from
+  0 to 3600 (larger values are capped); `undefined` when the header is absent or
+  is not a plain number of seconds (an HTTP date is not read).
+- The client never retries on its own. A mutation is sent once: repeating a
+  password change or a code submission is the host's decision, and a request
+  that timed out may have reached the server. A `GET` is not repeated either,
+  so a short outage shows up at once and the host picks its own backoff using
+  `retryAfter`.
+- The timeout does not cover reading the body after the headers; pass a signal
+  if you need a hard stop.
+
 Serve it only with the same-origin BFF over HTTPS. Do not persist credentials,
 OAuth tokens or backend refresh tokens in `localStorage`/`sessionStorage`.
 
