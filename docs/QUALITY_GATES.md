@@ -68,7 +68,10 @@ Os pacotes nativos têm um gate de distribuição próprio, o workflow
   carregamento passando pelo loader e a checagem de versão ligada;
 - todo export declarado no `index.d.ts` presente no binário;
 - smoke tests contra os mesmos binários;
-- `cargo package --workspace`, checksums e SBOMs CycloneDX.
+- `cargo package --workspace`, checksums e SBOMs CycloneDX;
+- pacotes TypeScript montados por build explícito e empacotados com
+  `npm pack --ignore-scripts`; o `verify-ts-package` recusa um tarball sem
+  algum arquivo que o `package.json` declara.
 
 Os adapters distribuídos possuem contratos executados com PostgreSQL 16, 17 e
 18 e Redis 7 e 8. Teste sem URL configurada compila e pula; somente o job
@@ -460,10 +463,11 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
     - recusa em produção sem opt-in;
     - pega subclasse e cópia de outra instalação pela marca;
     - `NODE_ENV=production` recusa até com origem localhost;
-    - `NODE_ENV` ausente, ou com outra grafia (`Production`, `prod`,
-      `staging`), conta como produção com origem pública `https`, e não com
-      origem local nem com um nome parecido (`localhost.evil.com`,
-      `127.0.0.1.nip.io`);
+    - `NODE_ENV` ausente, `prod`, `staging` ou outro valor conta como
+      produção numa origem pública `https`, inclusive num nome parecido com
+      local (`localhost.evil.com`, `127.0.0.1.nip.io`), e não numa origem
+      local; `Production`, `PRODUCTION` e ` production ` valem como
+      `production`;
     - `NODE_ENV` `development` ou `test` aceita, mesmo com origem pública;
     - runtime sem `process` (borda) conta como `NODE_ENV` ausente;
     - `NODE_ENV` ilegível (`process.env` que lança) conta como ausente;
@@ -500,14 +504,73 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
   - binário ausente: `SDK_AUTH_NATIVE_BINDING_MISSING`;
   - binário que não carrega: `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`;
   - qualquer outro erro passa intacto.
+- **Relógios diferentes entre nós (`MAX_CLOCK_SKEW`, 2 s):**
+  - `sdk-auth-core/src/flow.rs`:
+    - `a_node_within_the_skew_tolerance_keeps_the_later_time` (inclui o
+      limite exato de 2 s);
+    - `a_node_further_behind_fails_retryably_and_changes_nothing`;
+    - `revision_status_and_expiry_are_judged_before_the_skew`;
+    - `a_clamp_near_expiry_stays_before_it`,
+      `cancel_on_a_node_behind_keeps_the_later_time` e
+      `chained_clamps_never_move_the_time_back` (o snapshot passa no
+      `restore`);
+    - `the_clock_behind_warning_goes_out_once_an_interval`;
+  - `sdk-auth-testing/tests/flow_clock_skew_contract.rs`: dois
+    `AuthService` no mesmo store, com `ManualClock` diferentes. Cobre
+    senha, recibo de retentativa, cancelamento, segundo fator (o código
+    recusado a 10 s de atraso continua valendo no outro nó) e expiração. Roda
+    na memória e no SQLite; o PostgreSQL roda em `full_contract.rs`
+    (`flow_clock_skew`);
+  - `sdk-auth-testing/tests/flow_clock_skew_log.rs`: 100 recusas dão uma
+    linha de aviso, só com os campos permitidos, e nenhum id, e-mail, senha
+    ou chave de retentativa no log;
+  - `session_contract.rs` (`exercise_refresh_last_seen_under_skew`,
+    `exercise_access_touch_under_skew`,
+    `exercise_refresh_reuse_grace_under_skew`), nos três stores;
+  - `sdk-auth-postgres/src/clock_probe.rs`: a conta do desvio; a sonda que
+    falha ou expira dá uma linha DEBUG sem nada da URL; contra o servidor de
+    teste, com o relógio deslocado em ±1,5 s, um aviso só com números;
+  - `sdk-auth-axum/src/browser/mod.rs`
+    (`a_flow_clock_behind_is_unavailable_not_rejected`) e o BFF:
+    `index.test.ts` e `node.test.ts` ("clock behind": `503`, Flow intacto,
+    erro nativo repassado sem virar rejeição).
+- **PostgreSQL, Redis e loaders nativos:**
+  - `sdk-auth-postgres/src/config.rs`:
+    `plaintext_requires_every_host_override_to_be_loopback`,
+    `plaintext_judges_pghostaddr_as_sqlx_reads_it`,
+    `plaintext_options_dial_the_judged_address`,
+    `sqlx_dials_the_query_overrides` e
+    `pghostaddr_changed_during_the_parse_is_refused`;
+  - `sdk-auth-migrate`: `plaintext_target_follows_the_adapter_loopback_rule`;
+  - `sdk-auth-postgres/src/url_query.rs`:
+    `nothing_pasted_into_the_query_is_repeated`,
+    `an_unknown_key_is_reported_by_position_only`,
+    `unsupported_keys_are_refused_by_name`,
+    `sqlx_logs_the_value_of_a_key_it_does_not_read` e
+    `sqlx_reads_every_accepted_key`;
+  - `sdk-auth-postgres/src/pgpass.rs`:
+    `a_pgpass_line_sqlx_would_log_refuses_the_configuration` e
+    `a_log_only_application_keeps_tracing_events_after_connect_options`;
+  - `sdk-auth-redis/src/lib.rs` e `sdk-auth-axum/src/redis_store.rs`:
+    `url_fragments_are_refused`, `the_transport_comes_from_the_validated_url`
+    e `only_the_protocol_query_parameter_is_accepted`;
+  - `crates/sdk-auth-node/test/no-platform-requires.cjs`,
+    `loader-specifiers.cjs` e `exports.cjs`, e o `exports.cjs` do
+    `@sdk-auth/oauth-node`.
 
-TypeScript: BFF com 168 testes em 5 arquivos, todos passando; `tsc` limpo;
+TypeScript: BFF com 170 testes em 5 arquivos, todos passando; `tsc` limpo;
 pentest com 15; `conformance:check` limpo. O chunk principal do BFF fica em
 20,24 de 20,50 kB gzip.
 
 ```bash
 cargo test -p sdk-auth-crypto -p sdk-auth -p sdk-auth-oauth -p sdk-auth-axum -p sdk-auth-server -p sdk-auth-redis
 cargo test -p sdk-auth-testing --test auth_contract --test session_contract
+cargo test -p sdk-auth-core -p sdk-auth-postgres --lib
+cargo test -p sdk-auth-testing --test flow_clock_skew_contract --test flow_clock_skew_log
+cargo test -p sdk-auth-migrate
+cargo test -p sdk-auth-axum --features redis
+npm test --workspace @sdk-auth/node
+npm test --workspace @sdk-auth/oauth-node
 SDK_AUTH_REQUIRE_SERVICES=1 cargo test -p sdk-auth-postgres --test full_contract  # com SDK_AUTH_TEST_POSTGRES_URL (CONFIGURATION.md)
 node crates/sdk-auth-node/test/loader.cjs
 npx vitest run   # em packages/bff
@@ -588,8 +651,11 @@ npm run conformance
 docker buildx build --platform linux/amd64,linux/arm64 .
 ```
 
-No CI, os jobs `conformance` e `server-image` rodam isso. O segundo só
-constrói a imagem, sem push, e sobe a amd64 até o health check passar.
+No CI, os jobs `conformance` e `server-image` rodam isso. O segundo constrói
+a imagem sem push, com o binário montado por `cargo auditable`, e sobe a amd64
+até o health check passar. Depois o Trivy varre a imagem (vulnerabilidades e
+segredos) e falha em HIGH ou CRITICAL com correção disponível, e o Syft gera
+SBOMs CycloneDX e SPDX dela. As duas ferramentas têm versão e SHA-256 fixos.
 
 ### Fase 1.2 do plano v3: `sdk-auth-server` — 2026-12-07
 

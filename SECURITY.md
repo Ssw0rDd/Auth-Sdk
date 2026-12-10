@@ -30,12 +30,12 @@ recompensas.
 
 | Versão | Suportada |
 |--------|-----------|
-| 0.8.x  | Sim |
-| 0.7.x e anteriores | Não |
+| 0.9.x  | Sim |
+| 0.8.x e anteriores | Não |
 
-A série 0.8 ainda não foi publicada em npm nem em crates.io (os crates seguem
-com `publish = false`). Pacotes e crates são alphas de workspace; leia o
-[README](README.md) antes de usar em produção.
+As séries 0.8 e 0.9 ainda não foram publicadas em npm nem em crates.io (os
+crates seguem com `publish = false`). Pacotes e crates são alphas de
+workspace; leia o [README](README.md) antes de usar em produção.
 
 ## Escopo
 
@@ -59,6 +59,45 @@ Fora do escopo:
 - versões não suportadas;
 - relatórios sem impacto demonstrável na segurança (por exemplo, saída de
   scanner sem prova de exploração).
+
+## Controles da 0.9
+
+Detalhes e provas estão em [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
+(seção 0.9); o que muda na atualização, em
+[docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
+
+- A fila de hash Argon2 tem espera limitada. Fila cheia responde `503` com
+  `Retry-After: 1`, igual para conta existente e inexistente, e não conta
+  como tentativa falha.
+- O JWKS do OIDC se renova sozinho, com cache limitado e sem seguir redirect.
+- Logout com access token vencido revoga a sessão.
+- O piso `SDK_AUTH_SESSION_ISSUED_AFTER` também recusa dispositivos
+  confiáveis anteriores a ele.
+- COOP, Permissions-Policy e HSTS são iguais no BFF TS e no servidor Rust.
+- O servidor não sobe sem a chave de network-hash, salvo numa origem `http`
+  de loopback de desenvolvimento.
+- O BFF recusa stores em memória em produção e marca `guardUnavailable`
+  quando um guard não roda.
+- Um passo de Flow num nó com relógio atrasado vira `503`
+  retentável (tolerância de 2 s).
+- O PostgreSQL só aceita texto puro quando a conexão discada é loopback TCP:
+  sem socket Unix, com todo `host`/`hostaddr` e o `PGHOSTADDR` em loopback,
+  e com o endereço julgado fixado. O `sdk-auth-migrate` segue a mesma regra.
+- A URL do PostgreSQL só aceita os parâmetros que o sqlx lê, e nenhum valor
+  vai para log ou mensagem.
+- O SDK monta o transporte do Redis, e a URL não consegue desligar a
+  verificação de certificado. A query da URL só aceita `protocol`.
+- Uma linha malformada do pgpass recusa a configuração (`MISCONFIGURED`), em
+  vez de ir, com a senha, para o log do sqlx.
+- Refresh e validação de acesso trocam por agora um `last_seen_at` mais de
+  2 s no futuro, então um nó adiantado não estica a inatividade.
+- Os loaders nativos não tentam pacotes de plataforma não publicados
+  (dependency confusion), e os pacotes nativos declaram `exports`: só a raiz
+  (o loader) e o `package.json` são importáveis.
+- O binário da imagem leva a própria lista de dependências (`cargo
+  auditable`). O CI varre a imagem com Trivy, que falha em HIGH ou CRITICAL
+  com correção e em segredo, e gera SBOMs dela.
+- O `cargo audit` está limpo, salvo as duas exceções do `deny.toml`.
 
 ## Controles do 0.8
 
@@ -134,6 +173,11 @@ Controles herdados das versões anteriores:
 O host deve aplicar TLS, cookies seguros, CSRF, origem confiável do endereço IP,
 política de retenção, autorização por recurso contra IDOR, redaction de logs e
 entrega segura dos eventos de email.
+Todos os nós que compartilham um store devem rodar NTP (ou chrony): a
+biblioteca tolera até 2 s de diferença entre os relógios de dois nós, e
+acima disso passos de Flow falham com `503` (ver `docs/THREAT_MODEL.md`).
+Aponte `NAPI_RS_NATIVE_LIBRARY_PATH` só para um binário que você mesmo
+compilou: o loader carrega o que estiver ali, sem conferir.
 O keyring do vault deve vir de secret manager/HSM, nunca do banco ou repositório.
 O mesmo vale para o keyring dos stores BFF; KV e chave devem ter domínios de
 acesso separados.

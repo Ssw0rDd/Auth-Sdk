@@ -213,6 +213,17 @@ impl RedisRateLimitConfig {
                 false,
             ));
         }
+        // On a TCP URL the redis crate reads only `protocol` from the query:
+        // `?db=3`, the redis-py habit, would open database 0 without a word,
+        // and installations sharing the namespace would share counters. Any
+        // other key is refused, without naming it.
+        if !query_is_supported(&parsed) {
+            return Err(AuthError::new(
+                ErrorCode::Misconfigured,
+                UNSUPPORTED_QUERY,
+                false,
+            ));
+        }
         Ok(())
     }
 
@@ -553,6 +564,15 @@ fn is_loopback(host: Option<&str>) -> bool {
     host.is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
 }
 
+const UNSUPPORTED_QUERY: &str = "Redis URL: the only query parameter supported is `protocol` (2, 3, resp2 or resp3); put the database number in the path";
+
+/// Whether every query parameter is one the redis crate reads from a TCP URL:
+/// `protocol`, with a value it accepts.
+fn query_is_supported(url: &Url) -> bool {
+    url.query_pairs()
+        .all(|(key, value)| key == "protocol" && matches!(&*value, "2" | "3" | "resp2" | "resp3"))
+}
+
 /// TLS with certificate and hostname checks for `rediss`, plain TCP for
 /// `redis` (which `validate` admits only on loopback), to the URL host and
 /// port.
@@ -577,6 +597,8 @@ fn transport(url: &Url) -> Option<ConnectionAddr> {
 
 #[cfg(test)]
 mod tests {
+    use redis::ProtocolVersion;
+
     use super::*;
 
     #[test]
@@ -641,6 +663,56 @@ mod tests {
             SecretBytes::new(vec![1_u8; 32]),
         );
         assert!(secure.validate().is_ok());
+    }
+
+    #[test]
+    fn only_the_protocol_query_parameter_is_accepted() -> Result<(), AuthError> {
+        let config = |url: &str| {
+            RedisRateLimitConfig::new(SecretString::new(url), SecretBytes::new(vec![1_u8; 32]))
+        };
+        for query in [
+            "",
+            "?",
+            "?protocol=2",
+            "?protocol=3",
+            "?protocol=resp2",
+            "?protocol=resp3",
+        ] {
+            config(&format!("rediss://cache.example.test/0{query}")).validate()?;
+        }
+        // The redis crate still reads it.
+        assert_eq!(
+            config("rediss://cache.example.test/0?protocol=resp3")
+                .connection_info()?
+                .redis_settings()
+                .protocol(),
+            ProtocolVersion::RESP3
+        );
+        for (query, unnamed) in [
+            // The redis crate would open database 0.
+            ("db=3", "db"),
+            // Ignored by the redis crate, on the safe side.
+            ("ssl_cert_reqs=none", "ssl_cert_reqs"),
+            ("protocol=3&db=3", "db"),
+            ("PROTOCOL=3", "PROTOCOL"),
+            ("protocol=RESP3", "RESP3"),
+            ("protocol=4", "protocol=4"),
+            ("S3CR3T-CANARY=1", "S3CR3T-CANARY"),
+            ("protocol=S3CR3T-CANARY", "S3CR3T-CANARY"),
+        ] {
+            let config = config(&format!("rediss://cache.example.test/0?{query}"));
+            let error = config.validate().err();
+            assert_eq!(
+                error.as_ref().map(AuthError::code),
+                Some(ErrorCode::Misconfigured),
+                "{query}"
+            );
+            let shown = error
+                .map(|error| format!("{} {error:?} {config:?}", error.message()))
+                .unwrap_or_default();
+            assert!(!shown.contains(unnamed), "{query}: {shown}");
+        }
+        Ok(())
     }
 
     #[test]

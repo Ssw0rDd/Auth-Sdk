@@ -244,6 +244,207 @@ pub async fn exercise_refresh_reuse_grace(store: Arc<dyn AuthStore>) -> Result<(
     Ok(())
 }
 
+async fn rotate(
+    service: &AuthService,
+    realm_id: RealmId,
+    token: &mut SecretString,
+) -> Result<Authentication, AuthError> {
+    let rotated = refresh(service, realm_id, token)
+        .await
+        .map_err(unexpected)?;
+    *token = refresh_token(&rotated);
+    Ok(rotated)
+}
+
+/// Nodes share the store and their clocks disagree. A `last_seen_at`
+/// stamped by a node at most `MAX_CLOCK_SKEW` ahead survives a refresh
+/// elsewhere; one further ahead gives way to the refreshing node's time, so a
+/// wrong clock cannot stretch the idle timeout.
+pub async fn exercise_refresh_last_seen_under_skew(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let t0 = start()?;
+    let idle = Duration::hours(2);
+    let config = || AuthConfig {
+        session_idle_timeout: Some(idle),
+        ..AuthConfig::default()
+    };
+    let clock = Arc::new(ManualClock::new(t0));
+    let local = service(store.clone(), clock.clone(), config())?;
+    let hour_ahead = service(
+        store.clone(),
+        Arc::new(ManualClock::new(t0 + Duration::hours(1))),
+        config(),
+    )?;
+    let second_ahead = service(
+        store,
+        Arc::new(ManualClock::new(t0 + Duration::seconds(1))),
+        config(),
+    )?;
+    let realm_id = RealmId::new();
+    let mut token = refresh_token(&sign_in(&local, realm_id).await?);
+
+    let stamped = rotate(&hour_ahead, realm_id, &mut token).await?;
+    assert_eq!(stamped.session.last_seen_at, t0 + Duration::hours(1));
+    let here = rotate(&local, realm_id, &mut token).await?;
+    assert_eq!(
+        here.session.last_seen_at, t0,
+        "an hour ahead is not trusted"
+    );
+    assert_eq!(
+        local
+            .validate_access(realm_id, &access_token(&here))
+            .await?
+            .session
+            .last_seen_at,
+        t0
+    );
+
+    rotate(&second_ahead, realm_id, &mut token).await?;
+    assert_eq!(
+        rotate(&local, realm_id, &mut token)
+            .await?
+            .session
+            .last_seen_at,
+        t0 + Duration::seconds(1),
+        "a second ahead is kept, so last_seen_at never goes back"
+    );
+    clock.advance(Duration::seconds(10))?;
+    assert_eq!(
+        rotate(&local, realm_id, &mut token)
+            .await?
+            .session
+            .last_seen_at,
+        t0 + Duration::seconds(10)
+    );
+
+    // Idle time counts from this node's refresh, not from the stamp an hour
+    // ahead that came before it.
+    rotate(&hour_ahead, realm_id, &mut token).await?;
+    rotate(&local, realm_id, &mut token).await?;
+    clock.advance(idle + Duration::seconds(1))?;
+    assert_eq!(
+        refresh(&local, realm_id, &token).await.map(|_| ()),
+        Err(ErrorCode::TokenExpired)
+    );
+    Ok(())
+}
+
+/// Access validation applies the refresh rule too. A `last_seen_at` stamped
+/// by a node at most `MAX_CLOCK_SKEW` ahead is kept; one further ahead is
+/// rewritten to the validating node's time at once, touch interval or not, so
+/// a fast node cannot stretch the idle timeout on the correct ones.
+pub async fn exercise_access_touch_under_skew(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+    let t0 = start()?;
+    let idle = Duration::hours(2);
+    let config = || AuthConfig {
+        session_idle_timeout: Some(idle),
+        ..AuthConfig::default()
+    };
+    let clock = Arc::new(ManualClock::new(t0));
+    let local = service(store.clone(), clock.clone(), config())?;
+    let hour_ahead = service(
+        store.clone(),
+        Arc::new(ManualClock::new(t0 + Duration::hours(1))),
+        config(),
+    )?;
+    let second_ahead = service(
+        store,
+        Arc::new(ManualClock::new(t0 + Duration::seconds(1))),
+        config(),
+    )?;
+    let realm_id = RealmId::new();
+    let mut token = refresh_token(&sign_in(&local, realm_id).await?);
+    let validating = &local;
+    let last_seen = |authentication: &Authentication| {
+        let access = access_token(authentication);
+        async move {
+            validating
+                .validate_access(realm_id, &access)
+                .await
+                .map(|validated| validated.session.last_seen_at)
+        }
+    };
+
+    let near = rotate(&second_ahead, realm_id, &mut token).await?;
+    assert_eq!(
+        last_seen(&near).await?,
+        t0 + Duration::seconds(1),
+        "a second ahead is kept, so last_seen_at never goes back"
+    );
+
+    let far = rotate(&hour_ahead, realm_id, &mut token).await?;
+    assert_eq!(far.session.last_seen_at, t0 + Duration::hours(1));
+    clock.advance(Duration::minutes(1))?;
+    assert_eq!(
+        last_seen(&far).await?,
+        t0 + Duration::minutes(1),
+        "an hour ahead is not trusted"
+    );
+    // Stored, not only returned: within the touch interval it reads back.
+    assert_eq!(last_seen(&far).await?, t0 + Duration::minutes(1));
+
+    clock.advance(idle + Duration::seconds(1))?;
+    assert_eq!(
+        refresh(&local, realm_id, &token).await.map(|_| ()),
+        Err(ErrorCode::TokenExpired)
+    );
+    Ok(())
+}
+
+/// A refresh token consumed by a node whose clock runs far ahead gets no
+/// retry window elsewhere: presenting it again revokes the family. Up to
+/// `MAX_CLOCK_SKEW` ahead, the window still applies.
+pub async fn exercise_refresh_reuse_grace_under_skew(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let t0 = start()?;
+    let config = || AuthConfig {
+        refresh_reuse_grace: Some(Duration::seconds(30)),
+        ..AuthConfig::default()
+    };
+    let local = service(store.clone(), Arc::new(ManualClock::new(t0)), config())?;
+    let hour_ahead = service(
+        store.clone(),
+        Arc::new(ManualClock::new(t0 + Duration::hours(1))),
+        config(),
+    )?;
+    let second_ahead = service(
+        store,
+        Arc::new(ManualClock::new(t0 + Duration::seconds(1))),
+        config(),
+    )?;
+    let realm_id = RealmId::new();
+
+    let original = refresh_token(&sign_in(&local, realm_id).await?);
+    refresh(&second_ahead, realm_id, &original)
+        .await
+        .map_err(unexpected)?;
+    let retried = refresh(&local, realm_id, &original)
+        .await
+        .map_err(unexpected)?;
+    refresh(&local, realm_id, &refresh_token(&retried))
+        .await
+        .map_err(unexpected)?;
+
+    let original = refresh_token(&login(&local, realm_id).await?);
+    let ahead = refresh(&hour_ahead, realm_id, &original)
+        .await
+        .map_err(unexpected)?;
+    assert_eq!(
+        refresh(&local, realm_id, &original).await.map(|_| ()),
+        Err(ErrorCode::TokenReused),
+        "a consumed_at an hour ahead is outside the retry window"
+    );
+    assert_eq!(
+        refresh(&hour_ahead, realm_id, &refresh_token(&ahead))
+            .await
+            .map(|_| ()),
+        Err(ErrorCode::SessionRevoked)
+    );
+    Ok(())
+}
+
 /// Without a grace window, a second use is reuse even right away.
 pub async fn exercise_refresh_reuse_without_grace(
     store: Arc<dyn AuthStore>,
@@ -504,6 +705,9 @@ session_tests! {
     idle_timeout => exercise_session_idle_timeout,
     reuse_grace => exercise_refresh_reuse_grace,
     reuse_without_grace => exercise_refresh_reuse_without_grace,
+    last_seen_under_skew => exercise_refresh_last_seen_under_skew,
+    access_touch_under_skew => exercise_access_touch_under_skew,
+    reuse_grace_under_skew => exercise_refresh_reuse_grace_under_skew,
     parallel_refresh => exercise_parallel_refresh_single_winner,
     purge_expired => exercise_purge_expired,
     logout_with_expired_access => exercise_logout_with_expired_access,

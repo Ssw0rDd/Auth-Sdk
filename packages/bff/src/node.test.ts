@@ -912,4 +912,42 @@ describe('busy native backend', () => {
     await expect(flows.advance(flowId, 0, 'identify')).rejects.toBeInstanceOf(ServiceBusyError)
     await expect(flows.cancel(flowId, 0)).rejects.toThrow(/^CONFLICT:authentication flow changed$/u)
   })
+
+  it('passes a Flow clock behind the last writer through as is, not as a rejection', async () => {
+    const behind = 'DEPENDENCY_UNAVAILABLE:authentication flow clock is behind'
+    const flows = createNodeAuthFlowBackend({
+      realmId: 'realm-1',
+      service: {
+        advanceAuthFlow: fail(behind),
+        cancelAuthFlow: fail(behind),
+        loginInFlow: fail(behind),
+        completeLoginInFlow: fail(behind),
+        loginInFlowIdempotent: fail(behind),
+        completeLoginInFlowIdempotent: fail(behind),
+      } as unknown as Parameters<typeof createNodeAuthFlowBackend>[0]['service'],
+      plan: () => [{ kind: 'identify' as const }],
+    })
+    const credentials = { email: 'owner@example.com', password: 'secret', rememberMe: false }
+    const second = {
+      challengeToken: 'challenge_0123456789abcdefghijklmnopqrstuvwxyzABC',
+      method: 'totp' as const,
+      proof: '123456',
+      trustDevice: false,
+    }
+    const retryKey = 'r'.repeat(43)
+    const calls = [
+      () => flows.advance(flowId, 0, 'identify'),
+      () => flows.cancel(flowId, 0),
+      () => flows.password!(flowId, 0, credentials),
+      () => flows.completeSecondFactor!(flowId, 1, second),
+      () => flows.passwordIdempotent!(flowId, 0, retryKey, credentials),
+      () => flows.completeSecondFactorIdempotent!(flowId, 1, retryKey, second),
+    ]
+    for (const call of calls) {
+      const error = await call().catch((caught: unknown) => caught)
+      expect(error).not.toBeInstanceOf(InvalidInputError)
+      expect(error).not.toBeInstanceOf(ServiceBusyError)
+      expect((error as Error).message).toBe(behind)
+    }
+  })
 })

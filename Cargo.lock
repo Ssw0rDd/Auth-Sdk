@@ -3128,6 +3128,7 @@ dependencies = [
  "sdk-auth-types",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "url",
 ]
@@ -3152,6 +3153,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "etcetera",
+ "log",
  "sdk-auth-authorization",
  "sdk-auth-core",
  "sdk-auth-crypto",
@@ -3241,6 +3244,7 @@ dependencies = [
  "sha1",
  "tempfile",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

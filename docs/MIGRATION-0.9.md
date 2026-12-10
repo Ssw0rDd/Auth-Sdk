@@ -157,6 +157,12 @@ login em popup e lê `window.opener` de outra origem: o COOP corta esse vínculo
 **O que fazer.** Confirme que o host público só atende por `https` antes do
 deploy. Use `includeSubDomains` só quando todos os subdomínios já forem `https`.
 
+O HSTS vai nas respostas do SDK: o router de browser do `sdk-auth-axum`, o BFF
+e o `sdk-auth-server`. O navegador o aplica ao host inteiro depois da primeira
+resposta, mas uma visita que nunca passa por uma rota do SDK não o recebe. Para
+cobrir as rotas do seu app, mande o mesmo valor nelas
+(`BrowserConfig::strict_transport_security()` no axum) ou no proxy.
+
 ## Servidor: chave de network-hash obrigatória
 
 **O que muda.** O `sdk-auth-server` não sobe sem
@@ -210,7 +216,9 @@ origem `https` sempre exige a chave, mesmo com essa flag.
   disso, tira porta, colchetes e zone id, como o servidor faz ao ler o socket
   e o `X-Forwarded-For` (`[fe80::1%eth0]:443` vira `fe80::/64`;
   `203.0.113.7:443` vira `203.0.113.7`). Para o comportamento antigo, passe
-  `{ groupIpv6By64: false }`.
+  `{ groupIpv6By64: false }`. Um IPv6 com porta e sem colchetes
+  (`::ffff:203.0.113.7:51234`) passa a lançar `invalid network address`, em
+  vez de virar um balde só dele: escreva `[v6]:porta`.
 
 **Quem é afetado.**
 
@@ -220,6 +228,8 @@ origem `https` sempre exige a chave, mesmo com essa flag.
   `guardUnavailable`. Alerte quando ele aparecer.
 - Redis sem TLS fora do loopback, inclusive `redis://host` com
   `socket: { tls: true }`: escreva `rediss://`.
+- Quem entrega ao `networkHash` um IPv6 com porta sem colchetes: corrija o
+  formato, ou a chamada lança.
 - Clientes IPv6, e endereços que chegavam com porta: a impressão de rede muda
   uma vez, então os contadores por rede e o estado da verificação humana
   desses clientes recomeçam do zero.
@@ -229,6 +239,18 @@ agrupava por `/64` antes de chamar `networkHash`, o resultado só se mantém
 se o valor estava escrito exatamente como `2001:db8:1:2::/64` (com o sufixo
 `/64` e sem zeros à esquerda). Outra grafia, como `2001:db8:1:2::`, passa a
 dar outra impressão; nesse caso, entregue o endereço cru.
+
+## BFF: `verifyWebhook` recusa tolerância inválida
+
+**O que muda.** `verifyWebhook` lança `TypeError` quando `toleranceSeconds`
+não é um inteiro de 0 a 3600, ou quando `now()` não devolve um número
+finito. Antes, um `NaN` desligava a checagem de horário, e uma assinatura
+antiga passava. Sem a opção, a tolerância continua 300 s.
+
+**Quem é afetado.** Quem lê a tolerância de configuração sem validar: uma
+variável vazia vira `NaN`.
+
+**O que fazer.** Valide o número na inicialização, ou não passe a opção.
 
 ## Pacotes nativos: erro claro quando falta o binário
 
@@ -243,14 +265,53 @@ original fica em `cause`. Os
 pacotes empacotam só binários com nome de plataforma
 (`sdk-auth-node.<plataforma>.node`).
 
-**Quem é afetado.** Quem importava `@sdk-auth/node/index.js` pelo caminho: siga
-importando `@sdk-auth/node`.
+**Quem é afetado.** Quem importava `@sdk-auth/node/index.js` (ou
+`@sdk-auth/oauth-node/index.js`) pelo caminho. Os dois pacotes declaram
+`exports` com só a raiz e o `package.json`, então esse import falha com
+`ERR_PACKAGE_PATH_NOT_EXPORTED`: importe `@sdk-auth/node`.
+
+**Também muda.** Os loaders deixam de procurar pacotes por plataforma
+(`@sdk-auth/node-<plataforma>`, `@sdk-auth/oauth-node-<plataforma>` e o pacote
+WASI). Nenhum deles foi publicado, e quem registrasse um desses nomes teria
+o próprio código nativo carregado. Agora só valem arquivos ao lado do
+`index.js` (os `.node` e um `<nome>.wasi.cjs`, que os pacotes não trazem) e o
+`NAPI_RS_NATIVE_LIBRARY_PATH`. O `npm run build` dos dois
+pacotes passa por `scripts/release/build-native.mjs`, que gera o loader e
+remove esses `require`. Um `napi build` chamado direto devolve o loader
+antigo, e o `npm test` falha.
+
+Quem instalou por conta própria um pacote de plataforma com um desses nomes
+deve apontar `NAPI_RS_NATIVE_LIBRARY_PATH` para o `.node` ou copiá-lo para a
+pasta do pacote.
 
 ## `sdk-auth-migrate`: uso em argumento inválido
 
 **O que muda.** Com argumentos inválidos, o `sdk-auth-migrate` imprime o uso no
 stderr e sai com código 2, sem tocar em nenhum banco. Antes ele saía com 1 e
 `migration failed: invalid_input`.
+
+## PostgreSQL: texto puro só com a conexão inteira em loopback
+
+**O que muda.** Com `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST` (ou
+`--allow-insecure-localhost` no `sdk-auth-migrate`), a 0.8 olhava só o host
+da URL. A 0.9 julga a conexão que o sqlx vai abrir e recusa com
+`MISCONFIGURED` quando:
+- a conexão usa socket Unix: um `host=/var/run/postgresql`, um host com `/`
+  ou `%2F`, ou uma URL sem host;
+- algum `host=` ou `hostaddr=` da URL não é de loopback, mesmo que um valor
+  posterior o sobrescreva;
+- `PGHOSTADDR` traz um IP fora do loopback.
+
+O endereço julgado fica fixado nas opções. Com TLS, que é o padrão, nada
+muda. O `sdk-auth-migrate` passa a decidir pelo mesmo código do adapter,
+`PostgresConfig::connect_options()`, que agora é público. O `Debug` das
+opções devolvidas mostra a senha, então não registre esse valor.
+
+**Quem é afetado.** Ambientes de desenvolvimento que usam socket Unix ou
+`PGHOSTADDR` junto com o sinalizador de texto puro.
+
+**O que fazer.** Use `postgres://usuario@127.0.0.1:5432/banco` (ou `[::1]`),
+sem `host=` de socket, e tire ou ajuste o `PGHOSTADDR`.
 
 ## PostgreSQL: só os parâmetros de URL que o sqlx lê
 
@@ -305,3 +366,92 @@ Vale para tudo que conecta pelo `sdk-auth-postgres`: `PostgresAuthStore`,
 
 **O que fazer.** Tire da URL os parâmetros que a mensagem citar. Para um
 `search_path` próprio, use `options=-c search_path=...` (codificado na URL).
+
+## Redis: só `protocol` na query da URL
+
+**O que muda.** O rate limiter Redis e o blob store do axum aceitam na query
+só `protocol` (`2`, `3`, `resp2` ou `resp3`). Qualquer outra chave dá
+`MISCONFIGURED`, sem repetir o nome dela. O crate `redis` lê o número do banco
+só do caminho: um `?db=3` abria o banco 0 sem aviso, e duas instalações com o
+mesmo `namespace` passavam a dividir contadores. Uma URL com fragmento também
+dá `MISCONFIGURED`: o crate lia `rediss://...#insecure` como "não verificar o
+certificado".
+
+**Quem é afetado.** URLs Redis com query, como `?db=3` ou `?ssl_cert_reqs=...`,
+ou com fragmento.
+
+**O que fazer.** Ponha o banco no caminho (`rediss://host:6380/3`) e tire as
+outras chaves. A verificação de certificado não se desliga pela URL.
+
+## PostgreSQL: pgpass com linha malformada recusa a configuração
+
+**O que muda.** Sem senha na URL, no parâmetro `password` e em `PGPASSWORD`, o
+sqlx lê o pgpass (`PGPASSFILE` e depois `~/.pgpass`, ou
+`%APPDATA%\postgresql\pgpass.conf` no Windows). Ele registrava em WARN, com a
+senha, cada linha que não conseguia ler. A 0.9 confere esses arquivos antes e
+recusa com `MISCONFIGURED` quando uma linha está malformada, mesmo uma de
+outro host. Um aviso no log dá o número da linha, nunca o texto. O
+`PGHOSTADDR` também é relido depois do parse: se mudar no meio, o texto puro é
+recusado.
+
+**Quem é afetado.** Quem usa pgpass com alguma linha fora do formato
+`host:porta:banco:usuário:senha` (com `\:` e `\\` como escapes).
+
+**O que fazer.** Corrija ou apague a linha indicada; comentários começam com
+`#` na primeira coluna.
+
+## Dependências com advisories
+
+**O que muda.** O `Cargo.lock` da 0.9 sobe:
+- `quinn-proto` para 0.11.19 (RUSTSEC-2026-0523 e RUSTSEC-2026-0524);
+- `quinn-udp` para 0.5.16 (RUSTSEC-2026-0538);
+- `rustix` para 1.1.6 (RUSTSEC-2026-0486);
+- `serde`, `serde_core` e `serde_derive` para 1.0.230, porque a 1.0.229 foi
+  retirada.
+
+Os dois do quinn chegam pelo `reqwest`.
+
+**Quem é afetado.** Quem depende dos crates pelo git ou por caminho: o seu
+`Cargo.lock` não muda sozinho.
+
+**O que fazer.** Rode
+`cargo update -p quinn-proto -p quinn-udp -p rustix -p serde -p serde_core -p serde_derive`
+e confira com `cargo audit` ou `cargo deny check advisories`.
+
+## Relógios entre nós: passo de Flow atrasado vira `503` retentável
+
+**O que muda.** Cada nó data Flows e sessões com o próprio relógio. A 0.9
+aceita até 2 s de diferença entre dois nós (`MAX_CLOCK_SKEW`, no core):
+
+- Um passo de Flow (avançar, cancelar, senha, segundo fator) num nó até 2 s
+  atrás do nó que fez o passo anterior agora passa. O Flow guarda o horário
+  mais recente. Antes, falhava com `INVALID_INPUT`, não retentável.
+- Mais atrás que isso, o passo falha com `DEPENDENCY_UNAVAILABLE`,
+  `retryable = true` e a mensagem "authentication flow clock is behind". O
+  BFF responde `503 temporarily_unavailable`, como o `sdk-auth-axum` faria
+  com o mesmo código (ele não tem rotas de Flow). O Flow, a
+  sessão e o código do segundo fator ficam como estavam. O processo registra
+  no máximo um aviso por minuto, só com números de tempo, a operação e o
+  realm.
+- O refresh e a validação de acesso mantêm um `last_seen_at` até 2 s à
+  frente e trocam um mais à frente pelo próprio horário. Um `consumed_at` mais de 2 s no futuro fica
+  fora da janela de reuso do refresh.
+- Ao conectar, o `PostgresAuthStore` compara uma vez o relógio do nó com o do
+  banco. Ele avisa no log quando a diferença passa de 1 s mais metade da ida
+  e volta. A comparação roda em segundo plano e nunca falha a conexão.
+
+**Quem é afetado.**
+- Quem roda mais de um nó sem NTP.
+- Quem tratava pelo código o erro de um passo de Flow: nesse caso,
+  `INVALID_INPUT` deixa de aparecer. No Node, o erro chega como
+  `DEPENDENCY_UNAVAILABLE:authentication flow clock is behind`.
+- Quem implementa `SessionStore` por conta própria: o `authenticate_access`
+  também precisa reescrever um `last_seen_at` mais de 2 s à frente
+  (`SessionCheck::touches` faz a conta).
+
+**O que fazer.**
+- Rode NTP ou chrony em todos os nós que compartilham o store.
+- Trate `DEPENDENCY_UNAVAILABLE` com `retryable = true` como "tente de novo".
+- Um nó mais de 2 s adiantado faz os outros recusarem com `503` os Flows que
+  ele tocou, e o aviso aparece nos nós certos. Corrija o relógio do nó
+  adiantado: o aviso não diz qual dos dois está errado.

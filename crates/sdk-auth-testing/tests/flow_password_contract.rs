@@ -554,8 +554,9 @@ where
         Err(ErrorCode::Conflict)
     ));
     // The service advanced this Flow on the real clock, so a cancel stamped
-    // from the fixed `now` would predate it (`InvalidInput`) once the steps
-    // above take longer than the offset, as they do under load.
+    // from the fixed `now` would predate it by more than `MAX_CLOCK_SKEW`
+    // (refused as a clock behind) once the steps above take that long, as
+    // they do under load.
     store
         .mutate_auth_flow(MutateAuthFlow {
             realm_id,

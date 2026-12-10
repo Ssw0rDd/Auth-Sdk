@@ -26,6 +26,13 @@
   "license": "MIT OR Apache-2.0",
   "main": "loader.cjs",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./loader.cjs"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "loader.cjs",
     "index.js",
@@ -38,7 +45,7 @@
   "scripts": {
     "build": "node ../../scripts/release/build-native.mjs",
     "build:ci": "node ../../scripts/release/build-native.mjs -- --locked",
-    "test": "node test/loader.cjs && node test/smoke.cjs && node test/flow.cjs && node test/connect-input.cjs && node --test test/account-security.cjs test/hash-options.cjs test/no-platform-requires.cjs",
+    "test": "node test/loader.cjs && node test/smoke.cjs && node test/flow.cjs && node test/connect-input.cjs && node --test test/account-security.cjs test/hash-options.cjs test/no-platform-requires.cjs test/loader-specifiers.cjs test/build-native.cjs test/exports.cjs",
     "test:postgres": "node test/postgres-lifecycle.cjs"
   },
   "devDependencies": {
