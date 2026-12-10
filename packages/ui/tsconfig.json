@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "types": ["vitest/globals"]
   },
-  "include": ["src", "vite.config.ts"]
+  "include": ["src", "vite.config.ts", "squeeze-lit-css.ts", "squeeze-lit-css.test.ts"]
 }

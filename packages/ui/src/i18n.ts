@@ -124,17 +124,27 @@ const loaders: Partial<Record<SdkAuthLocale, (extra: boolean) => Promise<Catalog
 
 let currentLocale: SdkAuthLocale = 'pt-BR'
 let wanted: SdkAuthLocale = 'pt-BR'
-let overrides: Record<string, string> = {}
+// Overrides of the locale being switched to; they become active with it.
+let pendingOverrides: Record<string, string> = {}
+let activeOverrides: Record<string, string> = {}
 let extraRegistered = false
 let active: SdkAuthMessages = ptBRBase as SdkAuthMessages
 let version = 0
 const listeners = new Set<() => void>()
 
-function apply(): void {
-  currentLocale = wanted
-  active = Object.freeze({ ...catalogs[wanted], ...overrides }) as SdkAuthMessages
+// pt-BR sits under every locale: a key the loaded catalog lacks (English still
+// loading, or failed to load, or without the texts of an extra screen) shows
+// in Portuguese instead of nothing.
+function publish(): void {
+  active = Object.freeze({ ...catalogs['pt-BR'], ...catalogs[currentLocale], ...activeOverrides }) as SdkAuthMessages
   version += 1
   for (const listener of [...listeners]) listener()
+}
+
+function apply(): void {
+  currentLocale = wanted
+  activeOverrides = pendingOverrides
+  publish()
 }
 
 async function load(locale: SdkAuthLocale): Promise<void> {
@@ -154,18 +164,24 @@ export function registerExtraMessages(pt: Catalog): void {
   if (extraRegistered) return
   extraRegistered = true
   Object.assign(catalogs['pt-BR'], pt)
-  if (wanted === 'pt-BR') apply()
-  else if (loadedWith[wanted] === false) void load(wanted)
+  publish()
+  // The locale on screen keeps its own texts; the new keys fall back to pt-BR
+  // until the catalog that carries them arrives. A failed load changes nothing.
+  if (loadedWith[wanted] === false) load(wanted).catch(() => {})
 }
 
 /**
  * Switches every SDK-Auth component to `locale`. Mounted components re-render
- * right away. `overrides` replace individual texts of that locale (unknown
- * keys and non-string values are ignored); a later call without overrides
- * drops them. Messages a connector received through its options still win.
+ * right away. `overrides` replace individual texts of that locale (keys that
+ * are not shaped like a message key and non-string values are ignored; an
+ * unknown key of that shape is kept but no component reads it); a later call
+ * without overrides drops them. Messages a connector received through its options still win.
  * `pt-BR` applies at once. `en` applies when its catalog has loaded (the first
  * time only): the returned promise settles then and the components keep their
- * texts until then.
+ * texts until then. The promise rejects when the catalog chunk fails to load
+ * (offline, 404 after a deploy, CSP); the texts stay as they were, with pt-BR
+ * under any missing key, and a later call tries again. Await it or add a
+ * `.catch`.
  */
 export function setSdkAuthLocale(locale: SdkAuthLocale, texts?: Partial<SdkAuthMessages>): Promise<void> {
   if (!Object.hasOwn(catalogs, locale)) throw new TypeError('unsupported SDK-Auth locale')
@@ -175,7 +191,7 @@ export function setSdkAuthLocale(locale: SdkAuthLocale, texts?: Partial<SdkAuthM
       if (/^[a-z][A-Za-z]*\.[A-Za-z0-9_.]+$/u.test(key) && typeof value === 'string') next[key] = value
     }
   }
-  overrides = next
+  pendingOverrides = next
   wanted = locale
   if (ready(locale)) {
     apply()
@@ -189,11 +205,15 @@ export function getSdkAuthLocale(): SdkAuthLocale {
   return currentLocale
 }
 
+// Never undefined: a key no catalog has yet (a screen whose module has not
+// registered its texts) reads as an empty text.
+const lookup = (key: SdkAuthMessageKey): string => (active as Readonly<Record<string, string | undefined>>)[key] ?? ''
+
 const PLACEHOLDER = /\{([A-Za-z][A-Za-z0-9_]*)\}/gu
 
 /** Text for `key` in the current locale, with `{name}` placeholders filled from `params`. */
 export function msg(key: SdkAuthMessageKey, params?: Readonly<Record<string, string | number>>): string {
-  const text = active[key]
+  const text = lookup(key)
   if (params === undefined) return text
   return text.replace(PLACEHOLDER, (match, name: string) =>
     Object.hasOwn(params, name) ? String(params[name]) : match,
@@ -205,7 +225,7 @@ export function msg(key: SdkAuthMessageKey, params?: Readonly<Record<string, str
  * (for example `<strong>`) into a placeholder. Text parts stay plain text.
  */
 export function msgParts(key: SdkAuthMessageKey, params: Readonly<Record<string, unknown>>): unknown[] {
-  const text = active[key]
+  const text = lookup(key)
   const parts: unknown[] = []
   let last = 0
   for (const match of text.matchAll(PLACEHOLDER)) {

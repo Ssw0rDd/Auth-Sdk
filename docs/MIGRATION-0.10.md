@@ -67,3 +67,16 @@ exportação mudou de lugar.
 - **`@sdk-auth/browser`:** os métodos de conta, MFA, passkeys e sessões do
   `BrowserAuthClient` carregam seu código na primeira chamada. Todos já eram
   assíncronos; as assinaturas não mudam.
+- **`@sdk-auth/ui`:** a promise de `setSdkAuthLocale('en')` rejeita quando o
+  chunk do inglês não carrega (offline, 404 depois de um deploy, CSP). Os
+  textos ficam como estavam, com o pt-BR no lugar de qualquer chave ausente, e
+  uma nova chamada tenta de novo. Use `await` dentro de `try`/`catch` ou
+  acrescente `.catch`; sem isso o navegador registra uma rejeição não tratada.
+- **Chunks com hash e a sua política de segurança.** Os chunks carregados em
+  execução (`@sdk-auth/browser`: núcleo e conta; `@sdk-auth/ui`: `i18n-en*`,
+  `i18n-extra` e as telas) têm o hash no nome. A integridade de sub-recurso
+  (SRI) do `<script>` do seu CDN cobre só o arquivo de entrada, não esses
+  chunks. Se você serve o pacote por CDN, publique todos os arquivos da mesma
+  versão no mesmo caminho, e garanta que a CSP (`script-src`) permita essas
+  URLs. Com bundler (Vite, webpack, Rollup) os chunks saem no build do app e
+  entram na sua CSP e no seu SRI como o resto.
