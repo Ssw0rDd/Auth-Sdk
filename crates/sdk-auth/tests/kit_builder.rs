@@ -519,6 +519,7 @@ mod providers {
 
     const SECRET: &str = "client-secret-for-tests";
     const REDIRECT: &str = "https://app.example.com/auth/oauth/callback";
+    #[cfg(any(feature = "apple", feature = "github"))]
     const PLAINTEXT_REDIRECT: &str = "http://app.example.com/auth/oauth/callback";
 
     /// A builder without a store: a provider that passed validation lets the
