@@ -112,6 +112,8 @@ jobs:
       - run: npm run bff:build
       - run: npm run browser:build
       - run: npm run ui:build
+      - name: Verify the built BFF dist (error classes, shipped chunks, lazy routes, missing chunk)
+        run: node scripts/verify-bff-dist.mjs
       - name: Gzip budget of every published entry point
         run: npm run bundle:budget
       - name: Every TypeScript tarball ships the files its package.json declares
