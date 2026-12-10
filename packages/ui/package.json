@@ -168,7 +168,8 @@
     "./theme.css": "./dist/theme.css",
     "./theme-tokens": {
       "types": "./dist/theme-tokens.d.ts"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "build": "vite build && tsc -p tsconfig.build.json --emitDeclarationOnly",

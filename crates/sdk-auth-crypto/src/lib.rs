@@ -1,4 +1,5 @@
 //! Cryptographic primitives with opinionated safe defaults.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod executor;
 #[cfg(feature = "tokio")]

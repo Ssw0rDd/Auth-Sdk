@@ -1,4 +1,5 @@
 //! Server-side OAuth 2.0 and OpenID Connect provider adapters.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use async_trait::async_trait;
 use sdk_auth_core::{EmailEvidenceGrade, VerifiedFederatedClaims};

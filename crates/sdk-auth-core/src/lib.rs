@@ -2,6 +2,7 @@
 //!
 //! Hosts provide storage and cryptographic adapters. The core owns validation,
 //! state transitions, token rotation, realm isolation, and security events.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod blocking;
 mod config;

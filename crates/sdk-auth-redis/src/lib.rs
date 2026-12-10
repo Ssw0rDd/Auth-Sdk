@@ -4,6 +4,7 @@
 //! Identity, sessions and authorization remain in the primary transactional
 //! store. Redis failures are fail-closed and never silently fall back to a
 //! process-local counter.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{
     fmt,

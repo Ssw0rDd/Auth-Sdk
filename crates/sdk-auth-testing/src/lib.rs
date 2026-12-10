@@ -1,4 +1,5 @@
 //! Deterministic fixtures shared by SDK-Auth adapter contract tests.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 // The contract files below refer to this crate by name, as they do when they
 // are compiled as this crate's own integration tests.

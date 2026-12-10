@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-types"
 description = "Validated domain types for SDK-Auth"
+readme = "README.md"
+keywords = ["authentication", "types", "validation", "newtype"]
+categories = ["authentication", "data-structures"]
+documentation = "https://docs.rs/sdk-auth-types"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -17,6 +21,10 @@ sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
 serde.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 zeroize.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

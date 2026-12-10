@@ -2,6 +2,7 @@
 //!
 //! This crate performs no I/O. Persistence and credential orchestration remain
 //! behind ports owned by `sdk-auth-core`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{collections::HashSet, fmt};
 

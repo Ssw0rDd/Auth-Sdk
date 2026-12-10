@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-crypto"
 description = "Password hashing and opaque token primitives for SDK-Auth"
+readme = "README.md"
+keywords = ["password-hashing", "argon2", "tokens", "authentication", "security"]
+categories = ["cryptography", "authentication"]
+documentation = "https://docs.rs/sdk-auth-crypto"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -28,6 +32,10 @@ tokio = ["dep:tokio"]
 
 [dev-dependencies]
 tokio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

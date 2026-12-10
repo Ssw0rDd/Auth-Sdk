@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-node"
 description = "N-API binding for the server-side SDK-Auth service"
+readme = "README.md"
+keywords = ["napi", "nodejs", "authentication", "session", "binding"]
+categories = ["authentication", "api-bindings"]
+documentation = "https://docs.rs/sdk-auth-node"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -50,3 +54,7 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

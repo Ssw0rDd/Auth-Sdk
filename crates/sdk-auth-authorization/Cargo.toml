@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-authorization"
 description = "Validated authorization domain types and pure RBAC evaluation for SDK-Auth"
+readme = "README.md"
+keywords = ["authorization", "rbac", "access-control", "authentication"]
+categories = ["authentication", "data-structures"]
+documentation = "https://docs.rs/sdk-auth-authorization"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -27,6 +31,10 @@ proptest.workspace = true
 [[bench]]
 name = "rbac"
 harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

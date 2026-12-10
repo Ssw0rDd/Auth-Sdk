@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-validation"
 description = "Composable synchronous and asynchronous validators for SDK-Auth"
+readme = "README.md"
+keywords = ["validation", "authentication", "input", "sanitize"]
+categories = ["authentication", "parsing"]
+documentation = "https://docs.rs/sdk-auth-validation"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -23,6 +27,10 @@ uuid.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tokio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

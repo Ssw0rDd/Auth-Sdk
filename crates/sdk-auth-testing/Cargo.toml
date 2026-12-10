@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-testing"
 description = "Deterministic fixtures and contract helpers for SDK-Auth"
+readme = "README.md"
+keywords = ["testing", "fixtures", "authentication", "contract-tests"]
+categories = ["authentication", "development-tools"]
+documentation = "https://docs.rs/sdk-auth-testing"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -38,6 +42,10 @@ sdk-auth-validation = { path = "../sdk-auth-validation", version = "=0.9.0" }
 serde_json.workspace = true
 sha1.workspace = true
 tracing-subscriber.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
