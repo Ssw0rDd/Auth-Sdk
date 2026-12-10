@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign in</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 26rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+      label, input, button { display: block; margin: 0.4rem 0; }
+      input:not([type='checkbox']) { width: 100%; padding: 0.5rem; box-sizing: border-box; }
+      label:has(input[type='checkbox']) input { display: inline; }
+      button { padding: 0.5rem 1rem; }
+      [role='alert'] { color: #8a0000; min-height: 1.5em; }
+      [aria-invalid='true'] { border: 2px solid #8a0000; }
+      h1:focus { outline: none; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <form id="sign-in" novalidate>
+        <h1 tabindex="-1">Sign in</h1>
+        <p role="alert" tabindex="-1"></p>
+
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="username"
+               inputmode="email" autocapitalize="none" spellcheck="false" required>
+
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password"
+               autocomplete="current-password" required>
+
+        <label><input name="remember" type="checkbox"> Keep me signed in on this device</label>
+
+        <button type="submit">Sign in</button>
+        <button type="button" id="passkey">Sign in with a passkey</button>
+        <a href="#forgot" data-go="forgot">Forgot your password?</a>
+        <a href="#sign-up" data-go="sign-up">Create an account</a>
+      </form>
+
+      <form id="second-factor" hidden>
+        <h1 tabindex="-1">Enter your code</h1>
+        <p role="alert" tabindex="-1"></p>
+        <label for="code">Code from your authenticator app, or a recovery code</label>
+        <input id="code" name="code" autocomplete="one-time-code" inputmode="numeric" required>
+        <button type="submit">Continue</button>
+      </form>
+
+      <form id="sign-up" hidden novalidate>
+        <h1 tabindex="-1">Create your account</h1>
+        <p role="alert" tabindex="-1"></p>
+        <label for="new-email">Email</label>
+        <input id="new-email" name="email" type="email" autocomplete="email" required>
+        <label for="new-password">Password</label>
+        <input id="new-password" name="password" type="password"
+               autocomplete="new-password" aria-describedby="password-hint" required>
+        <p id="password-hint">Use at least 12 characters. A long phrase is easier to remember than a short mix.</p>
+        <button type="submit">Create account</button>
+        <a href="#sign-in" data-go="sign-in">I already have an account</a>
+      </form>
+
+      <section id="check-email" hidden>
+        <h1 tabindex="-1">Check your email</h1>
+        <p>Check your email to confirm the address.</p>
+      </section>
+
+      <section id="verified" hidden>
+        <h1 tabindex="-1">Email confirmed</h1>
+        <p><a href="./">Sign in</a></p>
+      </section>
+
+      <section id="link-failed" hidden>
+        <h1 tabindex="-1">This link did not work</h1>
+        <p id="link-failed-alert" role="alert"></p>
+        <p><a href="./">Back to sign in</a></p>
+      </section>
+
+      <form id="forgot" hidden novalidate>
+        <h1 tabindex="-1">Reset your password</h1>
+        <p role="alert" tabindex="-1"></p>
+        <label for="forgot-email">Email</label>
+        <input id="forgot-email" name="email" type="email" autocomplete="email" required>
+        <button type="submit">Send the link</button>
+        <a href="#sign-in" data-go="sign-in">Back to sign in</a>
+      </form>
+
+      <section id="reset-sent" hidden>
+        <h1 tabindex="-1">Check your email</h1>
+        <p>If that address has an account, we sent a link.</p>
+      </section>
+
+      <form id="reset" hidden novalidate>
+        <h1 tabindex="-1">Choose a new password</h1>
+        <p role="alert" tabindex="-1"></p>
+        <label for="reset-password">New password</label>
+        <input id="reset-password" name="password" type="password"
+               autocomplete="new-password" required>
+        <button type="submit">Set the password</button>
+      </form>
+
+      <section id="reset-done" hidden>
+        <h1 tabindex="-1">Password changed</h1>
+        <p>Every session was signed out. <a href="./">Sign in</a></p>
+      </section>
+
+      <section id="signed-in" hidden>
+        <h1 tabindex="-1">You are signed in</h1>
+        <p>Signed in as <output id="who"></output></p>
+        <button type="button" id="sign-out">Sign out</button>
+      </section>
+    </main>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

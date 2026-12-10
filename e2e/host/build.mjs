@@ -28,3 +28,24 @@ await build({
   logLevel: 'warning',
 })
 copyFileSync(dist('ui', 'theme.css'), join(out, 'theme.css'))
+
+// The headless example, once with each flavor of its auth file: src/auth.ts
+// re-exports './auth-client.js', and the fetch flavor swaps that one file.
+const example = join(root, 'examples', 'headless-login')
+for (const flavor of ['headless', 'headless-fetch']) {
+  mkdirSync(join(out, flavor), { recursive: true })
+  await build({
+    entryPoints: [join(example, 'src', 'main.ts')],
+    outfile: join(out, flavor, 'main.js'),
+    bundle: true,
+    format: 'esm',
+    target: 'es2022',
+    alias: { '@sdk-auth/browser': dist('browser', 'index.js') },
+    plugins:
+      flavor === 'headless-fetch'
+        ? [{ name: 'fetch-flavor', setup: (b) => b.onResolve({ filter: /^[.][/]auth-client[.]js$/ }, () => ({ path: join(example, 'src', 'auth-fetch.ts') })) }]
+        : [],
+    logLevel: 'warning',
+  })
+  copyFileSync(join(example, 'index.html'), join(out, flavor, 'index.html'))
+}

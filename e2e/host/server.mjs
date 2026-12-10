@@ -37,8 +37,9 @@ const key = () => randomBytes(32).toString('base64')
 
 /** email -> verification tokens not yet taken. */
 const mailbox = new Map()
-function deliver(email, token) {
-  mailbox.set(email, [...(mailbox.get(email) ?? []), token])
+function deliver(email, token, type = 'email_verification') {
+  const slot = `${type}:${email}`
+  mailbox.set(slot, [...(mailbox.get(slot) ?? []), token])
 }
 
 const cleanups = []
@@ -58,6 +59,11 @@ if (target === 'ts') {
     vaultKeys: [{ keyId: 'e2e', material: randomBytes(32) }],
     ...(tls ? { webauthnRealms: [{ realmId, rpId: 'localhost', rpName: 'SDK-Auth e2e', origins: [origin] }] } : {}),
   })
+  const resetBackend = node.createNodePasswordResetBackend({
+    realmId,
+    service,
+    deliverReset: async ({ email, token }) => deliver(email, token, 'password_reset'),
+  })
   const auth = createAuthBff({
     publicOrigin: origin,
     ...(tls ? {} : { allowInsecureLoopback: true }),
@@ -70,6 +76,7 @@ if (target === 'ts') {
       service,
       deliverVerification: async ({ email, token }) => deliver(email, token),
     }),
+    passwordReset: resetBackend,
     transactions: new MemoryOAuthTransactionStore(),
     sessions: new MemoryBrowserSessionStore(),
     pendingFlows: new MemoryPendingFlowStore(),
@@ -104,7 +111,9 @@ if (target === 'ts') {
         return void res.writeHead(401).end()
       }
       const letter = JSON.parse(body)
-      if (letter.type === 'email_verification') deliver(letter.recipient, letter.token)
+      if (letter.type === 'email_verification' || letter.type === 'password_reset') {
+        deliver(letter.recipient, letter.token, letter.type)
+      }
       res.writeHead(204).end()
     })
   })
@@ -133,6 +142,7 @@ if (target === 'ts') {
     SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST: '1',
     // The journey must not reach the Pwned Passwords API.
     SDK_AUTH_BREACH_CHECK: 'off',
+    SDK_AUTH_TOTP_ISSUER: 'SDK-Auth e2e',
     SDK_AUTH_LOG: 'info',
     SDK_AUTH_LOG_JSON: '1',
   })
@@ -191,10 +201,18 @@ const server = (tls ? (handler) => createHttpsServer(certificate, handler) : cre
   if (url.pathname.startsWith('/auth/')) return void authHandler(req, res)
   if (url.pathname === '/__mail/take') {
     const email = url.searchParams.get('email') ?? ''
-    const token = (mailbox.get(email) ?? []).shift()
+    const type = url.searchParams.get('type') ?? 'email_verification'
+    const token = (mailbox.get(`${type}:${email}`) ?? []).shift()
     res.setHeader('content-type', 'application/json')
     res.statusCode = token === undefined ? 404 : 200
     return void res.end(JSON.stringify(token === undefined ? {} : { token }))
+  }
+  const page = /^[/](headless|headless-fetch)[/]/u.exec(url.pathname)
+  if (page !== null) {
+    const asset = url.pathname.endsWith('/main.js')
+    res.setHeader('content-type', asset ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8')
+    res.setHeader('cache-control', 'no-store')
+    return void res.end(readFileSync(join(here, '..', '.build', page[1], asset ? 'main.js' : 'index.html')))
   }
   const file = files[url.pathname]
   if (file === undefined) {

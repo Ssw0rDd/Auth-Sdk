@@ -15,22 +15,29 @@
   <img src="https://img.shields.io/badge/status-0.9.0--alpha-red" alt="Status alpha" />
 </p>
 
-SDK de autenticação modular com **Core em Rust** e adapters para Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API), WebAssembly, além de **BFF token-blind em TypeScript**, cliente browser e UI Lit/React.
+SDK de autenticação modular e **headless**: um **Core em Rust** com adapters para Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API) e WebAssembly, servido ao browser por um **backend token-blind** (o servidor Rust ou um BFF em TypeScript). Você monta a sua própria página de login, com o pequeno cliente `@sdk-auth/browser` ou com `fetch` puro; as telas prontas (`@sdk-auth/ui`) são um extra opcional.
 
 Linha atual: `0.9.0`, a mesma versão para todo crate e pacote npm (ainda não publicados). Os crates seguem com `publish = false` até revisão independente da API e da segurança. Os pacotes TypeScript são alphas de workspace e **ainda não** estão aprovados para uso crítico em produção.
 
 ## Escolha seu caminho
 
-| Se você quer... | Use | Comece por |
+Escolha um **backend** e depois monte a **página de login** do seu jeito.
+
+| Backend: se você quer... | Use | Comece por |
 |---|---|---|
-| Autenticação como biblioteca num app Rust, com extractor axum | crate `sdk-auth` (e `sdk-auth-axum`) | [`crates/sdk-auth/README.md`](crates/sdk-auth/README.md), [`crates/sdk-auth-axum/README.md`](crates/sdk-auth-axum/README.md) |
-| Um BFF em Node/TypeScript | `@sdk-auth/bff` + `@sdk-auth/node` | [Integração Node + TypeScript](docs/integrations/node-typescript.md) |
 | Um servidor pronto, em Docker, sem escrever Rust | `sdk-auth-server` | [`crates/sdk-auth-server/README.md`](crates/sdk-auth-server/README.md), [`examples/server`](examples/server/README.md) |
+| Um BFF em Node/TypeScript | `@sdk-auth/bff` + `@sdk-auth/node` | [Integração Node + TypeScript](docs/integrations/node-typescript.md) |
+| Autenticação como biblioteca num app Rust, com extractor axum | crate `sdk-auth` (e `sdk-auth-axum`) | [`crates/sdk-auth/README.md`](crates/sdk-auth/README.md), [`crates/sdk-auth-axum/README.md`](crates/sdk-auth-axum/README.md) |
 | Outra linguagem (Python, Go, Java...) | servidor ou BFF como sidecar atrás do seu proxy | [Outras linguagens](docs/integrations/other-languages.md) |
 
-Os três primeiros caminhos servem o mesmo contrato de navegador
-([`bff.yaml`](docs/openapi/bff.yaml)), então o front-end com `@sdk-auth/browser` e
-`@sdk-auth/ui` não muda.
+| Front-end: se você quer... | Use | Comece por |
+|---|---|---|
+| A sua própria página de login, em qualquer framework | `@sdk-auth/browser`, ou `fetch` puro | **[Sua própria página de login](docs/guides/your-own-login-page.md)** (em inglês) |
+| Telas prontas (extra opcional) | `@sdk-auth/ui` | [Telas prontas](#telas-prontas-opcional) |
+
+Todo backend serve o mesmo contrato de navegador
+([`bff.yaml`](docs/openapi/bff.yaml)), então a página que você escreve não muda
+quando você troca o BFF Node pelo servidor Rust.
 
 ## Por que SDK-Auth
 
@@ -42,7 +49,9 @@ Os três primeiros caminhos servem o mesmo contrato de navegador
 
 ```mermaid
 flowchart LR
-  Browser["Browser / UI"] -->|same-origin| BFF["@sdk-auth/bff"]
+  Page["Sua página de login"] -->|"@sdk-auth/browser ou fetch"| Browser["Browser"]
+  UI["@sdk-auth/ui (opcional)"] -.-> Page
+  Browser -->|same-origin| BFF["@sdk-auth/bff"]
   Browser -->|"same-origin, mesmo contrato"| Server["sdk-auth-server / sdk-auth-axum (Rust)"]
   BFF --> Node["Binding N-API"]
   Node --> Core["sdk-auth-core"]
@@ -66,7 +75,7 @@ Detalhes: [Arquitetura](docs/ARCHITECTURE.md) · [Modelo de ameaças](docs/THREA
 | Federação | Google, GitHub, Microsoft (pessoal / Entra) com PKCE S256 |
 | AuthZ | RBAC exato, API keys com scopes, contas de serviço, bootstrap IAM |
 | Escala | PostgreSQL multi-instância, Redis rate limit, outbox com lease |
-| Frontend | `@sdk-auth/browser` + `@sdk-auth/ui` (Web Components / React) |
+| Frontend | cliente headless `@sdk-auth/browser` (ou `fetch` puro); telas opcionais `@sdk-auth/ui` (Web Components / React) |
 
 ## Início rápido
 
@@ -148,7 +157,31 @@ fn build(key_material: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
 
 Forneça uma **chave de vault de 32 bytes gerida pelo host**. Nunca grave essa chave no banco.
 
-### Browser + UI (token-blind)
+### Sua própria página de login (headless)
+
+```ts
+import { BrowserAuthClient, isBrowserAuthError } from '@sdk-auth/browser'
+
+const auth = new BrowserAuthClient() // same-origin, `${location.origin}/auth`
+try {
+  const outcome = await auth.password({ email, password })
+  if (outcome.status === 'second_factor_required') showCodeForm(outcome.methods)
+  else location.assign('/app')
+} catch (error) {
+  if (isBrowserAuthError(error, 'password_rejected')) show(error.reason) // too_short, too_common, ...
+}
+```
+
+Cadastro, verificação de e-mail, segundo fator, passkeys, reset de senha,
+logout, todos os erros e formulários acessíveis, escritos duas vezes (com
+`@sdk-auth/browser` e com `fetch` puro): **[Sua própria página de
+login](docs/guides/your-own-login-page.md)** (em inglês).
+
+Em produção, use `@sdk-auth/bff/stores` (`createEncryptedBffStores`) sobre um KV distribuído e atômico. Stores em memória são só para testes/processo único.
+
+### Telas prontas (opcional)
+
+Você não precisa delas: [a sua própria página de login](docs/guides/your-own-login-page.md) é o caminho principal. O `@sdk-auth/ui` é um extra opcional, que recebe manutenção e correções de segurança, sem recursos novos.
 
 ```ts
 import { BrowserAuthClient } from '@sdk-auth/browser'
@@ -178,12 +211,11 @@ if (login) {
 <sdk-auth-challenge></sdk-auth-challenge>
 ```
 
-Em produção, use `@sdk-auth/bff/stores` (`createEncryptedBffStores`) sobre um KV distribuído e atômico. Stores em memória são só para testes/processo único.
-
 ## Documentação
 
 | Guia | Descrição |
 |------|-----------|
+| [Sua própria página de login](docs/guides/your-own-login-page.md) | Cadastro, login, segundo fator, passkey, reset e erros, com `@sdk-auth/browser` ou `fetch` puro (em inglês) |
 | [Getting started](docs/GETTING_STARTED.md) | Pré-requisitos, clone, primeiro build |
 | [Configuration](docs/CONFIGURATION.md) | `.env.example`, chaves vault/BFF, OAuth, cookies |
 | [Local development](docs/LOCAL_DEVELOPMENT.md) | Scripts npm, testes, Postgres/Redis, pentest |

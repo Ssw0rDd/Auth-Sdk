@@ -202,6 +202,16 @@ each one below has upgrade steps in
 
 ### Changed
 
+- Documentation: the root README now leads with the headless path (a backend,
+  then your own login page with `@sdk-auth/browser` or plain `fetch`), and
+  `@sdk-auth/ui` is presented as an optional extra. New guide
+  `docs/guides/your-own-login-page.md` builds sign-up, email verification,
+  sign-in, second factor, passkey, password reset and sign-out twice, once with
+  the browser client and once with `fetch`, with every error code, the
+  `password_rejected` reasons and accessible form markup. Its code runs as
+  `examples/headless-login`, which the e2e suite drives against both back ends
+  with either client, plus a passkey on https; a test keeps the example equal
+  to the guide.
 - The TypeScript packages load less up front (gzip; ceilings in
   `scripts/bundle-budget.json` follow the measured sizes):
   `@sdk-auth/browser` 7.01 to 4.57 kB, `@sdk-auth/bff` 20.46 to 12.97 kB,

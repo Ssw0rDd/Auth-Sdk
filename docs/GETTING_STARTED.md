@@ -217,6 +217,14 @@ $env:NAPI_RS_NATIVE_LIBRARY_PATH = 'C:\path\to\sdk-auth-node.win32-x64-msvc.node
 node app.mjs
 ```
 
+### Building the login page
+
+The curl session below is the whole contract. To build the page itself, with
+`@sdk-auth/browser` or plain `fetch`, see
+**[Your own login page](guides/your-own-login-page.md)**: sign-up, verification,
+second factor, passkey, reset, sign-out, errors and accessible forms. The
+ready-made `@sdk-auth/ui` screens are an optional extra.
+
 ### Testing without a front end
 
 With the server running, `curl` can do the whole sign-up and sign-in. Every
