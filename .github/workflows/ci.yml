@@ -60,7 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           for features in "" email-otp oauth google microsoft github apple linkedin \
-            memory sqlite postgres redis tokio memory,email-otp memory,oauth; do
+            memory sqlite postgres redis tokio memory,email-otp memory,oauth \
+            breach-check memory,breach-check; do
             echo "::group::--no-default-features --features '$features'"
             cargo +1.97.1 clippy --locked -p sdk-auth --all-targets --no-default-features \
               --features "$features" -- -D warnings
