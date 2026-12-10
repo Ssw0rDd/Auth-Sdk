@@ -4,10 +4,11 @@ Todas as mudanças relevantes são registradas neste arquivo.
 
 ## [0.10.0] - Unreleased (not published)
 
-The TypeScript side of the password policy answer, smaller TypeScript bundles,
-production templates, and a linted browser contract. Breaking changes are
-accepted in the 0.x line when they close a gap; each one below has upgrade
-steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
+The password policy answer in the Rust core and the TypeScript packages,
+smaller TypeScript bundles, production templates, and a linted browser
+contract. Breaking changes are accepted in the 0.x line when they close a gap;
+each one below has upgrade steps in
+[docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
 
 ### Breaking
 
@@ -23,6 +24,19 @@ steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
   `password_rejected` with the reason, or `invalid_request` when the error
   carries no reason. `reset_failed` stays for a wrong, expired or unknown code.
   The code is not spent by a policy failure.
+- The default minimum for a new password goes from 8 to 12 characters
+  (`PasswordPolicy::recommended()`, so the core, `sdk-auth-server`, the Node
+  binding and `sdk-auth-wasm`). A new password also must not be a context
+  word: the account's email, the service name or the host's words. Login does
+  not apply the policy, so an existing shorter password still signs in.
+  `SDK_AUTH_PASSWORD_MIN_LENGTH=8` keeps the old floor.
+- `sdk-auth-axum` answers a policy refusal with the BFF's `password_rejected`
+  body instead of `invalid_request`. The Node binding throws
+  `INVALID_INPUT:password_rejected:<reason>` instead of
+  `INVALID_INPUT:invalid input`.
+- `ChallengeStore` has a new required method, `find_password_reset_owner`. It
+  reads the owner of a live reset token without consuming it. The memory,
+  SQLite and PostgreSQL stores implement it.
 - `setSdkAuthLocale('en')` in `@sdk-auth/ui` returns `Promise<void>`: the
   English catalog loads on demand and applies when it arrives. `pt-BR` is still
   immediate. `await` it before reading `msg()` or `getSdkAuthLocale()`.
@@ -39,6 +53,28 @@ steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
 - CI job `templates`: `docker compose config -q` on the Compose file, and
   `kubectl kustomize` piped to kubeconform 0.8.0 (`-strict`, Kubernetes
   1.33.0, SHA-256 checked) on the Kubernetes one.
+- Rust core: the password policy answer.
+  - `PasswordRejectedReason`, `AuthError::password_rejected(reason)`
+    (`INVALID_INPUT` with the message `password_rejected:<reason>`) and
+    `AuthError::password_rejected_reason()`.
+  - Context words compared by equality: the account's email, the service name
+    and up to 100 host words.
+  - `AuthService::check_password` and `RecoveryService::check_password`, and
+    `NodeAuthService.checkPassword(realmId, email | null, password)` in the
+    binding. It is a pre-check with no store read, no attempt counted and no
+    hash.
+  - `PasswordPolicy::with_min_chars`, `with_context_words`, `with_app_name`
+    and `validate_with_context`.
+  - `AuthKitBuilder::password_min_length`, `password_context_words` and
+    `app_name`.
+  - The variables `SDK_AUTH_PASSWORD_MIN_LENGTH`,
+    `SDK_AUTH_PASSWORD_CONTEXT_WORDS` and `SDK_AUTH_APP_NAME`. The server
+    defaults the app name to the TOTP issuer.
+  - The binding options `passwordMinLength`, `passwordContextWords` and
+    `appName`.
+  - A reset checks the rules that only look at the password first, then the
+    token, then the account's email. A `context` refusal leaves the link
+    usable.
 - `@sdk-auth/browser`: `BrowserAuthError.reason` and the exported
   `PasswordRejectedReason`, filled only from the closed set.
 - `@sdk-auth/bff`: `checkPassword` on the registration, reset, management and
@@ -62,8 +98,9 @@ steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
   `resetCodeCookie` scheme. The Rust server does not serve them yet.
 - `npm run openapi:lint` lints `bff.yaml` with Redocly's recommended rules
   (pinned in `tools/openapi-lint`, outside the root workspaces) and runs in CI.
-- Conformance: `security/conformance/password-rejected.json` (10 shared
-  vectors: 8 refusals, 2 acceptances), reset-by-code cases (syntax first, the
+- Conformance: `security/conformance/password-rejected.json` (11 shared
+  vectors: 8 refusals, 3 acceptances, also run against the Rust policy by
+  `sdk-auth-validation`), reset-by-code cases (syntax first, the
   same bytes for a right, a wrong and an unknown code, burn after five wrong
   codes, success) and a `resetByCode` target flag. Only the TypeScript target
   runs the reset-by-code cases.
@@ -76,6 +113,17 @@ steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
   automatically: a mutation is sent once, and the host decides about a GET.
   The account chunk that fails to load now rejects with `BrowserAuthError`
   (`network_error`) instead of a bare `Error`.
+- `@sdk-auth/ui`: light and dark themes. Components follow
+  `prefers-color-scheme` by themselves (dark when the page says nothing); a
+  host forces one with `data-theme="light|dark"` on the component (wins) or on
+  an ancestor (needs `theme.css`, which now defines both palettes). Both meet
+  WCAG AA (text 4.5:1, control borders, focus ring and accent 3:1). Two new
+  tokens: `--ska-control` (borders of inputs and outline buttons, now solid
+  and 3:1 instead of a 30% mix) and `--ska-on-ember`. New stable `::part`
+  names on every screen (`container`, `heading`, `form`, `field`, `label`,
+  `input`, `checkbox`, `button-primary`, `button-secondary`, `link`, `error`).
+  The README lists the tokens with both values and the parts. The default
+  locale is unchanged.
 
 ### Changed
 
@@ -93,6 +141,9 @@ steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
 - `@sdk-auth/bff` keeps the `password_compromised` body for a breached
   password and adds `"reason":"compromised"`. 0.11 is planned to move it to
   `password_rejected`.
+- `PasswordPolicy`: the common-list issue reads "is a commonly used password".
+  The list compares the whole password with only `A`–`Z` lowered, and an entry
+  outside printable ASCII never matches.
 
 ### Security
 

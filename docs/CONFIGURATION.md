@@ -112,6 +112,42 @@ Critical constraints:
 - Load from a secret manager in production; prefer ephemeral env injection.
 - Version key ids so you can rotate without locking existing sealed data.
 
+### Password policy
+
+`AuthKit::from_env()` and `sdk-auth-server` read these. The policy runs when a
+password is set (sign-up, set, change and reset), never at login, so a
+password set before a higher minimum still signs in.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_PASSWORD_MIN_LENGTH` | Fewest characters a new password may have, counted as Unicode code points: 8 to 64, default 12. The most is always 128. A value out of range, or not a whole number, stops startup with `MISCONFIGURED`. |
+| `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | Comma-separated words a new password must not be, such as product, company or brand names. At most 100 words, each of 3 to 64 characters; blank entries are skipped. More words, or a word out of range, stops startup with `MISCONFIGURED`, and the message never repeats a word. |
+| `SDK_AUTH_APP_NAME` | Name users see for the service; a new password must not be it either. `sdk-auth-server` defaults it to the TOTP issuer (`SDK_AUTH_TOTP_ISSUER`, else the host of `SDK_AUTH_PUBLIC_ORIGIN`). A name shorter than 3 characters adds nothing. |
+
+The account's email counts too: its whole local part, the pieces of it, and
+the domain labels before the public suffix. A password matches a word only
+when it equals the word after three steps: `A`–`Z` lowered, `. _ - +` and
+spaces removed, and up to four ASCII digits and four ASCII symbols taken off
+each end. Nothing is searched inside the password. With
+`maria.silva@example.com`, `Maria_Silva-2024!` is refused and
+`monkey-garden-violin-silva` is accepted.
+
+A refusal is `400 {"error":"password_rejected","reason":"<reason>"}`, with
+one reason: `too_short`, `too_long`, `pattern`, `too_common`, `context` or
+`compromised`. For one release a breached password keeps
+`{"error":"password_compromised","reason":"compromised"}`. The Node binding
+throws `INVALID_INPUT:password_rejected:<reason>`. Only the reason leaves,
+never the password or the word it matched.
+
+In code, the same values are set by:
+
+- Rust: `AuthKitBuilder::password_min_length(n)`,
+  `password_context_words(words)` and `app_name(name)`;
+- the Node binding: `passwordMinLength`, `passwordContextWords` and `appName`
+  in `NodeAuthOptions` and `NodePostgresAuthOptions`.
+
+The limits and the `MISCONFIGURED` error are the same.
+
 ### Standalone server (`sdk-auth-server`)
 
 `sdk-auth-server` reads the store, vault and Redis variables above plus these.

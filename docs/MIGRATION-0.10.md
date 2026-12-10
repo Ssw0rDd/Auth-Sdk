@@ -43,6 +43,74 @@ passa para `password_rejected`.
   `AccountManagementBackend`): ele não pode ler conta nem token, e um erro que
   não seja de política faz o BFF recusar (429 ou 503) sem consultar o HIBP nem
   executar a mutação.
+- **Binding Node (`@sdk-auth/node`):** a recusa lança
+  `INVALID_INPUT:password_rejected:<reason>`, e não mais
+  `INVALID_INPUT:invalid input`. Quem compara a mensagem inteira deve aceitar o
+  prefixo `INVALID_INPUT:password_rejected:`; o adaptador Node do BFF já faz
+  isso. `checkPassword(realmId, email | null, password)` faz a mesma checagem
+  sem efeito colateral.
+- **Rust:** o código continua `INVALID_INPUT`. `AuthError::password_rejected_reason()`
+  devolve o motivo (`PasswordRejectedReason`, exportado pelo `sdk-auth`), e o
+  `sdk-auth-axum` responde o mesmo corpo do BFF onde antes respondia
+  `invalid_request`.
+
+## Mínimo de 12 caracteres e palavras de contexto
+
+**O que muda.**
+
+- O mínimo padrão de uma senha nova passa de 8 para 12 caracteres, contados
+  como pontos de código Unicode. O máximo continua 128. Vale para
+  `PasswordPolicy::recommended()` e, portanto, para o core, o `sdk-auth-server`,
+  o binding Node e o `validate_password` do `sdk-auth-wasm`.
+- A senha nova também não pode ser uma palavra de contexto. Contam:
+  - o e-mail da conta: a parte local inteira, os pedaços dela e os rótulos do
+    domínio antes do sufixo público;
+  - o nome do serviço;
+  - as palavras que o host configurar.
+
+  A comparação é por igualdade, nunca por trecho:
+  - a senha tem `A`–`Z` em minúsculas;
+  - saem `. _ - +` e os espaços;
+  - saem até quatro dígitos e quatro símbolos ASCII de cada ponta.
+
+  Com `maria.silva@example.com`, `Maria_Silva-2024!` é recusada
+  (`reason: context`) e `monkey-garden-violin-silva` é aceita.
+- A política só roda quando uma senha é gravada: cadastro, definição, troca e
+  redefinição. O login não a aplica. Contas com senha de 8 a 11 caracteres
+  continuam entrando e só precisam de 12 na próxima troca ou redefinição.
+
+**Quem é afetado e o que fazer.**
+
+- **Para manter o mínimo de 8:** use um destes, conforme o host:
+  - `SDK_AUTH_PASSWORD_MIN_LENGTH=8` (servidor e `AuthKit::from_env`);
+  - `AuthKitBuilder::password_min_length(8)` no Rust;
+  - `passwordMinLength: 8` em `NodeAuthOptions` ou `NodePostgresAuthOptions`.
+
+  Aceita de 8 a 64. Fora da faixa, o SDK não sobe e acusa `MISCONFIGURED`.
+- **Formulários que validam no cliente com 8:** suba para 12 ou para o mínimo
+  configurado, senão o usuário passa no formulário e recebe `too_short` do
+  servidor.
+- **Testes e seeds** com senhas de 8 a 11 caracteres passam a receber
+  `password_rejected` com `too_short`.
+- **Palavras do host e nome do serviço:**
+  - palavras: `SDK_AUTH_PASSWORD_CONTEXT_WORDS`, `password_context_words` ou
+    `passwordContextWords`, com até 100 palavras de 3 a 64 caracteres;
+  - nome: `SDK_AUTH_APP_NAME`, `app_name` ou `appName`. Sem ele, o
+    `sdk-auth-server` usa o emissor TOTP (`SDK_AUTH_TOTP_ISSUER`, senão o host
+    de `SDK_AUTH_PUBLIC_ORIGIN`).
+
+  Veja [CONFIGURATION.md](CONFIGURATION.md).
+- **Lista de bloqueio própria (`PasswordPolicy::new`):**
+  - a senha é comparada inteira, só com `A`–`Z` em minúsculas;
+  - uma entrada com caractere fora do ASCII imprimível, espaço incluído, nunca
+    casa.
+- **Store próprio (implementação de `ChallengeStore`):** há um método novo e
+  obrigatório, `find_password_reset_owner(realm_id, digest, now)`.
+  - Ele lê, sem consumir, o dono de um token de redefinição vivo, e devolve
+    `None` quando o token é desconhecido, já foi usado ou venceu.
+  - O core o usa para checar o e-mail da conta antes do consumo, então uma
+    recusa por `context` não gasta o link.
+  - Os stores de memória, SQLite e PostgreSQL já o implementam.
 
 ## Pacotes menores (divisão em chunks)
 
