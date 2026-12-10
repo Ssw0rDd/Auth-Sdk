@@ -5,11 +5,28 @@ use sqlx::Row as _;
 use crate::{PostgresConfig, config, mapping};
 
 /// Current PostgreSQL schema understood by this SDK release.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 7;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 14;
 
 const SCHEMA_V6: &str = include_str!("../migrations/0001_v6.sql");
 const SCHEMA_V7: &str = include_str!("../migrations/0002_v7.sql");
-const MIGRATIONS: &[(u32, &str)] = &[(6, SCHEMA_V6), (7, SCHEMA_V7)];
+const SCHEMA_V8: &str = include_str!("../migrations/0003_v8.sql");
+const SCHEMA_V9: &str = include_str!("../migrations/0004_v9.sql");
+const SCHEMA_V10: &str = include_str!("../migrations/0005_v10.sql");
+const SCHEMA_V11: &str = include_str!("../migrations/0006_v11.sql");
+const SCHEMA_V12: &str = include_str!("../migrations/0007_v12.sql");
+const SCHEMA_V13: &str = include_str!("../migrations/0008_v13.sql");
+const SCHEMA_V14: &str = include_str!("../migrations/0009_v14.sql");
+const MIGRATIONS: &[(u32, &str)] = &[
+    (6, SCHEMA_V6),
+    (7, SCHEMA_V7),
+    (8, SCHEMA_V8),
+    (9, SCHEMA_V9),
+    (10, SCHEMA_V10),
+    (11, SCHEMA_V11),
+    (12, SCHEMA_V12),
+    (13, SCHEMA_V13),
+    (14, SCHEMA_V14),
+];
 const MIGRATION_LOCK_ID: i64 = 0x5344_4B41_5554_4806;
 
 fn validate_migration_prefix(installed: &[u32]) -> Result<(), AuthError> {
@@ -85,7 +102,7 @@ impl PostgresMigrator {
                 return Err(AuthError::schema_incompatible());
             };
             let stored: Vec<u8> = row.try_get("checksum").map_err(mapping::storage)?;
-            if stored.as_slice() != blake3::hash(migration.as_bytes()).as_bytes() {
+            if !checksum_matches(&stored, migration) {
                 return Err(AuthError::schema_incompatible());
             }
         }
@@ -101,7 +118,7 @@ impl PostgresMigrator {
                 .execute(&mut *transaction)
                 .await
                 .map_err(mapping::storage)?;
-            let checksum = blake3::hash(migration.as_bytes());
+            let checksum = checksum(migration);
             sqlx::query("INSERT INTO sdk_migrations(version,checksum,applied_at) VALUES($1,$2,$3)")
                 .bind(i32::try_from(*version).map_err(|_| AuthError::schema_incompatible())?)
                 .bind(checksum.as_bytes().as_slice())
@@ -121,17 +138,67 @@ impl PostgresMigrator {
     }
 }
 
+/// Checksum recorded for a migration: of its text with LF line endings, as
+/// in git, so builds from a CRLF checkout (Windows) and an LF one agree.
+fn checksum(migration: &str) -> blake3::Hash {
+    blake3::hash(migration.replace("\r\n", "\n").as_bytes())
+}
+
+/// Whether a recorded checksum belongs to `migration`. Builds from a CRLF
+/// checkout before 0.9 hashed the CRLF text; that checksum stays accepted.
+fn checksum_matches(stored: &[u8], migration: &str) -> bool {
+    let crlf = migration.replace("\r\n", "\n").replace('\n', "\r\n");
+    stored == checksum(migration).as_bytes() || stored == blake3::hash(crlf.as_bytes()).as_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksums_ignore_the_checkout_line_endings() {
+        let lf = "CREATE TABLE a(id INT);\nCREATE TABLE b(id INT);\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(checksum(lf), checksum(&crlf));
+        for embedded in [lf, crlf.as_str()] {
+            // Recorded by this release, or by an older build on either checkout.
+            assert!(checksum_matches(checksum(embedded).as_bytes(), lf));
+            assert!(checksum_matches(checksum(embedded).as_bytes(), &crlf));
+            assert!(checksum_matches(
+                blake3::hash(embedded.as_bytes()).as_bytes(),
+                lf
+            ));
+            assert!(checksum_matches(
+                blake3::hash(embedded.as_bytes()).as_bytes(),
+                &crlf
+            ));
+        }
+        // A migration that really changed is still refused.
+        let changed = "CREATE TABLE a(id BIGINT);\nCREATE TABLE b(id INT);\n";
+        for recorded in [changed.to_owned(), changed.replace('\n', "\r\n")] {
+            assert!(!checksum_matches(
+                blake3::hash(recorded.as_bytes()).as_bytes(),
+                lf
+            ));
+            assert!(!checksum_matches(
+                blake3::hash(recorded.as_bytes()).as_bytes(),
+                &crlf
+            ));
+        }
+    }
 
     #[test]
     fn installed_migrations_must_be_an_exact_prefix() {
         assert!(validate_migration_prefix(&[]).is_ok());
         assert!(validate_migration_prefix(&[6]).is_ok());
         assert!(validate_migration_prefix(&[6, 7]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8, 9]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8, 9, 10]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8, 9, 10, 11, 12]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8, 9, 10, 11, 12, 13, 14]).is_ok());
         assert!(validate_migration_prefix(&[7]).is_err());
         assert!(validate_migration_prefix(&[6, 8]).is_err());
-        assert!(validate_migration_prefix(&[6, 7, 8]).is_err());
+        assert!(validate_migration_prefix(&[6, 7, 9]).is_err());
     }
 }

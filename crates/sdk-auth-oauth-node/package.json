@@ -1,25 +1,77 @@
 {
   "name": "@sdk-auth/oauth-node",
-  "version": "0.7.0-alpha.1",
-  "private": true,
+  "version": "0.9.0",
   "description": "Portable native OAuth/OIDC providers for SDK-Auth Node hosts",
-  "main": "sdk-auth-oauth-node.node",
+  "keywords": [
+    "oauth",
+    "oidc",
+    "pkce",
+    "authentication",
+    "google",
+    "github",
+    "microsoft",
+    "apple",
+    "napi",
+    "rust"
+  ],
+  "homepage": "https://github.com/Ssw0rDd/Auth-Sdk#readme",
+  "bugs": {
+    "url": "https://github.com/Ssw0rDd/Auth-Sdk/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ssw0rDd/Auth-Sdk.git",
+    "directory": "crates/sdk-auth-oauth-node"
+  },
+  "license": "MIT OR Apache-2.0",
+  "main": "loader.cjs",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./loader.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "loader.cjs",
+    "index.js",
+    "index.d.ts",
+    "sdk-auth-oauth-node.*.node",
+    "README.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
   "scripts": {
-    "build": "napi build --release",
-    "build:platform": "napi build --platform --release"
+    "build": "node ../../scripts/release/build-native.mjs",
+    "build:ci": "node ../../scripts/release/build-native.mjs -- --locked",
+    "test": "node test/smoke.cjs && node --test test/exports.cjs"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.8.2"
   },
   "overrides": {
-    "js-yaml": "4.3.1"
+    "js-yaml": "4.3.2"
   },
   "napi": {
-    "binaryName": "sdk-auth-oauth-node"
+    "binaryName": "sdk-auth-oauth-node",
+    "packageName": "@sdk-auth/oauth-node",
+    "targets": [
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc",
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-unknown-linux-musl"
+    ]
   },
   "engines": {
     "node": ">=22"
   },
-  "license": "MIT OR Apache-2.0"
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

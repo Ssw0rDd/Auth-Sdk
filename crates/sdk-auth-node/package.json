@@ -1,26 +1,78 @@
 {
-  "name": "@sdk-auth/internal-node",
-  "version": "0.6.0",
-  "private": true,
-  "description": "Private N-API binding for SDK-Auth",
-  "main": "sdk-auth-node.node",
+  "name": "@sdk-auth/node",
+  "version": "0.9.0",
+  "description": "Production Node.js facade for SDK-Auth",
+  "keywords": [
+    "auth",
+    "authentication",
+    "argon2",
+    "passkeys",
+    "webauthn",
+    "mfa",
+    "totp",
+    "session",
+    "napi",
+    "rust"
+  ],
+  "homepage": "https://github.com/Ssw0rDd/Auth-Sdk#readme",
+  "bugs": {
+    "url": "https://github.com/Ssw0rDd/Auth-Sdk/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ssw0rDd/Auth-Sdk.git",
+    "directory": "crates/sdk-auth-node"
+  },
+  "license": "MIT OR Apache-2.0",
+  "main": "loader.cjs",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./loader.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "loader.cjs",
+    "index.js",
+    "index.d.ts",
+    "sdk-auth-node.*.node",
+    "README.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
   "scripts": {
-    "build": "napi build --release",
-    "build:platform": "napi build --platform --release",
-    "test": "node test/smoke.cjs"
+    "build": "node ../../scripts/release/build-native.mjs",
+    "build:ci": "node ../../scripts/release/build-native.mjs -- --locked",
+    "test": "node test/loader.cjs && node test/smoke.cjs && node test/flow.cjs && node test/connect-input.cjs && node --test test/account-security.cjs test/hash-options.cjs test/no-platform-requires.cjs test/loader-specifiers.cjs test/build-native.cjs test/exports.cjs",
+    "test:postgres": "node test/postgres-lifecycle.cjs"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.8.2"
   },
   "overrides": {
-    "js-yaml": "4.3.1"
+    "js-yaml": "4.3.2"
   },
   "napi": {
-    "binaryName": "sdk-auth-node"
+    "binaryName": "sdk-auth-node",
+    "packageName": "@sdk-auth/node",
+    "targets": [
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc",
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-unknown-linux-musl"
+    ]
   },
   "engines": {
     "node": ">=22"
   },
-  "license": "MIT OR Apache-2.0"
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

@@ -1,0 +1,29 @@
+# gitleaks configuration: the default rules, plus an exact-value allowlist for
+# test fixtures that look like secrets but are public or throwaway. Every entry
+# matches one whole value (anchored), for the generic rule only. Do not add a
+# path or a pattern here to silence a finding: change the fixture instead.
+title = "sdk-auth gitleaks"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public or throwaway fixtures, matched by exact value"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  # The example realm id used in docs, .env.example, CI and tests (a UUID, not a secret).
+  '''^0192f0c4-5b1e-7c4a-9d2e-3f4a5b6c7d8e$''',
+  # Throwaway test passwords and canaries.
+  '''^roxo-elefante-canta-jazz-93$''',
+  '''^hunter2-secret$''',
+  '''^canary-password$''',
+  # Password of the disposable PostgreSQL in docker-compose.test.yml and CI.
+  '''^sdk_auth_test$''',
+  # Unsigned JWT-shaped string in an OIDC unit test ({"tid":"tenant","n":1}).
+  '''^e30\.eyJ0aWQiOiJ0ZW5hbnQiLCJuIjoxfQ\.c2ln$''',
+  # Webhook secret fixtures: counting bytes 0x00..0x1f, and the public
+  # Standard Webhooks example secret.
+  '''^whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=$''',
+  '''^whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw$''',
+]

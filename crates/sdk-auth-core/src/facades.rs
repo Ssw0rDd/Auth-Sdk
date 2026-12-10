@@ -9,21 +9,23 @@ use chrono::{DateTime, Utc};
 use sdk_auth_error::AuthError;
 use sdk_auth_types::{
     AuditRecord, AuthEvent, EventId, OutboxClaimId, RealmId, SecretString, Session, SessionId,
-    TrustedDevice,
+    TrustedDevice, UserId,
 };
 
 use crate::{
     AccessValidation, AuditStore, AuthService, Authentication, BeginTotpEnrollmentRequest,
     BeginTotpReplacementRequest, ChallengeDispatch, ClaimEventsRequest, ClaimedEvent, Clock,
-    CompleteLoginRequest, ConfirmTotpEnrollmentRequest, IamAdminProof, IamService,
-    LeasedEventStore, LoginOutcome, LoginRequest, ManageMfaRequest, RefreshRequest,
-    RegisterRequest, Registration, ResetPasswordRequest, RevokeTrustedDeviceRequest,
-    TotpActivation, TotpEnrollment,
+    CompleteEmailOtpRequest, CompleteLoginRequest, ConfirmTotpEnrollmentRequest, IamAdminProof,
+    IamService, ImportLegacyUserRequest, LeasedEventStore, LegacyUserImportOutcome, LoginOutcome,
+    LoginRequest, ManageMfaRequest, RefreshRequest, RegisterRequest, Registration,
+    RequestEmailOtpOutcome, RequestEmailOtpRequest, ResetPasswordRequest,
+    RevokeTrustedDeviceRequest, TotpActivation, TotpEnrollment,
 };
 
 macro_rules! facade {
     ($name:ident, $description:literal) => {
         #[doc = $description]
+        #[derive(Clone)]
         pub struct $name {
             service: Arc<AuthService>,
         }
@@ -57,6 +59,7 @@ facade!(
     "Account recovery facade for password-reset workflows."
 );
 /// Trusted-host facade for concurrent durable integration-event delivery.
+#[derive(Clone)]
 pub struct OutboxService {
     store: Arc<dyn LeasedEventStore>,
     clock: Arc<dyn Clock>,
@@ -77,12 +80,32 @@ impl AuditService {
     pub(crate) fn new(audit_store: Arc<dyn AuditStore>, iam: IamService) -> Self {
         Self { audit_store, iam }
     }
+
+    /// Records about one user, for that user's own data export.
+    pub(crate) async fn user_records(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+        limit: u32,
+    ) -> Result<Vec<AuditRecord>, AuthError> {
+        self.audit_store
+            .list_user_audit_records(realm_id, user_id, None, limit)
+            .await
+    }
 }
 
 impl IdentityService {
     /// Registers a unique identity and returns its email-verification dispatch.
     pub async fn register(&self, request: RegisterRequest) -> Result<Registration, AuthError> {
         self.service.register(request).await
+    }
+
+    /// Stages one UUID-preserving account from a trusted offline migration.
+    pub async fn import_legacy_user(
+        &self,
+        request: ImportLegacyUserRequest,
+    ) -> Result<LegacyUserImportOutcome, AuthError> {
+        self.service.import_legacy_user(request).await
     }
 
     /// Creates a new email-verification challenge without account enumeration.
@@ -107,6 +130,22 @@ impl IdentityService {
 }
 
 impl AuthenticationService {
+    /// Starts a passwordless email-code flow with enumeration-resistant semantics.
+    pub async fn request_email_otp(
+        &self,
+        request: RequestEmailOtpRequest,
+    ) -> Result<RequestEmailOtpOutcome, AuthError> {
+        self.service.request_email_otp(request).await
+    }
+
+    /// Consumes an email code and returns the atomically persisted authentication.
+    pub async fn complete_email_otp(
+        &self,
+        request: CompleteEmailOtpRequest,
+    ) -> Result<Authentication, AuthError> {
+        self.service.complete_email_otp(request).await
+    }
+
     /// Verifies a primary credential and returns authentication or an MFA challenge.
     pub async fn login(&self, request: LoginRequest) -> Result<LoginOutcome, AuthError> {
         self.service.login(request).await
@@ -243,9 +282,131 @@ impl SessionService {
             .revoke_all_sessions(realm_id, access_token)
             .await
     }
+
+    /// Revokes every other session of the account and keeps the current one.
+    pub async fn revoke_others(
+        &self,
+        realm_id: RealmId,
+        access_token: &SecretString,
+    ) -> Result<u64, AuthError> {
+        self.service
+            .revoke_other_sessions(realm_id, access_token)
+            .await
+    }
+
+    /// Deletes one batch of rows no request can use any more. See
+    /// [`AuthService::purge_expired`].
+    pub async fn purge_expired(
+        &self,
+        retention: chrono::Duration,
+        limit: u32,
+    ) -> Result<crate::PurgeReport, AuthError> {
+        self.service.purge_expired(retention, limit).await
+    }
+
+    /// The shortest retention [`Self::purge_expired`] accepts.
+    #[must_use]
+    pub fn minimum_purge_retention(&self) -> chrono::Duration {
+        self.service.minimum_purge_retention()
+    }
+}
+
+impl IdentityService {
+    /// Starts moving the account to a new address. See
+    /// [`AuthService::request_email_change`].
+    pub async fn request_email_change(
+        &self,
+        request: crate::RequestEmailChangeRequest,
+    ) -> Result<Option<crate::ChallengeDispatch>, AuthError> {
+        self.service.request_email_change(request).await
+    }
+
+    /// Completes an email change with the token sent to the new address.
+    pub async fn confirm_email_change(
+        &self,
+        realm_id: RealmId,
+        token: &SecretString,
+    ) -> Result<crate::EmailChangeConfirmation, AuthError> {
+        self.service.confirm_email_change(realm_id, token).await
+    }
+
+    /// Undoes an email change with the link sent to the previous address.
+    pub async fn revert_email_change(
+        &self,
+        realm_id: RealmId,
+        token: &SecretString,
+    ) -> Result<sdk_auth_types::User, AuthError> {
+        self.service.revert_email_change(realm_id, token).await
+    }
+
+    /// Schedules the deletion of the account. See
+    /// [`AuthService::request_account_deletion`].
+    pub async fn request_deletion(
+        &self,
+        request: crate::AccountDeletionRequest,
+    ) -> Result<crate::ScheduledAccountDeletion, AuthError> {
+        self.service.request_account_deletion(request).await
+    }
+
+    /// Undoes a scheduled deletion with the emailed restore token.
+    pub async fn restore(
+        &self,
+        realm_id: RealmId,
+        restore_token: &SecretString,
+    ) -> Result<(), AuthError> {
+        self.service.restore_account(realm_id, restore_token).await
+    }
+
+    /// Deletes accounts whose grace period ended. Trusted maintenance only.
+    pub async fn purge_deleted(&self, limit: u32) -> Result<u32, AuthError> {
+        self.service.purge_deleted_accounts(limit).await
+    }
+
+    /// Blocks an account. Trusted administrative code only.
+    pub async fn disable(&self, realm_id: RealmId, user_id: UserId) -> Result<bool, AuthError> {
+        self.service.disable_account(realm_id, user_id).await
+    }
+
+    /// Lifts a block or cancels a deletion. Trusted administrative code only.
+    pub async fn enable(&self, realm_id: RealmId, user_id: UserId) -> Result<bool, AuthError> {
+        self.service.enable_account(realm_id, user_id).await
+    }
+
+    /// What the signed-in account has: a verified email, a local password, an
+    /// active TOTP factor. Read from the store, never inferred from the
+    /// session's assurance.
+    pub async fn security_state(
+        &self,
+        realm_id: RealmId,
+        access_token: &SecretString,
+    ) -> Result<crate::AccountSecurityState, AuthError> {
+        self.service.account_security(realm_id, access_token).await
+    }
+
+    /// Reads the disabled and deletion state. Trusted administrative code only.
+    pub async fn status(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<Option<crate::AccountStatus>, AuthError> {
+        self.service.account_status(realm_id, user_id).await
+    }
 }
 
 impl RecoveryService {
+    /// Sets the first password of an account that has none.
+    pub async fn set_password(&self, request: crate::SetPasswordRequest) -> Result<(), AuthError> {
+        self.service.set_password(request).await
+    }
+
+    /// Replaces a password with fresh current-password and optional MFA proof.
+    pub async fn change_password(
+        &self,
+        request: crate::ChangePasswordRequest,
+    ) -> Result<(), AuthError> {
+        self.service.change_password(request).await
+    }
+
     /// Creates a password-reset challenge without account enumeration.
     pub async fn request_password_reset(
         &self,

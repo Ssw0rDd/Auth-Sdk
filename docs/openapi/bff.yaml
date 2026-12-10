@@ -1,13 +1,330 @@
 openapi: 3.1.0
 info:
   title: SDK-Auth browser BFF
-  version: 0.7.0-alpha.1
+  version: 0.9.0
   description: >-
     Same-origin token-blind browser contract. SDK access/refresh tokens,
     provider tokens and pending challenge bearers never appear in this API.
 servers:
   - url: /auth
 paths:
+  /account/security:
+    get:
+      operationId: accountSecurity
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Current stored account state. Cache-Control no-store.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountSecurity' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '404': { description: Optional account-security capability unavailable. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /sessions:
+    get:
+      operationId: listAccountSessions
+      security: [{ browserSession: [] }]
+      parameters:
+        - in: query
+          name: cursor
+          description: Last owned active session ID from the preceding page. Other query keys and duplicates are rejected.
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: At most 32 active owned sessions, newest first. Cache-Control no-store. No bearer or network fingerprint.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    maxItems: 32
+                    items: { $ref: '#/components/schemas/AccountSession' }
+                  nextCursor: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '404': { description: Optional session-list capability unavailable. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /sessions/revoke:
+    post:
+      operationId: revokeAccountSession
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id]
+              properties:
+                id: { type: string, format: uuid }
+      responses:
+        '204': { description: Owned session revoked. Clears browser cookie only if the native service confirms it was the current session. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent, session unknown or not owned by caller. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /sessions/revoke-others:
+    post:
+      operationId: revokeOtherAccountSessions
+      description: Ends every other session of the account and keeps this browser signed in. The body is ignored.
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      responses:
+        '200':
+          description: Count of sessions that were active. Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [revoked]
+                properties:
+                  revoked: { type: integer, minimum: 0 }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /logout/all:
+    post:
+      operationId: logoutEverywhere
+      description: Ends every session of the account, this one included, and clears the browser cookie. The body is ignored.
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      responses:
+        '204': { description: Every session revoked; browser cookie cleared. }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /account/email/change:
+    post:
+      operationId: requestEmailChange
+      description: >-
+        Sends a confirmation link to the new address. Answers 204 also when the
+        address belongs to another account, after the same minimum time, and
+        sends nothing then.
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [newEmail, proof]
+              properties:
+                newEmail: { type: string, minLength: 3, maxLength: 320 }
+                proof: { $ref: '#/components/schemas/FederatedLinkProof' }
+      responses:
+        '204': { description: Accepted. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /account/email/confirm:
+    post:
+      operationId: confirmEmailChange
+      description: Moves the account to the new address with the token from the confirmation link. Every session of the account ends; this browser cookie is cleared.
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, minLength: 32, maxLength: 512 }
+      responses:
+        '204': { description: Address changed; the previous address receives an undo link. }
+        '400': { description: 'email_change_failed: invalid, expired or used token, or the address was taken meanwhile.' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /account/email/revert:
+    post:
+      operationId: revertEmailChange
+      description: Moves the account back with the token sent to the previous address. Every session and trusted device of the account ends.
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, minLength: 32, maxLength: 512 }
+      responses:
+        '204': { description: Address restored. }
+        '400': { description: 'email_change_failed: invalid, expired or used token.' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /account/delete:
+    post:
+      operationId: requestAccountDeletion
+      description: >-
+        Disables the account now, ends every session and schedules the final
+        deletion. The account address receives a restore link valid until
+        deleteAt.
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [proof]
+              properties:
+                proof: { $ref: '#/components/schemas/FederatedLinkProof' }
+      responses:
+        '200':
+          description: Deletion scheduled; browser cookie cleared.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [deleteAt]
+                properties:
+                  deleteAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /account/restore:
+    post:
+      operationId: restoreAccount
+      description: Cancels a scheduled deletion with the token from the restore link. It never lifts a block set by an administrator.
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, minLength: 32, maxLength: 512 }
+      responses:
+        '204': { description: Account restored; sign in again. }
+        '400': { description: 'restore_failed: invalid, expired or used token.' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /account/export:
+    post:
+      operationId: exportAccountData
+      description: >-
+        Everything the SDK stores about the account (format_version 1): account,
+        sessions, trusted devices, linked identities, passkeys and the most recent
+        500 security events. No secrets, token digests or network fingerprints.
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [proof]
+              properties:
+                proof: { $ref: '#/components/schemas/FederatedLinkProof' }
+      responses:
+        '200':
+          description: Attachment account-data.json. Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [format_version, generated_at, account, sessions, trusted_devices, federated_identities, passkeys, audit, audit_truncated]
+                properties:
+                  format_version: { const: 1 }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /password/set:
+    post:
+      operationId: setInitialPassword
+      description: Sets the first password of an account that has none, such as one created by social sign-in. Use proof kind recent_sign_in.
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [newPassword, proof]
+              properties:
+                newPassword: { type: string, minLength: 1, maxLength: 4096 }
+                proof: { $ref: '#/components/schemas/FederatedLinkProof' }
+      responses:
+        '204': { description: Password set. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Capability absent. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /password/change:
+    post:
+      operationId: changePassword
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [currentPassword, newPassword]
+              dependentRequired:
+                method: [proof]
+                proof: [method]
+              properties:
+                currentPassword: { type: string, minLength: 1, maxLength: 4096, writeOnly: true }
+                newPassword: { type: string, minLength: 1, maxLength: 4096, writeOnly: true, description: Native password policy is also enforced. }
+                method: { enum: [totp, recovery_code] }
+                proof: { type: string, minLength: 1, maxLength: 512, writeOnly: true }
+      responses:
+        '204':
+          description: >-
+            Current password and fresh second factor (when enabled) verified.
+            Password replaced conditionally, active sessions and trusted devices
+            revoked, pending password-reset and MFA-login challenges invalidated,
+            pending TOTP enrollment discarded. Browser cookie cleared.
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationFailed' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Optional password-change capability unavailable. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /csrf:
     get:
       operationId: issueCsrf
@@ -25,6 +342,8 @@ paths:
     post:
       operationId: passwordLogin
       security: [{ csrfCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/HumanVerification'
       requestBody:
         required: true
         content:
@@ -45,6 +364,105 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SecondFactorRequired' }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /email-otp/request:
+    post:
+      operationId: requestEmailOtp
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/HumanVerification'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, minLength: 3, maxLength: 320 }
+      responses:
+        '204':
+          description: >-
+            Generic anti-enumeration acceptance. A code is delivered only by
+            the trusted host and never appears in this response.
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Email OTP backend not configured. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /email-otp/complete:
+    post:
+      operationId: completeEmailOtp
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, code]
+              properties:
+                email: { type: string, minLength: 3, maxLength: 320 }
+                code: { type: string, pattern: '^\d{8}$' }
+                rememberMe: { type: boolean, default: false }
+      responses:
+        '204': { description: Code consumed; browser session installed as an HttpOnly cookie. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationFailed' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Email OTP backend not configured. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /password/reset/request:
+    post:
+      operationId: requestPasswordReset
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/HumanVerification'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, maxLength: 320 }
+      responses:
+        '204': { description: Generic anti-enumeration acceptance; delivery is host-owned. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '404': { description: Password-reset backend not configured. }
+  /password/reset/complete:
+    post:
+      operationId: completePasswordReset
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token, newPassword]
+              properties:
+                token: { type: string, minLength: 32, maxLength: 512 }
+                newPassword: { type: string, minLength: 1, maxLength: 4096 }
+      responses:
+        '204': { description: Password changed and the one-time reset token consumed. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '404': { description: Password-reset backend not configured. }
   /mfa/complete:
     post:
       operationId: completeSecondFactor
@@ -65,6 +483,164 @@ paths:
         '204': { description: MFA completed; browser session installed. }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
         '409': { $ref: '#/components/responses/NoPendingChallenge' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /mfa/totp/enrollment/start:
+    post:
+      operationId: startTotpEnrollment
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              description: Omit password on an account without one, right after signing in.
+              properties:
+                password: { type: string, minLength: 1, maxLength: 4096 }
+      responses:
+        '200':
+          description: Single-display enrollment material. Never log or cache this response.
+          headers:
+            Cache-Control: { schema: { const: 'no-store, max-age=0' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TotpEnrollment' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /mfa/totp/replacement/start:
+    post:
+      operationId: startTotpReplacement
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StrongMfaProof' }
+      responses:
+        '200':
+          description: Single-display replacement material; old TOTP remains active until confirmation.
+          headers:
+            Cache-Control: { schema: { const: 'no-store, max-age=0' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TotpEnrollment' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /mfa/totp/confirm:
+    post:
+      operationId: confirmTotpEnrollment
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enrollmentId, code]
+              properties:
+                enrollmentId: { type: string, minLength: 1, maxLength: 255 }
+                code: { type: string, minLength: 1, maxLength: 512 }
+                trustCurrentDevice: { type: boolean, default: false }
+      responses:
+        '200':
+          description: MFA activated; recovery codes are single-display values.
+          headers:
+            Cache-Control: { schema: { const: 'no-store, max-age=0' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecoveryCodes' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /mfa/recovery-codes/regenerate:
+    post:
+      operationId: regenerateRecoveryCodes
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StrongMfaProof' }
+      responses:
+        '200':
+          description: Previous unused recovery codes are invalidated; replacements display once.
+          headers:
+            Cache-Control: { schema: { const: 'no-store, max-age=0' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecoveryCodes' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /mfa/disable:
+    post:
+      operationId: disableMfa
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StrongMfaProof' }
+      responses:
+        '204': { description: MFA disabled; all browser/backend sessions and trusted grants revoked. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /mfa/trusted-devices:
+    get:
+      operationId: listTrustedDevices
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Public trusted-device metadata; no trusted bearer is returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    maxItems: 128
+                    items: { $ref: '#/components/schemas/TrustedDevice' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /mfa/trusted-devices/revoke:
+    post:
+      operationId: revokeTrustedDevice
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResourceId' }
+      responses:
+        '204': { description: Trusted-device grant revoked. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Device is absent or not owned by the session user. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /passkey/login/start:
     post:
       operationId: startPasskeyLogin
@@ -82,7 +658,13 @@ paths:
                 rememberMe: { type: boolean, default: false }
       responses:
         '200':
-          description: Public WebAuthn options; ceremony handle remains server-side.
+          description: >-
+            Uniform anti-enumeration WebAuthn discovery options. Accounts that
+            are absent, unverified or have no passkey receive the same public
+            contract backed by a server-side decoy; the ceremony handle never
+            leaves the BFF. allowCredentials is intentionally omitted so
+            credential count and variable identifier length are not exposed;
+            authenticators use resident-credential discovery for the RP.
           content:
             application/json:
               schema:
@@ -91,6 +673,11 @@ paths:
                 properties:
                   publicKey: { type: object }
                   expiresAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Passkey backend not configured; answered before the CSRF check. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /passkey/login/complete:
     post:
       operationId: completePasskeyLogin
@@ -101,6 +688,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               required: [credential]
               properties:
                 credential: { type: object }
@@ -108,6 +696,246 @@ paths:
         '204': { description: Assertion verified; browser session installed. }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
         '409': { $ref: '#/components/responses/NoPendingChallenge' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Passkey backend not configured; answered before the CSRF check. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /passkey/register/start:
+    post:
+      operationId: startPasskeyRegistration
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [label, proof]
+              properties:
+                label: { type: string, minLength: 1, maxLength: 128 }
+                proof: { $ref: '#/components/schemas/FederatedLinkProof' }
+      responses:
+        '200':
+          description: Public WebAuthn creation options; ceremony handle remains server-side.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [publicKey, expiresAt]
+                properties:
+                  publicKey: { type: object }
+                  expiresAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Account management or passkey backend not configured. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /passkey/register/complete:
+    post:
+      operationId: completePasskeyRegistration
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [credential]
+              properties:
+                credential: { type: object }
+      responses:
+        '200':
+          description: Passkey created; returns public credential metadata only.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [passkey]
+                properties:
+                  passkey: { $ref: '#/components/schemas/Passkey' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Account management or passkey backend not configured. }
+        '409': { $ref: '#/components/responses/NoPendingChallenge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /passkeys:
+    get:
+      operationId: listPasskeys
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Public passkey metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [passkeys]
+                properties:
+                  passkeys:
+                    type: array
+                    maxItems: 128
+                    items: { $ref: '#/components/schemas/Passkey' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /passkeys/rename:
+    post:
+      operationId: renamePasskey
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, label]
+              properties:
+                id: { type: string, minLength: 1, maxLength: 255 }
+                label: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '204': { description: Label changed. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Passkey is absent or not owned by the session user. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /passkeys/revoke:
+    post:
+      operationId: revokePasskey
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, proof]
+              properties:
+                id: { type: string, minLength: 1, maxLength: 255 }
+                proof: { $ref: '#/components/schemas/FederatedLinkProof' }
+      responses:
+        '204': { description: Passkey revoked after fresh management proof. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Passkey is absent or not owned by the session user. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /capabilities:
+    get:
+      operationId: capabilities
+      description: >-
+        Public, account-independent description of what this installation exposes.
+        Only provider names and mechanism flags; never secrets or per-user state.
+        Hosts use it to render only the sign-in options the BFF will accept.
+      responses:
+        '200':
+          description: Installed providers and optional mechanisms.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [providers, passkeys, emailOtp, registration, passwordReset, flow, account, humanVerification, passwordBreachCheck]
+                properties:
+                  providers:
+                    type: array
+                    maxItems: 64
+                    items: { type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$' }
+                  passkeys: { type: boolean }
+                  emailOtp: { type: boolean }
+                  registration: { type: boolean }
+                  passwordReset: { type: boolean }
+                  flow: { type: boolean }
+                  account:
+                    type: object
+                    required: [security, sessions, passwordChange, passwordSet, sessionRevocation, emailChange, deletion, dataExport, mfa, passkeys, identities]
+                    properties:
+                      security: { type: boolean }
+                      sessions: { type: boolean }
+                      passwordChange: { type: boolean }
+                      passwordSet: { type: boolean }
+                      sessionRevocation: { type: boolean }
+                      emailChange: { type: boolean }
+                      deletion: { type: boolean }
+                      dataExport: { type: boolean }
+                      mfa: { type: boolean }
+                      passkeys: { type: boolean }
+                      identities: { type: boolean }
+                  humanVerification:
+                    description: When sign-up, sign-in, email-code and reset requests need a human check; null when never.
+                    enum: [always, after_rate_limit, null]
+                  passwordBreachCheck: { type: boolean }
+  /identities:
+    get:
+      operationId: listFederatedIdentities
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Active external identities of the session's account.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [identities]
+                properties:
+                  identities:
+                    type: array
+                    maxItems: 128
+                    items:
+                      type: object
+                      required: [id, providerId, issuer, subject, verifiedEmail, createdAt]
+                      properties:
+                        id: { type: string, minLength: 1, maxLength: 255 }
+                        providerId: { type: string, minLength: 1, maxLength: 64 }
+                        issuer: { type: string, minLength: 9, maxLength: 2048 }
+                        subject: { type: string, minLength: 1, maxLength: 255 }
+                        verifiedEmail: { type: string, format: email }
+                        createdAt: { type: string, format: date-time }
+                        lastUsedAt: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '404': { description: This installation does not expose identity listing. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /identities/unlink:
+    post:
+      operationId: unlinkFederatedIdentity
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [issuer, subject, proof]
+              properties:
+                issuer: { type: string, minLength: 9, maxLength: 2048 }
+                subject: { type: string, minLength: 1, maxLength: 255 }
+                proof: { $ref: '#/components/schemas/FederatedLinkProof' }
+      responses:
+        '204': { description: External identity revoked after fresh management proof. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: This installation does not expose identity unlink. }
+        '409': { description: The identity is the account's last access method. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /oauth/{provider}/start:
     post:
       operationId: startOAuth
@@ -136,6 +964,10 @@ paths:
                 required: [authorizationUrl]
                 properties:
                   authorizationUrl: { type: string, format: uri }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /oauth/{provider}/callback:
     get:
       operationId: completeOAuth
@@ -157,6 +989,31 @@ paths:
       responses:
         '303': { description: Fixed same-origin post-login/link/register/error redirect. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      operationId: completeOAuthFormPost
+      description: Callback mode used only by provider profiles that declare `form_post`, such as Apple.
+      parameters:
+        - in: path
+          name: provider
+          required: true
+          schema: { type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$' }
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [state]
+              properties:
+                code: { type: string }
+                state: { type: string }
+                error: { type: string }
+      responses:
+        '303': { description: Fixed same-origin post-login/link/register/error redirect. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /link/complete:
     post:
       operationId: completeFederatedLink
@@ -170,12 +1027,131 @@ paths:
         '204': { description: External identity explicitly linked. }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
         '409': { description: No pending link. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /flow:
+    get:
+      operationId: getAuthFlow
+      description: >-
+        Returns the secret-free Flow bound by a random HttpOnly auth-flow cookie
+        selector and a short-lived server-side record. The public Flow ID alone
+        cannot resume or cancel the Flow.
+        Completed sign-in flows retain their short-lived binding so the same
+        browser can retry a lost password/MFA response and recover the same
+        HttpOnly session cookie. Other mechanisms still use legacy endpoints.
+      responses:
+        '200':
+          description: Current pending or terminal Flow snapshot. Cache-Control no-store.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthFlow' }
+        '204': { description: No bound Flow; stale binding cookie is cleared. }
+        '404': { description: Optional Flow backend unavailable. }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    post:
+      operationId: startAuthFlow
+      description: >-
+        Starts a host-planned Flow. Browser input contains only an intent;
+        steps are selected by trusted host policy. Account-bound intents are
+        unavailable until authenticated principal binding is implemented.
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [intent]
+              properties:
+                intent: { enum: [sign_in, sign_up, recover, link_identity, reauthenticate, step_up] }
+      responses:
+        '201':
+          description: New Flow; bound by a random HttpOnly SameSite Strict cookie selector, never the public Flow ID.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthFlow' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Optional Flow backend unavailable. }
+        '409': { description: A Flow is already pending or the intent is not yet available. }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /flow/password:
+    post:
+      operationId: submitAuthFlowPassword
+      description: >-
+        Submits password proof only for the server-owned sign-in Flow at its
+        verify_primary step. The browser never sends a Flow ID, revision or
+        retry key. A retry with the same proof may recover a committed result;
+        a divergent proof is rejected. Requires both idempotent Core methods
+        and an exclusive persistent Flow-binding store.
+      security: [{ authFlowCookie: [], csrfCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/HumanVerification'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, password]
+              properties:
+                email: { type: string, minLength: 3, maxLength: 320 }
+                password: { type: string, minLength: 1, maxLength: 4096, writeOnly: true }
+                rememberMe: { type: boolean, default: false }
+      responses:
+        '200':
+          description: MFA is required; only the secret-free Flow snapshot is returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthFlow' }
+        '204': { description: Same Flow-bound browser session installed or reinstalled as an HttpOnly cookie. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationFailed' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Complete idempotent Flow capability unavailable. }
+        '409': { description: No owned Flow or wrong current step. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /flow/mfa:
+    post:
+      operationId: submitAuthFlowSecondFactor
+      description: >-
+        Completes a server-held Flow challenge using TOTP or a recovery code.
+        The challenge token and retry key never enter the browser. Trusted-device
+        creation is not supported by this idempotent route.
+      security: [{ authFlowCookie: [], csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [method, proof]
+              properties:
+                method: { enum: [totp, recovery_code] }
+                proof: { type: string, minLength: 1, maxLength: 512, writeOnly: true }
+      responses:
+        '204': { description: Same Flow-bound browser session installed or reinstalled as an HttpOnly cookie. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AuthenticationFailed' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Complete idempotent Flow capability unavailable. }
+        '409': { description: No owned active challenge or wrong current step. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /flow/cancel:
     post:
       operationId: cancelPendingFlow
       security: [{ csrfCookie: [], csrfHeader: [] }]
       responses:
-        '204': { description: Pending MFA/link/passkey state removed. }
+        '204': { description: Bound Core Flow cancelled and legacy pending MFA/link/passkey state removed. }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /session:
     get:
       operationId: getBrowserSession
@@ -185,16 +1161,21 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/BrowserSession' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /logout:
     post:
       operationId: logout
       security: [{ csrfCookie: [], csrfHeader: [] }]
       responses:
         '204': { description: Local browser session cleared; backend revocation attempted. }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /register:
     post:
       operationId: registerAccount
       security: [{ csrfCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/HumanVerification'
       requestBody:
         required: true
         content:
@@ -212,6 +1193,33 @@ paths:
             Registration accepted or email already taken (anti-enumeration).
             Verification secrets never appear in the response.
         '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '404': { description: Registration backend not configured on this BFF. }
+  /email/verification/request:
+    post:
+      operationId: requestEmailVerification
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, maxLength: 320 }
+      responses:
+        '204':
+          description: >-
+            Accepted for an absent, already verified, or pending account.
+            A replacement token is delivered only by the trusted host.
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
         '404': { description: Registration backend not configured on this BFF. }
   /email/verify:
     post:
@@ -230,9 +1238,20 @@ paths:
       responses:
         '204': { description: Email verified. }
         '400': { description: Token invalid, expired, or already used. }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
         '404': { description: Registration backend not configured on this BFF. }
 components:
   securitySchemes:
+    authFlowCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-ska-auth-flow
+    browserSession:
+      type: apiKey
+      in: cookie
+      name: __Host-ska-session
     csrfCookie:
       type: apiKey
       in: cookie
@@ -242,6 +1261,95 @@ components:
       in: header
       name: X-CSRF-Token
   schemas:
+    AuthFlow:
+      type: object
+      additionalProperties: false
+      required: [id, realmId, intent, status, revision, completedSteps, remainingSteps, createdAt, updatedAt, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        realmId: { type: string, minLength: 1, maxLength: 128 }
+        intent: { enum: [sign_in, sign_up, recover, link_identity, reauthenticate, step_up] }
+        status: { enum: [pending, completed, cancelled] }
+        revision: { type: integer, minimum: 0, maximum: 16 }
+        completedSteps: { type: integer, minimum: 0, maximum: 16 }
+        currentStep: { $ref: '#/components/schemas/AuthFlowStep' }
+        remainingSteps:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/AuthFlowStep' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    AuthFlowStep:
+      oneOf:
+        - { type: object, additionalProperties: false, required: [kind], properties: { kind: { const: identify } } }
+        - type: object
+          additionalProperties: false
+          required: [kind, methods]
+          properties:
+            kind: { const: verify_primary }
+            methods:
+              type: array
+              minItems: 1
+              maxItems: 8
+              uniqueItems: true
+              items: { $ref: '#/components/schemas/PrimaryAuthMethod' }
+        - { type: object, additionalProperties: false, required: [kind], properties: { kind: { const: verify_email } } }
+        - type: object
+          additionalProperties: false
+          required: [kind, methods]
+          properties:
+            kind: { const: verify_second_factor }
+            methods:
+              type: array
+              minItems: 1
+              maxItems: 2
+              uniqueItems: true
+              items: { enum: [totp, recovery_code] }
+        - type: object
+          additionalProperties: false
+          required: [kind, providerId]
+          properties:
+            kind: { const: link_identity }
+            providerId: { type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$' }
+        - { type: object, additionalProperties: false, required: [kind], properties: { kind: { const: complete_profile } } }
+        - { type: object, additionalProperties: false, required: [kind], properties: { kind: { const: select_organization } } }
+        - type: object
+          additionalProperties: false
+          required: [kind, policyVersion]
+          properties:
+            kind: { const: accept_terms }
+            policyVersion: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
+    PrimaryAuthMethod:
+      oneOf:
+        - { type: object, additionalProperties: false, required: [kind], properties: { kind: { const: password } } }
+        - { type: object, additionalProperties: false, required: [kind], properties: { kind: { const: email_otp } } }
+        - { type: object, additionalProperties: false, required: [kind], properties: { kind: { const: passkey } } }
+        - type: object
+          additionalProperties: false
+          required: [kind, providerId]
+          properties:
+            kind: { const: federated }
+            providerId: { type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$' }
+    AccountSecurity:
+      type: object
+      additionalProperties: false
+      required: [emailVerified, hasPassword, mfaEnabled]
+      properties:
+        emailVerified: { type: boolean }
+        hasPassword: { type: boolean }
+        mfaEnabled: { type: boolean }
+    AccountSession:
+      type: object
+      additionalProperties: false
+      required: [id, current, createdAt, lastSeenAt, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        current: { type: boolean }
+        deviceName: { type: string, maxLength: 255 }
+        createdAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
     SecondFactorRequired:
       type: object
       additionalProperties: false
@@ -257,18 +1365,80 @@ components:
         expiresAt: { type: string, format: date-time }
     FederatedLinkProof:
       type: object
+      additionalProperties: false
       required: [kind]
       properties:
-        kind: { enum: [password, current_passkey_session] }
+        kind:
+          description: recent_sign_in fits an account without a password, signed in within the management window.
+          enum: [password, current_passkey_session, current_mfa_session, recent_sign_in]
         password: { type: string, maxLength: 4096 }
         secondFactorMethod: { enum: [totp, recovery_code] }
         secondFactor: { type: string, maxLength: 512 }
+    StrongMfaProof:
+      type: object
+      additionalProperties: false
+      required: [password, method, proof]
+      properties:
+        password: { type: string, minLength: 1, maxLength: 4096 }
+        method: { enum: [totp, recovery_code] }
+        proof: { type: string, minLength: 1, maxLength: 512 }
+    TotpEnrollment:
+      type: object
+      additionalProperties: false
+      required: [enrollmentId, base32Secret, provisioningUri, expiresAt]
+      properties:
+        enrollmentId: { type: string, minLength: 1, maxLength: 255 }
+        base32Secret: { type: string, pattern: '^[A-Z2-7]{16,256}$' }
+        provisioningUri: { type: string, pattern: '^otpauth://totp/', maxLength: 4096 }
+        expiresAt: { type: string, format: date-time }
+    RecoveryCodes:
+      type: object
+      additionalProperties: false
+      required: [recoveryCodes]
+      properties:
+        recoveryCodes:
+          type: array
+          minItems: 1
+          maxItems: 64
+          uniqueItems: true
+          items: { type: string, minLength: 4, maxLength: 128 }
+    ResourceId:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 255 }
+    TrustedDevice:
+      type: object
+      additionalProperties: false
+      required: [id, createdAt, expiresAt]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 255 }
+        name: { type: string, maxLength: 512 }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time }
+    Passkey:
+      type: object
+      additionalProperties: false
+      required: [id, label, backupEligible, backedUp, createdAt]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 255 }
+        label: { type: string, minLength: 1, maxLength: 128 }
+        backupEligible: { type: boolean }
+        backedUp: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time }
     BrowserSession:
       oneOf:
         - type: object
+          additionalProperties: false
           required: [authenticated]
           properties: { authenticated: { const: false } }
         - type: object
+          additionalProperties: false
           required: [authenticated, user]
           properties:
             authenticated: { const: true }
@@ -279,17 +1449,51 @@ components:
               properties:
                 userId: { type: string }
                 email: { type: [string, 'null'] }
+                emailVerified: { type: boolean, description: Optional on older adapters; missing never means verified. }
                 assuranceLevel: { enum: [aal1, aal2, aal3] }
+                assurance:
+                  $ref: '#/components/schemas/SessionAssurance'
                 expiresAt: { type: string, format: date-time }
+    SessionAssurance:
+      type: object
+      additionalProperties: false
+      required: [classification, methods, authenticatedAt]
+      properties:
+        classification:
+          enum: [unclassified_email, single_factor, multi_factor, phishing_resistant]
+        methods:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            enum: [email_otp, password, totp, recovery_code, trusted_device, passkey, federated]
+        authenticatedAt: { type: string, format: date-time }
+        stepUpExpiresAt: { type: string, format: date-time }
     Problem:
       type: object
       additionalProperties: false
       required: [error]
       properties:
-        error: { type: string, pattern: '^[a-z0-9_]{1,64}$' }
+        error:
+          type: string
+          description: Clients branch on this code; unknown future codes must be treated as a generic failure.
+          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_compromised, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+        action:
+          description: Only with human_verification_required; the widget action to render.
+          enum: [register, login, email_otp, password_reset]
+  parameters:
+    HumanVerification:
+      in: header
+      name: x-human-verification
+      required: false
+      description: >-
+        Turnstile, hCaptcha or other widget token, bound to this endpoint's action. Needed only
+        after the BFF answered 403 human_verification_required (always, or after a rate limit from
+        this network, as configured).
+      schema: { type: string, minLength: 1, maxLength: 4096 }
   responses:
     InvalidRequest:
-      description: Invalid request without internal detail.
+      description: Invalid request without internal detail (invalid_request), or password_compromised when the breach check refuses a new password.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }
@@ -298,8 +1502,35 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }
+    AuthenticationRequired:
+      description: A valid HttpOnly browser session is required.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
     NoPendingChallenge:
       description: Pending state is missing, expired or already consumed.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RequestRejected:
+      description: Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check is needed (human_verification_required, with the action to render).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: A bounded authentication or identity rate limit was reached.
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: A required datastore, provider, delivery service, or SDK dependency is unavailable.
+      headers:
+        Retry-After:
+          description: Sent only when the SDK core is busy (POOL_EXHAUSTED, a full password-hashing queue or connection pool), with the value 1. Other 503 answers omit it.
+          schema: { type: integer, minimum: 1 }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }

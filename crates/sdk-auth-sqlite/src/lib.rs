@@ -7,39 +7,48 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension as _, Savepoint, Transaction, TransactionBehavior, params,
+};
 use sdk_auth_authorization::{
     ApiKey, MAX_PERMISSIONS_PER_ROLE, MAX_ROLES_PER_PRINCIPAL, PermissionDefinition, PermissionKey,
     PrincipalId, Role, RoleKey, ServiceAccount,
 };
 use sdk_auth_core::{
-    AccessTokenRecord, ActivateTotp, ApiKeyAuthentication, AttemptDecision, AuditStore,
-    BootstrapIam, ChallengeKind, ChallengeStore, ClaimEventsRequest, ClaimedEvent,
+    AccessTokenRecord, AccessValidation, AccountStatus, ActivateTotp, ApiKeyAuthentication,
+    AttemptDecision, AttemptKey, AuditStore, AuthFlow, AuthFlowIntent, AuthFlowMutation,
+    AuthFlowSnapshot, AuthFlowStatus, AuthFlowStepKind, AuthFlowStore, BootstrapIam, ChallengeKind,
+    ChallengeStore, ClaimEventsRequest, ClaimedEvent, CompleteEmailChange, CompleteEmailOtp,
     CompleteFederatedLink, CompleteMfaLogin, CompletePasskeyAuthentication,
     CompletePasskeyRegistration, CreateApiKey, CreatePermission, CreateRole, CreateServiceAccount,
-    CreateSession, CreateTrustedDevice, CreateUser, EventStore, FederatedIdentity,
+    CreateSession, CreateTrustedDevice, CreateUser, DeleteAccount, DisableAccount,
+    EmailChangeChallenge, EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome,
+    EmailOtpLookup, EmailOtpStore, EnableAccount, EventStore, FederatedIdentity,
     FederatedIdentityKey, FederatedLinkResolution, FederatedRegistrationResolution,
-    FederatedResolution, FederationStore, IamStore, IdentityStore, LeasedEventStore,
-    LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore,
-    OneTimeChallenge, OneTimeOutcome, PasskeyAuthenticationOutcome, PasskeyCeremonyKind,
-    PasskeyCeremonyLookup, PasskeyRegistrationOutcome, PasskeyStore, PendingFederatedLink,
-    PendingPasskeyCeremony, PendingTotpEnrollment, RateLimitStore, RefreshRotation,
-    RegisterFederatedUser, RotateApiKey, RotateTrustedLogin, SessionStore, StoredApiKey,
+    FederatedResolution, FederationStore, FlowReceiptGrant, FlowReceiptOperation, IamStore,
+    IdentityStore, LeasedEventStore, LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome,
+    MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge,
+    OneTimeOutcome, PasskeyAuthenticationOutcome, PasskeyCeremonyKind, PasskeyCeremonyLookup,
+    PasskeyRegistrationOutcome, PasskeyStore, PendingFederatedLink, PendingPasskeyCeremony,
+    PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
+    RegisterFederatedUser, RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck,
+    SessionStore, SetInitialPassword, StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt,
     StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
-    UnitOfWorkCapabilities, UnitOfWorkStore, VerifiedMfaProof,
+    UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
+    UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
+    refreshed_last_seen_at, within_refresh_reuse_grace,
 };
-use sdk_auth_crypto::{AeadAlgorithm, SealedSecret, TokenDigest};
+use sdk_auth_crypto::{AeadAlgorithm, KeyedFingerprint, SealedSecret, TokenDigest};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{
-    ApiKeyId, AuditActor, AuditId, AuditOutcome, AuditRecord, AuthEvent, AuthEventKind,
+    ApiKeyId, AuditActor, AuditId, AuditOutcome, AuditRecord, AuthEvent, AuthEventKind, AuthFlowId,
     AuthenticationMethod, DeviceContext, EmailAddress, EventId, FederatedIdentityId,
     MfaEnrollmentId, MfaFactorId, OutboxClaimId, Passkey, PasskeyId, PermissionId, RealmId, RoleId,
-    ServiceAccountId, Session, SessionId, TokenFamilyId, TrustedDevice, TrustedDeviceId, User,
-    UserId,
+    ServiceAccountId, Session, SessionId, TrustedDevice, TrustedDeviceId, User, UserId,
 };
 
 /// Current persistent schema understood by this adapter.
-pub const LATEST_SCHEMA_VERSION: u32 = 7;
+pub const LATEST_SCHEMA_VERSION: u32 = 14;
 
 const MIGRATION_1: &str = r#"
 PRAGMA foreign_keys=ON;
@@ -273,6 +282,162 @@ ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
  min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
 "#;
 
+const MIGRATION_8: &str = r#"
+CREATE TABLE email_otp_challenges(
+ realm_id TEXT NOT NULL,normalized_email TEXT NOT NULL,email TEXT NOT NULL,user_id TEXT NOT NULL,
+ creates_user INTEGER NOT NULL CHECK(creates_user IN(0,1)),
+ digest BLOB NOT NULL CHECK(length(digest)=32),attempts INTEGER NOT NULL,max_attempts INTEGER NOT NULL,
+ expires_at TEXT NOT NULL,created_at TEXT NOT NULL,consumed_at TEXT,
+ PRIMARY KEY(realm_id,normalized_email));
+CREATE INDEX email_otp_expiry_idx
+ ON email_otp_challenges(realm_id,expires_at,consumed_at);
+INSERT INTO sdk_schema_compatibility(singleton,schema_version,min_reader_version,min_writer_version)
+VALUES(1,8,8,8)
+ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
+ min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
+"#;
+
+const MIGRATION_9: &str = r#"
+CREATE TABLE auth_flows(
+ realm_id TEXT NOT NULL,id TEXT NOT NULL,intent TEXT NOT NULL,steps_json TEXT NOT NULL,
+ completed_steps INTEGER NOT NULL CHECK(completed_steps>=0),
+ revision INTEGER NOT NULL CHECK(revision>=0),
+ status TEXT NOT NULL CHECK(status IN('pending','completed','cancelled')),
+ created_at TEXT NOT NULL,updated_at TEXT NOT NULL,expires_at TEXT NOT NULL,
+ PRIMARY KEY(realm_id,id));
+CREATE INDEX auth_flow_expiry_idx ON auth_flows(realm_id,status,expires_at);
+INSERT INTO sdk_schema_compatibility(singleton,schema_version,min_reader_version,min_writer_version)
+VALUES(1,9,9,9)
+ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
+ min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
+"#;
+
+const MIGRATION_10: &str = r#"
+ALTER TABLE users ADD COLUMN password_revision INTEGER NOT NULL DEFAULT 0
+ CHECK(typeof(password_revision)='integer' AND password_revision>=0);
+ALTER TABLE mfa_login_challenges ADD COLUMN password_revision INTEGER NOT NULL DEFAULT 0
+ CHECK(typeof(password_revision)='integer' AND password_revision>=0);
+UPDATE mfa_login_challenges SET consumed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE consumed_at IS NULL;
+UPDATE mfa_enrollments SET expires_at='1970-01-01T00:00:00Z';
+INSERT INTO sdk_schema_compatibility(singleton,schema_version,min_reader_version,min_writer_version)
+VALUES(1,10,10,10)
+ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
+ min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
+"#;
+
+const MIGRATION_11: &str = r#"
+ALTER TABLE mfa_login_challenges ADD COLUMN flow_id TEXT;
+ALTER TABLE mfa_login_challenges ADD COLUMN flow_revision INTEGER
+ CHECK((flow_id IS NULL AND flow_revision IS NULL) OR
+       (flow_id IS NOT NULL AND flow_revision IS NOT NULL AND
+        typeof(flow_revision)='integer' AND flow_revision>=1));
+CREATE UNIQUE INDEX mfa_login_flow_idx ON mfa_login_challenges(realm_id,flow_id)
+ WHERE flow_id IS NOT NULL;
+CREATE TRIGGER mfa_login_flow_owner_insert BEFORE INSERT ON mfa_login_challenges
+ WHEN NEW.flow_id IS NOT NULL AND NOT EXISTS(
+  SELECT 1 FROM auth_flows WHERE realm_id=NEW.realm_id AND id=NEW.flow_id)
+ BEGIN SELECT RAISE(ABORT,'MFA challenge Flow owner missing'); END;
+CREATE TRIGGER mfa_login_flow_owner_update BEFORE UPDATE OF realm_id,flow_id ON mfa_login_challenges
+ WHEN NEW.flow_id IS NOT NULL AND NOT EXISTS(
+  SELECT 1 FROM auth_flows WHERE realm_id=NEW.realm_id AND id=NEW.flow_id)
+ BEGIN SELECT RAISE(ABORT,'MFA challenge Flow owner missing'); END;
+CREATE TRIGGER auth_flow_mfa_restrict_delete BEFORE DELETE ON auth_flows
+ WHEN EXISTS(SELECT 1 FROM mfa_login_challenges
+  WHERE realm_id=OLD.realm_id AND flow_id=OLD.id)
+ BEGIN SELECT RAISE(ABORT,'MFA challenge still references Flow'); END;
+INSERT INTO sdk_schema_compatibility(singleton,schema_version,min_reader_version,min_writer_version)
+VALUES(1,11,11,11)
+ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
+ min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
+"#;
+
+const MIGRATION_12: &str = r#"
+CREATE TABLE auth_flow_receipts(
+ realm_id TEXT NOT NULL,flow_id TEXT NOT NULL,
+ operation TEXT NOT NULL CHECK(operation IN('password_primary','mfa_completion')),
+ key_digest BLOB NOT NULL CHECK(length(key_digest)=32),
+ fingerprint_format_version INTEGER NOT NULL CHECK(fingerprint_format_version=1),
+ fingerprint_key_id TEXT NOT NULL,fingerprint_digest BLOB NOT NULL CHECK(length(fingerprint_digest)=32),
+ sealed_format_version INTEGER NOT NULL CHECK(sealed_format_version=1),
+ sealed_algorithm TEXT NOT NULL CHECK(sealed_algorithm='xchacha20_poly1305'),
+ sealed_key_id TEXT NOT NULL,sealed_nonce BLOB NOT NULL CHECK(length(sealed_nonce)=24),
+ sealed_ciphertext BLOB NOT NULL CHECK(length(sealed_ciphertext)>=16),
+ result_kind TEXT NOT NULL CHECK(result_kind IN('session','challenge')),
+ session_id TEXT,challenge_digest BLOB,
+ created_at TEXT NOT NULL,expires_at TEXT NOT NULL,
+ PRIMARY KEY(realm_id,flow_id,operation),
+ FOREIGN KEY(realm_id,flow_id) REFERENCES auth_flows(realm_id,id),
+ CHECK((result_kind='session' AND session_id IS NOT NULL AND challenge_digest IS NULL) OR
+       (result_kind='challenge' AND session_id IS NULL AND challenge_digest IS NOT NULL
+        AND length(challenge_digest)=32)));
+CREATE INDEX auth_flow_receipts_expiry_idx ON auth_flow_receipts(expires_at);
+INSERT INTO sdk_schema_compatibility(singleton,schema_version,min_reader_version,min_writer_version)
+VALUES(1,12,12,12)
+ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
+ min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
+"#;
+
+const MIGRATION_13: &str = r#"
+CREATE TABLE auth_flow_receipt_tombstones(
+ realm_id TEXT NOT NULL,flow_id TEXT NOT NULL,
+ operation TEXT NOT NULL CHECK(operation IN('password_primary','mfa_completion')),
+ redacted_at TEXT NOT NULL,
+ PRIMARY KEY(realm_id,flow_id,operation),
+ FOREIGN KEY(realm_id,flow_id) REFERENCES auth_flows(realm_id,id));
+INSERT INTO sdk_schema_compatibility(singleton,schema_version,min_reader_version,min_writer_version)
+VALUES(1,13,13,13)
+ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
+ min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
+"#;
+
+// v14: account state for disable and scheduled deletion, the refresh retry
+// chain, expiry indexes for purging, and passkey ids unique per realm. SQLite
+// cannot drop a column constraint, so the passkey table is rebuilt.
+const MIGRATION_14: &str = r#"
+ALTER TABLE users ADD COLUMN disabled_at TEXT;
+ALTER TABLE users ADD COLUMN deletion_scheduled_at TEXT;
+CREATE INDEX users_deletion_idx ON users(deletion_scheduled_at)
+ WHERE deletion_scheduled_at IS NOT NULL;
+ALTER TABLE refresh_tokens ADD COLUMN replaced_by BLOB
+ CHECK(replaced_by IS NULL OR length(replaced_by)=32);
+CREATE INDEX access_tokens_expiry_idx ON access_tokens(expires_at);
+CREATE INDEX refresh_tokens_expiry_idx ON refresh_tokens(expires_at);
+CREATE INDEX sessions_expiry_idx ON sessions(expires_at);
+CREATE TABLE passkey_credentials_v14(
+ realm_id TEXT NOT NULL,id TEXT NOT NULL,user_id TEXT NOT NULL,label TEXT NOT NULL,
+ credential_id BLOB NOT NULL CHECK(length(credential_id) BETWEEN 1 AND 1023),
+ provider_id TEXT NOT NULL,credential_format INTEGER NOT NULL,credential_blob BLOB NOT NULL,
+ signature_counter INTEGER NOT NULL CHECK(signature_counter>=0),
+ backup_eligible INTEGER NOT NULL CHECK(backup_eligible IN(0,1)),
+ backed_up INTEGER NOT NULL CHECK(backed_up IN(0,1)),created_at TEXT NOT NULL,
+ last_used_at TEXT,revoked_at TEXT,PRIMARY KEY(realm_id,id),UNIQUE(realm_id,credential_id),
+ FOREIGN KEY(realm_id,user_id) REFERENCES users(realm_id,id) ON DELETE CASCADE);
+INSERT INTO passkey_credentials_v14(realm_id,id,user_id,label,credential_id,provider_id,
+ credential_format,credential_blob,signature_counter,backup_eligible,backed_up,created_at,
+ last_used_at,revoked_at)
+SELECT realm_id,id,user_id,label,credential_id,provider_id,credential_format,credential_blob,
+ signature_counter,backup_eligible,backed_up,created_at,last_used_at,revoked_at
+FROM passkey_credentials;
+DROP TABLE passkey_credentials;
+ALTER TABLE passkey_credentials_v14 RENAME TO passkey_credentials;
+CREATE INDEX passkey_user_idx
+ ON passkey_credentials(realm_id,user_id,revoked_at,created_at DESC);
+CREATE TABLE email_change_challenges(
+ realm_id TEXT NOT NULL,digest BLOB NOT NULL CHECK(length(digest)=32),user_id TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN('confirm','revert')),old_email TEXT NOT NULL,new_email TEXT NOT NULL,
+ expires_at TEXT NOT NULL,created_at TEXT NOT NULL,consumed_at TEXT,PRIMARY KEY(realm_id,digest),
+ FOREIGN KEY(realm_id,user_id) REFERENCES users(realm_id,id) ON DELETE CASCADE);
+CREATE INDEX email_change_user_idx ON email_change_challenges(realm_id,user_id) WHERE consumed_at IS NULL;
+CREATE INDEX email_change_expiry_idx ON email_change_challenges(expires_at);
+CREATE INDEX audit_log_subject_idx ON audit_log(realm_id,subject_user_id) WHERE subject_user_id IS NOT NULL;
+CREATE INDEX audit_log_actor_idx ON audit_log(realm_id,actor_user_id) WHERE actor_user_id IS NOT NULL;
+CREATE INDEX outbox_user_idx ON outbox(realm_id,user_id);
+INSERT INTO sdk_schema_compatibility(singleton,schema_version,min_reader_version,min_writer_version)
+VALUES(1,14,14,14)
+ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
+ min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
+"#;
+
 /// Result returned by an explicit schema migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationReport {
@@ -296,33 +461,124 @@ impl SqliteMigrator {
     }
 }
 
+/// How hard SQLite works to keep the last commits after a power loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SqliteDurability {
+    /// `synchronous=FULL`: every commit reaches the disk before it returns.
+    #[default]
+    Full,
+    /// `synchronous=NORMAL`: with WAL the file never corrupts, but commits
+    /// made just before a power loss (not a crash of the process) can be lost.
+    /// Commits are much faster.
+    Normal,
+}
+
+/// Connection options for [`SqliteAuthStore::open_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqliteOptions {
+    /// Read-only connections for lookups that write nothing. All writes go
+    /// through one writer connection. `0` sends everything to the writer.
+    pub readers: usize,
+    /// Commit durability.
+    pub durability: SqliteDurability,
+}
+
+impl Default for SqliteOptions {
+    fn default() -> Self {
+        Self {
+            readers: 4,
+            durability: SqliteDurability::Full,
+        }
+    }
+}
+
 /// SQLite-backed authentication store.
 ///
-/// Blocking calls run on Tokio's blocking pool. `IMMEDIATE` transactions make
-/// refresh and one-time-token consumption atomic across processes.
+/// Blocking calls run on Tokio's blocking pool. One writer connection runs
+/// every change; `IMMEDIATE` transactions make refresh and one-time-token
+/// consumption atomic across processes. Lookups on the hot path use a small
+/// pool of read-only connections, which WAL lets run beside the writer.
 pub struct SqliteAuthStore {
-    connection: Arc<Mutex<Connection>>,
+    writer: Writer,
+    readers: Arc<[Arc<Mutex<Connection>>]>,
+    next_reader: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SqliteAuthStore {
     /// Opens an already-migrated database and refuses schema drift.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AuthError> {
+        Self::open_with(path, SqliteOptions::default())
+    }
+
+    /// Like [`Self::open`], with explicit readers and durability.
+    pub fn open_with(path: impl AsRef<Path>, options: SqliteOptions) -> Result<Self, AuthError> {
+        if options.readers > 64 {
+            return Err(AuthError::invalid_input());
+        }
+        let path = path.as_ref();
         let connection = Connection::open(path).map_err(storage)?;
         configure(&connection)?;
+        set_durability(&connection, options.durability)?;
         require_current_schema(&connection)?;
+        let mut readers = Vec::with_capacity(options.readers);
+        for _ in 0..options.readers {
+            let reader = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(storage)?;
+            reader
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(storage)?;
+            reader
+                .pragma_update(None, "query_only", "ON")
+                .map_err(storage)?;
+            readers.push(Arc::new(Mutex::new(reader)));
+        }
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            writer: Writer::spawn(connection)?,
+            readers: readers.into(),
+            next_reader: Arc::default(),
         })
     }
 
     /// Creates an isolated in-memory database with the production schema.
+    /// It has no read pool: every connection would see its own database.
     pub fn in_memory() -> Result<Self, AuthError> {
         let mut connection = Connection::open_in_memory().map_err(storage)?;
         configure(&connection)?;
         migrate_connection(&mut connection)?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            writer: Writer::spawn(connection)?,
+            readers: Arc::new([]),
+            next_reader: Arc::default(),
         })
+    }
+
+    /// Runs a lookup on a read-only connection, or on the writer when the
+    /// store has no read pool. The closure must not write.
+    async fn read<T, F>(&self, operation: F) -> Result<T, AuthError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, AuthError> + Send + 'static,
+    {
+        if self.readers.is_empty() {
+            return self.run(move |connection| operation(connection)).await;
+        }
+        let index = self
+            .next_reader
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % self.readers.len();
+        let reader = Arc::clone(&self.readers[index]);
+        tokio::task::spawn_blocking(move || {
+            let guard = reader
+                .lock()
+                .map_err(|_| AuthError::storage_unavailable())?;
+            operation(&guard)
+        })
+        .await
+        .map_err(|_| AuthError::storage_unavailable())?
     }
 
     async fn run<T, F>(&self, operation: F) -> Result<T, AuthError>
@@ -330,15 +586,112 @@ impl SqliteAuthStore {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, AuthError> + Send + 'static,
     {
-        let connection = Arc::clone(&self.connection);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = connection
-                .lock()
-                .map_err(|_| AuthError::storage_unavailable())?;
-            operation(&mut guard)
-        })
-        .await
-        .map_err(|_| AuthError::storage_unavailable())?
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let job: WriteJob = Box::new(move |connection: &mut Connection| -> Completion {
+            let result = operation(connection);
+            Box::new(move |committed: Result<(), AuthError>| {
+                let outcome = match (result, committed) {
+                    (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+                    (Ok(value), Ok(())) => Ok(value),
+                };
+                // The caller may have stopped waiting; the write stands.
+                drop(sender.send(outcome));
+            })
+        });
+        self.writer
+            .jobs
+            .send(job)
+            .map_err(|_| AuthError::storage_unavailable())?;
+        receiver
+            .await
+            .map_err(|_| AuthError::storage_unavailable())?
+    }
+}
+
+/// Delivers a write's result once its batch is committed (or not).
+type Completion = Box<dyn FnOnce(Result<(), AuthError>) + Send>;
+/// One queued write: runs on the writer connection, returns its completion.
+type WriteJob = Box<dyn FnOnce(&mut Connection) -> Completion + Send>;
+
+/// Most writes one commit, and so one fsync, carries.
+const MAX_BATCH: usize = 64;
+
+/// The single writer connection, owned by a dedicated thread (group commit).
+///
+/// Writes queue here. The thread takes every queued write (up to
+/// [`MAX_BATCH`]), opens one `BEGIN IMMEDIATE`, runs each write in its own
+/// savepoint ([`immediate`]) and commits once. A write that fails rolls back
+/// only its savepoint, exactly as it rolled back its own transaction before.
+/// Results are delivered only after the commit, so no write is acknowledged
+/// before it is durable. Alone, a write costs what it did; under load many
+/// writes share one fsync instead of queuing for one each.
+struct Writer {
+    jobs: std::sync::mpsc::Sender<WriteJob>,
+}
+
+impl Writer {
+    fn spawn(connection: Connection) -> Result<Self, AuthError> {
+        let (jobs, queue) = std::sync::mpsc::channel::<WriteJob>();
+        std::thread::Builder::new()
+            .name("sdk-auth-sqlite-writer".to_owned())
+            .spawn(move || write_loop(connection, &queue))
+            .map_err(|_| AuthError::storage_unavailable())?;
+        Ok(Self { jobs })
+    }
+}
+
+/// Ends when the store is dropped: the queue closes and the connection with it.
+fn write_loop(mut connection: Connection, queue: &std::sync::mpsc::Receiver<WriteJob>) {
+    while let Ok(first) = queue.recv() {
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH {
+            match queue.try_recv() {
+                Ok(job) => batch.push(job),
+                Err(_) => break,
+            }
+        }
+        commit_batch(&mut connection, batch);
+    }
+}
+
+fn commit_batch(connection: &mut Connection, batch: Vec<WriteJob>) {
+    let mut jobs = batch.into_iter().peekable();
+    while jobs.peek().is_some() {
+        if connection.execute_batch("BEGIN IMMEDIATE").is_err() {
+            // Dropping the rest refuses them: each caller sees
+            // `StorageUnavailable`, as a failed BEGIN reported before.
+            return;
+        }
+        let mut done: Vec<Completion> = Vec::new();
+        let mut broken = false;
+        for job in jobs.by_ref() {
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(connection)));
+            match outcome {
+                // SQLite ends the whole transaction on some errors (disk full,
+                // I/O). Then nothing done so far in this batch is durable.
+                Ok(completion) if !connection.is_autocommit() => done.push(completion),
+                _ => {
+                    broken = true;
+                    break;
+                }
+            }
+        }
+        if broken {
+            drop(connection.execute_batch("ROLLBACK"));
+            // Dropped completions refuse their writes; the remaining jobs get
+            // a fresh transaction.
+            drop(done);
+            continue;
+        }
+        if connection.execute_batch("COMMIT").is_err() {
+            drop(connection.execute_batch("ROLLBACK"));
+            drop(done);
+            continue;
+        }
+        for completion in done {
+            completion(Ok(()));
+        }
     }
 }
 
@@ -349,7 +702,672 @@ impl UnitOfWorkStore for SqliteAuthStore {
 }
 
 #[async_trait]
+impl AuthFlowStore for SqliteAuthStore {
+    async fn create_auth_flow(&self, flow: AuthFlow) -> Result<(), AuthError> {
+        let snapshot = flow.snapshot();
+        let steps_json =
+            serde_json::to_string(&snapshot.steps).map_err(|_| AuthError::storage_unavailable())?;
+        let intent = auth_flow_intent_name(snapshot.intent)?.to_owned();
+        let status = auth_flow_status_name(snapshot.status)?.to_owned();
+        self.run(move |connection| {
+            let result = connection.execute(
+                "INSERT INTO auth_flows(realm_id,id,intent,steps_json,completed_steps,revision,status,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    snapshot.realm_id.to_string(),
+                    snapshot.id.to_string(),
+                    intent,
+                    steps_json,
+                    i64::try_from(snapshot.completed_steps)
+                        .map_err(|_| AuthError::storage_unavailable())?,
+                    i64::try_from(snapshot.revision)
+                        .map_err(|_| AuthError::storage_unavailable())?,
+                    status,
+                    ts(snapshot.created_at),
+                    ts(snapshot.updated_at),
+                    ts(snapshot.expires_at),
+                ],
+            );
+            match result {
+                Ok(1) => Ok(()),
+                Ok(_) => Err(AuthError::storage_unavailable()),
+                Err(error)
+                    if error.sqlite_error_code()
+                        == Some(rusqlite::ErrorCode::ConstraintViolation) =>
+                {
+                    Err(AuthError::new(
+                        ErrorCode::Conflict,
+                        "authentication flow already exists",
+                        false,
+                    ))
+                }
+                Err(error) => Err(storage(error)),
+            }
+        })
+        .await
+    }
+
+    async fn find_auth_flow(
+        &self,
+        realm_id: RealmId,
+        flow_id: AuthFlowId,
+    ) -> Result<Option<AuthFlow>, AuthError> {
+        self.run(move |connection| load_auth_flow(connection, realm_id, flow_id))
+            .await
+    }
+
+    async fn mutate_auth_flow(&self, command: MutateAuthFlow) -> Result<AuthFlow, AuthError> {
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            let mut flow = load_auth_flow(&transaction, command.realm_id, command.flow_id)?
+                .ok_or_else(invalid_auth_flow)?;
+            #[allow(unreachable_patterns)]
+            match command.mutation {
+                AuthFlowMutation::Advance(step) => {
+                    flow.advance(command.expected_revision, step, command.now)?;
+                }
+                AuthFlowMutation::Cancel => {
+                    flow.cancel(command.expected_revision, command.now)?;
+                }
+                _ => return Err(AuthError::invalid_input()),
+            }
+            let snapshot = flow.snapshot();
+            let status = auth_flow_status_name(snapshot.status)?;
+            let changed = transaction
+                .execute(
+                    "UPDATE auth_flows SET completed_steps=?,revision=?,status=?,updated_at=? WHERE realm_id=? AND id=? AND revision=?",
+                    params![
+                        i64::try_from(snapshot.completed_steps)
+                            .map_err(|_| AuthError::storage_unavailable())?,
+                        i64::try_from(snapshot.revision)
+                            .map_err(|_| AuthError::storage_unavailable())?,
+                        status,
+                        ts(snapshot.updated_at),
+                        snapshot.realm_id.to_string(),
+                        snapshot.id.to_string(),
+                        i64::try_from(command.expected_revision)
+                            .map_err(|_| AuthError::storage_unavailable())?,
+                    ],
+                )
+                .map_err(storage)?;
+            if changed != 1 {
+                return Err(AuthError::new(
+                    ErrorCode::Conflict,
+                    "authentication flow changed",
+                    true,
+                ));
+            }
+            transaction.commit().map_err(storage)?;
+            Ok(flow)
+        })
+        .await
+    }
+}
+
+#[async_trait]
 impl IdentityStore for SqliteAuthStore {
+    async fn find_flow_receipt(
+        &self,
+        realm_id: RealmId,
+        flow_id: AuthFlowId,
+        operation: FlowReceiptOperation,
+    ) -> Result<Option<StoredFlowReceipt>, AuthError> {
+        self.run(move |connection| load_flow_receipt(connection, realm_id, flow_id, operation))
+            .await
+    }
+
+    async fn redact_expired_flow_receipts(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u32, AuthError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(AuthError::invalid_input());
+        }
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let expired = {
+                let mut statement = tx.prepare(
+                    "SELECT realm_id,flow_id,operation FROM auth_flow_receipts WHERE expires_at<=? ORDER BY expires_at LIMIT ?",
+                ).map_err(storage)?;
+                let rows = statement.query_map(params![ts(now), i64::from(limit)], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                }).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)?
+            };
+            let count = u32::try_from(expired.len()).map_err(|_| AuthError::storage_unavailable())?;
+            for (realm_id, flow_id, operation) in expired {
+                tx.execute(
+                    "INSERT INTO auth_flow_receipt_tombstones(realm_id,flow_id,operation,redacted_at) VALUES(?,?,?,?) ON CONFLICT(realm_id,flow_id,operation) DO NOTHING",
+                    params![realm_id, flow_id, operation, ts(now)],
+                ).map_err(storage)?;
+                tx.execute(
+                    "DELETE FROM auth_flow_receipts WHERE realm_id=? AND flow_id=? AND operation=?",
+                    params![realm_id, flow_id, operation],
+                ).map_err(storage)?;
+            }
+            tx.commit().map_err(storage)?;
+            Ok(count)
+        }).await
+    }
+
+    async fn find_receipt_auth_flow(
+        &self,
+        realm_id: RealmId,
+        flow_id: AuthFlowId,
+    ) -> Result<Option<AuthFlow>, AuthError> {
+        self.run(move |connection| load_auth_flow(connection, realm_id, flow_id))
+            .await
+    }
+
+    async fn find_password_user_by_email(
+        &self,
+        realm_id: RealmId,
+        normalized_email: &str,
+    ) -> Result<Option<sdk_auth_core::StoredPasswordUser>, AuthError> {
+        let normalized = normalized_email.to_owned();
+        self.read(move |connection| {
+            let row = connection.query_row(
+                "SELECT id,email,email_verified,password_hash,created_at,updated_at,password_revision FROM users WHERE realm_id=? AND normalized_email=?",
+                params![realm_id.to_string(), normalized],
+                |row| Ok((stored_user(row, realm_id)?, row.get::<_, i64>(6)?)),
+            ).optional().map_err(storage)?;
+            row.map(|(stored, revision)| Ok(sdk_auth_core::StoredPasswordUser {
+                stored: stored?, revision: u64::try_from(revision).map_err(|_| AuthError::storage_unavailable())?,
+            })).transpose()
+        }).await
+    }
+
+    async fn commit_password_login(
+        &self,
+        guard: sdk_auth_core::PasswordLoginGuard,
+        grant: sdk_auth_core::PasswordLoginGrant,
+    ) -> Result<sdk_auth_core::PasswordLoginCommit, AuthError> {
+        use sdk_auth_core::{PasswordLoginCommit, PasswordLoginGrant};
+        guard.validate_grant(&grant)?;
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            if read_password_revision(&tx, guard.realm_id, guard.user_id)? != Some(guard.revision) {
+                return Err(AuthError::invalid_credentials());
+            }
+            let factor = tx
+                .query_row(
+                    "SELECT id FROM mfa_totp_factors WHERE realm_id=? AND user_id=?",
+                    params![guard.realm_id.to_string(), guard.user_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(storage)?;
+            if factor != guard.expected_factor_id.map(|id| id.to_string()) {
+                return Err(AuthError::invalid_credentials());
+            }
+            let outcome = match grant {
+                PasswordLoginGrant::Session(command) => {
+                    insert_session(&tx, &command)?;
+                    PasswordLoginCommit::Persisted
+                }
+                PasswordLoginGrant::Challenge(challenge) => {
+                    replace_login_challenge(&tx, &challenge)?;
+                    PasswordLoginCommit::Persisted
+                }
+                PasswordLoginGrant::Trusted(command) => {
+                    PasswordLoginCommit::Trusted(rotate_trusted_login(&tx, *command)?)
+                }
+            };
+            tx.commit().map_err(storage)?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    async fn commit_flow_password_login(
+        &self,
+        command: sdk_auth_core::FlowBoundPasswordLogin,
+    ) -> Result<AuthFlow, AuthError> {
+        command.validate()?;
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let guard = command.guard;
+            if read_password_revision(&tx, guard.realm_id, guard.user_id)? != Some(guard.revision) {
+                return Err(AuthError::invalid_credentials());
+            }
+            let factor = tx
+                .query_row(
+                    "SELECT id FROM mfa_totp_factors WHERE realm_id=? AND user_id=?",
+                    params![guard.realm_id.to_string(), guard.user_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(storage)?;
+            if factor.is_some() {
+                return Err(AuthError::invalid_credentials());
+            }
+            let mut flow = load_auth_flow(&tx, command.flow.realm_id, command.flow.flow_id)?
+                .ok_or_else(invalid_auth_flow)?;
+            command.validate_flow(&flow)?;
+            flow.advance(
+                command.flow.expected_revision,
+                sdk_auth_core::AuthFlowStepKind::VerifyPrimary,
+                command.flow.now,
+            )?;
+            insert_session(&tx, &command.session)?;
+            let snapshot = flow.snapshot();
+            let changed = tx.execute(
+                "UPDATE auth_flows SET completed_steps=?,revision=?,status=?,updated_at=? WHERE realm_id=? AND id=? AND revision=?",
+                params![
+                    i64::try_from(snapshot.completed_steps).map_err(|_| AuthError::storage_unavailable())?,
+                    i64::try_from(snapshot.revision).map_err(|_| AuthError::storage_unavailable())?,
+                    auth_flow_status_name(snapshot.status)?,
+                    ts(snapshot.updated_at),
+                    snapshot.realm_id.to_string(),
+                    snapshot.id.to_string(),
+                    i64::try_from(command.flow.expected_revision).map_err(|_| AuthError::storage_unavailable())?,
+                ],
+            ).map_err(storage)?;
+            if changed != 1 {
+                return Err(AuthError::new(ErrorCode::Conflict, "authentication flow changed", true));
+            }
+            if let Some(receipt) = &command.receipt {
+                insert_flow_receipt(&tx, receipt)?;
+            }
+            tx.commit().map_err(storage)?;
+            Ok(flow)
+        }).await
+    }
+
+    async fn commit_flow_password_challenge(
+        &self,
+        command: sdk_auth_core::FlowBoundPasswordChallenge,
+    ) -> Result<AuthFlow, AuthError> {
+        command.validate()?;
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let guard = command.guard;
+            if read_password_revision(&tx, guard.realm_id, guard.user_id)? != Some(guard.revision) {
+                return Err(AuthError::invalid_credentials());
+            }
+            let factor = tx.query_row(
+                "SELECT id FROM mfa_totp_factors WHERE realm_id=? AND user_id=?",
+                params![guard.realm_id.to_string(), guard.user_id.to_string()],
+                |row| row.get::<_, String>(0),
+            ).optional().map_err(storage)?;
+            if factor != guard.expected_factor_id.map(|id| id.to_string()) {
+                return Err(AuthError::invalid_credentials());
+            }
+            let mut flow = load_auth_flow(&tx, command.flow.realm_id, command.flow.flow_id)?
+                .ok_or_else(invalid_auth_flow)?;
+            command.validate_flow(&flow)?;
+            flow.complete_password_primary(
+                command.flow.expected_revision,
+                command.appended_second_factor.as_deref(),
+                command.flow.now,
+            )?;
+            replace_login_challenge(&tx, &command.challenge)?;
+            let snapshot = flow.snapshot();
+            let steps_json = serde_json::to_string(&snapshot.steps)
+                .map_err(|_| AuthError::storage_unavailable())?;
+            let changed = tx.execute(
+                "UPDATE auth_flows SET steps_json=?,completed_steps=?,revision=?,status=?,updated_at=? WHERE realm_id=? AND id=? AND revision=?",
+                params![
+                    steps_json,
+                    i64::try_from(snapshot.completed_steps).map_err(|_| AuthError::storage_unavailable())?,
+                    i64::try_from(snapshot.revision).map_err(|_| AuthError::storage_unavailable())?,
+                    auth_flow_status_name(snapshot.status)?, ts(snapshot.updated_at),
+                    snapshot.realm_id.to_string(), snapshot.id.to_string(),
+                    i64::try_from(command.flow.expected_revision).map_err(|_| AuthError::storage_unavailable())?,
+                ],
+            ).map_err(storage)?;
+            if changed != 1 {
+                return Err(AuthError::new(ErrorCode::Conflict, "authentication flow changed", true));
+            }
+            if let Some(receipt) = &command.receipt {
+                insert_flow_receipt(&tx, receipt)?;
+            }
+            tx.commit().map_err(storage)?;
+            Ok(flow)
+        }).await
+    }
+
+    async fn change_password(&self, c: sdk_auth_core::ChangePassword) -> Result<bool, AuthError> {
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let changed = tx.execute(
+                "UPDATE users SET password_hash=?1,updated_at=?2,password_revision=password_revision+1 WHERE realm_id=?3 AND id=?4 AND password_hash=?5
+                 AND EXISTS(SELECT 1 FROM sessions WHERE realm_id=?3 AND user_id=?4 AND id=?6 AND revoked_at IS NULL AND expires_at>?2)
+                 AND (SELECT id FROM mfa_totp_factors WHERE realm_id=?3 AND user_id=?4) IS ?7",
+                params![c.new_password_hash, ts(c.now), c.realm_id.to_string(), c.user_id.to_string(),
+                    c.expected_password_hash, c.session_id.to_string(), c.expected_factor_id.map(|id| id.to_string())],
+            ).map_err(storage)?;
+            if changed != 1 { return Ok(false); }
+            tx.execute("UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+                params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string()]).map_err(storage)?;
+            tx.execute("DELETE FROM mfa_enrollments WHERE realm_id=?1 AND user_id=?2",
+                params![c.realm_id.to_string(), c.user_id.to_string()]).map_err(storage)?;
+            tx.execute("UPDATE sessions SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+                params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string()]).map_err(storage)?;
+            tx.execute("UPDATE trusted_devices SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+                params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string()]).map_err(storage)?;
+            tx.execute("UPDATE challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND kind=?4 AND consumed_at IS NULL",
+                params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string(), challenge_name(ChallengeKind::PasswordReset)]).map_err(storage)?;
+            tx.execute("UPDATE email_otp_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+                params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string()]).map_err(storage)?;
+            insert_event(&tx, &c.event)?;
+            tx.commit().map_err(storage)?;
+            Ok(true)
+        }).await
+    }
+
+    async fn account_status(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<Option<AccountStatus>, AuthError> {
+        self.read(move |connection| {
+            let row = connection
+                .query_row(
+                    "SELECT disabled_at,deletion_scheduled_at FROM users WHERE realm_id=? AND id=?",
+                    params![realm_id.to_string(), user_id.to_string()],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(storage)?;
+            row.map(|(disabled, deletion)| {
+                Ok(AccountStatus {
+                    disabled_at: disabled.as_deref().map(parse_ts).transpose()?,
+                    deletion_scheduled_at: deletion.as_deref().map(parse_ts).transpose()?,
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn disable_account(&self, command: DisableAccount) -> Result<bool, AuthError> {
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let DisableAccount { realm_id, user_id, at, delete_after, restore, event } = command;
+            let realm = realm_id.to_string();
+            let user = user_id.to_string();
+            let changed = tx.execute(
+                "UPDATE users SET disabled_at=COALESCE(disabled_at,?1),deletion_scheduled_at=?2,updated_at=?1 WHERE realm_id=?3 AND id=?4",
+                params![ts(at), delete_after.map(ts), realm, user],
+            ).map_err(storage)?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            end_account_access(&tx, &realm, &user, at)?;
+            if let (Some(_), Some((digest, expires_at))) = (delete_after, restore) {
+                insert_challenge(&tx, realm_id, &OneTimeChallenge {
+                    digest,
+                    kind: ChallengeKind::AccountRestore,
+                    user_id,
+                    expires_at,
+                })?;
+            }
+            insert_event(&tx, &event)?;
+            tx.commit().map_err(storage)?;
+            Ok(true)
+        }).await
+    }
+
+    async fn enable_account(&self, command: EnableAccount) -> Result<bool, AuthError> {
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let changed = tx.execute(
+                "UPDATE users SET disabled_at=NULL,deletion_scheduled_at=NULL,updated_at=?1 WHERE realm_id=?2 AND id=?3 AND disabled_at IS NOT NULL",
+                params![ts(command.at), command.realm_id.to_string(), command.user_id.to_string()],
+            ).map_err(storage)?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            insert_event(&tx, &command.event)?;
+            tx.commit().map_err(storage)?;
+            Ok(true)
+        }).await
+    }
+
+    async fn restore_account(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+        mut event: AuthEvent,
+    ) -> Result<OneTimeOutcome, AuthError> {
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let realm = realm_id.to_string();
+            let found = tx.query_row(
+                "SELECT user_id,expires_at,consumed_at FROM challenges WHERE realm_id=? AND digest=? AND kind=?",
+                params![realm, digest.as_bytes().as_slice(), challenge_name(ChallengeKind::AccountRestore)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+            ).optional().map_err(storage)?;
+            let Some((user, expires_at, consumed_at)) = found else {
+                return Ok(OneTimeOutcome::Invalid);
+            };
+            if consumed_at.is_some() {
+                return Ok(OneTimeOutcome::Reused);
+            }
+            if parse_ts(&expires_at)? <= now {
+                return Ok(OneTimeOutcome::Expired);
+            }
+            let restored = tx.execute(
+                "UPDATE users SET disabled_at=NULL,deletion_scheduled_at=NULL,updated_at=?1 WHERE realm_id=?2 AND id=?3 AND disabled_at IS NOT NULL AND deletion_scheduled_at IS NOT NULL",
+                params![ts(now), realm, user],
+            ).map_err(storage)?;
+            if restored != 1 {
+                return Ok(OneTimeOutcome::Invalid);
+            }
+            tx.execute(
+                "UPDATE challenges SET consumed_at=? WHERE realm_id=? AND digest=? AND kind=?",
+                params![ts(now), realm, digest.as_bytes().as_slice(), challenge_name(ChallengeKind::AccountRestore)],
+            ).map_err(storage)?;
+            let user_id = UserId::parse(&user).map_err(|_| AuthError::storage_unavailable())?;
+            event.user_id = user_id;
+            insert_event(&tx, &event)?;
+            tx.commit().map_err(storage)?;
+            Ok(OneTimeOutcome::Consumed(user_id))
+        }).await
+    }
+
+    async fn due_account_deletions(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<(RealmId, UserId)>, AuthError> {
+        self.read(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT realm_id,id FROM users WHERE disabled_at IS NOT NULL AND deletion_scheduled_at IS NOT NULL AND deletion_scheduled_at<=? ORDER BY deletion_scheduled_at LIMIT ?",
+            ).map_err(storage)?;
+            let rows = statement
+                .query_map(params![ts(now), i64::from(limit)], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(storage)?;
+            let mut due = Vec::new();
+            for row in rows {
+                let (realm, user) = row.map_err(storage)?;
+                due.push((
+                    RealmId::parse(&realm).map_err(|_| AuthError::storage_unavailable())?,
+                    UserId::parse(&user).map_err(|_| AuthError::storage_unavailable())?,
+                ));
+            }
+            Ok(due)
+        }).await
+    }
+
+    async fn delete_account(&self, command: DeleteAccount) -> Result<bool, AuthError> {
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let realm = command.realm_id.to_string();
+            let user = command.user_id.to_string();
+            let due: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=?1 AND id=?2 AND disabled_at IS NOT NULL AND deletion_scheduled_at IS NOT NULL AND deletion_scheduled_at<=?3)",
+                params![realm, user, ts(command.now)],
+                |row| row.get(0),
+            ).map_err(storage)?;
+            if !due {
+                return Ok(false);
+            }
+            for statement in [
+                "UPDATE audit_log SET metadata_json='{}' WHERE realm_id=?1 AND (subject_user_id=?2 OR actor_user_id=?2)",
+                "UPDATE outbox SET payload='{}' WHERE realm_id=?1 AND user_id=?2",
+                "DELETE FROM iam_principal_roles WHERE realm_id=?1 AND principal_kind='user' AND principal_id=?2",
+                "DELETE FROM email_otp_challenges WHERE realm_id=?1 AND user_id=?2",
+                "DELETE FROM users WHERE realm_id=?1 AND id=?2",
+            ] {
+                tx.execute(statement, params![realm, user]).map_err(storage)?;
+            }
+            insert_event(&tx, &command.event)?;
+            tx.commit().map_err(storage)?;
+            Ok(true)
+        }).await
+    }
+
+    async fn replace_email_change(
+        &self,
+        realm_id: RealmId,
+        challenge: EmailChangeChallenge,
+        event: AuthEvent,
+    ) -> Result<(), AuthError> {
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let realm = realm_id.to_string();
+            let user = challenge.user_id.to_string();
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=? AND id=? AND disabled_at IS NULL)",
+                params![realm, user],
+                |row| row.get(0),
+            ).map_err(storage)?;
+            if !active {
+                return Err(AuthError::account_disabled());
+            }
+            tx.execute(
+                "UPDATE email_change_challenges SET consumed_at=? WHERE realm_id=? AND user_id=? AND kind='confirm' AND consumed_at IS NULL",
+                params![ts(event.created_at), realm, user],
+            ).map_err(storage)?;
+            tx.execute(
+                "INSERT INTO email_change_challenges(realm_id,digest,user_id,kind,old_email,new_email,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+                params![realm, challenge.digest.as_bytes().as_slice(), user, challenge.kind.as_str(), challenge.old_email.as_str(), challenge.new_email.as_str(), ts(challenge.expires_at), ts(event.created_at)],
+            ).map_err(storage)?;
+            insert_event(&tx, &event)?;
+            tx.commit().map_err(storage)
+        }).await
+    }
+
+    async fn complete_email_change(
+        &self,
+        command: CompleteEmailChange,
+    ) -> Result<EmailChangeOutcome, AuthError> {
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let CompleteEmailChange { realm_id, digest, kind, now, revert, mut event } = command;
+            let realm = realm_id.to_string();
+            let found = tx.query_row(
+                "SELECT user_id,kind,old_email,new_email,expires_at,consumed_at FROM email_change_challenges WHERE realm_id=? AND digest=?",
+                params![realm, digest.as_bytes().as_slice()],
+                |row| Ok((
+                    row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
+                )),
+            ).optional().map_err(storage)?;
+            let Some((user, stored_kind, old_email, new_email, expires_at, consumed_at)) = found else {
+                return Ok(EmailChangeOutcome::Invalid);
+            };
+            if EmailChangeKind::parse(&stored_kind)? != kind
+                || consumed_at.is_some()
+                || parse_ts(&expires_at)? <= now
+            {
+                return Ok(EmailChangeOutcome::Invalid);
+            }
+            let old_email = EmailAddress::parse(old_email)?;
+            let new_email = EmailAddress::parse(new_email)?;
+            let (from, to) = match kind {
+                EmailChangeKind::Confirm => (old_email.clone(), new_email.clone()),
+                EmailChangeKind::Revert => (new_email.clone(), old_email.clone()),
+            };
+            let current: Option<(String, bool)> = tx.query_row(
+                "SELECT normalized_email,disabled_at IS NOT NULL FROM users WHERE realm_id=? AND id=?",
+                params![realm, user],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(storage)?;
+            match current {
+                Some((normalized, false)) if normalized == from.normalized() => {}
+                _ => return Ok(EmailChangeOutcome::Invalid),
+            }
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=? AND normalized_email=? AND id<>?)",
+                params![realm, to.normalized(), user],
+                |row| row.get(0),
+            ).map_err(storage)?;
+            if taken {
+                return Ok(EmailChangeOutcome::AddressTaken);
+            }
+            tx.execute(
+                "UPDATE users SET email=?1,normalized_email=?2,email_verified=1,updated_at=?3 WHERE realm_id=?4 AND id=?5",
+                params![to.as_str(), to.normalized(), ts(now), realm, user],
+            ).map_err(storage)?;
+            for statement in [
+                "UPDATE sessions SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+                "UPDATE challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+                "UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+                "UPDATE email_otp_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+            ] {
+                tx.execute(statement, params![ts(now), realm, user]).map_err(storage)?;
+            }
+            match kind {
+                EmailChangeKind::Confirm => tx.execute(
+                    "UPDATE email_change_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL AND (digest=?4 OR kind='confirm')",
+                    params![ts(now), realm, user, digest.as_bytes().as_slice()],
+                ),
+                EmailChangeKind::Revert => tx.execute(
+                    "UPDATE email_change_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+                    params![ts(now), realm, user],
+                ),
+            }.map_err(storage)?;
+            if kind == EmailChangeKind::Revert {
+                tx.execute(
+                    "UPDATE trusted_devices SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+                    params![ts(now), realm, user],
+                ).map_err(storage)?;
+            }
+            if let (EmailChangeKind::Confirm, Some((revert_digest, revert_expires))) = (kind, revert) {
+                tx.execute(
+                    "INSERT INTO email_change_challenges(realm_id,digest,user_id,kind,old_email,new_email,expires_at,created_at,consumed_at) VALUES(?,?,?,'revert',?,?,?,?,NULL)",
+                    params![realm, revert_digest.as_bytes().as_slice(), user, old_email.as_str(), new_email.as_str(), ts(revert_expires), ts(now)],
+                ).map_err(storage)?;
+            }
+            let stored = tx.query_row(
+                "SELECT id,email,email_verified,password_hash,created_at,updated_at FROM users WHERE realm_id=? AND id=?",
+                params![realm, user],
+                |row| stored_user(row, realm_id),
+            ).map_err(storage)??;
+            event.user_id = stored.user.id;
+            insert_event(&tx, &event)?;
+            tx.commit().map_err(storage)?;
+            Ok(EmailChangeOutcome::Changed { user: stored.user, previous_email: from })
+        }).await
+    }
+
+    async fn set_initial_password(&self, command: SetInitialPassword) -> Result<bool, AuthError> {
+        self.run(move |connection| {
+            let tx = immediate(connection)?;
+            let changed = tx.execute(
+                "UPDATE users SET password_hash=?1,updated_at=?2,password_revision=password_revision+1 WHERE realm_id=?3 AND id=?4 AND password_hash IS NULL AND disabled_at IS NULL",
+                params![command.password_hash, ts(command.at), command.realm_id.to_string(), command.user_id.to_string()],
+            ).map_err(storage)?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            insert_event(&tx, &command.event)?;
+            tx.commit().map_err(storage)?;
+            Ok(true)
+        }).await
+    }
+
     async fn create_user(&self, command: CreateUser) -> Result<(), AuthError> {
         self.run(move |connection| {
             let transaction = immediate(connection)?;
@@ -391,7 +1409,7 @@ impl IdentityStore for SqliteAuthStore {
         realm_id: RealmId,
         user_id: UserId,
     ) -> Result<Option<StoredUser>, AuthError> {
-        self.run(move |connection| {
+        self.read(move |connection| {
             let nested = connection.query_row(
                 "SELECT id,email,email_verified,password_hash,created_at,updated_at FROM users WHERE realm_id=? AND id=?",
                 params![realm_id.to_string(),user_id.to_string()],
@@ -411,7 +1429,7 @@ impl IdentityStore for SqliteAuthStore {
         self.run(move |connection| {
             let changed = connection
                 .execute(
-                    "UPDATE users SET password_hash=?,updated_at=? WHERE realm_id=? AND id=?",
+                    "UPDATE users SET password_hash=?,updated_at=?,password_revision=password_revision+1 WHERE realm_id=? AND id=?",
                     params![
                         password_hash,
                         ts(updated_at),
@@ -427,6 +1445,17 @@ impl IdentityStore for SqliteAuthStore {
             }
         })
         .await
+    }
+
+    async fn rehash_password(&self, c: sdk_auth_core::RehashPassword) -> Result<bool, AuthError> {
+        self.run(move |connection| {
+            let changed = connection.execute(
+                "UPDATE users SET password_hash=?,updated_at=? WHERE realm_id=? AND id=? AND password_hash=?",
+                params![c.new_password_hash, ts(c.now), c.realm_id.to_string(),
+                    c.user_id.to_string(), c.expected_password_hash],
+            ).map_err(storage)?;
+            Ok(changed == 1)
+        }).await
     }
 }
 
@@ -586,18 +1615,78 @@ impl FederationStore for SqliteAuthStore {
             }
             let existing = transaction
                 .query_row(
-                    "SELECT user_id FROM federated_identities WHERE realm_id=? AND issuer=? AND subject=?",
+                    "SELECT id,user_id,provider_id,verified_email,created_at,revoked_at FROM federated_identities WHERE realm_id=?1 AND issuer=?2 AND subject=?3",
                     params![command.realm_id.to_string(), issuer.as_str(), subject.as_str()],
-                    |row| row.get::<_, String>(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(storage)?;
-            if let Some(existing_user) = existing {
-                return if UserId::parse(&existing_user)? == command.user_id {
-                    Ok(FederatedLinkResolution::Reused)
-                } else {
-                    Ok(FederatedLinkResolution::Conflict)
-                };
+            if let Some((
+                id_text,
+                existing_user,
+                existing_provider,
+                existing_email,
+                created_at,
+                revoked_at,
+            )) = existing
+            {
+                if UserId::parse(&existing_user)? != command.user_id {
+                    return Ok(FederatedLinkResolution::Conflict);
+                }
+                if revoked_at.is_none() {
+                    return Ok(FederatedLinkResolution::Reused);
+                }
+                let changed = transaction
+                    .execute(
+                        "UPDATE federated_identities SET revoked_at=NULL WHERE realm_id=?1 AND id=?2 AND user_id=?3 AND revoked_at IS NOT NULL",
+                        params![
+                            command.realm_id.to_string(),
+                            id_text.as_str(),
+                            command.user_id.to_string()
+                        ],
+                    )
+                    .map_err(storage)?;
+                if changed != 1 {
+                    return Err(AuthError::storage_unavailable());
+                }
+                let consumed = transaction
+                    .execute(
+                        "UPDATE federated_link_challenges SET consumed_at=?1 WHERE realm_id=?2 AND digest=?3 AND consumed_at IS NULL",
+                        params![
+                            ts(command.now),
+                            command.realm_id.to_string(),
+                            command.digest.as_bytes().as_slice()
+                        ],
+                    )
+                    .map_err(storage)?;
+                if consumed != 1 {
+                    return Err(AuthError::storage_unavailable());
+                }
+                let email = EmailAddress::parse(existing_email)
+                    .map_err(|_| AuthError::storage_unavailable())?;
+                insert_audit(&transaction, &command.audit)?;
+                transaction.commit().map_err(storage)?;
+                return Ok(FederatedLinkResolution::Linked(Box::new(FederatedIdentity {
+                    id: FederatedIdentityId::parse(&id_text)?,
+                    realm_id: command.realm_id,
+                    user_id: command.user_id,
+                    provider_id: existing_provider,
+                    issuer,
+                    subject,
+                    verified_email: email,
+                    created_at: parse_ts(&created_at)?,
+                    last_used_at: None,
+                    revoked_at: None,
+                })));
             }
             let changed = transaction
                 .execute(
@@ -692,6 +1781,155 @@ impl FederationStore for SqliteAuthStore {
         })
         .await
     }
+
+    async fn unlink_federated_identity(
+        &self,
+        command: UnlinkFederatedIdentity,
+    ) -> Result<UnlinkFederatedIdentityResolution, AuthError> {
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            let stored = transaction
+                .query_row(
+                    "SELECT id,user_id,provider_id,verified_email,created_at,revoked_at FROM federated_identities WHERE realm_id=?1 AND issuer=?2 AND subject=?3",
+                    params![
+                        command.realm_id.to_string(),
+                        command.issuer.as_str(),
+                        command.subject.as_str()
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(storage)?;
+            let Some((id_text, user_text, provider_id, verified_email, created_at, revoked_at)) =
+                stored
+            else {
+                return Ok(UnlinkFederatedIdentityResolution::Missing);
+            };
+            if UserId::parse(&user_text)? != command.user_id || revoked_at.is_some() {
+                return Ok(UnlinkFederatedIdentityResolution::Missing);
+            }
+            let has_password: i64 = transaction
+                .query_row(
+                    "SELECT CASE WHEN password_hash IS NULL THEN 0 ELSE 1 END FROM users WHERE realm_id=?1 AND id=?2",
+                    params![command.realm_id.to_string(), command.user_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(storage)?
+                .unwrap_or(0);
+            let other_identities: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM federated_identities WHERE realm_id=?1 AND user_id=?2 AND revoked_at IS NULL AND NOT (issuer=?3 AND subject=?4)",
+                    params![
+                        command.realm_id.to_string(),
+                        command.user_id.to_string(),
+                        command.issuer.as_str(),
+                        command.subject.as_str()
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            let passkeys: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM passkey_credentials WHERE realm_id=?1 AND user_id=?2 AND revoked_at IS NULL",
+                    params![command.realm_id.to_string(), command.user_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if has_password == 0 && other_identities == 0 && passkeys == 0 {
+                return Ok(UnlinkFederatedIdentityResolution::LastAccessMethod);
+            }
+            let changed = transaction
+                .execute(
+                    "UPDATE federated_identities SET revoked_at=?1 WHERE realm_id=?2 AND id=?3 AND user_id=?4 AND revoked_at IS NULL",
+                    params![
+                        ts(command.now),
+                        command.realm_id.to_string(),
+                        id_text.as_str(),
+                        command.user_id.to_string()
+                    ],
+                )
+                .map_err(storage)?;
+            if changed != 1 {
+                return Err(AuthError::storage_unavailable());
+            }
+            let email = EmailAddress::parse(verified_email)
+                .map_err(|_| AuthError::storage_unavailable())?;
+            insert_audit(&transaction, &command.audit)?;
+            transaction.commit().map_err(storage)?;
+            Ok(UnlinkFederatedIdentityResolution::Revoked(Box::new(
+                FederatedIdentity {
+                    id: FederatedIdentityId::parse(&id_text)?,
+                    realm_id: command.realm_id,
+                    user_id: command.user_id,
+                    provider_id,
+                    issuer: command.issuer,
+                    subject: command.subject,
+                    verified_email: email,
+                    created_at: parse_ts(&created_at)?,
+                    last_used_at: None,
+                    revoked_at: Some(command.now),
+                },
+            )))
+        })
+        .await
+    }
+
+    async fn list_federated_identities(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<Vec<FederatedIdentity>, AuthError> {
+        self.run(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id,provider_id,issuer,subject,verified_email,created_at,last_used_at FROM federated_identities WHERE realm_id=?1 AND user_id=?2 AND revoked_at IS NULL ORDER BY created_at DESC, id",
+                )
+                .map_err(storage)?;
+            let rows = statement
+                .query_map(params![realm_id.to_string(), user_id.to_string()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                    ))
+                })
+                .map_err(storage)?;
+            let mut identities = Vec::new();
+            for row in rows {
+                let (id, provider_id, issuer, subject, verified_email, created_at, last_used_at) =
+                    row.map_err(storage)?;
+                identities.push(FederatedIdentity {
+                    id: FederatedIdentityId::parse(&id)?,
+                    realm_id,
+                    user_id,
+                    provider_id,
+                    issuer,
+                    subject,
+                    verified_email: EmailAddress::parse(verified_email)
+                        .map_err(|_| AuthError::storage_unavailable())?,
+                    created_at: parse_ts(&created_at)?,
+                    last_used_at: last_used_at.as_deref().map(parse_ts).transpose()?,
+                    revoked_at: None,
+                });
+            }
+            Ok(identities)
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -705,96 +1943,168 @@ impl SessionStore for SqliteAuthStore {
         .await
     }
 
-    async fn validate_access(
+    async fn authenticate_access(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        check: SessionCheck,
+    ) -> Result<Option<AccessValidation>, AuthError> {
+        let found = self.read(move |connection| {
+            // A plain read; the write happens only once per touch interval.
+            let found = connection.query_row(
+                "SELECT s.id,s.user_id,s.device_name,s.network_hash,s.user_agent,s.authentication_method,s.second_factor_verified_at,s.created_at,s.last_seen_at,s.expires_at,s.revoked_at,u.email,u.email_verified,u.created_at,u.updated_at FROM access_tokens a JOIN sessions s ON s.realm_id=a.realm_id AND s.id=a.session_id JOIN users u ON u.realm_id=s.realm_id AND u.id=s.user_id WHERE a.realm_id=?1 AND a.digest=?2 AND a.expires_at>?3 AND s.expires_at>?3 AND s.revoked_at IS NULL AND u.disabled_at IS NULL AND (?4 IS NULL OR s.last_seen_at>?4)",
+                params![realm_id.to_string(), digest.as_bytes().as_slice(), ts(check.now), check.idle_cutoff.map(ts)],
+                |row| Ok((stored_session(row, realm_id)?, joined_user(row, realm_id, 11)?)),
+            ).optional().map_err(storage)?;
+            let Some((session, user)) = found else {
+                return Ok(None);
+            };
+            Ok(Some(AccessValidation { session: session?, user: user? }))
+        }).await?;
+        let Some(mut validation) = found else {
+            return Ok(None);
+        };
+        if check.touches(validation.session.last_seen_at) {
+            let session_id = validation.session.id;
+            let touched = self.run(move |connection| {
+                connection.execute(
+                    "UPDATE sessions SET last_seen_at=? WHERE realm_id=? AND id=? AND (last_seen_at<? OR last_seen_at>?) AND revoked_at IS NULL",
+                    params![ts(check.now), realm_id.to_string(), session_id.to_string(), ts(check.touch_before), ts(check.latest_trusted_last_seen_at())],
+                ).map_err(storage)
+            }).await?;
+            if touched == 1 {
+                validation.session.last_seen_at = check.now;
+            }
+        }
+        Ok(Some(validation))
+    }
+
+    async fn find_access_session(
         &self,
         realm_id: RealmId,
         digest: TokenDigest,
         now: DateTime<Utc>,
-    ) -> Result<Option<Session>, AuthError> {
-        self.run(move |connection| {
-            let transaction = immediate(connection)?;
-            let nested = transaction.query_row(
-                "SELECT s.id,s.user_id,s.device_name,s.network_hash,s.user_agent,s.authentication_method,s.second_factor_verified_at,s.created_at,s.last_seen_at,s.expires_at,s.revoked_at FROM access_tokens a JOIN sessions s ON s.realm_id=a.realm_id AND s.id=a.session_id WHERE a.realm_id=? AND a.digest=? AND a.expires_at>? AND s.expires_at>? AND s.revoked_at IS NULL",
-                params![realm_id.to_string(),digest.as_bytes().as_slice(),ts(now),ts(now)],
-                |row| stored_session(row, realm_id),
+    ) -> Result<Option<(UserId, SessionId)>, AuthError> {
+        self.read(move |connection| {
+            let found = connection.query_row(
+                "SELECT s.user_id,s.id FROM access_tokens a JOIN sessions s ON s.realm_id=a.realm_id AND s.id=a.session_id WHERE a.realm_id=?1 AND a.digest=?2 AND s.revoked_at IS NULL AND s.expires_at>?3",
+                params![realm_id.to_string(), digest.as_bytes().as_slice(), ts(now)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             ).optional().map_err(storage)?;
-            let mut session = nested.transpose()?;
-            if let Some(active) = session.as_mut() {
-                transaction.execute(
-                    "UPDATE sessions SET last_seen_at=? WHERE realm_id=? AND id=?",
-                    params![ts(now),realm_id.to_string(),active.id.to_string()],
-                ).map_err(storage)?;
-                active.last_seen_at = now;
-            }
-            transaction.commit().map_err(storage)?;
-            Ok(session)
+            found
+                .map(|(user_id, session_id)| Ok((UserId::parse(&user_id)?, SessionId::parse(&session_id)?)))
+                .transpose()
         }).await
     }
 
-    async fn rotate_refresh(
+    async fn is_flow_receipt_refresh_active(
         &self,
         realm_id: RealmId,
-        presented: TokenDigest,
-        replacement: TokenDigest,
-        access: AccessTokenRecord,
+        session_id: SessionId,
+        digest: TokenDigest,
         now: DateTime<Utc>,
-        mut reuse_event: AuthEvent,
-    ) -> Result<RefreshRotation, AuthError> {
+    ) -> Result<bool, AuthError> {
         self.run(move |connection| {
+            connection.query_row(
+                "SELECT 1 FROM refresh_tokens r JOIN sessions s ON s.realm_id=r.realm_id AND s.id=r.session_id AND s.family_id=r.family_id WHERE r.realm_id=? AND r.session_id=? AND r.digest=? AND r.consumed_at IS NULL AND r.expires_at>? AND s.expires_at>? AND s.revoked_at IS NULL",
+                params![realm_id.to_string(), session_id.to_string(), digest.as_bytes().as_slice(), ts(now), ts(now)],
+                |row| row.get::<_, i64>(0),
+            ).optional().map(|value| value.is_some()).map_err(storage)
+        }).await
+    }
+
+    async fn rotate_refresh(&self, command: RotateRefresh) -> Result<RefreshRotation, AuthError> {
+        self.run(move |connection| {
+            let RotateRefresh {
+                realm_id,
+                presented,
+                replacement,
+                access,
+                check,
+                reuse_grace,
+                mut reuse_event,
+            } = command;
+            let now = check.now;
             let transaction = immediate(connection)?;
-            let refresh = transaction.query_row(
-                "SELECT session_id,family_id,expires_at,consumed_at FROM refresh_tokens WHERE realm_id=? AND digest=?",
-                params![realm_id.to_string(),presented.as_bytes().as_slice()],
-                |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?)),
+            let found = transaction.query_row(
+                "SELECT s.id,s.user_id,s.device_name,s.network_hash,s.user_agent,s.authentication_method,s.second_factor_verified_at,s.created_at,s.last_seen_at,s.expires_at,s.revoked_at,u.email,u.email_verified,u.created_at,u.updated_at,s.family_id,r.expires_at,r.consumed_at,r.replaced_by,u.disabled_at FROM refresh_tokens r JOIN sessions s ON s.realm_id=r.realm_id AND s.id=r.session_id AND s.family_id=r.family_id JOIN users u ON u.realm_id=s.realm_id AND u.id=s.user_id WHERE r.realm_id=? AND r.digest=?",
+                params![realm_id.to_string(), presented.as_bytes().as_slice()],
+                |row| Ok((
+                    stored_session(row, realm_id)?,
+                    joined_user(row, realm_id, 11)?,
+                    row.get::<_, String>(15)?,
+                    row.get::<_, String>(16)?,
+                    row.get::<_, Option<String>>(17)?,
+                    row.get::<_, Option<Vec<u8>>>(18)?,
+                    row.get::<_, Option<String>>(19)?,
+                )),
             ).optional().map_err(storage)?;
-            let Some((session_text, family_text, refresh_expiry, consumed_at)) = refresh else {
+            let Some((session, user, family_text, refresh_expiry, consumed_at, successor, disabled_at)) = found else {
                 return Ok(RefreshRotation::Invalid);
             };
-            let session_id = SessionId::parse(&session_text)?;
-            let family_id = TokenFamilyId::parse(&family_text)?;
-            let nested = transaction.query_row(
-                "SELECT id,user_id,device_name,network_hash,user_agent,authentication_method,second_factor_verified_at,created_at,last_seen_at,expires_at,revoked_at FROM sessions WHERE realm_id=? AND id=? AND family_id=?",
-                params![realm_id.to_string(),session_text,family_text],
-                |row| stored_session(row, realm_id),
-            ).optional().map_err(storage)?;
-            let Some(mut session) = nested.transpose()? else {
-                return Ok(RefreshRotation::Invalid);
-            };
-            if consumed_at.is_some() {
-                transaction.execute(
-                    "UPDATE sessions SET revoked_at=COALESCE(revoked_at,?) WHERE realm_id=? AND id=?",
-                    params![ts(now),realm_id.to_string(),session_id.to_string()],
-                ).map_err(storage)?;
-                reuse_event.user_id = session.user_id;
-                insert_event(&transaction, &reuse_event)?;
-                transaction.commit().map_err(storage)?;
-                return Ok(RefreshRotation::Reused);
+            let mut session = session?;
+            let user = user?;
+            let mut retired: Option<Vec<u8>> = None;
+            if let Some(consumed_at) = consumed_at.as_deref().map(parse_ts).transpose()? {
+                let retry = session.revoked_at.is_none()
+                    && reuse_grace.is_some_and(|grace| within_refresh_reuse_grace(consumed_at, now, grace));
+                if retry && let Some(successor) = successor {
+                    let unused = transaction.query_row(
+                        "SELECT 1 FROM refresh_tokens WHERE realm_id=? AND digest=? AND consumed_at IS NULL",
+                        params![realm_id.to_string(), successor.as_slice()],
+                        |row| row.get::<_, i64>(0),
+                    ).optional().map_err(storage)?.is_some();
+                    if unused {
+                        retired = Some(successor);
+                    }
+                }
+                if retired.is_none() {
+                    transaction.execute(
+                        "UPDATE sessions SET revoked_at=COALESCE(revoked_at,?) WHERE realm_id=? AND id=?",
+                        params![ts(now), realm_id.to_string(), session.id.to_string()],
+                    ).map_err(storage)?;
+                    reuse_event.user_id = session.user_id;
+                    insert_event(&transaction, &reuse_event)?;
+                    transaction.commit().map_err(storage)?;
+                    return Ok(RefreshRotation::Reused);
+                }
             }
-            if session.revoked_at.is_some() {
+            if session.revoked_at.is_some() || disabled_at.is_some() {
                 return Ok(RefreshRotation::Revoked);
             }
-            if parse_ts(&refresh_expiry)? <= now || session.expires_at <= now {
+            if parse_ts(&refresh_expiry)? <= now
+                || session.expires_at <= now
+                || check.idle_cutoff.is_some_and(|cutoff| session.last_seen_at <= cutoff)
+            {
                 return Ok(RefreshRotation::Expired);
             }
+            if let Some(retired) = retired {
+                transaction.execute(
+                    "UPDATE refresh_tokens SET consumed_at=? WHERE realm_id=? AND digest=? AND consumed_at IS NULL",
+                    params![ts(now), realm_id.to_string(), retired.as_slice()],
+                ).map_err(storage)?;
+            }
             let changed = transaction.execute(
-                "UPDATE refresh_tokens SET consumed_at=? WHERE realm_id=? AND digest=? AND consumed_at IS NULL",
-                params![ts(now),realm_id.to_string(),presented.as_bytes().as_slice()],
+                "UPDATE refresh_tokens SET consumed_at=COALESCE(consumed_at,?),replaced_by=? WHERE realm_id=? AND digest=?",
+                params![ts(now), replacement.as_bytes().as_slice(), realm_id.to_string(), presented.as_bytes().as_slice()],
             ).map_err(storage)?;
             if changed != 1 {
                 return Err(AuthError::storage_unavailable());
             }
             transaction.execute(
                 "INSERT INTO refresh_tokens(realm_id,digest,session_id,family_id,expires_at,consumed_at) VALUES(?,?,?,?,?,NULL)",
-                params![realm_id.to_string(),replacement.as_bytes().as_slice(),session_id.to_string(),family_id.to_string(),ts(session.expires_at)],
+                params![realm_id.to_string(), replacement.as_bytes().as_slice(), session.id.to_string(), family_text, ts(session.expires_at)],
             ).map_err(storage)?;
-            insert_access(&transaction, realm_id, session_id, &access)?;
+            insert_access(&transaction, realm_id, session.id, &access)?;
+            // Read under this write transaction, so no rotation runs between.
+            let last_seen_at = refreshed_last_seen_at(session.last_seen_at, now);
             transaction.execute(
                 "UPDATE sessions SET last_seen_at=? WHERE realm_id=? AND id=?",
-                params![ts(now),realm_id.to_string(),session_id.to_string()],
+                params![ts(last_seen_at), realm_id.to_string(), session.id.to_string()],
             ).map_err(storage)?;
             transaction.commit().map_err(storage)?;
-            session.last_seen_at = now;
-            Ok(RefreshRotation::Rotated(session))
+            session.last_seen_at = last_seen_at;
+            Ok(RefreshRotation::Rotated(Box::new(AccessValidation { session, user })))
         }).await
     }
 
@@ -824,14 +2134,15 @@ impl SessionStore for SqliteAuthStore {
         &self,
         realm_id: RealmId,
         user_id: UserId,
+        keep: Option<SessionId>,
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<u64, AuthError> {
         self.run(move |connection| {
             let transaction = immediate(connection)?;
             let changed = transaction.execute(
-                "UPDATE sessions SET revoked_at=? WHERE realm_id=? AND user_id=? AND revoked_at IS NULL",
-                params![ts(now),realm_id.to_string(),user_id.to_string()],
+                "UPDATE sessions SET revoked_at=? WHERE realm_id=? AND user_id=? AND revoked_at IS NULL AND (?4 IS NULL OR id<>?4)",
+                params![ts(now),realm_id.to_string(),user_id.to_string(),keep.map(|id| id.to_string())],
             ).map_err(storage)?;
             if changed > 0 {
                 insert_audit(&transaction, &audit)?;
@@ -856,6 +2167,44 @@ impl SessionStore for SqliteAuthStore {
                 sessions.push(row.map_err(storage)??);
             }
             Ok(sessions)
+        }).await
+    }
+
+    async fn purge_expired(&self, command: PurgeExpired) -> Result<PurgeReport, AuthError> {
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            let before = ts(command.before);
+            let limit = i64::from(command.limit);
+            let purge = |statement: &str| -> Result<u64, AuthError> {
+                let removed = transaction
+                    .execute(statement, params![before, limit])
+                    .map_err(storage)?;
+                u64::try_from(removed).map_err(|_| AuthError::storage_unavailable())
+            };
+            let mut report = PurgeReport {
+                sessions: purge("DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE expires_at<?1 OR revoked_at<?1 LIMIT ?2)")?,
+                ..PurgeReport::default()
+            };
+            for statement in [
+                "DELETE FROM access_tokens WHERE rowid IN (SELECT rowid FROM access_tokens WHERE expires_at<?1 LIMIT ?2)",
+                "DELETE FROM refresh_tokens WHERE rowid IN (SELECT rowid FROM refresh_tokens WHERE expires_at<?1 LIMIT ?2)",
+            ] {
+                report.tokens += purge(statement)?;
+            }
+            for statement in [
+                "DELETE FROM challenges WHERE rowid IN (SELECT rowid FROM challenges WHERE expires_at<?1 LIMIT ?2)",
+                "DELETE FROM email_otp_challenges WHERE rowid IN (SELECT rowid FROM email_otp_challenges WHERE expires_at<?1 LIMIT ?2)",
+                "DELETE FROM mfa_login_challenges WHERE rowid IN (SELECT rowid FROM mfa_login_challenges WHERE expires_at<?1 LIMIT ?2)",
+                "DELETE FROM passkey_ceremonies WHERE rowid IN (SELECT rowid FROM passkey_ceremonies WHERE expires_at<?1 LIMIT ?2)",
+                "DELETE FROM email_change_challenges WHERE rowid IN (SELECT rowid FROM email_change_challenges WHERE expires_at<?1 LIMIT ?2)",
+            ] {
+                report.challenges += purge(statement)?;
+            }
+            // Attempt timestamps are serde JSON with a variable fraction, so
+            // compare them as instants, not as text.
+            report.attempts = purge("DELETE FROM login_attempts WHERE rowid IN (SELECT rowid FROM login_attempts WHERE (blocked_until IS NULL OR julianday(blocked_until)<julianday(?1)) AND NOT EXISTS (SELECT 1 FROM json_each(attempts_json) WHERE julianday(value)>=julianday(?1)) LIMIT ?2)")?;
+            transaction.commit().map_err(storage)?;
+            Ok(report)
         }).await
     }
 }
@@ -925,8 +2274,16 @@ impl ChallengeStore for SqliteAuthStore {
             ).map_err(storage)?;
             if changed != 1 { return Err(AuthError::storage_unavailable()); }
             transaction.execute(
-                "UPDATE users SET password_hash=?,updated_at=? WHERE realm_id=? AND id=?",
+                "UPDATE users SET password_hash=?,updated_at=?,password_revision=password_revision+1 WHERE realm_id=? AND id=?",
                 params![new_password_hash,ts(now),realm_id.to_string(),user_id.to_string()],
+            ).map_err(storage)?;
+            transaction.execute(
+                "UPDATE mfa_login_challenges SET consumed_at=? WHERE realm_id=? AND user_id=? AND consumed_at IS NULL",
+                params![ts(now),realm_id.to_string(),user_id.to_string()],
+            ).map_err(storage)?;
+            transaction.execute(
+                "DELETE FROM mfa_enrollments WHERE realm_id=? AND user_id=?",
+                params![realm_id.to_string(),user_id.to_string()],
             ).map_err(storage)?;
             transaction.execute(
                 "UPDATE sessions SET revoked_at=? WHERE realm_id=? AND user_id=? AND revoked_at IS NULL",
@@ -936,10 +2293,182 @@ impl ChallengeStore for SqliteAuthStore {
                 "UPDATE trusted_devices SET revoked_at=? WHERE realm_id=? AND user_id=? AND revoked_at IS NULL",
                 params![ts(now),realm_id.to_string(),user_id.to_string()],
             ).map_err(storage)?;
+            transaction.execute(
+                "UPDATE email_otp_challenges SET consumed_at=? WHERE realm_id=? AND user_id=? AND consumed_at IS NULL",
+                params![ts(now),realm_id.to_string(),user_id.to_string()],
+            ).map_err(storage)?;
             event.user_id = user_id;
             insert_event(&transaction,&event)?;
             transaction.commit().map_err(storage)?;
             Ok(OneTimeOutcome::Consumed(user_id))
+        }).await
+    }
+}
+
+#[async_trait]
+impl EmailOtpStore for SqliteAuthStore {
+    async fn replace_email_otp(
+        &self,
+        mut challenge: StoredEmailOtpChallenge,
+        event: AuthEvent,
+        now: DateTime<Utc>,
+    ) -> Result<AttemptDecision, AuthError> {
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            transaction
+                .execute(
+                    "DELETE FROM email_otp_challenges WHERE realm_id=? AND expires_at<=?",
+                    params![
+                        challenge.realm_id.to_string(),
+                        ts(now - chrono::Duration::days(1))
+                    ],
+                )
+                .map_err(storage)?;
+            let current = transaction
+                .query_row(
+                    "SELECT attempts,max_attempts,expires_at,created_at,consumed_at FROM email_otp_challenges WHERE realm_id=? AND normalized_email=?",
+                    params![challenge.realm_id.to_string(), challenge.email.normalized()],
+                    |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            if let Some((attempts, max_attempts, expires_at, created_at, consumed_at)) = current
+                && consumed_at.is_none()
+                && parse_ts(&expires_at)? > now
+            {
+                if attempts >= max_attempts {
+                    return Ok(AttemptDecision::BlockedUntil(parse_ts(&expires_at)?));
+                }
+                challenge.attempts = attempts;
+                challenge.created_at = parse_ts(&created_at)?;
+            }
+            transaction.execute(
+                "INSERT INTO email_otp_challenges(realm_id,normalized_email,email,user_id,creates_user,digest,attempts,max_attempts,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(realm_id,normalized_email) DO UPDATE SET email=excluded.email,user_id=excluded.user_id,creates_user=excluded.creates_user,digest=excluded.digest,attempts=excluded.attempts,max_attempts=excluded.max_attempts,expires_at=excluded.expires_at,created_at=excluded.created_at,consumed_at=NULL",
+                params![challenge.realm_id.to_string(),challenge.email.normalized(),challenge.email.as_str(),challenge.user_id.to_string(),i64::from(challenge.creates_user),challenge.digest.as_bytes().as_slice(),challenge.attempts,challenge.max_attempts,ts(challenge.expires_at),ts(challenge.created_at)],
+            ).map_err(storage)?;
+            insert_event(&transaction, &event)?;
+            transaction.commit().map_err(storage)?;
+            Ok(AttemptDecision::Allowed)
+        }).await
+    }
+
+    async fn load_email_otp(
+        &self,
+        realm_id: RealmId,
+        normalized_email: &str,
+        now: DateTime<Utc>,
+    ) -> Result<EmailOtpLookup, AuthError> {
+        let normalized_email = normalized_email.to_owned();
+        self.run(move |connection| {
+            let nested = connection.query_row(
+                "SELECT email,user_id,creates_user,digest,attempts,max_attempts,expires_at,created_at,consumed_at FROM email_otp_challenges WHERE realm_id=? AND normalized_email=?",
+                params![realm_id.to_string(), normalized_email],
+                |row| stored_email_otp(row, realm_id),
+            ).optional().map_err(storage)?;
+            let Some((challenge, consumed_at)) = nested.transpose()? else {
+                return Ok(EmailOtpLookup::Invalid);
+            };
+            if consumed_at.is_some() { return Ok(EmailOtpLookup::Reused); }
+            if challenge.expires_at <= now { return Ok(EmailOtpLookup::Expired); }
+            if challenge.attempts >= challenge.max_attempts { return Ok(EmailOtpLookup::RateLimited); }
+            Ok(EmailOtpLookup::Active(challenge))
+        }).await
+    }
+
+    async fn complete_email_otp(
+        &self,
+        command: CompleteEmailOtp,
+    ) -> Result<EmailOtpCompletionOutcome, AuthError> {
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            let nested = transaction.query_row(
+                "SELECT email,user_id,creates_user,digest,attempts,max_attempts,expires_at,created_at,consumed_at FROM email_otp_challenges WHERE realm_id=? AND normalized_email=?",
+                params![command.realm_id.to_string(), command.normalized_email],
+                |row| stored_email_otp(row, command.realm_id),
+            ).optional().map_err(storage)?;
+            let Some((challenge, consumed_at)) = nested.transpose()? else {
+                return Ok(EmailOtpCompletionOutcome::Invalid);
+            };
+            if consumed_at.is_some() { return Ok(EmailOtpCompletionOutcome::Reused); }
+            if challenge.expires_at <= command.now { return Ok(EmailOtpCompletionOutcome::Expired); }
+            if challenge.attempts >= challenge.max_attempts { return Ok(EmailOtpCompletionOutcome::RateLimited); }
+            if !challenge.digest.constant_time_eq(&command.presented_digest) {
+                let attempts = challenge.attempts.saturating_add(1);
+                transaction.execute(
+                    "UPDATE email_otp_challenges SET attempts=? WHERE realm_id=? AND normalized_email=? AND consumed_at IS NULL",
+                    params![attempts, command.realm_id.to_string(), command.normalized_email],
+                ).map_err(storage)?;
+                transaction.commit().map_err(storage)?;
+                return Ok(if attempts >= challenge.max_attempts { EmailOtpCompletionOutcome::RateLimited } else { EmailOtpCompletionOutcome::Invalid });
+            }
+            if command.consume_without_session {
+                if command.new_user.is_some() || challenge.creates_user {
+                    return Err(AuthError::storage_unavailable());
+                }
+                let owner = transaction.query_row(
+                    "SELECT id FROM users WHERE realm_id=? AND normalized_email=?",
+                    params![command.realm_id.to_string(), command.normalized_email],
+                    |row| row.get::<_, String>(0),
+                ).optional().map_err(storage)?;
+                if owner.as_deref() != Some(challenge.user_id.to_string().as_str()) {
+                    return Ok(EmailOtpCompletionOutcome::Invalid);
+                }
+                transaction.execute(
+                    "DELETE FROM email_otp_challenges WHERE realm_id=? AND normalized_email=? AND consumed_at IS NULL",
+                    params![command.realm_id.to_string(), command.normalized_email],
+                ).map_err(storage)?;
+                transaction.commit().map_err(storage)?;
+                return Ok(EmailOtpCompletionOutcome::Invalid);
+            }
+            if challenge.user_id != command.session.session.user_id
+                || challenge.email.normalized() != command.normalized_email
+                || challenge.creates_user != command.new_user.is_some()
+            {
+                return Err(AuthError::storage_unavailable());
+            }
+            let mut user = if let Some(new_user) = &command.new_user {
+                if new_user.id != challenge.user_id || !new_user.email_verified {
+                    return Err(AuthError::storage_unavailable());
+                }
+                let inserted = transaction.execute(
+                    "INSERT INTO users(realm_id,id,email,normalized_email,email_verified,password_hash,created_at,updated_at) VALUES(?,?,?,?,1,NULL,?,?)",
+                    params![new_user.realm_id.to_string(),new_user.id.to_string(),new_user.email.as_str(),new_user.email.normalized(),ts(new_user.created_at),ts(new_user.updated_at)],
+                );
+                if let Err(error) = inserted {
+                    return if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+                        Err(conflict("an account with this identity already exists"))
+                    } else { Err(storage(error)) };
+                }
+                new_user.clone()
+            } else {
+                let nested = transaction.query_row(
+                    "SELECT id,email,email_verified,password_hash,created_at,updated_at FROM users WHERE realm_id=? AND normalized_email=?",
+                    params![command.realm_id.to_string(), command.normalized_email],
+                    |row| stored_user(row, command.realm_id),
+                ).optional().map_err(storage)?;
+                let Some(stored) = nested.transpose()? else { return Ok(EmailOtpCompletionOutcome::Invalid); };
+                if stored.user.id != challenge.user_id { return Ok(EmailOtpCompletionOutcome::Invalid); }
+                stored.user
+            };
+            user.email_verified = true;
+            user.updated_at = command.now;
+            transaction.execute(
+                "UPDATE users SET email_verified=1,updated_at=? WHERE realm_id=? AND id=?",
+                params![ts(command.now),command.realm_id.to_string(),user.id.to_string()],
+            ).map_err(storage)?;
+            let changed = transaction.execute(
+                "UPDATE email_otp_challenges SET consumed_at=? WHERE realm_id=? AND normalized_email=? AND consumed_at IS NULL",
+                params![ts(command.now),command.realm_id.to_string(),command.normalized_email],
+            ).map_err(storage)?;
+            if changed != 1 { return Err(AuthError::storage_unavailable()); }
+            if let Some(event) = &command.registration_event { insert_event(&transaction, event)?; }
+            let session = command.session.session.clone();
+            insert_session(&transaction, &command.session)?;
+            transaction.commit().map_err(storage)?;
+            Ok(EmailOtpCompletionOutcome::Completed {
+                user,
+                session: Box::new(session),
+            })
         }).await
     }
 }
@@ -985,6 +2514,80 @@ impl RateLimitStore for SqliteAuthStore {
                 )
                 .map(|_| ())
                 .map_err(storage)
+        })
+        .await
+    }
+
+    async fn release_network_attempt(
+        &self,
+        realm_id: RealmId,
+        network_hash: &str,
+        attempted_at: DateTime<Utc>,
+        policy: LoginAttemptPolicy,
+    ) -> Result<(), AuthError> {
+        let network_hash = network_hash.to_owned();
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            release_network(&transaction, realm_id, &network_hash, attempted_at, policy)?;
+            transaction.commit().map_err(storage)
+        })
+        .await
+    }
+
+    async fn record_attempts(
+        &self,
+        realm_id: RealmId,
+        keys: &[AttemptKey<'_>],
+        now: DateTime<Utc>,
+    ) -> Result<AttemptDecision, AuthError> {
+        let keys: Vec<(String, LoginAttemptPolicy)> = keys
+            .iter()
+            .map(|key| (key.subject.to_owned(), key.policy))
+            .collect();
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            let mut blocked = None;
+            for (subject, _) in &keys {
+                blocked = blocked.max(active_block(&transaction, realm_id, subject, now)?);
+            }
+            if let Some(until) = blocked {
+                return Ok(AttemptDecision::BlockedUntil(until));
+            }
+            let mut decision = AttemptDecision::Allowed;
+            for (subject, policy) in &keys {
+                let recorded =
+                    update_attempt(&transaction, realm_id, subject, "account", now, *policy)?;
+                decision = decision.later(recorded);
+            }
+            transaction.commit().map_err(storage)?;
+            Ok(decision)
+        })
+        .await
+    }
+
+    async fn release_attempts(
+        &self,
+        realm_id: RealmId,
+        keys: &[AttemptKey<'_>],
+        attempted_at: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        let keys: Vec<(String, LoginAttemptPolicy)> = keys
+            .iter()
+            .map(|key| (key.subject.to_owned(), key.policy))
+            .collect();
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            for (subject, policy) in &keys {
+                release_attempt(
+                    &transaction,
+                    realm_id,
+                    subject,
+                    "account",
+                    attempted_at,
+                    *policy,
+                )?;
+            }
+            transaction.commit().map_err(storage)
         })
         .await
     }
@@ -1153,6 +2756,35 @@ impl AuditStore for SqliteAuthStore {
         })
         .await
     }
+
+    async fn list_user_audit_records(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+        before: Option<DateTime<Utc>>,
+        limit: u32,
+    ) -> Result<Vec<AuditRecord>, AuthError> {
+        if limit == 0 || limit > 1_000 {
+            return Err(AuthError::invalid_input());
+        }
+        self.read(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT id,realm_id,actor_kind,actor_user_id,subject_user_id,kind,outcome,metadata_json,occurred_at,outbox_event_id FROM audit_log WHERE realm_id=?1 AND (subject_user_id=?2 OR actor_user_id=?2) AND (?3 IS NULL OR occurred_at<?3) ORDER BY occurred_at DESC,id DESC LIMIT ?4",
+            ).map_err(storage)?;
+            let rows = statement
+                .query_map(
+                    params![realm_id.to_string(), user_id.to_string(), before.map(ts), i64::from(limit)],
+                    stored_audit_record,
+                )
+                .map_err(storage)?;
+            let mut records = Vec::new();
+            for row in rows {
+                records.push(row.map_err(storage)??);
+            }
+            Ok(records)
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1162,7 +2794,7 @@ impl MfaStore for SqliteAuthStore {
         realm_id: RealmId,
         user_id: UserId,
     ) -> Result<Option<StoredTotpFactor>, AuthError> {
-        self.run(move |connection| {
+        self.read(move |connection| {
             let nested = connection
                 .query_row(
                     "SELECT id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=? AND user_id=?",
@@ -1371,13 +3003,7 @@ impl MfaStore for SqliteAuthStore {
     ) -> Result<(), AuthError> {
         self.run(move |connection| {
             let transaction = immediate(connection)?;
-            transaction
-                .execute(
-                    "DELETE FROM mfa_login_challenges WHERE realm_id=? AND user_id=? AND consumed_at IS NULL",
-                    params![challenge.realm_id.to_string(), challenge.user_id.to_string()],
-                )
-                .map_err(storage)?;
-            insert_mfa_challenge(&transaction, &challenge)?;
+            replace_login_challenge(&transaction, &challenge)?;
             transaction.commit().map_err(storage)
         })
         .await
@@ -1392,7 +3018,7 @@ impl MfaStore for SqliteAuthStore {
         self.run(move |connection| {
             let nested = connection
                 .query_row(
-                    "SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at FROM mfa_login_challenges WHERE realm_id=? AND digest=?",
+                    "SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision FROM mfa_login_challenges c WHERE realm_id=? AND digest=? AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)",
                     params![realm_id.to_string(), digest.as_bytes().as_slice()],
                     |row| stored_mfa_challenge(row, realm_id, digest),
                 )
@@ -1480,20 +3106,26 @@ impl MfaStore for SqliteAuthStore {
             let user_id = command.session.session.user_id;
             let row = transaction
                 .query_row(
-                    "SELECT user_id,attempts,max_attempts,expires_at,consumed_at FROM mfa_login_challenges WHERE realm_id=? AND digest=?",
+                    "SELECT user_id,attempts,max_attempts,expires_at,consumed_at,password_revision,flow_id FROM mfa_login_challenges WHERE realm_id=? AND digest=?",
                     params![realm_id.to_string(), command.challenge_digest.as_bytes().as_slice()],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, u32>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, u32>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, u64>(5)?, row.get::<_, Option<String>>(6)?)),
                 )
                 .optional()
                 .map_err(storage)?;
-            let Some((challenge_user, attempts, max_attempts, expires_at, consumed_at)) = row else {
+            let Some((challenge_user, attempts, max_attempts, expires_at, consumed_at, password_revision, flow_id)) = row else {
                 return Ok(MfaCompletionOutcome::Invalid);
             };
             if UserId::parse(&challenge_user)? != user_id {
                 return Ok(MfaCompletionOutcome::Invalid);
             }
+            if flow_id.is_some() {
+                return Ok(MfaCompletionOutcome::Invalid);
+            }
             if consumed_at.is_some() {
                 return Ok(MfaCompletionOutcome::Reused);
+            }
+            if read_password_revision(&transaction, realm_id, user_id)? != Some(password_revision) {
+                return Ok(MfaCompletionOutcome::Invalid);
             }
             if parse_ts(&expires_at)? <= command.now {
                 return Ok(MfaCompletionOutcome::Expired);
@@ -1576,81 +3208,129 @@ impl MfaStore for SqliteAuthStore {
         .await
     }
 
+    async fn complete_flow_mfa_login(
+        &self,
+        command: sdk_auth_core::FlowBoundMfaCompletion,
+    ) -> Result<MfaCompletionOutcome, AuthError> {
+        command.validate()?;
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            let completion = &command.completion;
+            let realm_id = completion.session.session.realm_id;
+            let user_id = completion.session.session.user_id;
+            let nested = transaction.query_row(
+                "SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision FROM mfa_login_challenges c WHERE realm_id=? AND digest=? AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)",
+                params![realm_id.to_string(), completion.challenge_digest.as_bytes().as_slice()],
+                |row| stored_mfa_challenge(row, realm_id, completion.challenge_digest),
+            ).optional().map_err(storage)?;
+            let Some(stored) = nested.transpose()? else {
+                return Ok(MfaCompletionOutcome::Invalid);
+            };
+            if stored.consumed_at.is_some() {
+                return Ok(MfaCompletionOutcome::Reused);
+            }
+            let challenge = stored.challenge;
+            if challenge.expires_at <= completion.now {
+                return Ok(MfaCompletionOutcome::Expired);
+            }
+            if challenge.attempts >= challenge.max_attempts {
+                return Ok(MfaCompletionOutcome::RateLimited);
+            }
+            let mut flow = load_auth_flow(&transaction, command.flow.realm_id, command.flow.flow_id)?
+                .ok_or_else(invalid_auth_flow)?;
+            command.validate_flow(&challenge, &flow)?;
+            flow.advance(command.flow.expected_revision, AuthFlowStepKind::VerifySecondFactor, completion.now)?;
+            match completion.proof {
+                VerifiedMfaProof::Totp { factor_id, counter } => {
+                    let row = transaction.query_row(
+                        "SELECT id,last_accepted_counter FROM mfa_totp_factors WHERE realm_id=? AND user_id=?",
+                        params![realm_id.to_string(), user_id.to_string()],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+                    ).optional().map_err(storage)?;
+                    let Some((stored_id, last_counter)) = row else {
+                        return Ok(MfaCompletionOutcome::Invalid);
+                    };
+                    if MfaFactorId::parse(&stored_id)? != factor_id {
+                        return Ok(MfaCompletionOutcome::Invalid);
+                    }
+                    let counter = counter_to_sql(counter)?;
+                    if last_counter.is_some_and(|last| counter <= last) {
+                        return Ok(MfaCompletionOutcome::Reused);
+                    }
+                    transaction.execute(
+                        "UPDATE mfa_totp_factors SET last_accepted_counter=?,updated_at=? WHERE realm_id=? AND user_id=? AND id=?",
+                        params![counter, ts(completion.now), realm_id.to_string(), user_id.to_string(), factor_id.to_string()],
+                    ).map_err(storage)?;
+                }
+                VerifiedMfaProof::RecoveryCode(digest) => {
+                    let consumed_at = transaction.query_row(
+                        "SELECT consumed_at FROM mfa_recovery_codes WHERE realm_id=? AND user_id=? AND digest=?",
+                        params![realm_id.to_string(), user_id.to_string(), digest.as_bytes().as_slice()],
+                        |row| row.get::<_, Option<String>>(0),
+                    ).optional().map_err(storage)?;
+                    let Some(consumed_at) = consumed_at else {
+                        return Ok(MfaCompletionOutcome::Invalid);
+                    };
+                    if consumed_at.is_some() {
+                        return Ok(MfaCompletionOutcome::Reused);
+                    }
+                    let changed = transaction.execute(
+                        "UPDATE mfa_recovery_codes SET consumed_at=? WHERE realm_id=? AND user_id=? AND digest=? AND consumed_at IS NULL",
+                        params![ts(completion.now), realm_id.to_string(), user_id.to_string(), digest.as_bytes().as_slice()],
+                    ).map_err(storage)?;
+                    if changed != 1 {
+                        return Ok(MfaCompletionOutcome::Reused);
+                    }
+                }
+            }
+            let consumed = transaction.execute(
+                "UPDATE mfa_login_challenges SET consumed_at=? WHERE realm_id=? AND digest=? AND consumed_at IS NULL",
+                params![ts(completion.now), realm_id.to_string(), completion.challenge_digest.as_bytes().as_slice()],
+            ).map_err(storage)?;
+            if consumed != 1 {
+                return Ok(MfaCompletionOutcome::Reused);
+            }
+            insert_session(&transaction, &completion.session)?;
+            let trusted_device = completion.trusted_device.as_ref().map(|trusted| {
+                insert_trusted_device(&transaction, trusted)?;
+                Ok::<_, AuthError>(trusted.device.clone())
+            }).transpose()?;
+            insert_events(&transaction, &completion.events)?;
+            let snapshot = flow.snapshot();
+            let changed = transaction.execute(
+                "UPDATE auth_flows SET completed_steps=?,revision=?,status=?,updated_at=? WHERE realm_id=? AND id=? AND revision=?",
+                params![
+                    i64::try_from(snapshot.completed_steps).map_err(|_| AuthError::storage_unavailable())?,
+                    i64::try_from(snapshot.revision).map_err(|_| AuthError::storage_unavailable())?,
+                    auth_flow_status_name(snapshot.status)?, ts(snapshot.updated_at),
+                    snapshot.realm_id.to_string(), snapshot.id.to_string(),
+                    i64::try_from(command.flow.expected_revision).map_err(|_| AuthError::storage_unavailable())?,
+                ],
+            ).map_err(storage)?;
+            if changed != 1 {
+                return Err(AuthError::new(ErrorCode::Conflict, "authentication flow changed", true));
+            }
+            if let Some(receipt) = &command.receipt {
+                insert_flow_receipt(&transaction, receipt)?;
+            }
+            let session = completion.session.session.clone();
+            transaction.commit().map_err(storage)?;
+            Ok(MfaCompletionOutcome::Completed {
+                session: Box::new(session),
+                trusted_device: trusted_device.map(Box::new),
+            })
+        }).await
+    }
+
     async fn rotate_trusted_and_create_session(
         &self,
         command: RotateTrustedLogin,
     ) -> Result<TrustedLoginOutcome, AuthError> {
-        let RotateTrustedLogin {
-            realm_id,
-            user_id,
-            presented,
-            replacement,
-            session,
-            now,
-            mut replay_event,
-        } = command;
         self.run(move |connection| {
             let transaction = immediate(connection)?;
-            let nested = transaction
-                .query_row(
-                    "SELECT d.id,d.user_id,d.device_name,d.network_hash,d.user_agent,d.created_at,d.last_used_at,d.expires_at,d.revoked_at,t.expires_at,t.consumed_at FROM trusted_device_tokens t JOIN trusted_devices d ON d.realm_id=t.realm_id AND d.id=t.device_id WHERE t.realm_id=? AND t.digest=?",
-                    params![realm_id.to_string(), presented.as_bytes().as_slice()],
-                    |row| stored_trusted_token(row, realm_id),
-                )
-                .optional()
-                .map_err(storage)?;
-            let Some(stored) = nested.transpose()? else {
-                return Ok(TrustedLoginOutcome::Invalid);
-            };
-            let mut device = stored.device;
-            if stored.consumed_at.is_some() {
-                transaction
-                    .execute(
-                        "UPDATE trusted_devices SET revoked_at=COALESCE(revoked_at,?) WHERE realm_id=? AND id=?",
-                        params![ts(now), realm_id.to_string(), device.id.to_string()],
-                    )
-                    .map_err(storage)?;
-                replay_event.user_id = device.user_id;
-                insert_event(&transaction, &replay_event)?;
-                transaction.commit().map_err(storage)?;
-                return Ok(TrustedLoginOutcome::Reused);
-            }
-            if device.user_id != user_id
-                || device.revoked_at.is_some()
-                || device.expires_at <= now
-                || stored.token_expires_at <= now
-            {
-                return Ok(TrustedLoginOutcome::Invalid);
-            }
-            let changed = transaction
-                .execute(
-                    "UPDATE trusted_device_tokens SET consumed_at=? WHERE realm_id=? AND digest=? AND consumed_at IS NULL",
-                    params![ts(now), realm_id.to_string(), presented.as_bytes().as_slice()],
-                )
-                .map_err(storage)?;
-            if changed != 1 {
-                return Ok(TrustedLoginOutcome::Reused);
-            }
-            transaction
-                .execute(
-                    "INSERT INTO trusted_device_tokens(realm_id,digest,device_id,expires_at,consumed_at) VALUES(?,?,?,?,NULL)",
-                    params![realm_id.to_string(), replacement.as_bytes().as_slice(), device.id.to_string(), ts(device.expires_at)],
-                )
-                .map_err(storage)?;
-            transaction
-                .execute(
-                    "UPDATE trusted_devices SET last_used_at=? WHERE realm_id=? AND id=?",
-                    params![ts(now), realm_id.to_string(), device.id.to_string()],
-                )
-                .map_err(storage)?;
-            device.last_used_at = now;
-            let created_session = session.session.clone();
-            insert_session(&transaction, &session)?;
+            let outcome = rotate_trusted_login(&transaction, command)?;
             transaction.commit().map_err(storage)?;
-            Ok(TrustedLoginOutcome::Authenticated {
-                session: Box::new(created_session),
-                trusted_device: Box::new(device),
-            })
+            Ok(outcome)
         })
         .await
     }
@@ -1703,6 +3383,8 @@ impl MfaStore for SqliteAuthStore {
         &self,
         realm_id: RealmId,
         user_id: UserId,
+        session_id: SessionId,
+        proof: VerifiedManagementProof,
         digests: Vec<TokenDigest>,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -1722,6 +3404,17 @@ impl MfaStore for SqliteAuthStore {
                     false,
                 ));
             }
+            let session_active: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?)",
+                    params![realm_id.to_string(), user_id.to_string(), session_id.to_string(), ts(event.created_at)],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if !session_active {
+                return Err(AuthError::invalid_credentials());
+            }
+            consume_management_proof(&transaction, realm_id, user_id, proof)?;
             transaction
                 .execute(
                     "DELETE FROM mfa_recovery_codes WHERE realm_id=? AND user_id=?",
@@ -1741,11 +3434,24 @@ impl MfaStore for SqliteAuthStore {
         &self,
         realm_id: RealmId,
         user_id: UserId,
+        session_id: SessionId,
+        proof: VerifiedManagementProof,
         now: DateTime<Utc>,
         event: AuthEvent,
     ) -> Result<bool, AuthError> {
         self.run(move |connection| {
             let transaction = immediate(connection)?;
+            let session_active: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?)",
+                    params![realm_id.to_string(), user_id.to_string(), session_id.to_string(), ts(now)],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if !session_active {
+                return Err(AuthError::invalid_credentials());
+            }
+            consume_management_proof(&transaction, realm_id, user_id, proof)?;
             let changed = transaction
                 .execute(
                     "DELETE FROM mfa_totp_factors WHERE realm_id=? AND user_id=?",
@@ -1783,6 +3489,26 @@ impl MfaStore for SqliteAuthStore {
             insert_event(&transaction, &event)?;
             transaction.commit().map_err(storage)?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn trusted_device_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        self.run(move |connection| {
+            let owner = connection
+                .query_row(
+                    "SELECT d.user_id FROM trusted_device_tokens t JOIN trusted_devices d ON d.realm_id=t.realm_id AND d.id=t.device_id WHERE t.realm_id=? AND t.digest=? AND t.consumed_at IS NULL AND d.revoked_at IS NULL AND d.expires_at>?",
+                    params![realm_id.to_string(), digest.as_bytes().as_slice(), ts(now)],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(storage)?;
+            owner.as_deref().map(UserId::parse).transpose()
         })
         .await
     }
@@ -2840,7 +4566,7 @@ fn effective_permissions(
 }
 
 fn ensure_actor(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     realm_id: RealmId,
     actor: UserId,
     required: &PermissionKey,
@@ -2906,7 +4632,7 @@ fn principal_active(
 }
 
 fn permission_is_reserved(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     realm_id: RealmId,
     permission_id: PermissionId,
 ) -> Result<bool, AuthError> {
@@ -2918,7 +4644,7 @@ fn permission_is_reserved(
 }
 
 fn insert_permission(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     permission: &PermissionDefinition,
 ) -> Result<(), AuthError> {
     transaction.execute(
@@ -2927,7 +4653,7 @@ fn insert_permission(
     ).map(|_| ()).map_err(storage)
 }
 
-fn insert_role(transaction: &Transaction<'_>, role: &Role) -> Result<(), AuthError> {
+fn insert_role(transaction: &Connection, role: &Role) -> Result<(), AuthError> {
     transaction.execute(
         "INSERT INTO iam_roles(realm_id,id,key,name,description,reserved,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
         params![role.realm_id().to_string(), role.id().to_string(), role.key().as_str(), role.name(), role.description(), i64::from(role.reserved()), i64::from(role.enabled()), ts(role.created_at()), ts(role.updated_at())],
@@ -2950,7 +4676,7 @@ fn validate_api_key_scope(connection: &Connection, key: &ApiKey) -> Result<(), A
     }
 }
 
-fn insert_api_key(transaction: &Transaction<'_>, stored: &StoredApiKey) -> Result<(), AuthError> {
+fn insert_api_key(transaction: &Connection, stored: &StoredApiKey) -> Result<(), AuthError> {
     let key = &stored.key;
     let (kind, principal_id) = principal_parts(key.principal());
     transaction.execute(
@@ -3145,6 +4871,16 @@ fn permission_denied() -> AuthError {
     AuthError::new(ErrorCode::PermissionDenied, "permission denied", false)
 }
 
+fn set_durability(connection: &Connection, durability: SqliteDurability) -> Result<(), AuthError> {
+    let level = match durability {
+        SqliteDurability::Full => "FULL",
+        SqliteDurability::Normal => "NORMAL",
+    };
+    connection
+        .pragma_update(None, "synchronous", level)
+        .map_err(storage)
+}
+
 fn configure(connection: &Connection) -> Result<(), AuthError> {
     connection
         .pragma_update(None, "journal_mode", "WAL")
@@ -3164,7 +4900,7 @@ fn migrate_connection(connection: &mut Connection) -> Result<MigrationReport, Au
     }
     let mut applied = Vec::new();
     if from < 1 {
-        let transaction = immediate(connection)?;
+        let transaction = begin_immediate(connection)?;
         transaction.execute_batch(MIGRATION_1).map_err(storage)?;
         ensure_session_column(
             &transaction,
@@ -3179,7 +4915,7 @@ fn migrate_connection(connection: &mut Connection) -> Result<MigrationReport, Au
         applied.push(1);
     }
     if from < 2 {
-        let transaction = immediate(connection)?;
+        let transaction = begin_immediate(connection)?;
         transaction.execute_batch(MIGRATION_2).map_err(storage)?;
         transaction
             .pragma_update(None, "user_version", 2_u32)
@@ -3188,7 +4924,7 @@ fn migrate_connection(connection: &mut Connection) -> Result<MigrationReport, Au
         applied.push(2);
     }
     if from < 3 {
-        let transaction = immediate(connection)?;
+        let transaction = begin_immediate(connection)?;
         transaction.execute_batch(MIGRATION_3).map_err(storage)?;
         transaction
             .pragma_update(None, "user_version", 3_u32)
@@ -3197,7 +4933,7 @@ fn migrate_connection(connection: &mut Connection) -> Result<MigrationReport, Au
         applied.push(3);
     }
     if from < 4 {
-        let transaction = immediate(connection)?;
+        let transaction = begin_immediate(connection)?;
         transaction.execute_batch(MIGRATION_4).map_err(storage)?;
         ensure_table_column(
             &transaction,
@@ -3230,7 +4966,7 @@ fn migrate_connection(connection: &mut Connection) -> Result<MigrationReport, Au
         applied.push(4);
     }
     if from < 5 {
-        let transaction = immediate(connection)?;
+        let transaction = begin_immediate(connection)?;
         transaction.execute_batch(MIGRATION_5).map_err(storage)?;
         transaction
             .pragma_update(None, "user_version", 5_u32)
@@ -3239,7 +4975,7 @@ fn migrate_connection(connection: &mut Connection) -> Result<MigrationReport, Au
         applied.push(5);
     }
     if from < 6 {
-        let transaction = immediate(connection)?;
+        let transaction = begin_immediate(connection)?;
         transaction.execute_batch(MIGRATION_6).map_err(storage)?;
         transaction
             .pragma_update(None, "user_version", 6_u32)
@@ -3250,6 +4986,69 @@ fn migrate_connection(connection: &mut Connection) -> Result<MigrationReport, Au
     if from < 7 {
         migrate_seven(connection)?;
         applied.push(7);
+    }
+    if from < 8 {
+        let transaction = begin_immediate(connection)?;
+        transaction.execute_batch(MIGRATION_8).map_err(storage)?;
+        transaction
+            .pragma_update(None, "user_version", 8_u32)
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        applied.push(8);
+    }
+    if from < 9 {
+        let transaction = begin_immediate(connection)?;
+        transaction.execute_batch(MIGRATION_9).map_err(storage)?;
+        transaction
+            .pragma_update(None, "user_version", 9_u32)
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        applied.push(9);
+    }
+    if from < 10 {
+        let transaction = begin_immediate(connection)?;
+        transaction.execute_batch(MIGRATION_10).map_err(storage)?;
+        transaction
+            .pragma_update(None, "user_version", 10_u32)
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        applied.push(10);
+    }
+    if from < 11 {
+        let transaction = begin_immediate(connection)?;
+        transaction.execute_batch(MIGRATION_11).map_err(storage)?;
+        transaction
+            .pragma_update(None, "user_version", 11_u32)
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        applied.push(11);
+    }
+    if from < 12 {
+        let transaction = begin_immediate(connection)?;
+        transaction.execute_batch(MIGRATION_12).map_err(storage)?;
+        transaction
+            .pragma_update(None, "user_version", 12_u32)
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        applied.push(12);
+    }
+    if from < 13 {
+        let transaction = begin_immediate(connection)?;
+        transaction.execute_batch(MIGRATION_13).map_err(storage)?;
+        transaction
+            .pragma_update(None, "user_version", 13_u32)
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        applied.push(13);
+    }
+    if from < 14 {
+        let transaction = begin_immediate(connection)?;
+        transaction.execute_batch(MIGRATION_14).map_err(storage)?;
+        transaction
+            .pragma_update(None, "user_version", 14_u32)
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        applied.push(14);
     }
     Ok(MigrationReport {
         from,
@@ -3266,7 +5065,7 @@ fn migrate_seven(connection: &mut Connection) -> Result<(), AuthError> {
         .pragma_update(None, "legacy_alter_table", "ON")
         .map_err(storage)?;
     let migration_result = (|| {
-        let transaction = immediate(connection)?;
+        let transaction = begin_immediate(connection)?;
         transaction.execute_batch(MIGRATION_7).map_err(storage)?;
         transaction
             .pragma_update(None, "user_version", 7_u32)
@@ -3353,13 +5152,162 @@ fn schema_version(connection: &Connection) -> Result<u32, AuthError> {
         .map_err(storage)
 }
 
-fn immediate(connection: &mut Connection) -> Result<Transaction<'_>, AuthError> {
+/// Revokes sessions and trusted devices and closes every pending challenge of
+/// an account, in the caller's transaction.
+fn end_account_access(
+    tx: &Connection,
+    realm: &str,
+    user: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    for statement in [
+        "UPDATE sessions SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE trusted_devices SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE passkey_ceremonies SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE federated_link_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE email_otp_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE email_change_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+    ] {
+        tx.execute(statement, params![ts(now), realm, user])
+            .map_err(storage)?;
+    }
+    tx.execute(
+        "DELETE FROM mfa_enrollments WHERE realm_id=?1 AND user_id=?2",
+        params![realm, user],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// One write's scope inside the writer's batch transaction: committing it
+/// keeps the write, dropping it undoes only this write. See [`Writer`].
+fn immediate(connection: &mut Connection) -> Result<Savepoint<'_>, AuthError> {
+    connection.savepoint().map_err(storage)
+}
+
+/// A real `BEGIN IMMEDIATE` transaction, for migrations, which run on their
+/// own connection before any writer exists.
+fn begin_immediate(connection: &mut Connection) -> Result<Transaction<'_>, AuthError> {
     connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)
 }
 
-fn insert_session(transaction: &Transaction<'_>, command: &CreateSession) -> Result<(), AuthError> {
+fn read_password_revision(
+    transaction: &Connection,
+    realm: RealmId,
+    user: UserId,
+) -> Result<Option<u64>, AuthError> {
+    transaction
+        .query_row(
+            "SELECT password_revision FROM users WHERE realm_id=? AND id=?",
+            params![realm.to_string(), user.to_string()],
+            |row| row.get::<_, u64>(0),
+        )
+        .optional()
+        .map_err(storage)
+}
+
+fn replace_login_challenge(
+    transaction: &Connection,
+    challenge: &StoredMfaLoginChallenge,
+) -> Result<(), AuthError> {
+    transaction.execute("DELETE FROM mfa_login_challenges WHERE realm_id=? AND user_id=? AND consumed_at IS NULL AND flow_id IS NULL",
+        params![challenge.realm_id.to_string(), challenge.user_id.to_string()]).map_err(storage)?;
+    insert_mfa_challenge(transaction, challenge)
+}
+
+fn rotate_trusted_login(
+    transaction: &Connection,
+    command: RotateTrustedLogin,
+) -> Result<TrustedLoginOutcome, AuthError> {
+    let RotateTrustedLogin {
+        realm_id,
+        user_id,
+        presented,
+        replacement,
+        session,
+        now,
+        mut replay_event,
+    } = command;
+    let nested = transaction.query_row(
+        "SELECT d.id,d.user_id,d.device_name,d.network_hash,d.user_agent,d.created_at,d.last_used_at,d.expires_at,d.revoked_at,t.expires_at,t.consumed_at FROM trusted_device_tokens t JOIN trusted_devices d ON d.realm_id=t.realm_id AND d.id=t.device_id WHERE t.realm_id=? AND t.digest=? AND d.user_id=?",
+        params![realm_id.to_string(), presented.as_bytes().as_slice(), user_id.to_string()],
+        |row| stored_trusted_token(row, realm_id),
+    ).optional().map_err(storage)?;
+    let Some(stored) = nested.transpose()? else {
+        return Ok(TrustedLoginOutcome::Invalid);
+    };
+    let mut device = stored.device;
+    if stored.consumed_at.is_some() {
+        transaction.execute("UPDATE trusted_devices SET revoked_at=COALESCE(revoked_at,?) WHERE realm_id=? AND id=?",
+            params![ts(now), realm_id.to_string(), device.id.to_string()]).map_err(storage)?;
+        replay_event.user_id = user_id;
+        insert_event(transaction, &replay_event)?;
+        return Ok(TrustedLoginOutcome::Reused);
+    }
+    if device.revoked_at.is_some() || device.expires_at <= now || stored.token_expires_at <= now {
+        return Ok(TrustedLoginOutcome::Invalid);
+    }
+    let changed = transaction.execute("UPDATE trusted_device_tokens SET consumed_at=? WHERE realm_id=? AND digest=? AND consumed_at IS NULL",
+        params![ts(now), realm_id.to_string(), presented.as_bytes().as_slice()]).map_err(storage)?;
+    if changed != 1 {
+        return Ok(TrustedLoginOutcome::Reused);
+    }
+    transaction.execute("INSERT INTO trusted_device_tokens(realm_id,digest,device_id,expires_at,consumed_at) VALUES(?,?,?,?,NULL)",
+        params![realm_id.to_string(), replacement.as_bytes().as_slice(), device.id.to_string(), ts(device.expires_at)]).map_err(storage)?;
+    transaction
+        .execute(
+            "UPDATE trusted_devices SET last_used_at=? WHERE realm_id=? AND id=?",
+            params![ts(now), realm_id.to_string(), device.id.to_string()],
+        )
+        .map_err(storage)?;
+    device.last_used_at = now;
+    let created_session = session.session.clone();
+    insert_session(transaction, &session)?;
+    Ok(TrustedLoginOutcome::Authenticated {
+        session: Box::new(created_session),
+        trusted_device: Box::new(device),
+    })
+}
+
+fn insert_session(transaction: &Connection, command: &CreateSession) -> Result<(), AuthError> {
+    let disabled: bool = transaction
+        .query_row(
+            "SELECT disabled_at IS NOT NULL FROM users WHERE realm_id=? AND id=?",
+            params![
+                command.session.realm_id.to_string(),
+                command.session.user_id.to_string()
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .unwrap_or(false);
+    if disabled {
+        return Err(AuthError::account_disabled());
+    }
+    // Read before the new row exists: any earlier session, and one from this device.
+    let new_device = match &command.new_device {
+        Some(event) => {
+            let (any, seen): (bool, bool) = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=?1 AND user_id=?2),EXISTS(SELECT 1 FROM sessions WHERE realm_id=?1 AND user_id=?2 AND user_agent IS ?3 AND network_hash IS ?4)",
+                    params![
+                        command.session.realm_id.to_string(),
+                        command.session.user_id.to_string(),
+                        command.session.device.user_agent.as_deref(),
+                        command.session.device.network_hash.as_deref()
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(storage)?;
+            (any && !seen).then_some(event)
+        }
+        None => None,
+    };
     transaction.execute(
         "INSERT INTO sessions(realm_id,id,user_id,family_id,device_name,network_hash,user_agent,authentication_method,second_factor_verified_at,created_at,last_seen_at,expires_at,revoked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
         params![command.session.realm_id.to_string(),command.session.id.to_string(),command.session.user_id.to_string(),command.family_id.to_string(),command.session.device.name.as_deref(),command.session.device.network_hash.as_deref(),command.session.device.user_agent.as_deref(),authentication_method_name(command.session.authentication_method)?,command.session.second_factor_verified_at.map(ts),ts(command.session.created_at),ts(command.session.last_seen_at),ts(command.session.expires_at)],
@@ -3375,13 +5323,13 @@ fn insert_session(transaction: &Transaction<'_>, command: &CreateSession) -> Res
         params![command.session.realm_id.to_string(),command.refresh_digest.as_bytes().as_slice(),command.session.id.to_string(),command.family_id.to_string(),ts(command.session.expires_at)],
     ).map_err(storage)?;
     insert_audit(transaction, &command.audit)?;
+    if let Some(event) = new_device {
+        insert_event(transaction, event)?;
+    }
     Ok(())
 }
 
-fn insert_factor(
-    transaction: &Transaction<'_>,
-    factor: &StoredTotpFactor,
-) -> Result<(), AuthError> {
+fn insert_factor(transaction: &Connection, factor: &StoredTotpFactor) -> Result<(), AuthError> {
     transaction.execute(
         "INSERT INTO mfa_totp_factors(realm_id,user_id,id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         params![factor.realm_id.to_string(),factor.user_id.to_string(),factor.id.to_string(),factor.sealed_seed.format_version(),factor.sealed_seed.algorithm().as_str(),factor.sealed_seed.key_id(),factor.sealed_seed.nonce().as_slice(),factor.sealed_seed.ciphertext(),factor.last_accepted_counter.map(counter_to_sql).transpose()?,ts(factor.created_at),ts(factor.updated_at)],
@@ -3390,7 +5338,7 @@ fn insert_factor(
 }
 
 fn insert_enrollment(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     enrollment: &PendingTotpEnrollment,
 ) -> Result<(), AuthError> {
     transaction.execute(
@@ -3401,18 +5349,18 @@ fn insert_enrollment(
 }
 
 fn insert_mfa_challenge(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     challenge: &StoredMfaLoginChallenge,
 ) -> Result<(), AuthError> {
     transaction.execute(
-        "INSERT INTO mfa_login_challenges(realm_id,digest,user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)",
-        params![challenge.realm_id.to_string(),challenge.digest.as_bytes().as_slice(),challenge.user_id.to_string(),challenge.device.name.as_deref(),challenge.device.network_hash.as_deref(),challenge.device.user_agent.as_deref(),i64::from(challenge.remember_me),challenge.attempts,challenge.max_attempts,ts(challenge.expires_at),ts(challenge.created_at)],
+        "INSERT INTO mfa_login_challenges(realm_id,digest,user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,password_revision,flow_id,flow_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,(SELECT password_revision FROM users WHERE realm_id=? AND id=?),?,?)",
+        params![challenge.realm_id.to_string(),challenge.digest.as_bytes().as_slice(),challenge.user_id.to_string(),challenge.device.name.as_deref(),challenge.device.network_hash.as_deref(),challenge.device.user_agent.as_deref(),i64::from(challenge.remember_me),challenge.attempts,challenge.max_attempts,ts(challenge.expires_at),ts(challenge.created_at),challenge.realm_id.to_string(),challenge.user_id.to_string(),challenge.flow_binding.map(|binding| binding.flow_id.to_string()),challenge.flow_binding.map(|binding| i64::try_from(binding.expected_revision).map_err(|_| AuthError::invalid_input())).transpose()?],
     ).map_err(storage)?;
     Ok(())
 }
 
 fn insert_recovery_code(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     realm_id: RealmId,
     user_id: UserId,
     digest: TokenDigest,
@@ -3426,7 +5374,7 @@ fn insert_recovery_code(
 }
 
 fn insert_trusted_device(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     trusted: &CreateTrustedDevice,
 ) -> Result<(), AuthError> {
     let device = &trusted.device;
@@ -3441,7 +5389,7 @@ fn insert_trusted_device(
     Ok(())
 }
 
-fn insert_events(transaction: &Transaction<'_>, events: &[AuthEvent]) -> Result<(), AuthError> {
+fn insert_events(transaction: &Connection, events: &[AuthEvent]) -> Result<(), AuthError> {
     for event in events {
         insert_event(transaction, event)?;
     }
@@ -3449,7 +5397,7 @@ fn insert_events(transaction: &Transaction<'_>, events: &[AuthEvent]) -> Result<
 }
 
 fn revoke_trusted_devices(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     realm_id: RealmId,
     user_id: UserId,
     now: DateTime<Utc>,
@@ -3466,7 +5414,7 @@ fn counter_to_sql(counter: u64) -> Result<i64, AuthError> {
 }
 
 fn insert_access(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     realm_id: RealmId,
     session_id: SessionId,
     access: &AccessTokenRecord,
@@ -3486,7 +5434,7 @@ fn insert_access(
 }
 
 fn insert_challenge(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     realm_id: RealmId,
     challenge: &OneTimeChallenge,
 ) -> Result<(), AuthError> {
@@ -3496,16 +5444,68 @@ fn insert_challenge(
     ).map(|_|()).map_err(storage)
 }
 
-fn insert_event(transaction: &Transaction<'_>, event: &AuthEvent) -> Result<(), AuthError> {
+fn consume_management_proof(
+    transaction: &Connection,
+    realm_id: RealmId,
+    user_id: UserId,
+    proof: VerifiedManagementProof,
+) -> Result<(), AuthError> {
+    let invalid = || {
+        AuthError::new(
+            ErrorCode::SecondFactorInvalid,
+            "second-factor verification failed",
+            false,
+        )
+    };
+    let changed = match proof {
+        VerifiedManagementProof::Totp { factor_id, counter } => transaction
+            .execute(
+                "UPDATE mfa_totp_factors SET last_accepted_counter=? WHERE realm_id=? AND user_id=? AND id=? AND (last_accepted_counter IS NULL OR last_accepted_counter<?)",
+                params![counter_to_sql(counter)?, realm_id.to_string(), user_id.to_string(), factor_id.to_string(), counter_to_sql(counter)?],
+            )
+            .map_err(storage)?,
+        VerifiedManagementProof::RecoveryCode { digest, used_event } => {
+            let changed = transaction
+                .execute(
+                    "UPDATE mfa_recovery_codes SET consumed_at=? WHERE realm_id=? AND user_id=? AND digest=? AND consumed_at IS NULL",
+                    params![ts(used_event.created_at), realm_id.to_string(), user_id.to_string(), digest.as_bytes().as_slice()],
+                )
+                .map_err(storage)?;
+            if changed == 1 {
+                insert_event(transaction, &used_event)?;
+            }
+            changed
+        }
+    };
+    if changed != 1 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn insert_event(transaction: &Connection, event: &AuthEvent) -> Result<(), AuthError> {
     let audit = AuditRecord::from_outbox_event(event);
-    insert_audit(transaction, &audit)?;
+    insert_audit_row(transaction, &audit)?;
+    insert_outbox_row(transaction, event)
+}
+
+/// Writes the audit row and, for a published record, its outbox event.
+fn insert_audit(transaction: &Connection, audit: &AuditRecord) -> Result<(), AuthError> {
+    insert_audit_row(transaction, audit)?;
+    match audit.published_event() {
+        Some(event) => insert_outbox_row(transaction, &event),
+        None => Ok(()),
+    }
+}
+
+fn insert_outbox_row(transaction: &Connection, event: &AuthEvent) -> Result<(), AuthError> {
     transaction.execute(
         "INSERT INTO outbox(id,realm_id,user_id,kind,payload,created_at,delivered_at) VALUES(?,?,?,?,?,?,NULL)",
         params![event.id.to_string(),event.realm_id.to_string(),event.user_id.to_string(),event_name(event.kind)?,event.payload,ts(event.created_at)],
     ).map(|_|()).map_err(storage)
 }
 
-fn insert_audit(transaction: &Transaction<'_>, audit: &AuditRecord) -> Result<(), AuthError> {
+fn insert_audit_row(transaction: &Connection, audit: &AuditRecord) -> Result<(), AuthError> {
     let (actor_kind, actor_user_id) = match audit.actor {
         AuditActor::User(user_id) => ("user", Some(user_id.to_string())),
         AuditActor::System => ("system", None),
@@ -3529,7 +5529,7 @@ fn insert_audit(transaction: &Transaction<'_>, audit: &AuditRecord) -> Result<()
 }
 
 fn challenge_outcome(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     realm_id: RealmId,
     digest: TokenDigest,
     kind: ChallengeKind,
@@ -3553,7 +5553,7 @@ fn challenge_outcome(
 }
 
 fn update_attempt(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     realm_id: RealmId,
     subject: &str,
     scope: &str,
@@ -3576,16 +5576,26 @@ fn update_attempt(
         if until > now {
             return Ok(AttemptDecision::BlockedUntil(until));
         }
-        attempts.clear();
+        // A progressive key keeps counting across cooldowns.
+        if !policy.progressive {
+            attempts.clear();
+        }
         blocked_until = None;
     }
     let cutoff = now - policy.window;
     attempts.retain(|timestamp| *timestamp >= cutoff);
     attempts.push(now);
-    let decision = if attempts.len() > policy.max_failures as usize {
-        let until = now + policy.lockout;
+    let limit = policy.max_failures as usize;
+    let decision = if attempts.len() > limit {
+        let until = now + policy.cooldown(attempts.len() - limit);
         blocked_until = Some(until);
-        AttemptDecision::BlockedUntil(until)
+        // A progressive key lets this attempt through and makes the next one
+        // wait; a fixed lockout refuses the attempt that crosses the limit.
+        if policy.progressive {
+            AttemptDecision::Allowed
+        } else {
+            AttemptDecision::BlockedUntil(until)
+        }
     } else {
         AttemptDecision::Allowed
     };
@@ -3596,6 +5606,100 @@ fn update_attempt(
         params![realm_id.to_string(),subject,scope,attempts_json,blocked_until.map(ts)],
     ).map_err(storage)?;
     Ok(decision)
+}
+
+fn release_network(
+    transaction: &Connection,
+    realm_id: RealmId,
+    network_hash: &str,
+    attempted_at: DateTime<Utc>,
+    policy: LoginAttemptPolicy,
+) -> Result<(), AuthError> {
+    release_attempt(
+        transaction,
+        realm_id,
+        network_hash,
+        "network",
+        attempted_at,
+        policy,
+    )
+}
+
+/// Returns the active block on one key without recording anything.
+fn active_block(
+    transaction: &Connection,
+    realm_id: RealmId,
+    subject: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, AuthError> {
+    let blocked = transaction
+        .query_row(
+            "SELECT blocked_until FROM login_attempts WHERE realm_id=? AND subject=? AND scope='account'",
+            params![realm_id.to_string(), subject],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .flatten();
+    Ok(blocked
+        .as_deref()
+        .map(parse_ts)
+        .transpose()?
+        .filter(|until| *until > now))
+}
+
+/// Drops the observation made at `attempted_at` unless the key is blocked.
+fn release_attempt(
+    transaction: &Connection,
+    realm_id: RealmId,
+    subject: &str,
+    scope: &str,
+    attempted_at: DateTime<Utc>,
+    policy: LoginAttemptPolicy,
+) -> Result<(), AuthError> {
+    let existing = transaction
+        .query_row(
+            "SELECT attempts_json,blocked_until FROM login_attempts WHERE realm_id=? AND subject=? AND scope=?",
+            params![realm_id.to_string(), subject, scope],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((attempts_json, blocked)) = existing else {
+        return Ok(());
+    };
+    let blocked_until = blocked.as_deref().map(parse_ts).transpose()?;
+    if blocked_until.is_some_and(|until| until > attempted_at) {
+        return Ok(());
+    }
+    let mut attempts = serde_json::from_str::<Vec<DateTime<Utc>>>(&attempts_json)
+        .map_err(|_| AuthError::storage_unavailable())?;
+    let cutoff = attempted_at - policy.window;
+    attempts.retain(|timestamp| *timestamp >= cutoff);
+    if let Some(position) = attempts
+        .iter()
+        .rposition(|timestamp| timestamp.timestamp_micros() == attempted_at.timestamp_micros())
+    {
+        attempts.remove(position);
+    }
+    if attempts.is_empty() {
+        transaction
+            .execute(
+                "DELETE FROM login_attempts WHERE realm_id=? AND subject=? AND scope=?",
+                params![realm_id.to_string(), subject, scope],
+            )
+            .map_err(storage)?;
+        return Ok(());
+    }
+    let attempts_json =
+        serde_json::to_string(&attempts).map_err(|_| AuthError::storage_unavailable())?;
+    transaction
+        .execute(
+            "UPDATE login_attempts SET attempts_json=?,blocked_until=NULL WHERE realm_id=? AND subject=? AND scope=?",
+            params![attempts_json, realm_id.to_string(), subject, scope],
+        )
+        .map(|_| ())
+        .map_err(storage)
 }
 
 fn later_block(first: AttemptDecision, second: AttemptDecision) -> AttemptDecision {
@@ -3612,7 +5716,7 @@ fn later_block(first: AttemptDecision, second: AttemptDecision) -> AttemptDecisi
 }
 
 fn insert_passkey_ceremony(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     ceremony: &PendingPasskeyCeremony,
 ) -> Result<(), AuthError> {
     transaction
@@ -3904,7 +6008,18 @@ fn stored_mfa_challenge(
     let expires_at: String = row.get(7)?;
     let created_at: String = row.get(8)?;
     let consumed_at: Option<String> = row.get(9)?;
+    let flow_id: Option<String> = row.get(10)?;
+    let flow_revision: Option<i64> = row.get(11)?;
     Ok((|| {
+        let flow_binding = match (flow_id, flow_revision) {
+            (None, None) => None,
+            (Some(id), Some(revision)) => Some(MfaFlowBinding {
+                flow_id: AuthFlowId::parse(&id).map_err(|_| AuthError::schema_incompatible())?,
+                expected_revision: u64::try_from(revision)
+                    .map_err(|_| AuthError::schema_incompatible())?,
+            }),
+            _ => return Err(AuthError::schema_incompatible()),
+        };
         Ok(StoredMfaChallengeRow {
             challenge: StoredMfaLoginChallenge {
                 digest,
@@ -3920,6 +6035,7 @@ fn stored_mfa_challenge(
                 max_attempts,
                 expires_at: parse_ts(&expires_at)?,
                 created_at: parse_ts(&created_at)?,
+                flow_binding,
             },
             consumed_at: consumed_at.as_deref().map(parse_ts).transpose()?,
         })
@@ -4012,6 +6128,63 @@ fn stored_user(
     })())
 }
 
+type StoredEmailOtpRow = Result<(StoredEmailOtpChallenge, Option<DateTime<Utc>>), AuthError>;
+
+fn stored_email_otp(
+    row: &rusqlite::Row<'_>,
+    realm_id: RealmId,
+) -> rusqlite::Result<StoredEmailOtpRow> {
+    let email: String = row.get(0)?;
+    let user_id: String = row.get(1)?;
+    let creates_user: i64 = row.get(2)?;
+    let digest: Vec<u8> = row.get(3)?;
+    let attempts: u32 = row.get(4)?;
+    let max_attempts: u32 = row.get(5)?;
+    let expires_at: String = row.get(6)?;
+    let created_at: String = row.get(7)?;
+    let consumed_at: Option<String> = row.get(8)?;
+    Ok((|| {
+        Ok((
+            StoredEmailOtpChallenge {
+                realm_id,
+                email: EmailAddress::parse(email)?,
+                user_id: UserId::parse(&user_id)?,
+                creates_user: parse_bool(creates_user)?,
+                digest: TokenDigest::from_slice(&digest)?,
+                attempts,
+                max_attempts,
+                expires_at: parse_ts(&expires_at)?,
+                created_at: parse_ts(&created_at)?,
+            },
+            consumed_at.as_deref().map(parse_ts).transpose()?,
+        ))
+    })())
+}
+
+/// Reads `email, email_verified, created_at, updated_at` of a user joined to a
+/// session row, starting at column `first`; the id comes from the session.
+fn joined_user(
+    row: &rusqlite::Row<'_>,
+    realm_id: RealmId,
+    first: usize,
+) -> rusqlite::Result<Result<User, AuthError>> {
+    let user_id: String = row.get(1)?;
+    let email: String = row.get(first)?;
+    let verified: i64 = row.get(first + 1)?;
+    let created: String = row.get(first + 2)?;
+    let updated: String = row.get(first + 3)?;
+    Ok((|| {
+        Ok(User {
+            realm_id,
+            id: UserId::parse(&user_id)?,
+            email: EmailAddress::parse(email)?,
+            email_verified: verified == 1,
+            created_at: parse_ts(&created)?,
+            updated_at: parse_ts(&updated)?,
+        })
+    })())
+}
+
 fn stored_session(
     row: &rusqlite::Row<'_>,
     realm_id: RealmId,
@@ -4079,10 +6252,217 @@ fn parse_ts(value: &str) -> Result<DateTime<Utc>, AuthError> {
         .map_err(|_| AuthError::storage_unavailable())
 }
 
+fn insert_flow_receipt(tx: &Connection, receipt: &StoredFlowReceipt) -> Result<(), AuthError> {
+    receipt.validate()?;
+    let (kind, session_id, challenge_digest): (&str, Option<String>, Option<Vec<u8>>) =
+        match receipt.grant {
+            FlowReceiptGrant::Session(id) => ("session", Some(id.to_string()), None),
+            FlowReceiptGrant::Challenge(digest) => {
+                ("challenge", None, Some(digest.as_bytes().to_vec()))
+            }
+            _ => return Err(AuthError::invalid_input()),
+        };
+    tx.execute(
+        "INSERT INTO auth_flow_receipts(realm_id,flow_id,operation,key_digest,fingerprint_format_version,fingerprint_key_id,fingerprint_digest,sealed_format_version,sealed_algorithm,sealed_key_id,sealed_nonce,sealed_ciphertext,result_kind,session_id,challenge_digest,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            receipt.realm_id.to_string(), receipt.flow_id.to_string(), receipt.operation.as_str(),
+            receipt.key_digest.as_bytes().as_slice(), i64::from(receipt.request_fingerprint.format_version()),
+            receipt.request_fingerprint.key_id(), receipt.request_fingerprint.as_bytes().as_slice(),
+            i64::from(receipt.sealed_result.format_version()), receipt.sealed_result.algorithm().as_str(),
+            receipt.sealed_result.key_id(), receipt.sealed_result.nonce().as_slice(),
+            receipt.sealed_result.ciphertext(), kind, session_id, challenge_digest,
+            ts(receipt.created_at), ts(receipt.expires_at),
+        ],
+    ).map_err(storage)?;
+    Ok(())
+}
+
+fn load_flow_receipt(
+    connection: &Connection,
+    realm_id: RealmId,
+    flow_id: AuthFlowId,
+    operation: FlowReceiptOperation,
+) -> Result<Option<StoredFlowReceipt>, AuthError> {
+    let active = connection.query_row(
+        "SELECT key_digest,fingerprint_format_version,fingerprint_key_id,fingerprint_digest,sealed_format_version,sealed_algorithm,sealed_key_id,sealed_nonce,sealed_ciphertext,result_kind,session_id,challenge_digest,created_at,expires_at FROM auth_flow_receipts WHERE realm_id=? AND flow_id=? AND operation=?",
+        params![realm_id.to_string(), flow_id.to_string(), operation.as_str()],
+        |row| {
+            let key_digest: Vec<u8> = row.get(0)?;
+            let fingerprint_version: i64 = row.get(1)?;
+            let fingerprint_key: String = row.get(2)?;
+            let fingerprint_digest: Vec<u8> = row.get(3)?;
+            let sealed_version: i64 = row.get(4)?;
+            let sealed_algorithm: String = row.get(5)?;
+            let sealed_key: String = row.get(6)?;
+            let nonce: Vec<u8> = row.get(7)?;
+            let ciphertext: Vec<u8> = row.get(8)?;
+            let kind: String = row.get(9)?;
+            let session_id: Option<String> = row.get(10)?;
+            let challenge_digest: Option<Vec<u8>> = row.get(11)?;
+            let created_at: String = row.get(12)?;
+            let expires_at: String = row.get(13)?;
+            Ok((|| {
+                let grant = match (kind.as_str(), session_id, challenge_digest) {
+                    ("session", Some(id), None) => FlowReceiptGrant::Session(SessionId::parse(&id)?),
+                    ("challenge", None, Some(digest)) => {
+                        FlowReceiptGrant::Challenge(TokenDigest::from_slice(&digest)?)
+                    }
+                    _ => return Err(AuthError::schema_incompatible()),
+                };
+                let receipt = StoredFlowReceipt {
+                    realm_id, flow_id, operation,
+                    key_digest: TokenDigest::from_slice(&key_digest)?,
+                    request_fingerprint: KeyedFingerprint::from_parts(
+                        u16::try_from(fingerprint_version).map_err(|_| AuthError::schema_incompatible())?,
+                        fingerprint_key, &fingerprint_digest,
+                    )?,
+                    sealed_result: SealedSecret::from_versioned_parts(
+                        u16::try_from(sealed_version).map_err(|_| AuthError::schema_incompatible())?,
+                        AeadAlgorithm::parse(&sealed_algorithm)?, sealed_key, &nonce, ciphertext,
+                    )?,
+                    grant,
+                    created_at: parse_ts(&created_at)?,
+                    expires_at: parse_ts(&expires_at)?,
+                };
+                receipt.validate().map_err(|_| AuthError::schema_incompatible())?;
+                Ok(receipt)
+            })())
+        },
+    ).optional().map_err(storage)?.transpose()?;
+    if active.is_some() {
+        return Ok(active);
+    }
+    let tombstone = connection.query_row(
+        "SELECT 1 FROM auth_flow_receipt_tombstones WHERE realm_id=? AND flow_id=? AND operation=?",
+        params![realm_id.to_string(), flow_id.to_string(), operation.as_str()],
+        |row| row.get::<_, i64>(0),
+    ).optional().map_err(storage)?;
+    if tombstone.is_some() {
+        return Err(AuthError::new(
+            ErrorCode::TokenReused,
+            "authentication flow result is unavailable",
+            false,
+        ));
+    }
+    Ok(None)
+}
+
+fn load_auth_flow(
+    connection: &Connection,
+    realm_id: RealmId,
+    flow_id: AuthFlowId,
+) -> Result<Option<AuthFlow>, AuthError> {
+    let stored = connection
+        .query_row(
+            "SELECT realm_id,id,intent,steps_json,completed_steps,revision,status,created_at,updated_at,expires_at FROM auth_flows WHERE realm_id=? AND id=?",
+            params![realm_id.to_string(), flow_id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((
+        stored_realm,
+        stored_id,
+        intent,
+        steps_json,
+        completed_steps,
+        revision,
+        status,
+        created_at,
+        updated_at,
+        expires_at,
+    )) = stored
+    else {
+        return Ok(None);
+    };
+    let snapshot = AuthFlowSnapshot {
+        id: AuthFlowId::parse(&stored_id).map_err(|_| AuthError::schema_incompatible())?,
+        realm_id: RealmId::parse(&stored_realm).map_err(|_| AuthError::schema_incompatible())?,
+        intent: parse_auth_flow_intent(&intent)?,
+        steps: serde_json::from_str(&steps_json).map_err(|_| AuthError::schema_incompatible())?,
+        completed_steps: usize::try_from(completed_steps)
+            .map_err(|_| AuthError::schema_incompatible())?,
+        revision: u64::try_from(revision).map_err(|_| AuthError::schema_incompatible())?,
+        status: parse_auth_flow_status(&status)?,
+        created_at: parse_ts(&created_at).map_err(|_| AuthError::schema_incompatible())?,
+        updated_at: parse_ts(&updated_at).map_err(|_| AuthError::schema_incompatible())?,
+        expires_at: parse_ts(&expires_at).map_err(|_| AuthError::schema_incompatible())?,
+    };
+    AuthFlow::restore(snapshot)
+        .map(Some)
+        .map_err(|_| AuthError::schema_incompatible())
+}
+
+fn invalid_auth_flow() -> AuthError {
+    AuthError::new(
+        ErrorCode::TokenInvalid,
+        "authentication flow is invalid",
+        false,
+    )
+}
+
+fn auth_flow_intent_name(value: AuthFlowIntent) -> Result<&'static str, AuthError> {
+    #[allow(unreachable_patterns)]
+    Ok(match value {
+        AuthFlowIntent::SignIn => "sign_in",
+        AuthFlowIntent::SignUp => "sign_up",
+        AuthFlowIntent::Recover => "recover",
+        AuthFlowIntent::LinkIdentity => "link_identity",
+        AuthFlowIntent::Reauthenticate => "reauthenticate",
+        AuthFlowIntent::StepUp => "step_up",
+        _ => return Err(AuthError::schema_incompatible()),
+    })
+}
+
+fn parse_auth_flow_intent(value: &str) -> Result<AuthFlowIntent, AuthError> {
+    match value {
+        "sign_in" => Ok(AuthFlowIntent::SignIn),
+        "sign_up" => Ok(AuthFlowIntent::SignUp),
+        "recover" => Ok(AuthFlowIntent::Recover),
+        "link_identity" => Ok(AuthFlowIntent::LinkIdentity),
+        "reauthenticate" => Ok(AuthFlowIntent::Reauthenticate),
+        "step_up" => Ok(AuthFlowIntent::StepUp),
+        _ => Err(AuthError::schema_incompatible()),
+    }
+}
+
+fn auth_flow_status_name(value: AuthFlowStatus) -> Result<&'static str, AuthError> {
+    #[allow(unreachable_patterns)]
+    Ok(match value {
+        AuthFlowStatus::Pending => "pending",
+        AuthFlowStatus::Completed => "completed",
+        AuthFlowStatus::Cancelled => "cancelled",
+        _ => return Err(AuthError::schema_incompatible()),
+    })
+}
+
+fn parse_auth_flow_status(value: &str) -> Result<AuthFlowStatus, AuthError> {
+    match value {
+        "pending" => Ok(AuthFlowStatus::Pending),
+        "completed" => Ok(AuthFlowStatus::Completed),
+        "cancelled" => Ok(AuthFlowStatus::Cancelled),
+        _ => Err(AuthError::schema_incompatible()),
+    }
+}
+
 const fn challenge_name(kind: ChallengeKind) -> &'static str {
     match kind {
         ChallengeKind::EmailVerification => "email_verification",
         ChallengeKind::PasswordReset => "password_reset",
+        ChallengeKind::AccountRestore => "account_restore",
     }
 }
 
@@ -4143,6 +6523,8 @@ fn event_name(kind: AuthEventKind) -> Result<&'static str, AuthError> {
         AuthEventKind::SessionsRevoked => "sessions_revoked",
         AuthEventKind::EmailVerified => "email_verified",
         AuthEventKind::EmailVerificationRequested => "email_verification_requested",
+        AuthEventKind::EmailOtpRequested => "email_otp_requested",
+        AuthEventKind::EmailOtpUserRegistered => "email_otp_user_registered",
         AuthEventKind::PasswordResetRequested => "password_reset_requested",
         AuthEventKind::RefreshTokenReuseDetected => "refresh_token_reuse_detected",
         AuthEventKind::PasswordChanged => "password_changed",
@@ -4159,6 +6541,7 @@ fn event_name(kind: AuthEventKind) -> Result<&'static str, AuthError> {
         AuthEventKind::PasskeyRevoked => "passkey_revoked",
         AuthEventKind::PasskeyCloneSuspected => "passkey_clone_suspected",
         AuthEventKind::FederatedIdentityLinked => "federated_identity_linked",
+        AuthEventKind::FederatedIdentityUnlinked => "federated_identity_unlinked",
         AuthEventKind::FederatedUserRegistered => "federated_user_registered",
         AuthEventKind::IamRealmBootstrapped => "iam_realm_bootstrapped",
         AuthEventKind::IamPermissionChanged => "iam_permission_changed",
@@ -4166,6 +6549,14 @@ fn event_name(kind: AuthEventKind) -> Result<&'static str, AuthError> {
         AuthEventKind::IamAssignmentChanged => "iam_assignment_changed",
         AuthEventKind::IamServiceAccountChanged => "iam_service_account_changed",
         AuthEventKind::IamApiKeyChanged => "iam_api_key_changed",
+        AuthEventKind::AccountDisabled => "account_disabled",
+        AuthEventKind::AccountEnabled => "account_enabled",
+        AuthEventKind::AccountDeleted => "account_deleted",
+        AuthEventKind::EmailChangeRequested => "email_change_requested",
+        AuthEventKind::EmailChanged => "email_changed",
+        AuthEventKind::EmailChangeReverted => "email_change_reverted",
+        AuthEventKind::PasswordSet => "password_set",
+        AuthEventKind::NewDeviceSignIn => "new_device_sign_in",
         _ => return Err(AuthError::storage_unavailable()),
     })
 }
@@ -4177,6 +6568,8 @@ fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> {
         "sessions_revoked" => Ok(AuthEventKind::SessionsRevoked),
         "email_verified" => Ok(AuthEventKind::EmailVerified),
         "email_verification_requested" => Ok(AuthEventKind::EmailVerificationRequested),
+        "email_otp_requested" => Ok(AuthEventKind::EmailOtpRequested),
+        "email_otp_user_registered" => Ok(AuthEventKind::EmailOtpUserRegistered),
         "password_reset_requested" => Ok(AuthEventKind::PasswordResetRequested),
         "refresh_token_reuse_detected" => Ok(AuthEventKind::RefreshTokenReuseDetected),
         "password_changed" => Ok(AuthEventKind::PasswordChanged),
@@ -4193,6 +6586,7 @@ fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> {
         "passkey_revoked" => Ok(AuthEventKind::PasskeyRevoked),
         "passkey_clone_suspected" => Ok(AuthEventKind::PasskeyCloneSuspected),
         "federated_identity_linked" => Ok(AuthEventKind::FederatedIdentityLinked),
+        "federated_identity_unlinked" => Ok(AuthEventKind::FederatedIdentityUnlinked),
         "federated_user_registered" => Ok(AuthEventKind::FederatedUserRegistered),
         "iam_realm_bootstrapped" => Ok(AuthEventKind::IamRealmBootstrapped),
         "iam_permission_changed" => Ok(AuthEventKind::IamPermissionChanged),
@@ -4200,6 +6594,14 @@ fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> {
         "iam_assignment_changed" => Ok(AuthEventKind::IamAssignmentChanged),
         "iam_service_account_changed" => Ok(AuthEventKind::IamServiceAccountChanged),
         "iam_api_key_changed" => Ok(AuthEventKind::IamApiKeyChanged),
+        "account_disabled" => Ok(AuthEventKind::AccountDisabled),
+        "account_enabled" => Ok(AuthEventKind::AccountEnabled),
+        "account_deleted" => Ok(AuthEventKind::AccountDeleted),
+        "email_change_requested" => Ok(AuthEventKind::EmailChangeRequested),
+        "email_changed" => Ok(AuthEventKind::EmailChanged),
+        "email_change_reverted" => Ok(AuthEventKind::EmailChangeReverted),
+        "password_set" => Ok(AuthEventKind::PasswordSet),
+        "new_device_sign_in" => Ok(AuthEventKind::NewDeviceSignIn),
         _ => Err(AuthError::storage_unavailable()),
     }
 }
@@ -4207,6 +6609,7 @@ fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> {
 fn authentication_method_name(value: AuthenticationMethod) -> Result<&'static str, AuthError> {
     #[allow(unreachable_patterns)]
     Ok(match value {
+        AuthenticationMethod::EmailOtp => "email_otp",
         AuthenticationMethod::Password => "password",
         AuthenticationMethod::PasswordTotp => "password_totp",
         AuthenticationMethod::PasswordRecoveryCode => "password_recovery_code",
@@ -4219,6 +6622,7 @@ fn authentication_method_name(value: AuthenticationMethod) -> Result<&'static st
 
 fn parse_authentication_method(value: &str) -> Result<AuthenticationMethod, AuthError> {
     match value {
+        "email_otp" => Ok(AuthenticationMethod::EmailOtp),
         "password" => Ok(AuthenticationMethod::Password),
         "password_totp" => Ok(AuthenticationMethod::PasswordTotp),
         "password_recovery_code" => Ok(AuthenticationMethod::PasswordRecoveryCode),
@@ -4237,6 +6641,340 @@ fn storage(_error: rusqlite::Error) -> AuthError {
 mod tests {
     use super::*;
 
+    async fn scratch_store() -> Result<Arc<SqliteAuthStore>, AuthError> {
+        let store = Arc::new(SqliteAuthStore::in_memory()?);
+        store
+            .run(|connection| {
+                connection
+                    .execute_batch("CREATE TABLE scratch(n INTEGER PRIMARY KEY)")
+                    .map_err(storage)
+            })
+            .await?;
+        Ok(store)
+    }
+
+    async fn scratch_count(store: &SqliteAuthStore) -> Result<i64, AuthError> {
+        store
+            .run(|connection| {
+                connection
+                    .query_row("SELECT count(*) FROM scratch", [], |row| row.get(0))
+                    .map_err(storage)
+            })
+            .await
+    }
+
+    /// Writes that share a batch stay independent: a failed write undoes
+    /// only its own savepoint, and every caller gets its own result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn group_commit_isolates_failed_writes() -> Result<(), AuthError> {
+        let store = scratch_store().await?;
+        let mut writes = Vec::new();
+        for n in 0..300_i64 {
+            let store = Arc::clone(&store);
+            writes.push(tokio::spawn(async move {
+                store
+                    .run(move |connection| {
+                        let scope = immediate(connection)?;
+                        scope
+                            .execute("INSERT INTO scratch(n) VALUES(?1)", [n])
+                            .map_err(storage)?;
+                        if n % 3 == 0 {
+                            return Err(AuthError::invalid_input());
+                        }
+                        scope.commit().map_err(storage)
+                    })
+                    .await
+            }));
+        }
+        for (n, write) in writes.into_iter().enumerate() {
+            let result = write.await.map_err(|_| AuthError::storage_unavailable())?;
+            assert_eq!(result.is_ok(), n % 3 != 0, "write {n}");
+        }
+        assert_eq!(scratch_count(&store).await?, 200);
+        Ok(())
+    }
+
+    /// A write that panics is refused, and the writer keeps serving.
+    #[tokio::test]
+    #[allow(clippy::panic)]
+    async fn group_commit_survives_a_panicking_write() -> Result<(), AuthError> {
+        let store = scratch_store().await?;
+        let panicked = store
+            .run(|connection| -> Result<(), AuthError> {
+                connection
+                    .execute("INSERT INTO scratch(n) VALUES(1)", [])
+                    .map_err(storage)?;
+                panic!("simulated adapter bug");
+            })
+            .await;
+        assert_eq!(
+            panicked.err().map(|error| error.code()),
+            Some(ErrorCode::StorageUnavailable)
+        );
+        store
+            .run(|connection| {
+                connection
+                    .execute("INSERT INTO scratch(n) VALUES(2)", [])
+                    .map(|_| ())
+                    .map_err(storage)
+            })
+            .await?;
+        assert_eq!(
+            scratch_count(&store).await?,
+            1,
+            "the panicking write rolled back"
+        );
+        Ok(())
+    }
+
+    fn version_nine(connection: &mut Connection) -> Result<(), AuthError> {
+        configure(connection)?;
+        for migration in [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4] {
+            connection.execute_batch(migration).map_err(storage)?;
+        }
+        for table in ["mfa_totp_factors", "mfa_enrollments"] {
+            ensure_table_column(
+                connection,
+                table,
+                "format_version",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            ensure_table_column(
+                connection,
+                table,
+                "algorithm",
+                "TEXT NOT NULL DEFAULT 'xchacha20_poly1305'",
+            )?;
+        }
+        for migration in [MIGRATION_5, MIGRATION_6] {
+            connection.execute_batch(migration).map_err(storage)?;
+        }
+        migrate_seven(connection)?;
+        for migration in [MIGRATION_8, MIGRATION_9] {
+            connection.execute_batch(migration).map_err(storage)?;
+        }
+        connection
+            .pragma_update(None, "user_version", 9_u32)
+            .map_err(storage)?;
+        let now = "2026-09-27T12:00:00Z";
+        let later = "2030-01-01T00:00:00Z";
+        connection.execute("INSERT INTO users VALUES('realm','user','test@example.test','test@example.test',1,'test-hash',?1,?1)", params![now]).map_err(storage)?;
+        connection.execute("INSERT INTO mfa_login_challenges(realm_id,digest,user_id,remember_me,attempts,max_attempts,expires_at,created_at) VALUES('realm',?1,'user',0,0,5,?2,?3)", params![vec![1_u8;32],later,now]).map_err(storage)?;
+        connection.execute("INSERT INTO mfa_enrollments(realm_id,user_id,id,key_id,nonce,ciphertext,replacing,attempts,max_attempts,expires_at,created_at) VALUES('realm','user','enrollment','key',?1,?2,0,0,5,?3,?4)", params![vec![2_u8;24],vec![3_u8;32],later,now]).map_err(storage)?;
+        connection.execute("INSERT INTO mfa_totp_factors(realm_id,user_id,id,key_id,nonce,ciphertext,created_at,updated_at) VALUES('realm','user','factor','key',?1,?2,?3,?3)", params![vec![4_u8;24],vec![5_u8;32],now]).map_err(storage)?;
+        connection.execute("INSERT INTO mfa_recovery_codes(realm_id,user_id,digest,created_at) VALUES('realm','user',?1,?2)", params![vec![6_u8;32],now]).map_err(storage)?;
+        connection.execute("INSERT INTO sessions(realm_id,id,user_id,family_id,created_at,last_seen_at,expires_at) VALUES('realm','session','user','family',?1,?1,?2)", params![now,later]).map_err(storage)?;
+        Ok(())
+    }
+
+    #[test]
+    fn migration_ten_preserves_accounts_and_closes_unversioned_proofs() -> Result<(), AuthError> {
+        let mut connection = Connection::open_in_memory().map_err(storage)?;
+        version_nine(&mut connection)?;
+        let report = migrate_connection(&mut connection)?;
+        assert_eq!(report.from, 9);
+        assert_eq!(report.applied, vec![10, 11, 12, 13, 14]);
+        let user: (String, i64) = connection
+            .query_row(
+                "SELECT password_hash,password_revision FROM users",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(storage)?;
+        assert_eq!(user, ("test-hash".into(), 0));
+        let challenge: (bool, i64) = connection
+            .query_row(
+                "SELECT consumed_at IS NOT NULL,password_revision FROM mfa_login_challenges",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(storage)?;
+        assert_eq!(challenge, (true, 0));
+        let enrollment: (String, Vec<u8>) = connection
+            .query_row(
+                "SELECT expires_at,ciphertext FROM mfa_enrollments",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(storage)?;
+        assert_eq!(enrollment, ("1970-01-01T00:00:00Z".into(), vec![3_u8; 32]));
+        let factor: Vec<u8> = connection
+            .query_row("SELECT ciphertext FROM mfa_totp_factors", [], |r| r.get(0))
+            .map_err(storage)?;
+        assert_eq!(factor, vec![5_u8; 32]);
+        for table in ["mfa_recovery_codes", "sessions"] {
+            let live: i64 = connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .map_err(storage)?;
+            assert_eq!(live, 1);
+        }
+        let compatibility: (u32, u32) = connection
+            .query_row(
+                "SELECT min_reader_version,min_writer_version FROM sdk_schema_compatibility",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(storage)?;
+        assert_eq!(compatibility, (14, 14));
+        assert!(migrate_connection(&mut connection)?.applied.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_ten_failure_rolls_back_and_retry_succeeds() -> Result<(), AuthError> {
+        let mut connection = Connection::open_in_memory().map_err(storage)?;
+        version_nine(&mut connection)?;
+        connection.execute_batch("CREATE TRIGGER fail_v10 BEFORE UPDATE ON mfa_login_challenges BEGIN SELECT RAISE(ABORT,'test failure'); END;").map_err(storage)?;
+        assert!(migrate_connection(&mut connection).is_err());
+        assert_eq!(schema_version(&connection)?, 9);
+        for table in ["users", "mfa_login_challenges"] {
+            assert!(
+                !table_columns(&connection, table)?
+                    .iter()
+                    .any(|c| c == "password_revision")
+            );
+        }
+        let active: bool = connection
+            .query_row(
+                "SELECT consumed_at IS NULL FROM mfa_login_challenges",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        assert!(active);
+        connection
+            .execute_batch("DROP TRIGGER fail_v10")
+            .map_err(storage)?;
+        assert_eq!(
+            migrate_connection(&mut connection)?.applied,
+            vec![10, 11, 12, 13, 14]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_eleven_preserves_legacy_pending_challenges() -> Result<(), AuthError> {
+        let mut connection = Connection::open_in_memory().map_err(storage)?;
+        version_nine(&mut connection)?;
+        connection.execute_batch(MIGRATION_10).map_err(storage)?;
+        connection
+            .pragma_update(None, "user_version", 10_u32)
+            .map_err(storage)?;
+        connection.execute(
+            "INSERT INTO mfa_login_challenges(realm_id,digest,user_id,remember_me,attempts,max_attempts,expires_at,created_at,password_revision) VALUES('realm',?1,'user',0,0,5,'2030-01-01T00:00:00Z','2026-09-27T12:00:00Z',0)",
+            params![vec![7_u8; 32]],
+        ).map_err(storage)?;
+        assert_eq!(
+            migrate_connection(&mut connection)?.applied,
+            vec![11, 12, 13, 14]
+        );
+        let row: (i64, Option<String>, Option<i64>) = connection.query_row(
+            "SELECT consumed_at IS NULL,flow_id,flow_revision FROM mfa_login_challenges WHERE digest=?1",
+            params![vec![7_u8; 32]],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(storage)?;
+        assert_eq!(row, (1, None, None));
+        assert!(
+            connection
+                .execute(
+                    "UPDATE mfa_login_challenges SET flow_id='unpaired' WHERE digest=?1",
+                    params![vec![7_u8; 32]],
+                )
+                .is_err()
+        );
+        assert!(
+            connection
+                .execute(
+                    "UPDATE mfa_login_challenges SET flow_revision=1 WHERE digest=?1",
+                    params![vec![7_u8; 32]],
+                )
+                .is_err()
+        );
+        assert!(connection.execute(
+            "UPDATE mfa_login_challenges SET flow_id='missing',flow_revision=1 WHERE digest=?1",
+            params![vec![7_u8; 32]],
+        ).is_err());
+        connection.execute(
+            "INSERT INTO auth_flows(realm_id,id,intent,steps_json,completed_steps,revision,status,created_at,updated_at,expires_at) VALUES('realm','flow','sign_in','[]',0,0,'pending','2026-09-27T12:00:00Z','2026-09-27T12:00:00Z','2030-01-01T00:00:00Z')",
+            [],
+        ).map_err(storage)?;
+        connection
+            .execute(
+                "UPDATE mfa_login_challenges SET flow_id='flow',flow_revision=1 WHERE digest=?1",
+                params![vec![7_u8; 32]],
+            )
+            .map_err(storage)?;
+        assert!(
+            connection
+                .execute(
+                    "DELETE FROM auth_flows WHERE realm_id='realm' AND id='flow'",
+                    []
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_thirteen_preserves_live_receipts_and_adds_empty_tombstones()
+    -> Result<(), AuthError> {
+        let mut connection = Connection::open_in_memory().map_err(storage)?;
+        version_nine(&mut connection)?;
+        for migration in [MIGRATION_10, MIGRATION_11, MIGRATION_12] {
+            connection.execute_batch(migration).map_err(storage)?;
+        }
+        connection
+            .pragma_update(None, "user_version", 12_u32)
+            .map_err(storage)?;
+        connection.execute(
+            "INSERT INTO auth_flows(realm_id,id,intent,steps_json,completed_steps,revision,status,created_at,updated_at,expires_at) VALUES('realm','flow','sign_in','[]',0,0,'pending','2026-10-14T00:00:00Z','2026-10-14T00:00:00Z','2030-01-01T00:00:00Z')",
+            [],
+        ).map_err(storage)?;
+        let ciphertext = vec![0xA5_u8; 32];
+        connection.execute(
+            "INSERT INTO auth_flow_receipts(realm_id,flow_id,operation,key_digest,fingerprint_format_version,fingerprint_key_id,fingerprint_digest,sealed_format_version,sealed_algorithm,sealed_key_id,sealed_nonce,sealed_ciphertext,result_kind,session_id,created_at,expires_at) VALUES('realm','flow','password_primary',?1,1,'key',?2,1,'xchacha20_poly1305','key',?3,?4,'session','session','2026-10-14T00:00:00Z','2030-01-01T00:00:00Z')",
+            params![vec![1_u8; 32], vec![2_u8; 32], vec![3_u8; 24], ciphertext],
+        ).map_err(storage)?;
+        let report = migrate_connection(&mut connection)?;
+        assert_eq!(report.from, 12);
+        assert_eq!(report.applied, vec![13, 14]);
+        let stored: Vec<u8> = connection.query_row(
+            "SELECT sealed_ciphertext FROM auth_flow_receipts WHERE realm_id='realm' AND flow_id='flow'",
+            [],
+            |row| row.get(0),
+        ).map_err(storage)?;
+        assert_eq!(stored, ciphertext);
+        let tombstones: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auth_flow_receipt_tombstones",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        assert_eq!(tombstones, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn password_revision_overflow_cannot_partially_replace_password() -> Result<(), AuthError> {
+        let mut connection = Connection::open_in_memory().map_err(storage)?;
+        version_nine(&mut connection)?;
+        migrate_connection(&mut connection)?;
+        connection
+            .execute("UPDATE users SET password_revision=?", params![i64::MAX])
+            .map_err(storage)?;
+        assert!(connection.execute("UPDATE users SET password_hash='new-hash',password_revision=password_revision+1", []).is_err());
+        let stored: (String, i64) = connection
+            .query_row(
+                "SELECT password_hash,password_revision FROM users",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(storage)?;
+        assert_eq!(stored, ("test-hash".into(), i64::MAX));
+        Ok(())
+    }
+
     #[test]
     fn migration_is_explicit_versioned_and_idempotent() -> Result<(), AuthError> {
         let directory = tempfile::tempdir().map_err(|_| AuthError::storage_unavailable())?;
@@ -4248,7 +6986,10 @@ mod tests {
         let first = SqliteMigrator::migrate(&path)?;
         assert_eq!(first.from, 0);
         assert_eq!(first.to, LATEST_SCHEMA_VERSION);
-        assert_eq!(first.applied, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            first.applied,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        );
         let _store = SqliteAuthStore::open(&path)?;
         let second = SqliteMigrator::migrate(&path)?;
         assert_eq!(second.from, LATEST_SCHEMA_VERSION);
@@ -4420,7 +7161,7 @@ mod tests {
         drop(connection);
 
         let report = SqliteMigrator::migrate(&path)?;
-        assert_eq!(report.applied, vec![4, 5, 6, 7]);
+        assert_eq!(report.applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
         let store = SqliteAuthStore::open(&path)?;
         let runtime =
             tokio::runtime::Runtime::new().map_err(|_| AuthError::storage_unavailable())?;
@@ -4449,12 +7190,12 @@ mod tests {
         let connection = Connection::open(&path).map_err(storage)?;
         connection
             .execute(
-                "UPDATE sdk_schema_compatibility SET schema_version=8,min_reader_version=7,min_writer_version=7 WHERE singleton=1",
-                [],
+                "UPDATE sdk_schema_compatibility SET schema_version=?1,min_reader_version=?2,min_writer_version=?2 WHERE singleton=1",
+                params![LATEST_SCHEMA_VERSION + 1, LATEST_SCHEMA_VERSION],
             )
             .map_err(storage)?;
         connection
-            .pragma_update(None, "user_version", 8_u32)
+            .pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)
             .map_err(storage)?;
         drop(connection);
         let _compatible = SqliteAuthStore::open(&path)?;
@@ -4462,8 +7203,8 @@ mod tests {
         let connection = Connection::open(&path).map_err(storage)?;
         connection
             .execute(
-                "UPDATE sdk_schema_compatibility SET min_writer_version=8 WHERE singleton=1",
-                [],
+                "UPDATE sdk_schema_compatibility SET min_writer_version=? WHERE singleton=1",
+                params![LATEST_SCHEMA_VERSION + 1],
             )
             .map_err(storage)?;
         drop(connection);

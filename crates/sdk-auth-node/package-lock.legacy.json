@@ -1,12 +1,12 @@
 {
-  "name": "@sdk-auth/internal-node",
-  "version": "0.6.0",
+  "name": "@sdk-auth/node",
+  "version": "0.7.0-alpha.1",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
-      "name": "@sdk-auth/internal-node",
-      "version": "0.6.0",
+      "name": "@sdk-auth/node",
+      "version": "0.7.0-alpha.1",
       "license": "MIT OR Apache-2.0",
       "devDependencies": {
         "@napi-rs/cli": "3.8.2"

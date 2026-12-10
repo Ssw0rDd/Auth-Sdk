@@ -1,5 +1,17 @@
 //! Cryptographic primitives with opinionated safe defaults.
 
+mod executor;
+#[cfg(feature = "tokio")]
+mod offload;
+pub use executor::{BlockingExecutor, BlockingFuture, BlockingJob};
+#[cfg(feature = "tokio")]
+#[allow(deprecated)]
+pub use offload::OffloadedPasswordEngine;
+#[cfg(feature = "tokio")]
+pub use offload::{
+    CONCURRENT_HASHES, DEFAULT_HASH_QUEUE_TIMEOUT, HASH_QUEUE_TIMEOUT_MS, TokioBlockingExecutor,
+};
+
 use argon2::{
     Algorithm, Argon2, Params, Version,
     password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString},
@@ -13,9 +25,9 @@ use chacha20poly1305::{
 };
 use rand_core::{OsRng, RngCore};
 use sdk_auth_error::AuthError;
-use sdk_auth_types::{ApiKeyId, OpaqueToken, SecretBytes, SecretString};
+use sdk_auth_types::{ApiKeyId, OpaqueToken, RealmId, SecretBytes, SecretString};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Persistable digest of a high-entropy opaque token.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,6 +80,75 @@ pub trait PasswordEngine: Send + Sync {
 pub trait TokenGenerator: Send + Sync {
     /// Generates a 256-bit bearer token.
     fn generate(&self) -> Result<OpaqueToken, AuthError>;
+}
+
+/// Generation and keyed-digest boundary for low-entropy email OTP codes.
+pub trait EmailOtpCodeEngine: Send + Sync {
+    /// Generates an unbiased eight-digit decimal code.
+    fn generate(&self) -> Result<SecretString, AuthError>;
+
+    /// Digests a code with realm and normalized-email domain separation.
+    fn digest(&self, realm_id: RealmId, normalized_email: &str, code: &SecretString)
+    -> TokenDigest;
+}
+
+/// BLAKE3-keyed email OTP engine backed by operating-system randomness.
+pub struct Blake3EmailOtpEngine {
+    key: zeroize::Zeroizing<[u8; 32]>,
+}
+
+impl Blake3EmailOtpEngine {
+    /// Creates an engine from a dedicated 256-bit pepper.
+    pub fn new(key: SecretBytes) -> Result<Self, AuthError> {
+        let key: [u8; 32] = key.expose_secret().try_into().map_err(|_| {
+            AuthError::new(
+                sdk_auth_error::ErrorCode::Misconfigured,
+                "email OTP key must contain exactly 32 bytes",
+                false,
+            )
+        })?;
+        Ok(Self {
+            key: zeroize::Zeroizing::new(key),
+        })
+    }
+}
+
+impl fmt::Debug for Blake3EmailOtpEngine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Blake3EmailOtpEngine([REDACTED])")
+    }
+}
+
+impl EmailOtpCodeEngine for Blake3EmailOtpEngine {
+    fn generate(&self) -> Result<SecretString, AuthError> {
+        const CODE_SPACE: u64 = 100_000_000;
+        const RANDOM_SPACE: u64 = u32::MAX as u64 + 1;
+        const ACCEPT_BELOW: u64 = RANDOM_SPACE - (RANDOM_SPACE % CODE_SPACE);
+        loop {
+            let mut bytes = [0_u8; 4];
+            OsRng.fill_bytes(&mut bytes);
+            let sample = u32::from_be_bytes(bytes) as u64;
+            bytes.zeroize();
+            if sample < ACCEPT_BELOW {
+                return Ok(SecretString::new(format!("{:08}", sample % CODE_SPACE)));
+            }
+        }
+    }
+
+    fn digest(
+        &self,
+        realm_id: RealmId,
+        normalized_email: &str,
+        code: &SecretString,
+    ) -> TokenDigest {
+        let mut hasher = blake3::Hasher::new_keyed(&self.key);
+        hasher.update(b"sdk-auth/email-otp/v1\0");
+        hasher.update(realm_id.as_uuid().as_bytes());
+        hasher.update(&(normalized_email.len() as u64).to_be_bytes());
+        hasher.update(normalized_email.as_bytes());
+        hasher.update(code.expose_secret().as_bytes());
+        TokenDigest(*hasher.finalize().as_bytes())
+    }
 }
 
 /// Authenticated-encryption algorithm recorded with every sealed secret.
@@ -264,6 +345,73 @@ impl fmt::Debug for SealedSecret {
     }
 }
 
+/// Versioned, keyed fingerprint of a proof used only for replay comparison.
+///
+/// Unlike an ordinary token digest, this is safe to persist for low-entropy
+/// inputs such as a six-digit TOTP code: a stolen database does not contain
+/// enough information to test guesses without the corresponding vault key.
+#[derive(Clone)]
+pub struct KeyedFingerprint {
+    format_version: u16,
+    key_id: String,
+    digest: TokenDigest,
+}
+
+impl KeyedFingerprint {
+    /// Reconstructs a fingerprint read from trusted storage.
+    pub fn from_parts(
+        format_version: u16,
+        key_id: String,
+        digest: &[u8],
+    ) -> Result<Self, AuthError> {
+        if format_version != 1 {
+            return Err(AuthError::storage_unavailable());
+        }
+        validate_key_id(&key_id)?;
+        Ok(Self {
+            format_version,
+            key_id,
+            digest: TokenDigest::from_slice(digest)?,
+        })
+    }
+
+    /// Algorithm/encoding version required to validate a stored value.
+    #[must_use]
+    pub const fn format_version(&self) -> u16 {
+        self.format_version
+    }
+
+    /// Key required to recompute this fingerprint after a rotation.
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Fixed-width value suitable for persistence.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.digest.as_bytes()
+    }
+
+    /// Compares the key version and digest without short-circuiting the digest.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        let digest_equal = self.digest.constant_time_eq(&other.digest);
+        self.format_version == other.format_version && self.key_id == other.key_id && digest_equal
+    }
+}
+
+impl fmt::Debug for KeyedFingerprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeyedFingerprint")
+            .field("format_version", &self.format_version)
+            .field("key_id", &self.key_id)
+            .field("digest", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// One host-provided versioned vault key.
 pub struct VaultKey {
     id: String,
@@ -283,6 +431,12 @@ impl VaultKey {
             ));
         }
         Ok(Self { id, material })
+    }
+
+    /// Returns the non-secret key identifier persisted with each ciphertext.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
     }
 }
 
@@ -304,6 +458,20 @@ pub trait SecretVault: Send + Sync {
     /// Authenticates and decrypts a persisted secret.
     fn open(&self, sealed: &SealedSecret, associated_data: &[u8])
     -> Result<SecretBytes, AuthError>;
+
+    /// Computes a domain-separated, keyed fingerprint without persisting a
+    /// low-entropy proof. `None` selects the active key; a stored key id
+    /// permits comparison during key rotation. Unknown keys fail closed.
+    fn fingerprint(
+        &self,
+        _key_id: Option<&str>,
+        _value: &[u8],
+        _associated_data: &[u8],
+    ) -> Result<KeyedFingerprint, AuthError> {
+        // Existing vault adapters still compile but cannot opt into replay
+        // until they provide the same keyed, rotation-aware guarantee.
+        Err(AuthError::crypto_failure())
+    }
 
     /// Returns the identifier used for new ciphertexts.
     fn active_key_id(&self) -> &str;
@@ -403,6 +571,39 @@ impl SecretVault for XChaCha20Vault {
             )
             .map(SecretBytes::new)
             .map_err(|_| AuthError::crypto_failure())
+    }
+
+    fn fingerprint(
+        &self,
+        key_id: Option<&str>,
+        value: &[u8],
+        associated_data: &[u8],
+    ) -> Result<KeyedFingerprint, AuthError> {
+        if associated_data.is_empty() {
+            return Err(AuthError::crypto_failure());
+        }
+        let key_id = key_id.unwrap_or(&self.active_key_id);
+        let material = self
+            .keys
+            .get(key_id)
+            .ok_or_else(AuthError::crypto_failure)?;
+        let derived = Zeroizing::new(blake3::derive_key(
+            "sdk-auth-v1-vault-proof-fingerprint",
+            material.expose_secret(),
+        ));
+        let mut hasher = blake3::Hasher::new_keyed(&derived);
+        hasher.update(
+            &u64::try_from(associated_data.len())
+                .map_err(|_| AuthError::crypto_failure())?
+                .to_be_bytes(),
+        );
+        hasher.update(associated_data);
+        hasher.update(value);
+        Ok(KeyedFingerprint {
+            format_version: 1,
+            key_id: key_id.to_owned(),
+            digest: TokenDigest(*hasher.finalize().as_bytes()),
+        })
     }
 
     fn active_key_id(&self) -> &str {
@@ -515,16 +716,31 @@ impl PasswordEngine for Argon2PasswordEngine {
         Ok(())
     }
 
+    /// Reports whether a stored hash should be replaced on the next successful
+    /// verification.
+    ///
+    /// The comparison is deliberately **upgrade-only**: a hash is rehashed when
+    /// any stored cost is *below* the configured cost, never when it is above.
+    ///
+    /// An equality comparison would treat a stronger stored hash as stale and
+    /// rewrite it with the weaker current settings, silently downgrading the
+    /// credential on the user's next login. That is the opposite of what a
+    /// rehash policy exists for, and it happens exactly when an operator rolls
+    /// parameters back — a moment when password strength matters most.
+    ///
+    /// An unparsable hash is always replaced: it cannot be verified anyway.
     fn needs_rehash(&self, encoded: &str) -> bool {
         let Ok(parsed) = PasswordHash::new(encoded) else {
             return true;
         };
-        let memory = parsed.params.get_decimal("m");
-        let iterations = parsed.params.get_decimal("t");
-        let parallelism = parsed.params.get_decimal("p");
-        memory != Some(self.settings.memory_kib)
-            || iterations != Some(self.settings.iterations)
-            || parallelism != Some(self.settings.parallelism)
+
+        // A missing parameter means the stored hash does not declare that cost,
+        // so it cannot be proven to meet the floor. Treat it as below.
+        let below = |stored: Option<u32>, configured: u32| stored.is_none_or(|v| v < configured);
+
+        below(parsed.params.get_decimal("m"), self.settings.memory_kib)
+            || below(parsed.params.get_decimal("t"), self.settings.iterations)
+            || below(parsed.params.get_decimal("p"), self.settings.parallelism)
     }
 }
 
@@ -672,6 +888,27 @@ mod tests {
     }
 
     #[test]
+    fn email_otp_codes_are_eight_digits_and_use_keyed_context_digests() -> Result<(), AuthError> {
+        let first = Blake3EmailOtpEngine::new(SecretBytes::new(vec![0x11; 32]))?;
+        let second = Blake3EmailOtpEngine::new(SecretBytes::new(vec![0x22; 32]))?;
+        let realm = RealmId::new();
+        let code = first.generate()?;
+        assert_eq!(code.expose_secret().len(), 8);
+        assert!(
+            code.expose_secret()
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+        );
+
+        let digest = first.digest(realm, "person@example.com", &code);
+        assert!(digest.constant_time_eq(&first.digest(realm, "person@example.com", &code)));
+        assert!(!digest.constant_time_eq(&first.digest(realm, "other@example.com", &code)));
+        assert!(!digest.constant_time_eq(&second.digest(realm, "person@example.com", &code)));
+        assert!(!format!("{first:?}").contains(code.expose_secret()));
+        Ok(())
+    }
+
+    #[test]
     fn api_key_format_round_trips_and_rejects_tampering() -> Result<(), AuthError> {
         let generated = generate_api_key(&OsTokenGenerator)?;
         let supplied = SecretString::new(generated.credential.expose_secret());
@@ -713,18 +950,88 @@ mod tests {
         let password = SecretString::new("a sufficiently long password");
         engine.fake_verify(&password)?;
         assert!(engine.needs_rehash("not-a-phc-string"));
-        let weaker = Argon2PasswordEngine::new(Argon2Settings {
-            memory_kib: 19_456,
-            iterations: 3,
-            parallelism: 1,
-        })?;
-        let encoded = weaker.hash(&password)?;
-        assert!(engine.needs_rehash(&encoded));
         assert!(engine.verify(&password, "broken").is_err());
         assert_eq!(
             digest_token_text(&password).as_bytes(),
             blake3::hash(password.expose_secret().as_bytes()).as_bytes()
         );
+        Ok(())
+    }
+
+    /// A hash stored with *stronger* costs must be left alone.
+    ///
+    /// Rehashing it would rewrite the credential with the weaker current
+    /// settings on the user's next login — a silent downgrade. This is the
+    /// behaviour an equality comparison used to produce.
+    #[test]
+    fn stronger_stored_hash_is_never_downgraded() -> Result<(), AuthError> {
+        let current = Argon2PasswordEngine::recommended()?;
+        let password = SecretString::new("a sufficiently long password");
+
+        for stronger in [
+            Argon2Settings {
+                memory_kib: 19_456,
+                iterations: 3,
+                parallelism: 1,
+            },
+            Argon2Settings {
+                memory_kib: 65_536,
+                iterations: 2,
+                parallelism: 1,
+            },
+            Argon2Settings {
+                memory_kib: 19_456,
+                iterations: 2,
+                parallelism: 4,
+            },
+        ] {
+            let engine = Argon2PasswordEngine::new(stronger)?;
+            let encoded = engine.hash(&password)?;
+            assert!(
+                !current.needs_rehash(&encoded),
+                "stronger hash flagged for rehash: {stronger:?}"
+            );
+            // The stronger hash must still verify against the current engine:
+            // the cost parameters travel inside the PHC string.
+            assert!(current.verify(&password, &encoded)?);
+        }
+
+        Ok(())
+    }
+
+    /// A hash stored below any configured cost must be upgraded.
+    #[test]
+    fn weaker_stored_hash_is_upgraded() -> Result<(), AuthError> {
+        let password = SecretString::new("a sufficiently long password");
+
+        // The engine floor forbids building a weaker engine, so the weaker PHC
+        // string is produced with the raw Argon2 primitive.
+        let weak_params =
+            Params::new(19_456, 2, 1, None).map_err(|_| AuthError::crypto_failure())?;
+        let weak = Argon2::new(Algorithm::Argon2id, Version::V0x13, weak_params);
+        let salt = SaltString::generate(&mut OsRng);
+        let encoded = weak
+            .hash_password(password.expose_secret().as_bytes(), &salt)
+            .map_err(|_| AuthError::crypto_failure())?
+            .to_string();
+
+        let stronger = Argon2PasswordEngine::new(Argon2Settings {
+            memory_kib: 65_536,
+            iterations: 3,
+            parallelism: 2,
+        })?;
+        assert!(stronger.needs_rehash(&encoded));
+
+        Ok(())
+    }
+
+    /// A hash matching the configured cost exactly needs no work.
+    #[test]
+    fn matching_stored_hash_is_left_alone() -> Result<(), AuthError> {
+        let engine = Argon2PasswordEngine::recommended()?;
+        let password = SecretString::new("a sufficiently long password");
+        let encoded = engine.hash(&password)?;
+        assert!(!engine.needs_rehash(&encoded));
         Ok(())
     }
 
@@ -770,6 +1077,58 @@ mod tests {
             vec![VaultKey::new("new-v2", SecretBytes::new(vec![0x22; 32]))?],
         )?;
         assert!(new_only.open(&sealed, b"realm|user|factor").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn vault_fingerprint_hides_low_entropy_proof_and_survives_key_rotation() -> Result<(), AuthError>
+    {
+        let old_vault = XChaCha20Vault::new(
+            "old-v1",
+            vec![VaultKey::new("old-v1", SecretBytes::new(vec![0x11; 32]))?],
+        )?;
+        let proof = b"123456";
+        let context = b"flow-mfa|realm-a|flow-a";
+        let original = old_vault.fingerprint(None, proof, context)?;
+        assert_eq!(original.format_version(), 1);
+        assert_eq!(original.key_id(), "old-v1");
+        assert!(original.constant_time_eq(&KeyedFingerprint::from_parts(
+            1,
+            original.key_id().to_owned(),
+            original.as_bytes(),
+        )?));
+        assert!(KeyedFingerprint::from_parts(2, "old-v1".to_owned(), original.as_bytes()).is_err());
+        assert!(!format!("{original:?}").contains("123456"));
+        assert!(original.constant_time_eq(&old_vault.fingerprint(None, proof, context)?));
+        assert!(!original.constant_time_eq(&old_vault.fingerprint(None, b"123457", context)?));
+        assert!(!original.constant_time_eq(&old_vault.fingerprint(
+            None,
+            proof,
+            b"flow-mfa|realm-b|flow-a",
+        )?));
+
+        let rotated = XChaCha20Vault::new(
+            "new-v2",
+            vec![
+                VaultKey::new("old-v1", SecretBytes::new(vec![0x11; 32]))?,
+                VaultKey::new("new-v2", SecretBytes::new(vec![0x22; 32]))?,
+            ],
+        )?;
+        assert!(original.constant_time_eq(&rotated.fingerprint(
+            Some(original.key_id()),
+            proof,
+            context,
+        )?));
+        assert!(!original.constant_time_eq(&rotated.fingerprint(None, proof, context)?));
+        let new_only = XChaCha20Vault::new(
+            "new-v2",
+            vec![VaultKey::new("new-v2", SecretBytes::new(vec![0x22; 32]))?],
+        )?;
+        assert!(
+            new_only
+                .fingerprint(Some(original.key_id()), proof, context)
+                .is_err()
+        );
         Ok(())
     }
 

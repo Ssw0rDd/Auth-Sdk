@@ -6,7 +6,7 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
   - package-ecosystem: npm
-    directory: /crates/sdk-auth-node
+    directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
@@ -15,4 +15,38 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
-
+  # Base images of the sdk-auth-server image. The Rust tag follows
+  # rust-toolchain.toml and is changed by hand; only its digest moves here.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      base-images:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: rust
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+  # The dev container image. Rust and Node versions follow rust-toolchain.toml
+  # and .nvmrc and are changed by hand; the digests are what Dependabot moves.
+  - package-ecosystem: docker
+    directory: /.devcontainer
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      dev-base-images:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: rust
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+  # The example deployment. docker-compose.test.yml stays out: its digests
+  # move together with the CI job that uses the same images.
+  - package-ecosystem: docker-compose
+    directory: /examples/server
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2

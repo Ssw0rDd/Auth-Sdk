@@ -2,6 +2,8 @@
 name = "sdk-auth-types"
 description = "Validated domain types for SDK-Auth"
 version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,7 +13,7 @@ publish.workspace = true
 [dependencies]
 chrono.workspace = true
 email_address.workspace = true
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.6.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
 serde.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 zeroize.workspace = true

@@ -1,0 +1,190 @@
+/**
+ * The implementations under test. Each starts a real HTTP listener on
+ * loopback and is reached only through it, as a reverse proxy would.
+ *
+ * - `typescript`: `createAuthBff` + `toNodeHandler` over the native binding
+ *   (`SDK_AUTH_CONFORMANCE_NODE_BINDING`, default the workspace package).
+ * - `rust`: the `sdk-auth-server` binary (`SDK_AUTH_CONFORMANCE_SERVER_BIN`,
+ *   default `target/debug/sdk-auth-server`).
+ *
+ * `SDK_AUTH_CONFORMANCE_TARGETS` (default `typescript,rust`) picks them. A
+ * selected target that cannot start fails the run; nothing is skipped.
+ */
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { toNodeHandler } from '../../packages/bff/src/adapters'
+import {
+  MemoryBrowserSessionStore,
+  MemoryOAuthTransactionStore,
+  MemoryPendingFlowStore,
+  MemoryTrustedDeviceStore,
+  createAuthBff,
+} from '../../packages/bff/src/index'
+import {
+  createNodeAccountManagementBackend,
+  createNodeAuthBackend,
+  createNodePasswordResetBackend,
+  createNodeRegistrationBackend,
+} from '../../packages/bff/src/node'
+import { WEBHOOK_SECRET, type Mailbox } from './mailbox'
+
+export const ORIGIN = 'https://app.example'
+/** Name both targets put in TOTP provisioning URIs. */
+export const TOTP_ISSUER = 'SDK-Auth Conformance'
+const REALM = '0192f0c4-5b1e-7c4a-9d2e-3f4a5b6c7d8e'
+const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '../..')
+
+export interface Target {
+  name: string
+  base: URL
+  /** Mount point of the browser routes. */
+  path: string
+  close(): Promise<void>
+}
+
+export type TargetName = 'typescript' | 'rust'
+
+export function selectedTargets(): TargetName[] {
+  const names = (process.env.SDK_AUTH_CONFORMANCE_TARGETS ?? 'typescript,rust')
+    .split(',')
+    .map((name) => name.trim())
+    .filter(Boolean)
+  for (const name of names) {
+    if (name !== 'typescript' && name !== 'rust') throw new Error(`unknown target ${name}`)
+  }
+  return names as TargetName[]
+}
+
+const key = () => randomBytes(32).toString('base64')
+
+async function typescript(mailbox: Mailbox): Promise<Target> {
+  const require = createRequire(import.meta.url)
+  const binding = resolve(ROOT, process.env.SDK_AUTH_CONFORMANCE_NODE_BINDING ?? 'crates/sdk-auth-node/index.js')
+  const native = require(binding) as {
+    migrateSqlite(path: string): unknown
+    NodeAuthService: new (options: unknown) => any
+  }
+  const directory = mkdtempSync(join(tmpdir(), 'sdk-auth-conformance-'))
+  const sqlitePath = join(directory, 'auth.db')
+  native.migrateSqlite(sqlitePath)
+  const service = new native.NodeAuthService({
+    sqlitePath,
+    activeKeyId: 'conformance',
+    vaultKeys: [{ keyId: 'conformance', material: randomBytes(32) }],
+  })
+  const handle = createAuthBff({
+    publicOrigin: ORIGIN,
+    providers: {},
+    backend: createNodeAuthBackend({ realmId: REALM, service }),
+    registration: createNodeRegistrationBackend({
+      realmId: REALM,
+      service,
+      deliverVerification: async ({ email, token }) =>
+        mailbox.deliver({ type: 'email_verification', recipient: email, token }),
+    }),
+    passwordReset: createNodePasswordResetBackend({
+      realmId: REALM,
+      service,
+      deliverReset: async ({ email, token }) =>
+        mailbox.deliver({ type: 'password_reset', recipient: email, token }),
+    }),
+    management: createNodeAccountManagementBackend({ realmId: REALM, service, totpIssuer: TOTP_ISSUER }),
+    transactions: new MemoryOAuthTransactionStore(1024),
+    sessions: new MemoryBrowserSessionStore(1024),
+    pendingFlows: new MemoryPendingFlowStore(1024),
+    trustedDevices: new MemoryTrustedDeviceStore(1024),
+  })
+  const server = createServer(toNodeHandler(handle, { publicOrigin: ORIGIN }))
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  const { port } = server.address() as AddressInfo
+  return {
+    name: 'typescript',
+    base: new URL(`http://127.0.0.1:${port}`),
+    path: '/auth',
+    async close() {
+      server.closeAllConnections()
+      await new Promise<void>((done) => server.close(() => done()))
+      await service.close?.()
+      try {
+        rmSync(directory, { recursive: true, force: true })
+      } catch {
+        // Windows keeps the SQLite file locked while the native service is
+        // alive; the folder stays in the OS temp directory.
+      }
+    },
+  }
+}
+
+async function rust(mailbox: Mailbox): Promise<Target> {
+  const executable = process.platform === 'win32' ? 'sdk-auth-server.exe' : 'sdk-auth-server'
+  const binary = resolve(ROOT, process.env.SDK_AUTH_CONFORMANCE_SERVER_BIN ?? join('target', 'debug', executable))
+  const webhook = await mailbox.listen()
+  const env: Record<string, string> = {}
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined && !name.startsWith('SDK_AUTH_')) env[name] = value
+  }
+  Object.assign(env, {
+    SDK_AUTH_STORE: 'memory',
+    SDK_AUTH_VAULT_KEY_B64: key(),
+    SDK_AUTH_PUBLIC_ORIGIN: ORIGIN,
+    SDK_AUTH_REALM_ID: REALM,
+    SDK_AUTH_BFF_KEY_B64: key(),
+    SDK_AUTH_BFF_INDEX_KEY_B64: key(),
+    SDK_AUTH_NETWORK_HASH_KEY_B64: key(),
+    SDK_AUTH_LISTEN_ADDR: '127.0.0.1:0',
+    SDK_AUTH_ADMIN_ADDR: 'off',
+    SDK_AUTH_DELIVERY_WEBHOOK_URL: webhook,
+    SDK_AUTH_DELIVERY_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST: '1',
+    SDK_AUTH_TOTP_ISSUER: TOTP_ISSUER,
+    SDK_AUTH_LOG: 'info',
+    SDK_AUTH_LOG_JSON: '1',
+  })
+  const child = spawn(binary, ['serve'], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+  const listen = await new Promise<string>((done, fail) => {
+    let pending = ''
+    let log = ''
+    const timer = setTimeout(() => fail(new Error(`sdk-auth-server did not start:\n${log}`)), 60_000)
+    child.on('error', (error) => fail(error))
+    child.on('exit', (code) => fail(new Error(`sdk-auth-server exited with ${code}:\n${log}`)))
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      log += chunk
+      pending += chunk
+      const lines = pending.split('\n')
+      pending = lines.pop() ?? ''
+      for (const line of lines) {
+        try {
+          const fields = JSON.parse(line).fields
+          if (fields?.message === 'sdk-auth-server ready') {
+            clearTimeout(timer)
+            done(String(fields.listen))
+          }
+        } catch {
+          // Not a JSON line.
+        }
+      }
+    })
+  })
+  return {
+    name: 'rust',
+    base: new URL(`http://${listen}`),
+    path: '/auth',
+    async close() {
+      child.kill()
+      await mailbox.close()
+    },
+  }
+}
+
+export function start(name: TargetName, mailbox: Mailbox): Promise<Target> {
+  return name === 'typescript' ? typescript(mailbox) : rust(mailbox)
+}

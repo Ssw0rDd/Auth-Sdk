@@ -3,13 +3,13 @@ const { createHmac, randomUUID } = require("node:crypto");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
-const { NodeAuthService, migrateSqlite } = require("../sdk-auth-node.node");
+const { NodeAuthService, migrateSqlite } = require(process.env.SDK_AUTH_NODE_BINDING || "..");
 
 async function main() {
   const database = join(tmpdir(), `sdk-auth-node-${randomUUID()}.db`);
   const realmId = randomUUID();
   const migration = migrateSqlite(database);
-  assert.equal(migration.to, 6);
+  assert.equal(migration.to, 14);
   const service = new NodeAuthService({
     sqlitePath: database,
     activeKeyId: "smoke-v1",
@@ -23,7 +23,52 @@ async function main() {
       },
     ],
   });
+  assert.equal(service.postgresPoolStatus(), null);
   assert.equal(typeof service.beginPasskeyLogin, "function");
+  assert.equal(typeof service.startAuthFlow, "function");
+
+  const flow = await service.startAuthFlow(realmId, "sign_in", [
+    { kind: "identify" },
+    {
+      kind: "verify_primary",
+      methods: [
+        { kind: "password" },
+        { kind: "federated", providerId: "google" },
+      ],
+    },
+  ]);
+  assert.equal(flow.intent, "sign_in");
+  assert.equal(flow.status, "pending");
+  assert.equal(flow.revision, 0);
+  assert.deepEqual(flow.currentStep, { kind: "identify" });
+  assert.equal((await service.getAuthFlow(realmId, flow.id)).id, flow.id);
+  assert.equal(await service.getAuthFlow(randomUUID(), flow.id), null);
+
+  const identified = await service.advanceAuthFlow(
+    realmId,
+    flow.id,
+    flow.revision,
+    "identify",
+  );
+  assert.equal(identified.revision, 1);
+  assert.equal(identified.currentStep.kind, "verify_primary");
+  await assert.rejects(
+    service.advanceAuthFlow(realmId, flow.id, 0, "verify_primary"),
+    /CONFLICT/u,
+  );
+  const cancelled = await service.cancelAuthFlow(
+    realmId,
+    flow.id,
+    identified.revision,
+  );
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.currentStep, undefined);
+  assert.deepEqual(cancelled.remainingSteps, []);
+  await assert.rejects(
+    service.cancelAuthFlow(realmId, flow.id, cancelled.revision),
+    /TOKEN_REUSED/u,
+  );
+
   const registration = await service.register(
     realmId,
     "node@example.com",
@@ -47,6 +92,20 @@ async function main() {
     registration.userId,
   );
 
+  const passwordFlow = await service.startAuthFlow(realmId, "sign_in", [
+    { kind: "verify_primary", methods: [{ kind: "password" }] },
+  ]);
+  const flowLogin = await service.loginInFlow(
+    realmId, "node@example.com", "correct horse battery staple", false,
+    passwordFlow.id, passwordFlow.revision,
+  );
+  assert.equal(flowLogin.kind, "authenticated");
+  assert.equal((await service.getAuthFlow(realmId, passwordFlow.id)).status, "completed");
+  assert.equal(
+    await service.validateAccess(realmId, flowLogin.authentication.accessToken),
+    registration.userId,
+  );
+
   const enrollment = await service.beginTotpEnrollment(
     realmId,
     authentication.accessToken,
@@ -60,6 +119,32 @@ async function main() {
     totp(enrollment.base32Secret),
     false,
   );
+  const flowRecoveryCode = activation.recoveryCodes.pop();
+  assert.equal(typeof flowRecoveryCode, "string");
+  const mfaFlow = await service.startAuthFlow(realmId, "sign_in", [
+    { kind: "verify_primary", methods: [{ kind: "password" }] },
+    { kind: "verify_second_factor", methods: ["recovery_code"] },
+  ]);
+  const flowChallenge = await service.loginInFlow(
+    realmId, "node@example.com", "correct horse battery staple", false,
+    mfaFlow.id, mfaFlow.revision,
+  );
+  assert.equal(flowChallenge.kind, "second_factor_required");
+  assert.deepEqual(flowChallenge.methods, ["recovery_code"]);
+  assert.equal((await service.getAuthFlow(realmId, mfaFlow.id)).revision, 1);
+  await assert.rejects(
+    service.completeLogin(realmId, flowChallenge.challengeToken, "recovery_code", flowRecoveryCode, false),
+    /SECOND_FACTOR_INVALID/u,
+  );
+  const flowAuthentication = await service.completeLoginInFlow(
+    realmId, flowChallenge.challengeToken, "recovery_code", flowRecoveryCode,
+    false, mfaFlow.id, 1,
+  );
+  assert.equal((await service.getAuthFlow(realmId, mfaFlow.id)).status, "completed");
+  assert.equal(
+    await service.validateAccess(realmId, flowAuthentication.accessToken),
+    registration.userId,
+  );
   const proofs = activation.recoveryCodes.values();
   const admin = () => ({
     realmId,
@@ -70,35 +155,27 @@ async function main() {
   });
 
   await service.bootstrapIam(admin());
-  const permission = await service.registerPermission(
-    admin(),
-    "documents:read",
-    "Read documents",
-  );
-  const role = await service.createRole(
-    admin(),
-    "document_reader",
-    "Document reader",
-    "Read-only document access",
-  );
-  assert.equal(
-    await service.setRolePermission(admin(), role.id, permission.id, true),
-    true,
-  );
   const account = await service.createServiceAccount(
     admin(),
     "node-smoke-worker",
     "N-API contract test",
   );
-  assert.equal(
-    await service.setPrincipalRole(
+  const applicationRole = () =>
+    service.reconcileApplicationRole(
       admin(),
+      "document_reader",
+      "Document reader",
+      "Read-only document access",
+      [{ key: "documents:read", description: "Read documents" }],
       "service_account",
       account.id,
-      role.id,
-      true,
-    ),
-    true,
+    );
+  const reconciled = await applicationRole();
+  const retried = await applicationRole();
+  assert.equal(reconciled.role.id, retried.role.id);
+  assert.deepEqual(
+    reconciled.permissions.map(({ id }) => id),
+    retried.permissions.map(({ id }) => id),
   );
   const key = await service.createApiKey(
     admin(),
@@ -134,6 +211,15 @@ async function main() {
   await assert.rejects(
     service.validateAccess(realmId, authentication.accessToken),
   );
+
+  const minimum = service.minimumPurgeRetentionSeconds();
+  assert.ok(minimum >= 3600);
+  await assert.rejects(service.purgeExpired(60, 100));
+  const purged = await service.purgeExpired(minimum, 100);
+  for (const field of ["sessions", "tokens", "challenges", "attempts"]) {
+    assert.equal(typeof purged[field], "number");
+  }
+  await service.close();
 }
 
 function totp(base32Secret) {

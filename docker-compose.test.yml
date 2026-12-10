@@ -1,0 +1,60 @@
+# Serviços descartáveis para os testes de integração.
+#
+#   scripts/test-services.sh up      (ou scripts\test-services.ps1 up)
+#
+# PostgreSQL fica em 127.0.0.1:5433 e Redis em 127.0.0.1:6380 para não colidir
+# com instâncias locais nas portas padrão. Os dados ficam em tmpfs: `down`
+# apaga tudo. As imagens usam os mesmos digests do job `distributed` do CI;
+# atualize os dois lugares juntos.
+name: sdk-auth-test
+
+services:
+  postgres:
+    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    environment:
+      POSTGRES_USER: sdk_auth
+      POSTGRES_PASSWORD: sdk_auth_test
+      POSTGRES_DB: sdk_auth
+    # Durabilidade desligada: o banco é descartável e os testes ficam mais
+    # rápidos. O padrão de max_wal_size (1 GB) é o tmpfs inteiro: com os bancos
+    # de vários testes em paralelo, o disco encheu e o servidor caiu; 256 MB
+    # deixa espaço para eles. pg_stat_statements serve para contar idas ao banco
+    # na carga.
+    command:
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - max_wal_size=256MB
+      - -c
+      - max_connections=300
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+    ports:
+      - "127.0.0.1:5433:5432"
+    tmpfs:
+      - /var/lib/postgresql:rw,size=1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sdk_auth -d sdk_auth"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:8@sha256:0bcd6f821eb9c2f05eb90b2442f3dde12785a76d006f57b1c524a2ced486ff96
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    tmpfs:
+      - /data:rw,size=256m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

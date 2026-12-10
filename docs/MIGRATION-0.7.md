@@ -79,6 +79,31 @@ Redis fornecido. `putIfAbsent`, `getAndDelete` e `runExclusive` precisam manter
 suas garantias entre todos os processos; um simples `GET` seguido de `DELETE`
 não é equivalente.
 
+### Compatibilidade de passkeys legadas
+
+O login anti-enumeração 0.7 omite `allowCredentials`, portanto depende de uma
+credencial residente que o autenticador consiga descobrir pelo RP. Novos
+registros usam `credential_format=2`, enviam `residentKey=required` e só são
+aceitos quando o browser devolve `credProps.rk=true`.
+
+`credProps.rk` é reportado pelo cliente e não é uma extensão assinada. O check
+impede aceitar silenciosamente navegadores/autenticadores conformes que não
+criaram a credencial descoberta, mas não deve ser tratado como attestation. A
+garantia completa continua dependendo das opções emitidas pelo servidor, RP ID,
+origem, UV e estado de cerimônia server-side.
+
+Credenciais formato 1 podem ter sido criadas como não residentes. Elas não são
+apagadas nem convertidas: continuam visíveis e revogáveis, e ainda impedem o
+registro duplicado do mesmo ID, mas são excluídas do login discovery. Antes de
+habilitar o novo login:
+
+1. conte credenciais formato 1 por realm e informe os usuários afetados;
+2. mantenha senha/OAuth/recovery disponível como caminho alternativo;
+3. após autenticação e prova fresca, registre uma passkey nova formato 2;
+4. faça smoke do login novo e somente então revogue a credencial formato 1;
+5. não mude `credential_format` diretamente no banco — isso declararia como
+   residente uma propriedade que o servidor não pode criar retroativamente.
+
 Ao implementar um adapter próprio, traduza apenas rejeições reais de
 credencial para `AuthenticationRejectedError`. Indisponibilidade de banco,
 provider, KMS ou Redis deve continuar sendo erro 503 e nunca parecer senha
@@ -126,3 +151,22 @@ Se a validação falhar depois da migração, pare 0.7 e restaure o backup compl
 para voltar a 0.6. Não altere manualmente os metadados de compatibilidade e não
 remova apenas as tabelas federadas: a nulabilidade da senha e as escritas v7 já
 podem ter tornado os dados ilegíveis para 0.6.
+
+## Import de usuários de uma aplicação sem email legado
+
+Quando a aplicação antiga não armazenava email, a biblioteca não pode inferir identidade. O host deve produzir um mapa revisado `UUID legado -> email único` fora do SDK e validar que ele cobre 100% das contas.
+
+Use `importLegacyUser` somente em job offline e de concorrência limitada. A operação:
+
+- preserva o UUID;
+- normaliza e exige email válido/único;
+- não aceita hash de senha;
+- gera uma senha aleatória desconhecida do operador/usuário;
+- cria email não verificado;
+- exige verificação e password reset antes do primeiro login útil;
+- retorna `already_present` apenas para o mesmo UUID+email;
+- recusa remapeamento ou conflito.
+
+Importe primeiro no SDK e só depois grave o vínculo na projeção da aplicação. Assim um crash pode ser repetido sem apontar a aplicação para uma identidade não durável. Mantenha o material de rollback legado fora do SDK e apague-o apenas em uma etapa operacional separada, depois de backup restaurado e cutover comprovado.
+
+Admins devem receber role por `reconcileApplicationRoleForUsers` em lote. Execute um único job operador; não rode dois reconciliadores concorrentes com a mesma intenção.

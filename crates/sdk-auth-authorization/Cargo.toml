@@ -2,6 +2,8 @@
 name = "sdk-auth-authorization"
 description = "Validated authorization domain types and pure RBAC evaluation for SDK-Auth"
 version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,8 +16,8 @@ domain = ["dep:chrono", "dep:sdk-auth-types"]
 
 [dependencies]
 chrono = { workspace = true, optional = true }
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.6.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.6.0", optional = true }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0", optional = true }
 serde.workspace = true
 
 [dev-dependencies]

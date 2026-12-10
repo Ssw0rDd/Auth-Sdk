@@ -23,9 +23,16 @@ mas email não é um autenticador adequado para a garantia declarada.
    vendor.
 4. HTTPS é obrigatório como origem base. Android pode adicionar
    `android:apk-key-hash:<SHA-256-base64url>` exato por signing certificate.
-5. Passkey usa user verification `required` e attestation `none`.
-6. Login 0.5 é username-first. Conditional UI, discoverable/usernameless login e
-   enterprise attestation ficam adiados.
+5. Passkey usa user verification `required`, attestation `none` e credencial
+   residente `required`; conclusão de registro sem `credProps.rk=true` falha.
+   `credProps` é reportado pelo cliente e não é assinado: funciona como check de
+   compatibilidade do fluxo, não como attestation criptográfica independente.
+6. Login 0.5 é username-first. O BFF normaliza a resposta de discovery, omite
+   `allowCredentials` para usar a descoberta de credencial residente e devolve
+   uma cerimônia decoy para conta ausente/sem passkey. Quantidade e comprimento
+   variável dos IDs deixam de formar um oráculo. O início nunca conta como falha
+   da conta: só uma assertion pode consumir tentativa da cerimônia. Conditional
+   UI, login totalmente usernameless e enterprise attestation continuam planejados.
 7. Estado de registration/authentication é serializado apenas para persistence
    server-side. O cliente recebe um handle aleatório de 256 bits; somente o
    digest é persistido. Estado, credential blob e JSON possuem limites.
@@ -49,11 +56,18 @@ mas email não é um autenticador adequado para a garantia declarada.
 - O adapter WebAuthn possui dependência nativa OpenSSL. Build e deploy precisam
   das development/runtime libraries e patching operacional.
 - Build release inicial é mais lento e supply-chain maior.
-- Username-first permite diferenças observáveis na etapa de descoberta. Erros
-  permanecem genéricos e o host deve aplicar rate limit global; eliminação desse
-  sinal depende do fluxo discoverable futuro.
+- Username-first ainda exige defesa em profundidade: o host aplica rate limit
+  por rede e fornece fingerprint HMAC; o BFF usa status, duração mínima, RP ID,
+  TTL e descoberta residente sem allow-list. Login totalmente usernameless
+  futuro também removerá a entrada de e-mail, mas não é pré-requisito para
+  evitar enumeração HTTP.
 - RP ID alterado invalida credenciais. Mudança exige novo realm ou migração
   planejada, nunca edição silenciosa.
+- Credenciais formato 1, registradas quando upstream emitia
+  `residentKey=discouraged`, permanecem listáveis/revogáveis e entram na
+  exclusão de novo registro, mas não participam de discovery. O usuário deve
+  autenticar por outro método, cadastrar uma passkey formato 2 e só então
+  revogar a antiga. Não há conversão server-side de uma credencial não residente.
 - Rollback funcional desativa a capability no composition root sem apagar as
   tabelas v5. Binário 0.4 não abre schema v5; rollback binário exige restaurar o
   backup pré-migração ou publicar patch compatível.

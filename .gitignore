@@ -1,5 +1,7 @@
 /target/
+/crates/sdk-auth-node/target/
 /artifacts/
+/dist/
 /coverage/
 /fuzz/artifacts/
 /fuzz/corpus/
@@ -12,6 +14,7 @@
 !.env.example
 node_modules/
 packages/*/dist/
+/packages/bff/openapi.yaml
 *.node
 .DS_Store
 Thumbs.db

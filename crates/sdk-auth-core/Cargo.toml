@@ -2,6 +2,8 @@
 name = "sdk-auth-core"
 description = "Runtime-agnostic authentication domain and use cases"
 version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,16 +13,18 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
-sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.6.0" }
-sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.6.0" }
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.6.0" }
-sdk-auth-mfa = { path = "../sdk-auth-mfa", version = "=0.6.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.6.0" }
-sdk-auth-validation = { path = "../sdk-auth-validation", version = "=0.6.0" }
+sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.9.0" }
+sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.9.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
+sdk-auth-mfa = { path = "../sdk-auth-mfa", version = "=0.9.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
+sdk-auth-validation = { path = "../sdk-auth-validation", version = "=0.9.0" }
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

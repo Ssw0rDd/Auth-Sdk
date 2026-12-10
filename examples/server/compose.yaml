@@ -1,0 +1,115 @@
+# sdk-auth-server with PostgreSQL and Redis on one host: a starting point,
+# not a production deployment. See README.md for the steps.
+#
+# The four containers share one network namespace, like a Kubernetes pod:
+# PostgreSQL and Redis listen on 127.0.0.1 only, so nothing outside the pod
+# reaches them, and the server talks to them over loopback. The only port
+# published is the server's, on the host's loopback (put your TLS reverse
+# proxy in front of it). In production, point the server at TLS endpoints
+# instead (README.md, "Production").
+name: sdk-auth-example
+
+x-server: &server
+  image: sdk-auth-server:example
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  network_mode: service:pod
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  env_file:
+    # Written by the keygen step; optional so that step itself can run.
+    - path: .env.keys
+      required: false
+  environment:
+    SDK_AUTH_PUBLIC_ORIGIN: ${SDK_AUTH_PUBLIC_ORIGIN:?set SDK_AUTH_PUBLIC_ORIGIN in .env}
+    SDK_AUTH_POSTGRES_URL: postgres://sdk_auth:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@127.0.0.1:5432/sdk_auth
+    # Plaintext is accepted only to a loopback address; here that loopback
+    # is the pod's own.
+    SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST: "1"
+    SDK_AUTH_REDIS_URL: redis://127.0.0.1:6379/0
+    SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST: "1"
+    SDK_AUTH_REDIS_PRIVACY_KEY_B64_FILE: /var/lib/sdk-auth/keys/SDK_AUTH_REDIS_PRIVACY_KEY_B64
+  volumes:
+    - keys:/var/lib/sdk-auth:ro
+
+services:
+  # Holds the shared network namespace and the published port.
+  pod:
+    image: registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+    ports:
+      - "127.0.0.1:${SDK_AUTH_HOST_PORT:-8080}:8080"
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    network_mode: service:pod
+    environment:
+      POSTGRES_USER: sdk_auth
+      POSTGRES_DB: sdk_auth
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U sdk_auth -d sdk_auth"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:8@sha256:0bcd6f821eb9c2f05eb90b2442f3dde12785a76d006f57b1c524a2ced486ff96
+    network_mode: service:pod
+    command: ["redis-server", "--bind", "127.0.0.1", "--protected-mode", "yes", "--appendonly", "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-h", "127.0.0.1", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  # One-off: writes the keys into the `keys` volume and prints the
+  # *_FILE lines. `docker compose run --rm -T keygen > .env.keys`
+  keygen:
+    image: sdk-auth-server:example
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    profiles: [setup]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["keygen", "--out", "/var/lib/sdk-auth/keys"]
+    volumes:
+      - keys:/var/lib/sdk-auth
+
+  # Applies the schema, then exits. Runs before every start of the server.
+  migrate:
+    <<: *server
+    command: ["migrate"]
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  sdk-auth:
+    <<: *server
+    command: ["serve"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  keys:
+  postgres:
+  redis:

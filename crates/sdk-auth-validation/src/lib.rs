@@ -1,6 +1,11 @@
 //! Composable validation for untrusted boundary inputs.
 
-use std::{collections::HashSet, fmt::Display, net::IpAddr, str::FromStr};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt::Display,
+    net::IpAddr,
+    str::FromStr,
+};
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -159,10 +164,14 @@ impl PasswordPolicy {
     }
 
     /// Recommended single-factor password policy for the SDK.
+    ///
+    /// The 8-character floor is the deployment policy for this project.
+    /// Structural checks still reject predictable strings; [`Validator::validate`]
+    /// additionally rejects the structural classes a length rule cannot see.
     #[must_use]
     pub fn recommended() -> Self {
         Self::new(
-            15,
+            8,
             128,
             [
                 "password",
@@ -170,9 +179,101 @@ impl PasswordPolicy {
                 "123456789012345",
                 "qwertyuiopasdfg",
                 "letmeinletmein",
+                // Long strings that clear the length floor while carrying
+                // almost no entropy.
+                "passwordpassword",
+                "password1234567",
+                "administrator123",
+                "qwertyuiop123456",
+                "iloveyouiloveyou",
+                "trustno1trustno1",
+                "welcometothejungle",
+                "letmeinletmeinlet",
+                "changemechangeme",
+                "correcthorsebatterystaple",
             ],
         )
     }
+}
+
+/// Minimum number of distinct characters.
+///
+/// Catches the class a length floor invites: `aaaaaaaaaaaaaaaa` and
+/// `abababababababab` are sixteen characters of almost no entropy.
+const MIN_DISTINCT_CHARS: usize = 5;
+
+/// Keyboard rows used to detect straight walks, in both directions.
+const KEYBOARD_ROWS: [&str; 4] = ["qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890"];
+
+/// Reports whether the value is one uninterrupted run of adjacent code points,
+/// ascending or descending — `123456789012345`, `abcdefghijklmno`.
+fn is_sequential_run(value: &str) -> bool {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() < 4 {
+        return false;
+    }
+
+    let mut ascending = true;
+    let mut descending = true;
+
+    for pair in chars.windows(2) {
+        let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else {
+            return false;
+        };
+        let delta = i64::from(u32::from(*b)) - i64::from(u32::from(*a));
+        if delta != 1 {
+            ascending = false;
+        }
+        if delta != -1 {
+            descending = false;
+        }
+    }
+
+    ascending || descending
+}
+
+/// Reports whether the value is a straight walk across one keyboard row.
+fn is_keyboard_walk(value: &str) -> bool {
+    let lowered = value.to_lowercase();
+    if lowered.chars().count() < 6 {
+        return false;
+    }
+
+    for row in KEYBOARD_ROWS {
+        let reversed: String = row.chars().rev().collect();
+        // A walk may wrap around the row, so the row is doubled before the
+        // containment check.
+        let doubled = format!("{row}{row}");
+        let doubled_reverse = format!("{reversed}{reversed}");
+        if doubled.contains(&lowered) || doubled_reverse.contains(&lowered) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reports whether the value is one short unit repeated to reach length —
+/// `abcabcabcabcabcabc`.
+fn is_repeated_unit(value: &str) -> bool {
+    let chars: Vec<char> = value.chars().collect();
+    let length = chars.len();
+    if length < 8 {
+        return false;
+    }
+
+    // A unit longer than a third of the password is not a meaningful pattern.
+    for unit in 1..=length / 3 {
+        if !length.is_multiple_of(unit) {
+            continue;
+        }
+        let Some(head) = chars.get(..unit) else {
+            continue;
+        };
+        if chars.chunks(unit).all(|chunk| chunk == head) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Default for PasswordPolicy {
@@ -206,6 +307,27 @@ impl Validator<str> for PasswordPolicy {
                 "password is present in the local compromised-password blocklist",
             ));
         }
+
+        // Structural weakness. An exact blocklist cannot enumerate these: they
+        // are shapes, not strings, and a length floor makes them *more*
+        // attractive rather than less.
+        //
+        // Reported under one code so the failure reason is not a hint about
+        // which pattern was matched.
+        let distinct = value.chars().collect::<BTreeSet<char>>().len();
+        let structurally_weak = distinct < MIN_DISTINCT_CHARS
+            || is_sequential_run(value)
+            || is_keyboard_walk(value)
+            || is_repeated_unit(value);
+
+        if structurally_weak && length >= self.min_chars {
+            issues.push(ValidationIssue::new(
+                "password_predictable",
+                field,
+                "password is long but follows a predictable pattern",
+            ));
+        }
+
         if issues.is_empty() {
             Ok(())
         } else {
@@ -392,9 +514,115 @@ mod tests {
     #[test]
     fn password_policy_collects_issues() {
         let policy = PasswordPolicy::recommended();
-        let result = policy.validate("password", "password");
+        // Blocklisted and a keyboard walk: both issues are reported, not just the first.
+        let result = policy.validate("password", "123456789012345");
         assert!(result.is_err());
         assert_eq!(result.err().map(|errors| errors.issues().len()), Some(2));
+    }
+
+    /// Codes reported for a value, for precise assertions.
+    fn codes(policy: &PasswordPolicy, value: &str) -> Vec<String> {
+        policy
+            .validate("password", value)
+            .err()
+            .map_or_else(Vec::new, |errors| {
+                errors
+                    .issues()
+                    .iter()
+                    .map(|issue| issue.code.clone())
+                    .collect()
+            })
+    }
+
+    /// A length floor makes long-but-predictable passwords *more* attractive,
+    /// not less. These are the shapes an exact blocklist cannot enumerate.
+    #[test]
+    fn long_but_predictable_passwords_are_rejected() {
+        let policy = PasswordPolicy::recommended();
+
+        for weak in [
+            "aaaaaaaaaaaaaaaaaaaa",  // one repeated character
+            "abababababababababab",  // two characters alternating
+            "abcabcabcabcabcabcabc", // short unit repeated
+            "abcdefghijklmnopqrst",  // ascending run
+            "tsrqponmlkjihgfedcba",  // descending run
+            "12345678901234567890",  // ascending digits
+            "qwertyuiopqwertyuiop",  // keyboard walk, wrapped
+            "poiuytrewqpoiuytrewq",  // keyboard walk, reversed
+        ] {
+            assert!(
+                codes(&policy, weak).contains(&"password_predictable".to_owned()),
+                "should have been rejected as predictable: {weak}"
+            );
+        }
+    }
+
+    /// The counterpart that matters more: legitimate passphrases must pass.
+    ///
+    /// A structural check that rejects real passwords pushes users toward
+    /// weaker choices they can get accepted, which is worse than not having
+    /// the check at all.
+    #[test]
+    fn legitimate_passphrases_are_accepted() {
+        let policy = PasswordPolicy::recommended();
+
+        for strong in [
+            "cavalo bateria grampo azul",
+            "Th1s-Is-A-Real-Passphrase!",
+            "minha senha longa de verdade",
+            "xK9#mQ2$vL7@nR4&pT8",
+            "roxo-elefante-canta-jazz-93",
+            "aaaabbbbccccddddeeee", // repetitive but five distinct chars
+        ] {
+            assert!(
+                policy.validate("password", strong).is_ok(),
+                "should have been accepted: {strong} (issues: {:?})",
+                codes(&policy, strong)
+            );
+        }
+    }
+
+    /// The predictability check must not fire on a value that is already too
+    /// short: reporting both would leak which rule matched.
+    #[test]
+    fn short_passwords_report_only_length() {
+        let policy = PasswordPolicy::recommended();
+        let reported = codes(&policy, "aaaa");
+        assert!(reported.contains(&"password_too_short".to_owned()));
+        assert!(!reported.contains(&"password_predictable".to_owned()));
+    }
+
+    #[test]
+    fn expanded_blocklist_catches_long_known_strings() {
+        let policy = PasswordPolicy::recommended();
+        for blocked in [
+            "passwordpassword",
+            "PasswordPassword",
+            "correcthorsebatterystaple",
+        ] {
+            assert!(
+                !codes(&policy, blocked).is_empty(),
+                "should have been rejected: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn structural_helpers_behave() {
+        assert!(is_sequential_run("abcdef"));
+        assert!(is_sequential_run("fedcba"));
+        assert!(!is_sequential_run("abcdff"));
+        assert!(!is_sequential_run("abc"));
+
+        assert!(is_keyboard_walk("qwertyui"));
+        assert!(is_keyboard_walk("ASDFGHJK"));
+        assert!(!is_keyboard_walk("qwerty1x"));
+        assert!(!is_keyboard_walk("qwert"));
+
+        assert!(is_repeated_unit("abcabcabc"));
+        assert!(is_repeated_unit("aaaaaaaa"));
+        assert!(!is_repeated_unit("abcabcabd"));
+        assert!(!is_repeated_unit("abcabc"));
     }
 
     #[test]
