@@ -278,7 +278,14 @@ pub async fn start(
     config: ServerConfig,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<Running, AuthError> {
-    let kit = Arc::new(AuthKitBuilder::from_env_source(env).await?.build().await?);
+    let browser_config = browser_config(&config)?;
+    let mut kit = AuthKitBuilder::from_env_source(env).await?;
+    // The service name a password must not be: the TOTP issuer, unless the
+    // operator named the app.
+    if sdk_auth::env::plain_var(env, sdk_auth::env::APP_NAME_ENV).is_none() {
+        kit = kit.app_name(browser_config.totp_issuer_name());
+    }
+    let kit = Arc::new(kit.build().await?);
     let retention = chrono::Duration::days(7).max(kit.sessions().minimum_purge_retention());
     let maintenance = kit.spawn_maintenance(MAINTENANCE_EVERY, retention)?;
     let (store, store_probe) = blob_store(&config).await?;
@@ -290,7 +297,6 @@ pub async fn start(
     })];
     probes.extend(store_probe);
 
-    let browser_config = browser_config(&config)?;
     let hsts = browser_config.strict_transport_security().cloned();
     let browser = browser::router(Arc::clone(&kit), browser_config, store, config.keys);
     let public = public_router(browser, Arc::new(Readiness::new(probes)), hsts);

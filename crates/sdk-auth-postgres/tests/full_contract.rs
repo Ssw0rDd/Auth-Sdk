@@ -61,6 +61,9 @@ contract_tests! {
     password_change_retires_email_otp => |store, database| {
         auth_contract::exercise_password_change_retires_email_otp(store.clone(), store)
     };
+    password_rejected_order => |store, database| {
+        auth_contract::exercise_password_rejected_order(shared(store))
+    };
     password_reset_races_email_otp => |store, database| {
         auth_contract::exercise_password_reset_races_email_otp(store.clone(), store)
     };

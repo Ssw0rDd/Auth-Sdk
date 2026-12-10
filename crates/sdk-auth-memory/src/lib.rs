@@ -1812,6 +1812,24 @@ impl ChallengeStore for MemoryAuthStore {
         push_events(&mut state, vec![event]);
         Ok(OneTimeOutcome::Consumed(user_id))
     }
+
+    async fn find_password_reset_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .challenges
+            .get(&(
+                realm_id,
+                digest,
+                sdk_auth_core::ChallengeKind::PasswordReset,
+            ))
+            .filter(|record| record.consumed_at.is_none() && record.challenge.expires_at > now)
+            .map(|record| record.challenge.user_id))
+    }
 }
 
 #[async_trait]

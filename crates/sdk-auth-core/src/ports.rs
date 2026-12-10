@@ -1639,6 +1639,19 @@ pub trait ChallengeStore: Send + Sync {
         now: DateTime<Utc>,
         event: AuthEvent,
     ) -> Result<OneTimeOutcome, AuthError>;
+    /// Reads, without consuming it, the user a live password-reset token
+    /// belongs to: `None` when the token is unknown, used or expired at
+    /// `now`.
+    ///
+    /// The core checks the new password against that account's email before
+    /// [`Self::reset_password`], so a refused password leaves the token
+    /// usable. It authorizes nothing: the reset validates the token again.
+    async fn find_password_reset_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError>;
 }
 
 /// Authentication attempt throttling operations.

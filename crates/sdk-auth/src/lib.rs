@@ -73,7 +73,7 @@ pub use sdk_auth_crypto::TokioBlockingExecutor;
 
 // The capability façades and request models are the primary public API.
 pub use sdk_auth_core::*;
-pub use sdk_auth_error::{AuthError, ErrorCode};
+pub use sdk_auth_error::{AuthError, ErrorCode, PasswordRejectedReason};
 pub use sdk_auth_types::{
     AssuranceLevel, AuditRecord, AuthEvent, AuthEventKind, AuthenticationMethod, DeviceContext,
     EmailAddress, OpaqueToken, RealmId, SecretBytes, SecretString, Session, SessionId, TokenPair,

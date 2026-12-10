@@ -17,7 +17,6 @@ use sdk_auth_types::{
     EmailAddress, EventId, MfaEnrollmentId, MfaFactorId, OpaqueToken, RealmId, SecretString,
     Session, SessionId, TokenFamilyId, TokenPair, TrustedDevice, TrustedDeviceId, User, UserId,
 };
-use sdk_auth_validation::Validator as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -124,14 +123,56 @@ impl AuthService {
         .await
     }
 
+    /// Applies the password policy to a new password, with the account's
+    /// email when there is one. A refusal is
+    /// [`AuthError::password_rejected`] with the first reason in precedence;
+    /// the issues themselves stay here.
+    fn check_new_password(
+        &self,
+        email: Option<&str>,
+        password: &SecretString,
+    ) -> Result<(), AuthError> {
+        self.config
+            .password_policy
+            .validate_with_context("password", password.expose_secret(), email)
+            .map_err(|errors| {
+                errors
+                    .password_rejected_reason()
+                    .map_or_else(AuthError::invalid_input, AuthError::password_rejected)
+            })
+    }
+
+    /// Checks a new password against the policy without side effects: no
+    /// store read, no attempt counted, no hash.
+    ///
+    /// Hosts call it before a breach lookup, so no hash prefix leaves for a
+    /// password the policy refuses. `email` is the request's address at
+    /// sign-up and the account's when setting or changing a password. A
+    /// reset passes `None`: the account is only known from the token, and
+    /// [`Self::reset_password`] checks its email after the token. The
+    /// mutations apply the whole policy again; this never replaces them.
+    /// Every realm shares the configured policy today; the realm is taken so
+    /// a per-realm policy does not change the signature.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::password_rejected`] with one reason.
+    pub fn check_password(
+        &self,
+        _realm_id: RealmId,
+        email: Option<&str>,
+        password: &SecretString,
+    ) -> Result<(), AuthError> {
+        self.check_new_password(email.map(str::trim), password)
+    }
+
     /// Registers a unique email and returns a verification secret to the trusted host.
     #[tracing::instrument(name = "sdk_auth.register", skip_all)]
     pub async fn register(&self, request: RegisterRequest) -> Result<Registration, AuthError> {
         let email = EmailAddress::parse(request.email)?;
-        self.config
-            .password_policy
-            .validate("password", request.password.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        // The request's address, before any account lookup: the answer is
+        // the same whether the account exists or not.
+        self.check_new_password(Some(email.as_str()), &request.password)?;
         let device = self.validate_external_device(request.device)?;
         // Sign-up mails a verification link, so it spends the same per-address
         // budget as a resend, and it creates an account, so it spends the
@@ -2490,10 +2531,7 @@ impl AuthService {
         let validated = self
             .validate_access(request.realm_id, &request.access_token)
             .await?;
-        self.config
-            .password_policy
-            .validate("new_password", request.new_password.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
         self.verify_authenticator_management(&validated, &request.proof, &self.config)
             .await?;
         let now = self.clock.now();
@@ -2688,10 +2726,7 @@ impl AuthService {
         let validated = self
             .validate_access(request.realm_id, &request.access_token)
             .await?;
-        self.config
-            .password_policy
-            .validate("new_password", request.new_password.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
         let expected = self
             .verify_current_password(&validated, &request.current_password)
             .await?;
@@ -2734,19 +2769,34 @@ impl AuthService {
     }
 
     /// Changes a password, closes pending MFA, revokes access, and preserves active MFA.
+    ///
+    /// The order is fixed: the rules that only look at the password, then
+    /// the token, then the account's email, then the reset. A refusal before
+    /// the token cannot tell whether the token is valid; the email check
+    /// runs only for a live token and leaves it usable. Routes that check a
+    /// reset code before calling here rely on the same order.
     #[tracing::instrument(name = "sdk_auth.reset_password", skip_all)]
     pub async fn reset_password(&self, request: ResetPasswordRequest) -> Result<(), AuthError> {
-        self.config
-            .password_policy
-            .validate("new_password", request.new_password.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        self.check_new_password(None, &request.new_password)?;
         let now = self.clock.now();
+        let digest = digest_token_text(&request.reset_token);
+        let owner = self
+            .store
+            .find_password_reset_owner(request.realm_id, digest, now)
+            .await?;
+        if let Some(owner) = owner {
+            // A token whose account is gone has no email to check; the reset
+            // below decides on it.
+            if let Some(stored) = self.store.find_user_by_id(request.realm_id, owner).await? {
+                self.check_new_password(Some(stored.user.email.as_str()), &request.new_password)?;
+            }
+        }
         let hash = self.hash_password(&request.new_password).await?;
         let outcome = self
             .store
             .reset_password(
                 request.realm_id,
-                digest_token_text(&request.reset_token),
+                digest,
                 hash,
                 now,
                 event(

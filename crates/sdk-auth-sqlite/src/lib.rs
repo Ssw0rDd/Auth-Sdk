@@ -2303,6 +2303,31 @@ impl ChallengeStore for SqliteAuthStore {
             Ok(OneTimeOutcome::Consumed(user_id))
         }).await
     }
+
+    async fn find_password_reset_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        self.read(move |connection| {
+            Ok(
+                match challenge_outcome(
+                    connection,
+                    realm_id,
+                    digest,
+                    ChallengeKind::PasswordReset,
+                    now,
+                )? {
+                    OneTimeOutcome::Consumed(user_id) => Some(user_id),
+                    OneTimeOutcome::Invalid | OneTimeOutcome::Expired | OneTimeOutcome::Reused => {
+                        None
+                    }
+                },
+            )
+        })
+        .await
+    }
 }
 
 #[async_trait]

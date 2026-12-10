@@ -394,6 +394,21 @@ impl IdentityService {
 }
 
 impl RecoveryService {
+    /// Checks a new password against the policy without side effects. See
+    /// [`AuthService::check_password`](crate::AuthService::check_password).
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::password_rejected`] with one reason.
+    pub fn check_password(
+        &self,
+        realm_id: RealmId,
+        email: Option<&str>,
+        password: &SecretString,
+    ) -> Result<(), AuthError> {
+        self.service.check_password(realm_id, email, password)
+    }
+
     /// Sets the first password of an account that has none.
     pub async fn set_password(&self, request: crate::SetPasswordRequest) -> Result<(), AuthError> {
         self.service.set_password(request).await

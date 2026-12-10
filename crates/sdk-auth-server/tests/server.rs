@@ -298,6 +298,66 @@ async fn a_delivery_webhook_turns_on_the_email_routes() -> Result<(), AuthError>
     server.wait().await
 }
 
+/// The service name a new password must not be: the TOTP issuer, which
+/// defaults to the public origin's host, unless `SDK_AUTH_APP_NAME` names the
+/// app. The refusal names the reason and nothing it matched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_up_password_must_not_be_the_service_name() -> Result<(), AuthError> {
+    for (app_name, password) in [
+        // `app.example`, the host of the origin.
+        (None, "App.Example-2026!"),
+        (Some("Orbit Cloud"), "Orbit_Cloud-77"),
+    ] {
+        let mut extra = vec![
+            (
+                "SDK_AUTH_DELIVERY_WEBHOOK_URL",
+                "https://mailer.example/hooks/auth",
+            ),
+            (
+                "SDK_AUTH_DELIVERY_WEBHOOK_SECRET",
+                "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            ),
+            ("SDK_AUTH_ADMIN_ADDR", "off"),
+        ];
+        extra.extend(app_name.map(|name| ("SDK_AUTH_APP_NAME", name)));
+        let (server, stop) = running(&extra).await?;
+        let public = server.public;
+        let csrf = call(public, "GET", "/auth/csrf", &[], "").await?;
+        let token = csrf.json()["csrfToken"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| broken("csrf token"))?;
+        let cookie = csrf
+            .header("set-cookie")
+            .and_then(|cookie| cookie.split(';').next())
+            .map(str::to_owned)
+            .ok_or_else(|| broken("csrf cookie"))?;
+        let body = serde_json::json!({ "email": "pat.reis@example.com", "password": password })
+            .to_string();
+        let refused = call(
+            public,
+            "POST",
+            "/auth/register",
+            &[
+                ("Origin", ORIGIN),
+                ("Cookie", &cookie),
+                ("X-CSRF-Token", &token),
+                ("Content-Type", "application/json"),
+            ],
+            &body,
+        )
+        .await?;
+        assert_eq!(
+            (refused.status, refused.body.as_str()),
+            (400, r#"{"error":"password_rejected","reason":"context"}"#),
+            "{app_name:?}"
+        );
+        let _ = stop.send(());
+        server.wait().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn startup_fails_before_binding_when_the_store_is_missing() -> Result<(), AuthError> {
     let mut map = env(&[]);

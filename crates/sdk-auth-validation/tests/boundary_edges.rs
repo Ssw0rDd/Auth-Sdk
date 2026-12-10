@@ -41,7 +41,7 @@ fn the_default_policy_is_the_recommended_one() {
         ["password_too_short"]
     );
     assert_eq!(
-        codes(policy.validate("password", "PASSWORD123")),
+        codes(policy.validate("password", "PASSWORD1234567")),
         ["password_blocked"],
         "the blocklist is case-insensitive"
     );

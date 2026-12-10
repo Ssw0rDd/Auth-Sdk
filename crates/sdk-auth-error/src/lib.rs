@@ -264,6 +264,97 @@ impl AuthError {
             false,
         )
     }
+
+    /// Creates the refusal of a new password, with `INVALID_INPUT`.
+    ///
+    /// The message is `password_rejected:<reason>`, so a binding that sends
+    /// `CODE:message` sends `INVALID_INPUT:password_rejected:<reason>`. Only
+    /// the reason leaves: never the password, the rule's input or the list
+    /// entry that matched.
+    #[must_use]
+    pub const fn password_rejected(reason: PasswordRejectedReason) -> Self {
+        Self::new(ErrorCode::InvalidInput, reason.message(), false)
+    }
+
+    /// The reason of an error made by [`Self::password_rejected`], or `None`
+    /// for any other error.
+    #[must_use]
+    pub fn password_rejected_reason(&self) -> Option<PasswordRejectedReason> {
+        if self.code != ErrorCode::InvalidInput {
+            return None;
+        }
+        PasswordRejectedReason::ALL
+            .into_iter()
+            .find(|reason| reason.message() == self.message)
+    }
+}
+
+/// Why a new password is refused, as the wire names it: `reason` in
+/// `{"error":"password_rejected","reason":...}`.
+///
+/// The set is closed. One reason goes out per response, and the variants are
+/// declared in precedence order, so the smallest one that applies is the one
+/// to report. The full list of issues stays on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordRejectedReason {
+    /// Fewer characters, counted as Unicode scalar values, than the minimum.
+    TooShort,
+    /// More characters than the maximum.
+    TooLong,
+    /// A predictable shape: few distinct characters, a run, a keyboard walk
+    /// or one short unit repeated.
+    Pattern,
+    /// A commonly used password.
+    TooCommon,
+    /// Canonicalized, the whole password equals a word tied to the account or
+    /// the service.
+    Context,
+    /// A breach corpus reports the password.
+    Compromised,
+}
+
+impl PasswordRejectedReason {
+    /// Every reason, in precedence order.
+    pub const ALL: [Self; 6] = [
+        Self::TooShort,
+        Self::TooLong,
+        Self::Pattern,
+        Self::TooCommon,
+        Self::Context,
+        Self::Compromised,
+    ];
+
+    /// The wire name: `too_short`, `too_long`, `pattern`, `too_common`,
+    /// `context` or `compromised`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TooShort => "too_short",
+            Self::TooLong => "too_long",
+            Self::Pattern => "pattern",
+            Self::TooCommon => "too_common",
+            Self::Context => "context",
+            Self::Compromised => "compromised",
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::TooShort => "password_rejected:too_short",
+            Self::TooLong => "password_rejected:too_long",
+            Self::Pattern => "password_rejected:pattern",
+            Self::TooCommon => "password_rejected:too_common",
+            Self::Context => "password_rejected:context",
+            Self::Compromised => "password_rejected:compromised",
+        }
+    }
+}
+
+impl std::fmt::Display for PasswordRejectedReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -338,5 +429,45 @@ mod tests {
         assert!(codes.into_iter().all(|code| !code.as_str().is_empty()));
         assert!(AuthError::storage_unavailable().retryable());
         assert!(!AuthError::new(ErrorCode::Internal, "internal", false).retryable());
+    }
+
+    #[test]
+    fn a_password_refusal_carries_only_its_reason() -> Result<(), serde_json::Error> {
+        let names: Vec<&str> = PasswordRejectedReason::ALL
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "too_short",
+                "too_long",
+                "pattern",
+                "too_common",
+                "context",
+                "compromised"
+            ]
+        );
+        let mut sorted = PasswordRejectedReason::ALL;
+        sorted.sort();
+        assert_eq!(sorted, PasswordRejectedReason::ALL, "precedence order");
+        for reason in PasswordRejectedReason::ALL {
+            let error = AuthError::password_rejected(reason);
+            assert_eq!(error.code(), ErrorCode::InvalidInput);
+            assert!(!error.retryable());
+            assert_eq!(error.message(), format!("password_rejected:{reason}"));
+            assert_eq!(error.password_rejected_reason(), Some(reason));
+            let wire = format!("\"{reason}\"");
+            assert_eq!(serde_json::to_string(&reason)?, wire);
+            assert_eq!(
+                serde_json::from_str::<PasswordRejectedReason>(&wire)?,
+                reason
+            );
+        }
+        assert!(serde_json::from_str::<PasswordRejectedReason>("\"breached\"").is_err());
+        assert_eq!(AuthError::invalid_input().password_rejected_reason(), None);
+        let other_code = AuthError::new(ErrorCode::Internal, "password_rejected:context", false);
+        assert_eq!(other_code.password_rejected_reason(), None);
+        Ok(())
     }
 }

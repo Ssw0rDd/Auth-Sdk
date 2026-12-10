@@ -19,6 +19,9 @@
 //! | `SDK_AUTH_SESSION_ISSUED_AFTER` | RFC 3339 instant; sessions created earlier are refused (after a restore or a key compromise) |
 //! | `SDK_AUTH_MAX_CONCURRENT_HASHES` | password hashes at once, 1 to 256 (feature `tokio`) |
 //! | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` | wait for a hashing slot, 100 to 30000, default 2000 (feature `tokio`) |
+//! | `SDK_AUTH_PASSWORD_MIN_LENGTH` | fewest characters a new password may have, 8 to 64, default 12 |
+//! | `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | comma-separated words a new password must not be (product, company, brand): at most 100, each of 3 to 64 characters |
+//! | `SDK_AUTH_APP_NAME` | name users see for the service, which a new password must not be either |
 //!
 //! The memory store is never chosen implicitly: it needs
 //! `SDK_AUTH_STORE=memory` and loses every account on restart.
@@ -58,6 +61,13 @@ const MAX_SESSION_FLOOR_LEAD_MINUTES: i64 = 5;
 pub const MAX_CONCURRENT_HASHES_ENV: &str = "SDK_AUTH_MAX_CONCURRENT_HASHES";
 /// Longest wait for a hashing slot in milliseconds, 100 to 30000.
 pub const HASH_QUEUE_TIMEOUT_MS_ENV: &str = "SDK_AUTH_HASH_QUEUE_TIMEOUT_MS";
+/// Fewest characters a new password may have, 8 to 64, default 12.
+pub const PASSWORD_MIN_LENGTH_ENV: &str = "SDK_AUTH_PASSWORD_MIN_LENGTH";
+/// Comma-separated words a new password must not be: at most 100, each of
+/// 3 to 64 characters.
+pub const PASSWORD_CONTEXT_WORDS_ENV: &str = "SDK_AUTH_PASSWORD_CONTEXT_WORDS";
+/// Name users see for the service, which a new password must not be either.
+pub const APP_NAME_ENV: &str = "SDK_AUTH_APP_NAME";
 
 /// Where configuration values come from. The process environment by default;
 /// tests pass a map instead of mutating global state.
@@ -217,6 +227,7 @@ impl AuthKitBuilder {
             builder = builder.session_issued_after(floor);
         }
         builder = with_hashing(builder, env)?;
+        builder = with_password_policy(builder, env)?;
         builder = with_store(builder, env).await?;
         builder = with_redis(builder, env).await?;
         with_email_otp(builder, env)
@@ -416,6 +427,33 @@ fn session_floor(
         ));
     }
     Ok(Some(floor))
+}
+
+/// The password minimum, the host's context words and the service name.
+/// Their limits are checked when the kit is built.
+fn with_password_policy(
+    mut builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    if let Some(value) = plain(env, PASSWORD_MIN_LENGTH_ENV) {
+        let chars = value
+            .parse::<usize>()
+            .map_err(|_| misconfigured("SDK_AUTH_PASSWORD_MIN_LENGTH must be 8 to 64"))?;
+        builder = builder.password_min_length(chars);
+    }
+    if let Some(words) = plain(env, PASSWORD_CONTEXT_WORDS_ENV) {
+        builder = builder.password_context_words(
+            words
+                .split(',')
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    if let Some(name) = plain(env, APP_NAME_ENV) {
+        builder = builder.app_name(name);
+    }
+    Ok(builder)
 }
 
 #[cfg(feature = "tokio")]
@@ -680,6 +718,67 @@ mod tests {
         ]))
         .await;
         assert!(mismatched_redis.is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn the_password_policy_comes_from_the_environment() -> Result<(), AuthError> {
+        use crate::{PasswordRejectedReason, RealmId, SecretString};
+
+        let kit = |pairs: &[(&str, &str)]| {
+            let mut vars = env(&[(STORE_ENV, "memory"), (keys::VAULT_KEY_ENV, KEY)]);
+            vars.extend(env(pairs));
+            async move { AuthKitBuilder::from_env_source(&vars).await?.build().await }
+        };
+        let realm = RealmId::new();
+        let reason = |kit: &AuthKit, password: &str| {
+            kit.recovery()
+                .check_password(realm, None, &SecretString::new(password))
+                .err()
+                .and_then(|error| error.password_rejected_reason())
+        };
+
+        let default = kit(&[]).await?;
+        assert_eq!(
+            reason(&default, "Vq3-mZt9-Hw"),
+            Some(PasswordRejectedReason::TooShort)
+        );
+        assert_eq!(reason(&default, "Orbit-2024!!"), None);
+        let configured = kit(&[
+            (PASSWORD_MIN_LENGTH_ENV, " 8 "),
+            (PASSWORD_CONTEXT_WORDS_ENV, " Orbit , ,Nimbus Labs"),
+            (APP_NAME_ENV, "Acme Cloud"),
+        ])
+        .await?;
+        assert_eq!(reason(&configured, "Vq3-mZt9"), None);
+        for password in ["Orbit-2024!!", "nimbus_labs99", "ACME-CLOUD-7"] {
+            assert_eq!(
+                reason(&configured, password),
+                Some(PasswordRejectedReason::Context),
+                "{password}"
+            );
+        }
+
+        let too_many = vec!["word"; 101].join(",");
+        for (name, value) in [
+            (PASSWORD_MIN_LENGTH_ENV, "7"),
+            (PASSWORD_MIN_LENGTH_ENV, "65"),
+            (PASSWORD_MIN_LENGTH_ENV, "-1"),
+            (PASSWORD_MIN_LENGTH_ENV, "twelve"),
+            (PASSWORD_CONTEXT_WORDS_ENV, "ab"),
+            (PASSWORD_CONTEXT_WORDS_ENV, too_many.as_str()),
+        ] {
+            let error = kit(&[(name, value)]).await.err();
+            assert_eq!(
+                error.as_ref().map(AuthError::code),
+                Some(ErrorCode::Misconfigured),
+                "{name}={value}"
+            );
+            let message = error.map(|error| error.message()).unwrap_or_default();
+            assert!(message.contains(name), "{message}");
+            assert!(!message.contains(value), "{message}");
+        }
         Ok(())
     }
 }

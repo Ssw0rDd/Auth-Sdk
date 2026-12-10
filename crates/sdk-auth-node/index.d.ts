@@ -226,6 +226,18 @@ export declare class NodeAuthService {
    * `None` means nothing should be sent.
    */
   requestPasswordResetDelivery(realmId: string, email: string): Promise<NodeAccountEmailDelivery | null>
+  /**
+   * Checks a new password against the policy without side effects: no
+   * store read, no attempt counted, no hash. Call it before a breach
+   * lookup so no hash prefix leaves for a password the policy refuses.
+   *
+   * `email` is the request's address at sign-up and the account's when
+   * setting or changing a password; pass `null` for a reset, whose
+   * account is only known from the token. A refusal throws
+   * `INVALID_INPUT:password_rejected:<reason>`. The mutations apply the
+   * whole policy again.
+   */
+  checkPassword(realmId: string, email: string | undefined | null, password: string): Promise<void>
   /** Replaces a password and revokes sessions and trusted-device grants. */
   resetPassword(realmId: string, resetToken: string, newPassword: string): Promise<void>
   /** Performs one-time IAM bootstrap with fresh password and MFA proof. */
@@ -526,6 +538,18 @@ export interface NodeAuthOptions {
    * Past it the call fails with the retryable `POOL_EXHAUSTED`.
    */
   hashQueueTimeoutMs?: number
+  /** Fewest characters a new password may have, 8 to 64 (default 12). */
+  passwordMinLength?: number
+  /**
+   * Words a new password must not be, such as product, company or brand
+   * names: at most 100, each of 3 to 64 characters.
+   */
+  passwordContextWords?: Array<string>
+  /**
+   * Name users see for the service, which a new password must not be
+   * either. Pass the TOTP issuer when there is no other.
+   */
+  appName?: string
 }
 
 /** Successful authorization result. */
@@ -837,6 +861,18 @@ export interface NodePostgresAuthOptions {
    * Past it the call fails with the retryable `POOL_EXHAUSTED`.
    */
   hashQueueTimeoutMs?: number
+  /** Fewest characters a new password may have, 8 to 64 (default 12). */
+  passwordMinLength?: number
+  /**
+   * Words a new password must not be, such as product, company or brand
+   * names: at most 100, each of 3 to 64 characters.
+   */
+  passwordContextWords?: Array<string>
+  /**
+   * Name users see for the service, which a new password must not be
+   * either. Pass the TOTP issuer when there is no other.
+   */
+  appName?: string
 }
 
 /** Non-secret PostgreSQL pool occupancy exposed for readiness and load gates. */

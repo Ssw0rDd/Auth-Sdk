@@ -16,8 +16,8 @@ use tokio::time::Instant;
 use super::http::{js_len, js_trim, read_json, valid_token};
 use super::session::retire;
 use super::{
-    Failure, LEASE, Shared, State, failure, invalid_request, not_found_response, request_rejected,
-    unavailable,
+    Failure, LEASE, Shared, State, failure, invalid_input, invalid_request, not_found_response,
+    request_rejected, unavailable,
 };
 use crate::delivery::{Delivery, DeliveryKind, OutboundMessage, dispatch};
 use crate::response::{busy, empty, problem, rate_limited};
@@ -81,7 +81,7 @@ pub(super) async fn register(Extract(state): Extract<Shared>, request: Request) 
             // Policy and syntax checks run before any account lookup, so
             // reporting them leaks nothing; a 204 would send the person to
             // an inbox that never receives a message.
-            Failure::InvalidInput => return invalid_request(),
+            Failure::InvalidInput => return invalid_input(&error),
             Failure::Busy => return state.floored(started, busy()).await,
             Failure::Unavailable => return state.floored(started, unavailable()).await,
             // An address already registered answers like a new account.
@@ -232,7 +232,7 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
             Failure::RateLimited => rate_limited(1),
             // The core checks the new password before consuming the token,
             // so a policy failure leaves the link usable.
-            Failure::InvalidInput => invalid_request(),
+            Failure::InvalidInput => invalid_input(&error),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "reset_failed"),
             Failure::Busy => busy(),
             Failure::Unavailable => unavailable(),

@@ -213,6 +213,13 @@ impl BrowserConfig {
     pub fn strict_transport_security(&self) -> Option<&HeaderValue> {
         self.hsts.as_ref()
     }
+
+    /// The name authenticator apps show for this site's TOTP codes: the one
+    /// set with [`Self::totp_issuer`], else the host of the public origin.
+    #[must_use]
+    pub fn totp_issuer_name(&self) -> &str {
+        &self.totp_issuer
+    }
 }
 
 /// `max-age=N[; includeSubDomains]`, or `None` for zero.
@@ -453,6 +460,15 @@ fn request_rejected() -> Response {
 
 fn invalid_request() -> Response {
     problem(StatusCode::BAD_REQUEST, "invalid_request")
+}
+
+/// `400 password_rejected` with the reason when the core refused a new
+/// password, else `400 invalid_request`, as the TypeScript BFF's
+/// `invalidInput` answers.
+fn invalid_input(error: &AuthError) -> Response {
+    error
+        .password_rejected_reason()
+        .map_or_else(invalid_request, crate::response::password_rejected)
 }
 
 impl State {

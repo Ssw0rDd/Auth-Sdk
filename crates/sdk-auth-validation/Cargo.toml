@@ -13,6 +13,7 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 regex.workspace = true
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
 serde.workspace = true
 serde_json.workspace = true
 ulid.workspace = true

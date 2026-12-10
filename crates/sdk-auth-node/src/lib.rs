@@ -43,6 +43,7 @@ use sdk_auth_types::{
     DeviceContext, MfaEnrollmentId, Passkey, PasskeyId, PermissionId, RealmId, RoleId, SecretBytes,
     SecretString, ServiceAccountId, Session, SessionId, TrustedDevice, TrustedDeviceId, UserId,
 };
+use sdk_auth_validation::PasswordPolicy;
 #[cfg(feature = "webauthn")]
 use sdk_auth_webauthn::{WebAuthnRealmConfig, WebAuthnRegistry};
 #[cfg(feature = "webauthn")]
@@ -149,6 +150,14 @@ pub struct NodeAuthOptions {
     /// Milliseconds a login waits for a hashing slot, 100 to 30000 (default 2000).
     /// Past it the call fails with the retryable `POOL_EXHAUSTED`.
     pub hash_queue_timeout_ms: Option<u32>,
+    /// Fewest characters a new password may have, 8 to 64 (default 12).
+    pub password_min_length: Option<u32>,
+    /// Words a new password must not be, such as product, company or brand
+    /// names: at most 100, each of 3 to 64 characters.
+    pub password_context_words: Option<Vec<String>>,
+    /// Name users see for the service, which a new password must not be
+    /// either. Pass the TOTP issuer when there is no other.
+    pub app_name: Option<String>,
 }
 
 /// Asynchronous PostgreSQL composition options for a server-side Node host.
@@ -175,6 +184,14 @@ pub struct NodePostgresAuthOptions {
     /// Milliseconds a login waits for a hashing slot, 100 to 30000 (default 2000).
     /// Past it the call fails with the retryable `POOL_EXHAUSTED`.
     pub hash_queue_timeout_ms: Option<u32>,
+    /// Fewest characters a new password may have, 8 to 64 (default 12).
+    pub password_min_length: Option<u32>,
+    /// Words a new password must not be, such as product, company or brand
+    /// names: at most 100, each of 3 to 64 characters.
+    pub password_context_words: Option<Vec<String>>,
+    /// Name users see for the service, which a new password must not be
+    /// either. Pass the TOTP issuer when there is no other.
+    pub app_name: Option<String>,
 }
 
 /// Rows removed by one `purgeExpired` call.
@@ -1064,6 +1081,11 @@ impl NodeAuthService {
                     options.max_concurrent_hashes,
                     options.hash_queue_timeout_ms,
                 )?,
+                password_policy: password_policy(
+                    options.password_min_length,
+                    options.password_context_words,
+                    options.app_name,
+                )?,
             },
         )
     }
@@ -1080,6 +1102,11 @@ impl NodeAuthService {
         let email_otp = own_email_otp(options.email_otp);
         let session_issued_after = parse_session_floor(options.session_issued_after)?;
         let hashing = hash_executor(options.max_concurrent_hashes, options.hash_queue_timeout_ms)?;
+        let password_policy = password_policy(
+            options.password_min_length,
+            options.password_context_words,
+            options.app_name,
+        )?;
         let mut postgres_config = PostgresConfig::new(SecretString::new(options.database_url));
         postgres_config.allow_insecure_localhost =
             options.allow_insecure_localhost.unwrap_or(false);
@@ -1120,6 +1147,7 @@ impl NodeAuthService {
                     email_otp,
                     session_issued_after,
                     hashing,
+                    password_policy,
                 },
             )
         })
@@ -2580,6 +2608,31 @@ impl NodeAuthService {
             .map_err(node_error)
     }
 
+    /// Checks a new password against the policy without side effects: no
+    /// store read, no attempt counted, no hash. Call it before a breach
+    /// lookup so no hash prefix leaves for a password the policy refuses.
+    ///
+    /// `email` is the request's address at sign-up and the account's when
+    /// setting or changing a password; pass `null` for a reset, whose
+    /// account is only known from the token. A refusal throws
+    /// `INVALID_INPUT:password_rejected:<reason>`. The mutations apply the
+    /// whole policy again.
+    #[napi]
+    pub async fn check_password(
+        &self,
+        realm_id: String,
+        email: Option<String>,
+        password: String,
+    ) -> Result<()> {
+        self.auth()
+            .check_password(
+                parse_realm(&realm_id)?,
+                email.as_deref(),
+                &SecretString::new(password),
+            )
+            .map_err(node_error)
+    }
+
     /// Replaces a password and revokes sessions and trusted-device grants.
     #[napi]
     pub async fn reset_password(
@@ -3045,6 +3098,32 @@ struct NodeServiceInputs {
     email_otp: Option<OwnedNodeEmailOtpOptions>,
     session_issued_after: Option<DateTime<Utc>>,
     hashing: sdk_auth_crypto::TokioBlockingExecutor,
+    password_policy: PasswordPolicy,
+}
+
+/// The default password policy with the host's minimum, context words and
+/// service name.
+fn password_policy(
+    min_length: Option<u32>,
+    context_words: Option<Vec<String>>,
+    app_name: Option<String>,
+) -> Result<PasswordPolicy> {
+    let mut policy = AuthConfig::default().password_policy;
+    if let Some(chars) = min_length {
+        policy = usize::try_from(chars)
+            .ok()
+            .and_then(|chars| policy.with_min_chars(chars).ok())
+            .ok_or_else(|| misconfigured("passwordMinLength must be 8 to 64"))?;
+    }
+    if let Some(words) = context_words {
+        policy = policy.with_context_words(&words).map_err(|_| {
+            misconfigured("passwordContextWords: at most 100, each of 3 to 64 characters")
+        })?;
+    }
+    if let Some(name) = app_name {
+        policy = policy.with_app_name(&name);
+    }
+    Ok(policy)
 }
 
 fn build_node_service<T>(
@@ -3063,6 +3142,7 @@ where
         email_otp,
         session_issued_after,
         hashing,
+        password_policy,
     } = inputs;
     let password_engine = Argon2PasswordEngine::recommended().map_err(node_error)?;
     let mut keys = Vec::with_capacity(vault_keys.len());
@@ -3072,6 +3152,7 @@ where
     let vault = XChaCha20Vault::new(active_key_id, keys).map_err(node_error)?;
     let mut auth_config = AuthConfig {
         session_issued_after,
+        password_policy,
         ..AuthConfig::default()
     };
     let email_otp_engine = email_otp
@@ -3897,5 +3978,29 @@ mod config_option_tests {
             assert!(!message.contains(&value), "{message}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn password_options_are_bounded_and_never_echo_the_value() {
+        let words = |count: usize, word: &str| Some(vec![word.to_owned(); count]);
+        assert!(password_policy(None, None, None).is_ok());
+        assert!(password_policy(Some(8), words(100, "abc"), Some("Ax".to_owned())).is_ok());
+        assert!(password_policy(Some(64), words(1, &"w".repeat(64)), None).is_ok());
+        for (min_length, context_words, field) in [
+            (Some(7), None, "passwordMinLength"),
+            (Some(65), None, "passwordMinLength"),
+            (Some(u32::MAX), None, "passwordMinLength"),
+            (None, words(101, "abc"), "passwordContextWords"),
+            (None, words(1, "zq"), "passwordContextWords"),
+            (None, words(1, &"zq".repeat(33)), "passwordContextWords"),
+        ] {
+            let message = misconfigured_message(password_policy(min_length, context_words, None))
+                .unwrap_or_default();
+            assert!(message.contains(field), "{message}");
+            assert!(
+                !message.contains("65") && !message.contains("zq"),
+                "{message}"
+            );
+        }
     }
 }

@@ -310,6 +310,9 @@ pub struct AuthKitBuilder {
     passkey_store: Option<Arc<dyn PasskeyStore>>,
     clock: Option<Arc<dyn Clock>>,
     session_issued_after: Option<chrono::DateTime<chrono::Utc>>,
+    password_min_length: Option<usize>,
+    password_context_words: Vec<String>,
+    app_name: Option<String>,
     deferred_error: Option<AuthError>,
     health: Vec<HealthProbe>,
     #[cfg(feature = "email-otp")]
@@ -466,6 +469,37 @@ impl AuthKitBuilder {
     /// a later [`Self::auth_config`]; when both set a floor, the later wins.
     pub fn session_issued_after(mut self, floor: chrono::DateTime<chrono::Utc>) -> Self {
         self.session_issued_after = Some(floor);
+        self
+    }
+
+    /// The fewest characters, counted as Unicode scalar values, a new
+    /// password may have: 8 to 64, default 12. Otherwise [`Self::build`]
+    /// fails with `MISCONFIGURED`. Survives a later [`Self::auth_config`].
+    pub fn password_min_length(mut self, chars: usize) -> Self {
+        self.password_min_length = Some(chars);
+        self
+    }
+
+    /// Words a new password must not be, besides the account's email: the
+    /// product, company or brand names users would reach for. Compared whole
+    /// after case, separators and up to four digits and four symbols at each
+    /// end are set aside. At most 100 words, each of 3 to 64 characters;
+    /// otherwise [`Self::build`] fails with `MISCONFIGURED`. Survives a later
+    /// [`Self::auth_config`].
+    pub fn password_context_words<I, S>(mut self, words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.password_context_words
+            .extend(words.into_iter().map(Into::into));
+        self
+    }
+
+    /// The name users see for the service, which a new password must not be
+    /// either. Survives a later [`Self::auth_config`].
+    pub fn app_name(mut self, name: impl Into<String>) -> Self {
+        self.app_name = Some(name.into());
         self
     }
 
@@ -702,6 +736,29 @@ impl AuthKitBuilder {
         );
 
         let mut auth_config = self.auth_config;
+        if let Some(chars) = self.password_min_length {
+            auth_config.password_policy = auth_config
+                .password_policy
+                .with_min_chars(chars)
+                .map_err(|_| {
+                    misconfigured(
+                        "password minimum length (SDK_AUTH_PASSWORD_MIN_LENGTH) must be 8 to 64",
+                    )
+                })?;
+        }
+        if !self.password_context_words.is_empty() {
+            auth_config.password_policy = auth_config
+                .password_policy
+                .with_context_words(&self.password_context_words)
+                .map_err(|_| {
+                    misconfigured(
+                        "password context words (SDK_AUTH_PASSWORD_CONTEXT_WORDS): at most 100, each of 3 to 64 characters",
+                    )
+                })?;
+        }
+        if let Some(name) = &self.app_name {
+            auth_config.password_policy = auth_config.password_policy.with_app_name(name);
+        }
         if let Some(floor) = self.session_issued_after {
             auth_config.session_issued_after = Some(
                 auth_config

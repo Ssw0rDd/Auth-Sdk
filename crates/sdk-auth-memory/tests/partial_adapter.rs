@@ -207,6 +207,15 @@ impl<const LOGIN: bool> ChallengeStore for Partial<LOGIN> {
         ChallengeStore::reset_password(&*self.0, realm_id, digest, new_password_hash, now, event)
             .await
     }
+
+    async fn find_password_reset_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        ChallengeStore::find_password_reset_owner(&*self.0, realm_id, digest, now).await
+    }
 }
 
 #[async_trait]
