@@ -107,6 +107,26 @@ scripts\test-services.ps1 down
 - **Windows:** use `-j 2` for test builds. Linking several large test binaries at
   once is disk-bound.
 
+## Dev container
+
+`.devcontainer/` gives VS Code (Dev Containers) the whole
+toolchain without installing anything on the host: Rust 1.97.1 with clippy,
+rustfmt and the wasm target, Node 22 with npm 11.16.0, OpenSSL development
+files, `psql` and `redis-cli`, and the extensions from `.vscode/extensions.json`.
+Base images are pinned by digest. It reuses `docker-compose.test.yml`, so
+PostgreSQL and Redis are the same disposable services as above, published on
+`127.0.0.1:5433` and `127.0.0.1:6380`; inside the container both answer on
+`127.0.0.1` (the SDK accepts plaintext database connections only to loopback),
+and the test-only variables `SDK_AUTH_TEST_POSTGRES_URL`, `SDK_AUTH_TEST_REDIS_URL`
+and `SDK_AUTH_REQUIRE_SERVICES=1` are already set. Their credentials are the
+throwaway ones of `docker-compose.test.yml`: never use them anywhere else.
+
+Open the folder and choose "Reopen in Container". `npm ci --ignore-scripts`
+runs on creation. The cargo registry and build output live in named volumes,
+not in the bind-mounted clone. It needs Docker Compose 2.24 or later. When
+ports 5433 or 6380 are taken (for example by `scripts/test-services.sh`), set
+`SDK_AUTH_DEV_POSTGRES_PORT` and `SDK_AUTH_DEV_REDIS_PORT` before opening it.
+
 ## SQLite developer loop
 
 SQLite needs no external service. The adapter tests run with the default

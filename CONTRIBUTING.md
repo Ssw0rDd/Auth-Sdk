@@ -19,6 +19,10 @@ cp .env.example .env
 npm ci --ignore-scripts    # exact versions from package-lock.json, as in CI
 ```
 
+No local toolchain? Open the folder in the dev container (`.devcontainer/`): Rust,
+Node, OpenSSL headers, PostgreSQL and Redis come ready, with the test variables
+set. See [Local development](docs/LOCAL_DEVELOPMENT.md#dev-container).
+
 Never commit `.env`, vault/BFF keys, OAuth secrets, real tokens, or production
 database URLs. See `.gitignore` and `.env.example`.
 

@@ -1,6 +1,8 @@
 [advisories]
 # This is the only advisory exception list: CI and the weekly security job
-# both run `cargo deny check`; nothing passes --ignore on the command line.
+# both run `cargo deny check`; `cargo audit` (scripts/ci/audit-bin.sh and the
+# advisories workflow) reads the same `ignore` list from this file, and nothing
+# else passes --ignore on a command line.
 #
 # RISK-001 (RUSTSEC-2023-0071, Marvin timing attack on RSA decryption and
 # signing). rsa 0.9.10 arrives only through openidconnect 4.1.0 (still on

@@ -153,6 +153,17 @@ debug = false
 [profile.dev.package.argon2]
 opt-level = 2
 
+# The PostgreSQL password handshake (SCRAM-SHA-256: sqlx's hmac and sha2) runs
+# on every test connection. At opt-level 2 the PostgreSQL suites run 7 to 20 %
+# faster (medians of 4 runs: full_contract 9.1 s -> 7.2 s, model_contract
+# 1.95 s -> 1.69 s, password_reset_mfa 4.3 s -> 4.0 s). Dev and test profiles
+# only; release is unchanged.
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.hmac]
+opt-level = 2
+
 [profile.dev.package.blake3]
 opt-level = 1
 
