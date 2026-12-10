@@ -1172,7 +1172,7 @@ export function createAuthBffRuntime(config: AuthBffConfig): AuthBffRuntime {
         response = unavailable(error)
       }
       if (resolved.hsts) response.headers.set('strict-transport-security', resolved.hsts)
-      emitObservation(resolved, request, response, startedAt)
+      await emitObservation(resolved, request, response, startedAt)
       return response
     },
     resolve: (request) => resolveForServer(resolved, request),
@@ -2715,23 +2715,26 @@ function resolveConfig(config: AuthBffConfig): ResolvedConfig {
   }
 }
 
-function emitObservation(
+async function emitObservation(
   config: ResolvedConfig,
   request: Request,
   response: Response,
   startedAt: number,
-): void {
+): Promise<void> {
   if (config.observe === undefined) return
-  let pathname = 'invalid-url'
+  const durationMs = Math.max(0, performance.now() - startedAt)
+  let operation = 'unmatched'
   try {
-    pathname = new URL(request.url).pathname
+    // Loaded on first use: hosts without `observe` never pay for the route table.
+    const { observedOperation } = await import('./observe-route.js')
+    operation = observedOperation(config.basePath, request.method, new URL(request.url).pathname)
   } catch {
     // The bounded fallback contains no attacker-controlled request data.
   }
   const guardUnavailable = GUARD_UNAVAILABLE.get(request)
   const event: Readonly<AuthBffObservation> = Object.freeze({
     ...(guardUnavailable === undefined ? {} : { guardUnavailable: Object.freeze([...guardUnavailable]) }),
-    operation: `${request.method} ${pathname}`,
+    operation,
     outcome:
       response.status === 429
         ? 'rate_limited'
@@ -2741,7 +2744,7 @@ function emitObservation(
             ? 'rejected'
             : 'success',
     status: response.status,
-    durationMs: Math.max(0, performance.now() - startedAt),
+    durationMs,
   })
   try {
     void Promise.resolve(config.observe(event)).catch(() => {})

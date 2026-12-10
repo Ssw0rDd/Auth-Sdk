@@ -166,6 +166,29 @@ passa para `password_rejected`.
 
 Veja [CONFIGURATION.md](CONFIGURATION.md#breached-password-check).
 
+## `observe.operation` com o modelo da rota
+
+**O que muda.** No BFF TypeScript, o campo `operation` do evento de `observe`
+deixa de levar o caminho cru e passa a ser o modelo da rota, com o método:
+`POST /auth/password`, `GET /auth/session` e, nas rotas de provedor,
+`POST /auth/oauth/{provider}/start` ou `GET /auth/oauth/{provider}/callback`
+(o mesmo valor para qualquer provedor). O que o BFF não serve, seja caminho
+desconhecido, método que a rota não aceita ou um método inventado, vira
+`unmatched`. O prefixo é o `basePath` configurado.
+
+**Por quê.** O caminho cru era texto escolhido por quem faz a requisição:
+usado como rótulo de métrica, dava cardinalidade ilimitada e deixava um
+atacante escrever na sua série.
+
+**Quem é afetado e o que fazer.** Quem usa `operation` como rótulo ou filtro:
+
+- séries por provedor (`/auth/oauth/google/start`) viram uma só com
+  `{provider}`; se precisa do provedor, leia-o do seu próprio contexto;
+- caminhos de sondagem e rotas com método errado (405) agora aparecem como
+  `unmatched`: alerte sobre o volume de `unmatched`, não sobre cada caminho;
+- o evento é emitido do mesmo jeito; o primeiro pode sair uns milissegundos
+  depois, porque a tabela de rotas carrega sob demanda.
+
 ## Pacotes menores (divisão em chunks)
 
 Os pacotes TypeScript ficaram menores no carregamento inicial; nenhuma

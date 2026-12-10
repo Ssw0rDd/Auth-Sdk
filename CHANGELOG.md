@@ -12,6 +12,12 @@ each one below has upgrade steps in
 
 ### Breaking
 
+- `@sdk-auth/bff`: `observe`'s `operation` is the route model, not the raw
+  path: `POST /auth/password`, and `GET /auth/oauth/{provider}/callback` for any
+  provider name. A path or method the BFF does not serve is `unmatched`, so the
+  value is a closed set and safe as a metrics label (before, a probe's own text
+  became a label). Dashboards keyed on a provider-specific OAuth path or on a
+  junk path need updating.
 - A refused new password answers `400` with
   `{"error":"password_rejected","reason":"<reason>"}` from the BFF, `reason`
   being `too_short`, `too_long`, `pattern`, `too_common`, `context` or
