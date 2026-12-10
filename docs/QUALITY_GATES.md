@@ -463,10 +463,11 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
     - recusa em produção sem opt-in;
     - pega subclasse e cópia de outra instalação pela marca;
     - `NODE_ENV=production` recusa até com origem localhost;
-    - `NODE_ENV` ausente, ou com outra grafia (`Production`, `prod`,
-      `staging`), conta como produção com origem pública `https`, e não com
-      origem local nem com um nome parecido (`localhost.evil.com`,
-      `127.0.0.1.nip.io`);
+    - `NODE_ENV` ausente, `prod`, `staging` ou outro valor conta como
+      produção numa origem pública `https`, inclusive num nome parecido com
+      local (`localhost.evil.com`, `127.0.0.1.nip.io`), e não numa origem
+      local; `Production`, `PRODUCTION` e ` production ` valem como
+      `production`;
     - `NODE_ENV` `development` ou `test` aceita, mesmo com origem pública;
     - runtime sem `process` (borda) conta como `NODE_ENV` ausente;
     - `NODE_ENV` ilegível (`process.env` que lança) conta como ausente;
@@ -533,6 +534,29 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
     (`a_flow_clock_behind_is_unavailable_not_rejected`) e o BFF:
     `index.test.ts` e `node.test.ts` ("clock behind": `503`, Flow intacto,
     erro nativo repassado sem virar rejeição).
+- **PostgreSQL, Redis e loaders nativos:**
+  - `sdk-auth-postgres/src/config.rs`:
+    `plaintext_requires_every_host_override_to_be_loopback`,
+    `plaintext_judges_pghostaddr_as_sqlx_reads_it`,
+    `plaintext_options_dial_the_judged_address`,
+    `sqlx_dials_the_query_overrides` e
+    `pghostaddr_changed_during_the_parse_is_refused`;
+  - `sdk-auth-migrate`: `plaintext_target_follows_the_adapter_loopback_rule`;
+  - `sdk-auth-postgres/src/url_query.rs`:
+    `nothing_pasted_into_the_query_is_repeated`,
+    `an_unknown_key_is_reported_by_position_only`,
+    `unsupported_keys_are_refused_by_name`,
+    `sqlx_logs_the_value_of_a_key_it_does_not_read` e
+    `sqlx_reads_every_accepted_key`;
+  - `sdk-auth-postgres/src/pgpass.rs`:
+    `a_pgpass_line_sqlx_would_log_refuses_the_configuration` e
+    `a_log_only_application_keeps_tracing_events_after_connect_options`;
+  - `sdk-auth-redis/src/lib.rs` e `sdk-auth-axum/src/redis_store.rs`:
+    `url_fragments_are_refused`, `the_transport_comes_from_the_validated_url`
+    e `only_the_protocol_query_parameter_is_accepted`;
+  - `crates/sdk-auth-node/test/no-platform-requires.cjs`,
+    `loader-specifiers.cjs` e `exports.cjs`, e o `exports.cjs` do
+    `@sdk-auth/oauth-node`.
 
 TypeScript: BFF com 170 testes em 5 arquivos, todos passando; `tsc` limpo;
 pentest com 15; `conformance:check` limpo. O chunk principal do BFF fica em
@@ -543,6 +567,10 @@ cargo test -p sdk-auth-crypto -p sdk-auth -p sdk-auth-oauth -p sdk-auth-axum -p 
 cargo test -p sdk-auth-testing --test auth_contract --test session_contract
 cargo test -p sdk-auth-core -p sdk-auth-postgres --lib
 cargo test -p sdk-auth-testing --test flow_clock_skew_contract --test flow_clock_skew_log
+cargo test -p sdk-auth-migrate
+cargo test -p sdk-auth-axum --features redis
+npm test --workspace @sdk-auth/node
+npm test --workspace @sdk-auth/oauth-node
 SDK_AUTH_REQUIRE_SERVICES=1 cargo test -p sdk-auth-postgres --test full_contract  # com SDK_AUTH_TEST_POSTGRES_URL (CONFIGURATION.md)
 node crates/sdk-auth-node/test/loader.cjs
 npx vitest run   # em packages/bff

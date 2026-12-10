@@ -58,6 +58,10 @@ callers or operators is described, with upgrade steps, in
   `latest_trusted_last_seen_at` do the arithmetic). The built-in stores do; a
   custom store that keeps the 0.8 rule fails the `session_contract` exercise
   `exercise_access_touch_under_skew`.
+- Inputs that the security fixes below now refuse: a Redis URL with a
+  fragment (`MISCONFIGURED`), an IPv6 address with an unbracketed port in
+  `networkHash` (`invalid network address`), and a `verifyWebhook`
+  `toleranceSeconds` outside 0 to 3600 or a non-finite `now()` (`TypeError`).
 
 ### Security
 
@@ -83,7 +87,8 @@ callers or operators is described, with upgrade steps, in
   `[v6]:port`.
 - The Pwned Passwords checker treats an answer without a body, or with a line
   that is not `<35 hex>:<count>`, as an outage (`guardUnavailable`,
-  `onUnavailable: 'reject'` honoured) instead of "not breached".
+  `onUnavailable: 'reject'` honoured) instead of "not breached". The answer
+  is read as a stream and cut at 2 MB; a longer one is an outage too.
 - A human-check memory that cannot record a rate limit is reported as
   `guardUnavailable: ['human_verification']`.
 - The BFF warns once when in-memory stores run on a public https origin with
@@ -95,9 +100,14 @@ callers or operators is described, with upgrade steps, in
   switch the timestamp check off.
 - `RateLimitedError` and `ServiceBusyError` give `Retry-After: 1` for a
   non-finite value instead of `NaN`.
+- Dependencies: quinn-proto 0.11.19 (RUSTSEC-2026-0523, RUSTSEC-2026-0524),
+  quinn-udp 0.5.16 (RUSTSEC-2026-0538) and rustix 1.1.6 (RUSTSEC-2026-0486);
+  serde 1.0.229 (yanked) is replaced by 1.0.230. `cargo audit` lists only the
+  two `deny.toml` exceptions.
 - Supply chain: the server binary is built with `cargo auditable`, so it
-  carries its dependency list (`cargo audit bin`, Trivy and Syft read it). CI
-  scans the image with Trivy, failing on fixable HIGH or CRITICAL
+  carries its dependency list (`cargo audit bin`, Trivy and Syft read it), on
+  a distroless cc-debian13 base pinned by digest. CI scans the image with
+  Trivy, failing on fixable HIGH or CRITICAL
   vulnerabilities and on secrets, and uploads CycloneDX and SPDX SBOMs; both
   tools are pinned by version and SHA-256. `release.yml` builds the
   TypeScript packages explicitly, packs them with `npm pack --ignore-scripts`,

@@ -100,7 +100,7 @@ openssl rand -base64 32
 | `SDK_AUTH_BFF_KEY_B64` | AES-256-GCM key for encrypted BFF stores. |
 | `SDK_AUTH_BFF_KEY_ID` | Active BFF keyring id (e.g. `bff-2026-08`). |
 | `SDK_AUTH_BFF_INDEX_KEY_B64` | `indexKey` of `createEncryptedBffStores`: HMAC that turns cookie values and OAuth state into storage keys. Not rotated with the BFF keys; changing it signs every browser out once. |
-| `SDK_AUTH_NETWORK_HASH_KEY_B64` | Key for `networkHash(address, key)` in the BFF `device` hook, so raw client addresses are never stored. |
+| `SDK_AUTH_NETWORK_HASH_KEY_B64` | Key for `networkHash(address, key)` in the BFF `device` hook, so raw client addresses are never stored. Required by `sdk-auth-server` unless the public origin is `http` on loopback (development). |
 | `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | Keys BLAKE3 fingerprints so rate-limit keys are not plain PII. |
 | `SDK_AUTH_EMAIL_OTP_KEY_B64` | Dedicated keyed-digest pepper for eight-digit email OTP values. (Older docs called it `SDK_AUTH_EMAIL_OTP_PEPPER_B64`; the SDK always read `SDK_AUTH_EMAIL_OTP_KEY_B64`.) |
 | `SDK_AUTH_RETIRED_VAULT_KEY_B64` / `SDK_AUTH_RETIRED_VAULT_KEY_ID` | Previous vault key, kept until `rewrap_mfa_secrets` finishes. |
@@ -127,6 +127,8 @@ prints the `*_FILE` lines, an alternative to `openssl rand`. The
 | `SDK_AUTH_BASE_PATH` | Mount point of the browser routes, default `/auth`. |
 | `SDK_AUTH_TOTP_ISSUER` | Name authenticator apps show next to the TOTP codes, 1 to 80 characters. Default: the host of `SDK_AUTH_PUBLIC_ORIGIN`. |
 | `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://localhost` origin (development). |
+| `SDK_AUTH_HSTS_MAX_AGE_SECONDS` | 0 to 63072000 (two years), default one year. `max-age` of `Strict-Transport-Security`, sent only for an `https`, non-loopback public origin and never with `preload`; `0` turns it off. |
+| `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS` | `1` adds `includeSubDomains`. Set it only when every subdomain serves HTTPS. |
 | `SDK_AUTH_TRUSTED_PROXY_HOPS` | `0`–`8`: proxies in front that append to `X-Forwarded-For`. The client address is that many entries from the right; `0` uses the TCP peer. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_URL` / `SDK_AUTH_DELIVERY_WEBHOOK_SECRET` | Signed (Standard Webhooks) receiver of verification and reset links. Without it, sign-up, verification and reset answer `404`. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://127.0.0.1` or `http://[::1]` receiver (local mail catcher). Development only. |
@@ -142,8 +144,11 @@ stored browser state.
 
 With the `tokio` feature (on in the default `AuthKit`), Argon2 runs on Tokio's
 blocking pool, at most one hash per CPU at a time (minimum 2). Each hash holds
-~19 MiB, so the cap bounds hashing memory under a burst of logins; extra
-logins wait in a queue without holding a thread.
+~19 MiB, so the cap bounds hashing memory under a burst of logins. Extra
+logins wait without holding a thread, up to `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`
+(100 to 30000, default 2000 ms), then fail with the retryable `POOL_EXHAUSTED`
+(`503` with `Retry-After: 1`). `SDK_AUTH_MAX_CONCURRENT_HASHES` (1 to 256)
+sets the cap from the environment.
 
 - `AuthKitBuilder::max_concurrent_hashes(n)` changes the cap.
 - `AuthKitBuilder::offload_hashing(false)` hashes inline on the calling task.
@@ -155,6 +160,11 @@ logins wait in a queue without holding a thread.
 Configured in host code when calling `createAuthBff` / store factories:
 
 - `publicOrigin` — same rules as `SDK_AUTH_PUBLIC_ORIGIN`
+- `hsts` — `false`, or `{ maxAgeSeconds, includeSubDomains }`: the
+  `Strict-Transport-Security` header for an `https`, non-local public origin
+  (default one year, no `preload`)
+- `allowInMemoryStoresInProduction` — accepts the in-memory stores in
+  production; off by default (see [MIGRATION-0.9.md](MIGRATION-0.9.md))
 - `passkeyRpId` — RP ID durável; use explicitamente quando for um domínio pai
 - `device(request)` — callback do host que fornece `networkHash` (use o helper
   `networkHash(endereço, chave)`, HMAC-SHA256) e user-agent limitado. Vale para
@@ -239,6 +249,7 @@ Cada limite é um `LoginAttemptPolicy` (`max_failures`, `window`, `lockout`,
 |---|---|---|
 | `session_idle_timeout` | `None` | Encerra a sessão sem uso por esse tempo. O access token é recusado e o refresh devolve `TokenExpired`. Deve ser ao menos 2 × `session_touch_interval` |
 | `session_touch_interval` | 60 s | Intervalo mínimo entre duas gravações de `last_seen_at`. Uma rajada de requisições grava uma vez |
+| `session_issued_after` | `None` | Piso de sessão: sessões criadas antes desse instante são recusadas na validação e no refresh, mesmo ativas no banco. No ambiente, `SDK_AUTH_SESSION_ISSUED_AFTER` (RFC 3339, no máximo 5 min no futuro). Depois de restaurar um backup, use o horário do restore |
 | `refresh_reuse_grace` | `None` | Janela (até 60 s) em que o cliente pode repetir um refresh cuja resposta se perdeu. Só vale se o token emitido no lugar nunca foi usado, e esse token é aposentado. Fora dela, o segundo uso é reuso e revoga a sessão |
 
 ### Ciclo de vida da conta

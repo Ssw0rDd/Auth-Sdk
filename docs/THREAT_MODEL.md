@@ -170,8 +170,9 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `#insecure`. Fragmento, `valkey`, `valkeys` e esquemas de socket Unix
   continuam recusados, e a query só aceita `protocol` (o crate lê o banco só
   do caminho, então `?db=` abria o banco 0).
-  Prova: `url_fragments_are_refused` e
-  `the_transport_comes_from_the_validated_url`, em
+  Prova: `url_fragments_are_refused`,
+  `the_transport_comes_from_the_validated_url` e
+  `only_the_protocol_query_parameter_is_accepted`, em
   `sdk-auth-redis/src/lib.rs` e em `sdk-auth-axum/src/redis_store.rs`.
 - **Loaders nativos sem pacote de plataforma.** O `index.js` que o napi gera
   para os dois pacotes nativos tentava `@sdk-auth/<pacote>-<plataforma>` em

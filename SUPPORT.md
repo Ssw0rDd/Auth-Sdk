@@ -26,4 +26,4 @@ See the [security policy](SECURITY.md) for scope and response targets.
 
 ## Status
 
-SDK-Auth `0.8.0` is an alpha and is not published yet. Support is best-effort and has no SLA.
+SDK-Auth `0.9.0` is an alpha and is not published yet. Support is best-effort and has no SLA.
