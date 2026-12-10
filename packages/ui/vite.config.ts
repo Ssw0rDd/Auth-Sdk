@@ -7,6 +7,13 @@ export default defineConfig({
       entry: {
         index: 'src/index.ts',
         react: 'src/react.ts',
+        identities: 'src/identities.ts',
+        'identities-react': 'src/identities-react.ts',
+        link: 'src/link.ts',
+        'link-react': 'src/link-react.ts',
+        entry: 'src/entry.ts',
+        'entry-react': 'src/entry-react.ts',
+        theme: 'src/theme.css',
       },
       formats: ['es'],
     },

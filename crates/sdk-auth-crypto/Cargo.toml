@@ -2,6 +2,8 @@
 name = "sdk-auth-crypto"
 description = "Password hashing and opaque token primitives for SDK-Auth"
 version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,10 +16,18 @@ base64.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
 rand_core.workspace = true
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.6.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.6.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.8.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.8.0" }
 subtle.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
 zeroize.workspace = true
+
+[features]
+# `OffloadedPasswordEngine`: Argon2 off Tokio worker threads.
+tokio = ["dep:tokio"]
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

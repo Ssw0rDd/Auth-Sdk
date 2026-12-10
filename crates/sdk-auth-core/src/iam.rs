@@ -1,12 +1,13 @@
 //! IAM control-plane orchestration and credential-bound authorization.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_authorization::{
-    ApiKey, AuthorizationGrant, CredentialKind, MAX_SCOPES_PER_API_KEY, PermissionDefinition,
-    PermissionKey, PrincipalId, Role, RoleKey, ServiceAccount, is_allowed, normalize_permissions,
+    ApiKey, AuthorizationGrant, CredentialKind, MAX_PERMISSIONS_PER_ROLE, MAX_SCOPES_PER_API_KEY,
+    PermissionDefinition, PermissionKey, PrincipalId, Role, RoleKey, ServiceAccount, is_allowed,
+    normalize_permissions,
 };
 use sdk_auth_crypto::{ParsedApiKey, TokenDigest, TokenGenerator, generate_api_key, parse_api_key};
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -90,6 +91,45 @@ impl IamAdminProof {
     pub const fn realm_id(&self) -> RealmId {
         self.realm_id
     }
+}
+
+/// One desired application permission in an idempotent role reconciliation.
+#[derive(Debug, Clone)]
+pub struct ApplicationPermissionSpec {
+    /// Immutable canonical `resource:action` key.
+    pub key: PermissionKey,
+    /// Human-readable catalog description used when the key is first created.
+    pub description: String,
+}
+
+/// Desired application role, permission grants and principal assignment.
+///
+/// Reconciliation is intentionally one administrative intent authorized by
+/// one fresh human proof. Each durable sub-mutation remains independently
+/// permission-checked and audited, and the operation is safe to retry after a
+/// partial infrastructure failure.
+#[derive(Debug, Clone)]
+pub struct ReconcileApplicationRole {
+    /// Stable non-reserved role key.
+    pub role_key: RoleKey,
+    /// Human-readable role name used when the role is first created.
+    pub name: String,
+    /// Human-readable role description used when first created.
+    pub description: String,
+    /// Exact desired grants. Duplicate keys are rejected.
+    pub permissions: Vec<ApplicationPermissionSpec>,
+    /// Human or service principals that must hold the reconciled role.
+    /// Duplicate or empty batches are rejected before step-up is consumed.
+    pub principals: Vec<PrincipalId>,
+}
+
+/// Public result of an application-role reconciliation.
+#[derive(Debug, Clone)]
+pub struct ReconciledApplicationRole {
+    /// Existing or newly created role.
+    pub role: Role,
+    /// Existing or newly created catalog definitions in request order.
+    pub permissions: Vec<PermissionDefinition>,
 }
 
 /// API-key record passed to trusted persistence adapters.
@@ -428,6 +468,193 @@ impl IamService {
                 event: audit_event,
             })
             .await
+    }
+
+    /// Reconciles one application role with one fresh administrative proof.
+    ///
+    /// This is additive and idempotent: it never disables permissions, removes
+    /// grants, changes immutable catalog descriptions, or edits reserved roles.
+    /// A retry after a partial failure converges on the same role and grants.
+    pub async fn reconcile_application_role(
+        &self,
+        admin: IamAdminProof,
+        desired: ReconcileApplicationRole,
+    ) -> Result<ReconciledApplicationRole, AuthError> {
+        if desired.permissions.is_empty()
+            || desired.permissions.len() > MAX_PERMISSIONS_PER_ROLE
+            || desired.principals.is_empty()
+            || desired.principals.len() > 1_000
+            || desired
+                .permissions
+                .iter()
+                .any(|permission| permission.description.trim().is_empty())
+        {
+            return Err(AuthError::invalid_input());
+        }
+        let mut unique_principals = HashSet::with_capacity(desired.principals.len());
+        if !desired
+            .principals
+            .iter()
+            .all(|principal| unique_principals.insert(*principal))
+        {
+            return Err(AuthError::invalid_input());
+        }
+        let mut unique = HashSet::with_capacity(desired.permissions.len());
+        if !desired
+            .permissions
+            .iter()
+            .all(|permission| unique.insert(permission.key.as_str()))
+        {
+            return Err(AuthError::invalid_input());
+        }
+
+        let actor = self.step_up(&admin).await?;
+        // Check the complete authority set before the first durable write.
+        for required in [PERMISSION_CATALOG_MANAGE, ROLE_MANAGE, ASSIGNMENT_MANAGE] {
+            self.require_actor_permission(admin.realm_id, actor, required)
+                .await?;
+        }
+
+        let mut catalog = self.store.list_permissions(admin.realm_id).await?;
+        let mut resolved = Vec::with_capacity(desired.permissions.len());
+        for specification in desired.permissions {
+            if let Some(existing) = catalog
+                .iter()
+                .find(|permission| permission.key() == &specification.key)
+                .cloned()
+            {
+                if !existing.enabled() {
+                    return Err(AuthError::new(
+                        ErrorCode::Conflict,
+                        "application permission is disabled",
+                        false,
+                    ));
+                }
+                resolved.push(existing);
+                continue;
+            }
+            let now = self.clock.now();
+            let permission = PermissionDefinition::from_parts(
+                admin.realm_id,
+                PermissionId::new(),
+                specification.key,
+                specification.description,
+                true,
+                now,
+                now,
+            )?;
+            self.store
+                .create_permission(CreatePermission {
+                    actor_user_id: actor,
+                    required_permission: permission_key(PERMISSION_CATALOG_MANAGE)?,
+                    permission: permission.clone(),
+                    event: iam_event(
+                        admin.realm_id,
+                        actor,
+                        AuthEventKind::IamPermissionChanged,
+                        "created",
+                        permission.id(),
+                        now,
+                    ),
+                })
+                .await?;
+            catalog.push(permission.clone());
+            resolved.push(permission);
+        }
+
+        let existing_role = self
+            .store
+            .list_roles(admin.realm_id)
+            .await?
+            .into_iter()
+            .find(|role| role.key() == &desired.role_key);
+        let role = if let Some(role) = existing_role {
+            if role.reserved() || !role.enabled() {
+                return Err(AuthError::new(
+                    ErrorCode::Conflict,
+                    "application role is reserved or disabled",
+                    false,
+                ));
+            }
+            role
+        } else {
+            let now = self.clock.now();
+            let role = Role::from_parts(
+                admin.realm_id,
+                RoleId::new(),
+                desired.role_key,
+                desired.name,
+                desired.description,
+                false,
+                true,
+                now,
+                now,
+            )?;
+            self.store
+                .create_role(CreateRole {
+                    actor_user_id: actor,
+                    required_permission: permission_key(ROLE_MANAGE)?,
+                    role: role.clone(),
+                    event: iam_event(
+                        admin.realm_id,
+                        actor,
+                        AuthEventKind::IamRoleChanged,
+                        "created",
+                        role.id(),
+                        now,
+                    ),
+                })
+                .await?;
+            role
+        };
+
+        for permission in &resolved {
+            let now = self.clock.now();
+            self.store
+                .set_role_permission(
+                    admin.realm_id,
+                    actor,
+                    permission_key(ROLE_MANAGE)?,
+                    role.id(),
+                    permission.id(),
+                    true,
+                    iam_event(
+                        admin.realm_id,
+                        actor,
+                        AuthEventKind::IamRoleChanged,
+                        "permission_granted",
+                        role.id(),
+                        now,
+                    ),
+                )
+                .await?;
+        }
+        for principal in desired.principals {
+            let now = self.clock.now();
+            self.store
+                .set_principal_role(
+                    admin.realm_id,
+                    actor,
+                    permission_key(ASSIGNMENT_MANAGE)?,
+                    principal,
+                    role.id(),
+                    true,
+                    iam_event(
+                        admin.realm_id,
+                        actor,
+                        AuthEventKind::IamAssignmentChanged,
+                        "granted",
+                        role.id(),
+                        now,
+                    ),
+                )
+                .await?;
+        }
+
+        Ok(ReconciledApplicationRole {
+            role,
+            permissions: resolved,
+        })
     }
 
     /// Registers one immutable catalog key.

@@ -1,0 +1,90 @@
+//! Responses shared by every route: the security headers and error bodies of
+//! `docs/openapi/bff.yaml`, identical to the TypeScript BFF's.
+
+use axum::body::Body;
+use axum::http::header::{
+    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, REFERRER_POLICY,
+    RETRY_AFTER, VARY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::Response;
+use serde::Serialize;
+
+const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
+    HeaderName::from_static("cross-origin-resource-policy");
+
+/// Adds the headers every auth response carries: never cached, never framed,
+/// never sniffed, never sent with a referrer.
+pub fn security_headers(headers: &mut HeaderMap) {
+    for (name, value) in [
+        (CACHE_CONTROL, "no-store, max-age=0"),
+        (
+            CONTENT_SECURITY_POLICY,
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+        (CROSS_ORIGIN_RESOURCE_POLICY, "same-origin"),
+        (PRAGMA, "no-cache"),
+        (REFERRER_POLICY, "no-referrer"),
+        (VARY, "Origin, Sec-Fetch-Site"),
+        (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (X_FRAME_OPTIONS, "DENY"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+}
+
+fn response(status: StatusCode, body: Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    security_headers(response.headers_mut());
+    response
+}
+
+/// JSON body with the security headers.
+pub fn json<T: Serialize>(status: StatusCode, body: &T) -> Response {
+    match serde_json::to_vec(body) {
+        Ok(bytes) => {
+            let mut response = response(status, Body::from(bytes));
+            response.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            response
+        }
+        Err(_) => problem(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
+    }
+}
+
+/// Empty body (`204`, `202` without detail).
+pub(crate) fn empty(status: StatusCode) -> Response {
+    response(status, Body::empty())
+}
+
+#[derive(Serialize)]
+struct Problem {
+    error: &'static str,
+}
+
+/// `{"error": code}`, the only error shape of the browser contract.
+pub fn problem(status: StatusCode, code: &'static str) -> Response {
+    json(status, &Problem { error: code })
+}
+
+/// `429 rate_limited` with `Retry-After`.
+pub(crate) fn rate_limited(retry_after_seconds: u64) -> Response {
+    let mut response = problem(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    response.headers_mut().insert(
+        RETRY_AFTER,
+        HeaderValue::from(retry_after_seconds.clamp(1, 3_600)),
+    );
+    response
+}
+
+/// `405 method_not_allowed` with `Allow`.
+pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
+    let mut response = problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    response
+        .headers_mut()
+        .insert(ALLOW, HeaderValue::from_static(allow));
+    response
+}

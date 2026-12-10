@@ -1,10 +1,17 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+import { SealedRecordUnreadableError, assertAuthFlowBindingUpdate } from './index'
 import type {
+  AuthFlowBindingTransaction,
   BrowserSessionStore,
   OAuthTransactionStore,
   PendingFlowStore,
+  StoredAuthFlowBinding,
   StoredBrowserSession,
   StoredOAuthTransaction,
   StoredPendingFlow,
+  StoredTrustedDevice,
+  TrustedDeviceStore,
 } from './index'
 
 /**
@@ -27,20 +34,76 @@ export interface EncryptedBffStoresOptions {
   activeKeyId: string
   /** Active and retained 32-byte AES-256 keys, normally loaded from KMS/secret storage. */
   keys: Readonly<Record<string, Uint8Array>>
+  /**
+   * 32-byte HMAC key that turns record IDs (cookie values, OAuth state) into
+   * storage keys, so a blob-store listing never reveals a live cookie. Keep it
+   * separate from `keys`: it is not rotated with them, and changing it
+   * orphans every record (browsers sign in again once).
+   */
+  indexKey: Uint8Array
 }
 
 export interface EncryptedBffStores {
   transactions: OAuthTransactionStore
   sessions: BrowserSessionStore
   pendingFlows: PendingFlowStore
+  trustedDevices: TrustedDeviceStore
 }
 
 export interface RedisCommandClient {
   sendCommand(command: string[]): Promise<unknown>
 }
 
+export interface RedisLeaseOptions {
+  leaseTtlMs?: number
+  acquireAttempts?: number
+  acquireDelayMs?: number
+}
+
+type LeaseContext = {
+  protectedKey: string
+  leaseKey: string
+  ownerValue: string
+  lost: boolean
+}
+
+const ACQUIRE_LEASE_SCRIPT =
+  "if redis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2],'NX') then return 1 else return 0 end"
+const RENEW_LEASE_SCRIPT =
+  "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('PEXPIRE',KEYS[1],ARGV[2]) else return 0 end"
+const RELEASE_LEASE_SCRIPT =
+  "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end"
+const GUARDED_SET_SCRIPT =
+  "if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('SET',KEYS[2],ARGV[2],'PXAT',ARGV[3]); return 1 else return 0 end"
+const GUARDED_DELETE_SCRIPT =
+  "if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[2]); return 1 else return 0 end"
+
 /** Redis 7/8 adapter using server-side atomic primitives and absolute TTLs. */
-export function createRedisAtomicBlobStore(client: RedisCommandClient): AtomicBlobStore {
+export function createRedisAtomicBlobStore(
+  client: RedisCommandClient,
+  leaseOptions: RedisLeaseOptions = {},
+): AtomicBlobStore {
+  const leaseTtlMs = boundedInteger(leaseOptions.leaseTtlMs ?? 30_000, 15, 120_000, 'lease TTL')
+  const acquireAttempts = boundedInteger(
+    leaseOptions.acquireAttempts ?? 20,
+    1,
+    1_000,
+    'lease attempts',
+  )
+  const acquireDelayMs = boundedInteger(
+    leaseOptions.acquireDelayMs ?? 10,
+    1,
+    1_000,
+    'lease retry delay',
+  )
+  const renewalIntervalMs = Math.max(5, Math.floor(leaseTtlMs / 3))
+  const leaseStorage = new AsyncLocalStorage<LeaseContext>()
+
+  const activeLease = (key: string): LeaseContext | null => {
+    const context = leaseStorage.getStore()
+    return context?.protectedKey === key ? context : null
+  }
+
   return {
     async putIfAbsent(key, value, expiresAt) {
       const result = await client.sendCommand([
@@ -56,6 +119,25 @@ export function createRedisAtomicBlobStore(client: RedisCommandClient): AtomicBl
       throw new Error('invalid Redis SET NX response')
     },
     async set(key, value, expiresAt) {
+      const lease = activeLease(key)
+      if (lease !== null) {
+        assertLeaseOwned(lease)
+        const result = await client.sendCommand([
+          'EVAL',
+          GUARDED_SET_SCRIPT,
+          '2',
+          lease.leaseKey,
+          key,
+          lease.ownerValue,
+          value,
+          String(expiresAt),
+        ])
+        if (!redisOne(result)) {
+          lease.lost = true
+          throw new Error('session lease lost before write')
+        }
+        return
+      }
       const result = await client.sendCommand(['SET', key, value, 'PXAT', String(expiresAt)])
       if (result !== 'OK') throw new Error('invalid Redis SET response')
     },
@@ -66,6 +148,23 @@ export function createRedisAtomicBlobStore(client: RedisCommandClient): AtomicBl
       return redisOptionalString(await client.sendCommand(['GETDEL', key]))
     },
     async delete(key) {
+      const lease = activeLease(key)
+      if (lease !== null) {
+        assertLeaseOwned(lease)
+        const result = await client.sendCommand([
+          'EVAL',
+          GUARDED_DELETE_SCRIPT,
+          '2',
+          lease.leaseKey,
+          key,
+          lease.ownerValue,
+        ])
+        if (!redisOne(result)) {
+          lease.lost = true
+          throw new Error('session lease lost before delete')
+        }
+        return
+      }
       const result = await client.sendCommand(['DEL', key])
       if (typeof result !== 'number' && typeof result !== 'bigint') {
         throw new Error('invalid Redis DEL response')
@@ -73,39 +172,93 @@ export function createRedisAtomicBlobStore(client: RedisCommandClient): AtomicBl
     },
     async runExclusive<T>(key: string, operation: () => Promise<T>): Promise<T> {
       const leaseKey = `${key}:lease`
-      const owner = randomOwner()
+      const ownerValue = randomOwner()
       let acquired = false
-      for (let attempt = 0; attempt < 20; attempt += 1) {
+      for (let attempt = 0; attempt < acquireAttempts; attempt += 1) {
         const result = await client.sendCommand([
-          'SET',
+          'EVAL',
+          ACQUIRE_LEASE_SCRIPT,
+          '1',
           leaseKey,
-          owner,
-          'PX',
-          '30000',
-          'NX',
+          ownerValue,
+          String(leaseTtlMs),
         ])
-        if (result === 'OK') {
+        if (redisOne(result)) {
           acquired = true
           break
         }
-        if (result !== null) throw new Error('invalid Redis lease response')
-        await delay(10)
+        if (result !== 0 && result !== 0n) throw new Error('invalid Redis lease response')
+        await delay(acquireDelayMs)
       }
       if (!acquired) throw new Error('session lease unavailable')
+      const context: LeaseContext = {
+        protectedKey: key,
+        leaseKey,
+        ownerValue,
+        lost: false,
+      }
+      let stopped = false
+      let renewalInFlight = Promise.resolve()
+      const renewal = setInterval(() => {
+        renewalInFlight = renewalInFlight.then(async () => {
+          if (stopped || context.lost) return
+          try {
+            const renewed = await client.sendCommand([
+              'EVAL',
+              RENEW_LEASE_SCRIPT,
+              '1',
+              leaseKey,
+              context.ownerValue,
+              String(leaseTtlMs),
+            ])
+            if (!redisOne(renewed)) context.lost = true
+          } catch {
+            context.lost = true
+          }
+        })
+      }, renewalIntervalMs)
+      renewal.unref()
+      let completed = false
       try {
-        return await operation()
+        const value = await leaseStorage.run(context, operation)
+        assertLeaseOwned(context)
+        completed = true
+        return value
       } finally {
+        stopped = true
+        clearInterval(renewal)
+        await renewalInFlight
         const released = await client.sendCommand([
           'EVAL',
-          "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end",
+          RELEASE_LEASE_SCRIPT,
           '1',
           leaseKey,
-          owner,
+          context.ownerValue,
         ])
-        if (released !== 1 && released !== 1n) throw new Error('session lease expired')
+        if (completed && !redisOne(released)) throw new Error('session lease lost before release')
       }
     },
   }
+}
+
+function assertLeaseOwned(context: LeaseContext): void {
+  if (context.lost) throw new Error('session lease lost')
+}
+
+function redisOne(value: unknown): boolean {
+  return value === 1 || value === 1n
+}
+
+function boundedInteger(
+  value: number,
+  minimum: number,
+  maximum: number,
+  name: string,
+): number {
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`invalid ${name}`)
+  }
+  return value
 }
 
 interface Envelope {
@@ -133,7 +286,20 @@ export function createEncryptedBffStores(options: EncryptedBffStoresOptions): En
     rawKeys.set(keyId, Uint8Array.from(material))
   }
   if (!rawKeys.has(options.activeKeyId)) throw new Error('active encrypted store key is missing')
-  const vault = new AesGcmVault(options.prefix, options.activeKeyId, rawKeys)
+  if (!(options.indexKey instanceof Uint8Array) || options.indexKey.byteLength !== 32) {
+    throw new Error('invalid encrypted store index key')
+  }
+  for (const material of rawKeys.values()) {
+    if (sameBytes(material, options.indexKey)) {
+      throw new Error('index key must differ from every encryption key')
+    }
+  }
+  const vault = new AesGcmVault(
+    options.prefix,
+    options.activeKeyId,
+    rawKeys,
+    Uint8Array.from(options.indexKey),
+  )
 
   const transactions = new EncryptedCollection<StoredOAuthTransaction>(
     options.blobs,
@@ -142,13 +308,36 @@ export function createEncryptedBffStores(options: EncryptedBffStoresOptions): En
   )
   const sessions = new EncryptedCollection<StoredBrowserSession>(options.blobs, vault, 'session')
   const pending = new EncryptedCollection<StoredPendingFlow>(options.blobs, vault, 'pending')
+  const trustedDevices = new EncryptedCollection<StoredTrustedDevice>(
+    options.blobs,
+    vault,
+    'trusted-device',
+  )
 
-  return {
+  const stores: EncryptedBffStores = {
     transactions: {
       async put(state, value) {
         if (!(await transactions.putIfAbsent(state, value))) throw new Error('OAuth state collision')
       },
-      take: (state) => transactions.take(state),
+      take: (state) => transactions.runExclusive(state, async () => {
+        const value = await transactions.get(state)
+        if (value === null) return null
+        await transactions.delete(state)
+        return value
+      }),
+      claim: (state, binding, provider) => transactions.runExclusive(state, async () => {
+        const value = await matchingOAuthTransaction(transactions, state, binding, provider)
+        if (value === null) return null
+        await transactions.delete(state)
+        return value
+      }),
+      settle: (state, binding, provider, operation) => transactions.runExclusive(state, async () => {
+        const value = await matchingOAuthTransaction(transactions, state, binding, provider)
+        if (value === null) return null
+        const result = await operation(value)
+        await transactions.delete(state)
+        return result
+      }),
     },
     sessions: {
       put: (id, value) => sessions.set(id, value),
@@ -162,9 +351,50 @@ export function createEncryptedBffStores(options: EncryptedBffStoresOptions): En
       },
       get: (id) => pending.get(id),
       delete: (id) => pending.delete(id),
+      runExclusive: (id, operation) => pending.runExclusive(id, operation),
+      runAuthFlowExclusive: (id, operation) => pending.runExclusive(id, async () => {
+        let active = true
+        const getBinding = async (): Promise<StoredAuthFlowBinding | null> => {
+          if (!active) throw new Error('auth flow transaction closed')
+          const value = await pending.get(id)
+          if (value !== null && value.kind !== 'auth_flow_binding') {
+            throw new Error('invalid auth flow binding')
+          }
+          return value
+        }
+        const transaction: AuthFlowBindingTransaction = {
+          get: getBinding,
+          save: async (next) => {
+            const current = await getBinding()
+            assertAuthFlowBindingUpdate(current, next)
+            await pending.set(id, next)
+          },
+          delete: async () => {
+            if (await getBinding() !== null) await pending.delete(id)
+          },
+        }
+        try {
+          return await operation(transaction)
+        } finally {
+          active = false
+        }
+      }),
+    },
+    trustedDevices: {
+      put: (id, value) => trustedDevices.set(id, value),
+      get: (id) => trustedDevices.get(id),
+      delete: (id) => trustedDevices.delete(id),
+      runExclusive: (id, operation) => trustedDevices.runExclusive(id, operation),
     },
   }
+  // Lets consumers such as createPasswordResetCode refuse plaintext stores.
+  for (const store of Object.values(stores)) {
+    Object.defineProperty(store, SEALED_STORE, { value: true })
+  }
+  return stores
 }
+
+const SEALED_STORE = Symbol.for('@sdk-auth/bff.sealed-store')
 
 class EncryptedCollection<T extends { expiresAt: number }> {
   readonly #blobs: AtomicBlobStore
@@ -180,7 +410,7 @@ class EncryptedCollection<T extends { expiresAt: number }> {
   async putIfAbsent(id: string, value: T): Promise<boolean> {
     validateRecord(id, value.expiresAt)
     return this.#blobs.putIfAbsent(
-      this.#key(id),
+      await this.#key(id),
       await this.#vault.seal(this.#kind, id, value),
       value.expiresAt,
     )
@@ -189,7 +419,7 @@ class EncryptedCollection<T extends { expiresAt: number }> {
   async set(id: string, value: T): Promise<void> {
     validateRecord(id, value.expiresAt)
     await this.#blobs.set(
-      this.#key(id),
+      await this.#key(id),
       await this.#vault.seal(this.#kind, id, value),
       value.expiresAt,
     )
@@ -197,11 +427,11 @@ class EncryptedCollection<T extends { expiresAt: number }> {
 
   async get(id: string): Promise<T | null> {
     validateRecordId(id)
-    const sealed = await this.#blobs.get(this.#key(id))
+    const sealed = await this.#blobs.get(await this.#key(id))
     if (sealed === null) return null
     const value = await this.#vault.open<T>(this.#kind, id, sealed)
     if (!validExpiry(value)) {
-      await this.#blobs.delete(this.#key(id))
+      await this.#blobs.delete(await this.#key(id))
       return null
     }
     return value
@@ -209,23 +439,23 @@ class EncryptedCollection<T extends { expiresAt: number }> {
 
   async take(id: string): Promise<T | null> {
     validateRecordId(id)
-    const sealed = await this.#blobs.getAndDelete(this.#key(id))
+    const sealed = await this.#blobs.getAndDelete(await this.#key(id))
     if (sealed === null) return null
     const value = await this.#vault.open<T>(this.#kind, id, sealed)
     return validExpiry(value) ? value : null
   }
 
-  delete(id: string): Promise<void> {
+  async delete(id: string): Promise<void> {
     validateRecordId(id)
-    return this.#blobs.delete(this.#key(id))
+    await this.#blobs.delete(await this.#key(id))
   }
 
-  runExclusive<R>(id: string, operation: () => Promise<R>): Promise<R> {
+  async runExclusive<R>(id: string, operation: () => Promise<R>): Promise<R> {
     validateRecordId(id)
-    return this.#blobs.runExclusive(this.#key(id), operation)
+    return this.#blobs.runExclusive(await this.#key(id), operation)
   }
 
-  #key(id: string): string {
+  #key(id: string): Promise<string> {
     return this.#vault.storageKey(this.#kind, id)
   }
 }
@@ -234,10 +464,23 @@ class AesGcmVault {
   readonly #prefix: string
   readonly #activeKeyId: string
   readonly #keys = new Map<string, Promise<CryptoKey>>()
+  readonly #indexKey: Promise<CryptoKey>
 
-  constructor(prefix: string, activeKeyId: string, keys: ReadonlyMap<string, Uint8Array>) {
+  constructor(
+    prefix: string,
+    activeKeyId: string,
+    keys: ReadonlyMap<string, Uint8Array>,
+    indexKey: Uint8Array,
+  ) {
     this.#prefix = prefix
     this.#activeKeyId = activeKeyId
+    this.#indexKey = crypto.subtle.importKey(
+      'raw',
+      ownedBuffer(indexKey),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    )
     for (const [keyId, material] of keys) {
       this.#keys.set(
         keyId,
@@ -249,8 +492,11 @@ class AesGcmVault {
     }
   }
 
-  storageKey(kind: string, id: string): string {
-    return `${this.#prefix}:${kind}:${id}`
+  /** `prefix:kind:HMAC(indexKey, prefix:kind:id)`; the raw ID never reaches the blob store. */
+  async storageKey(kind: string, id: string): Promise<string> {
+    const label = new TextEncoder().encode(`${this.#prefix}:${kind}:${id}`)
+    const tag = await crypto.subtle.sign('HMAC', await this.#indexKey, ownedBuffer(label))
+    return `${this.#prefix}:${kind}:${base64Url(new Uint8Array(tag))}`
   }
 
   async seal(kind: string, id: string, value: unknown): Promise<string> {
@@ -291,7 +537,10 @@ class AesGcmVault {
       )
       return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext)) as T
     } catch {
-      throw new Error('encrypted store decrypt failed')
+      // Tipado de propósito: quem chama precisa distinguir "registro ilegível"
+      // (permanente, encerra a sessão) de "store indisponível" (transitório,
+      // vira 503). Ver SealedRecordUnreadableError em ./index.
+      throw new SealedRecordUnreadableError()
     }
   }
 
@@ -304,6 +553,13 @@ class AesGcmVault {
     if (key === undefined) throw new Error('encrypted store key unavailable')
     return key
   }
+}
+
+function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false
+  let difference = 0
+  for (let index = 0; index < left.byteLength; index += 1) difference |= left[index]! ^ right[index]!
+  return difference === 0
 }
 
 function validateRecord(id: string, expiresAt: number): void {
@@ -366,6 +622,34 @@ function redisOptionalString(value: unknown): string | null {
 function randomOwner(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32))
   return base64Url(bytes)
+}
+
+async function matchingOAuthTransaction(
+  transactions: EncryptedCollection<StoredOAuthTransaction>,
+  state: string,
+  binding: string,
+  provider: string,
+): Promise<StoredOAuthTransaction | null> {
+  const value = await transactions.get(state)
+  if (
+    value === null ||
+    value.provider !== provider ||
+    value.transaction.state !== state ||
+    value.expiresAt <= Date.now() ||
+    !constantTimeTextEqual(value.binding, binding)
+  ) return null
+  return value
+}
+
+function constantTimeTextEqual(left: string, right: string): boolean {
+  const leftBytes = new TextEncoder().encode(left)
+  const rightBytes = new TextEncoder().encode(right)
+  const size = Math.max(leftBytes.length, rightBytes.length)
+  let difference = leftBytes.length ^ rightBytes.length
+  for (let index = 0; index < size; index += 1) {
+    difference |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0)
+  }
+  return difference === 0
 }
 
 function delay(milliseconds: number): Promise<void> {

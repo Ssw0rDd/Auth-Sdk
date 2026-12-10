@@ -1,11 +1,85 @@
 //! Deterministic fixtures shared by SDK-Auth adapter contract tests.
 
+// The contract files below refer to this crate by name, as they do when they
+// are compiled as this crate's own integration tests.
+extern crate self as sdk_auth_testing;
+
 use std::sync::{Arc, Mutex};
+
+/// Contract suites shared by every storage adapter.
+///
+/// Each file under `tests/` is also an integration-test crate of this package,
+/// where it runs its exercises against memory and SQLite. Database adapters
+/// enable the `contracts` feature and call the same `exercise*` functions with
+/// their own store, so they no longer recompile and rerun the memory and SQLite
+/// tests. Lints run in full on the integration-test build; here, helpers used
+/// only by those local tests are unused by design.
+///
+/// The `path` on the module itself makes the child paths relative to
+/// `tests/`. Without it they would be relative to a `src/contracts/`
+/// directory that does not exist: Windows resolves `contracts/../..` by
+/// text, but Linux and macOS need every directory on the way to exist.
+#[cfg(all(feature = "contracts", not(test)))]
+#[allow(
+    dead_code,
+    missing_docs,
+    unused_imports,
+    clippy::duplicate_mod,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc
+)]
+#[path = "../tests"]
+pub mod contracts {
+    #[path = "account_contract.rs"]
+    pub mod account;
+    #[path = "auth_contract.rs"]
+    pub mod auth;
+    #[path = "federation_contract.rs"]
+    pub mod federation;
+    #[path = "flow_contract.rs"]
+    pub mod flow;
+    #[path = "flow_password_contract.rs"]
+    pub mod flow_password;
+    #[path = "iam_contract.rs"]
+    pub mod iam;
+    #[path = "model_contract.rs"]
+    pub mod model;
+    #[path = "passkey_contract.rs"]
+    pub mod passkey;
+    #[path = "password_rehash_race.rs"]
+    pub mod password_rehash;
+    #[path = "session_contract.rs"]
+    pub mod session;
+    #[path = "throttle_contract.rs"]
+    pub mod throttle;
+    #[path = "support/totp.rs"]
+    pub mod totp;
+}
+
+/// Returns a service URL from the environment, or `None` to skip the test.
+///
+/// With `SDK_AUTH_REQUIRE_SERVICES=1` (set by CI and `scripts/test-services`),
+/// a missing variable fails the test instead of letting it pass without
+/// running.
+///
+/// # Panics
+///
+/// When services are required and `variable` is unset or empty.
+#[must_use]
+pub fn service_url(variable: &str) -> Option<String> {
+    let value = std::env::var(variable).ok().filter(|url| !url.is_empty());
+    let required = std::env::var("SDK_AUTH_REQUIRE_SERVICES").is_ok_and(|flag| flag == "1");
+    assert!(
+        value.is_some() || !required,
+        "SDK_AUTH_REQUIRE_SERVICES=1 but {variable} is not set"
+    );
+    value
+}
 
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
 use sdk_auth_core::{
-    AttemptDecision, AuthConfig, AuthService, ChallengeKind, ClaimEventsRequest, Clock, CreateUser,
-    EventStore, IdentityStore, LeasedEventStore, LoginAttemptPolicy, OneTimeChallenge,
+    AttemptDecision, AttemptKey, AuthConfig, AuthService, ChallengeKind, ClaimEventsRequest, Clock,
+    CreateUser, EventStore, IdentityStore, LeasedEventStore, LoginAttemptPolicy, OneTimeChallenge,
     RateLimitStore,
 };
 use sdk_auth_crypto::{
@@ -312,6 +386,73 @@ where
     }
 }
 
+/// Verifies that parallel attempts never get past a limit.
+///
+/// Run it on a multi-threaded runtime: the point is real parallelism inside
+/// the adapter (row locks in SQL, a single script in Redis). Two races:
+///
+/// 1. Every request hits one shared counter: exactly `max_failures` pass.
+/// 2. Every request hits its own counter plus two shared ones, half of them in
+///    the order `[a, b]` and half in `[b, a]`. Nothing deadlocks and the shared
+///    limit still holds.
+pub async fn verify_concurrent_rate_limit_contract(
+    store: Arc<dyn RateLimitStore>,
+) -> Result<(), AuthError> {
+    const RACERS: usize = 32;
+    let limit = usize::try_from(policy().max_failures).map_err(|_| AuthError::invalid_input())?;
+
+    let allowed = race_attempts(&store, RACERS, |_| vec!["shared".to_owned()]).await?;
+    assert_eq!(allowed, limit, "one shared counter");
+
+    let allowed = race_attempts(&store, RACERS, |index| {
+        let (first, second) = if index % 2 == 0 {
+            ("network-a", "network-b")
+        } else {
+            ("network-b", "network-a")
+        };
+        vec![format!("pair-{index}"), first.to_owned(), second.to_owned()]
+    })
+    .await?;
+    assert_eq!(allowed, limit, "overlapping counters in opposite orders");
+    Ok(())
+}
+
+/// Starts `racers` attempts at once in a fresh realm and counts how many pass.
+async fn race_attempts(
+    store: &Arc<dyn RateLimitStore>,
+    racers: usize,
+    subjects: impl Fn(usize) -> Vec<String>,
+) -> Result<usize, AuthError> {
+    let realm_id = RealmId::new();
+    let now = instant(0)?;
+    let start = Arc::new(tokio::sync::Barrier::new(racers));
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..racers {
+        let store = Arc::clone(store);
+        let subjects = subjects(index);
+        let start = Arc::clone(&start);
+        tasks.spawn(async move {
+            start.wait().await;
+            let keys: Vec<AttemptKey<'_>> = subjects
+                .iter()
+                .map(|subject| AttemptKey {
+                    subject,
+                    policy: policy(),
+                })
+                .collect();
+            store.record_attempts(realm_id, &keys, now).await
+        });
+    }
+    let mut allowed = 0;
+    while let Some(joined) = tasks.join_next().await {
+        let decision = joined.map_err(|_| AuthError::storage_unavailable())??;
+        if decision == AttemptDecision::Allowed {
+            allowed += 1;
+        }
+    }
+    Ok(allowed)
+}
+
 fn instant(seconds: i64) -> Result<DateTime<Utc>, AuthError> {
     Utc.timestamp_opt(1_800_000_000 + seconds, 0)
         .single()
@@ -323,6 +464,7 @@ fn policy() -> LoginAttemptPolicy {
         max_failures: 5,
         window: Duration::seconds(60),
         lockout: Duration::seconds(30),
+        progressive: false,
     }
 }
 

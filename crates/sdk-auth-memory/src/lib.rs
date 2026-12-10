@@ -12,26 +12,34 @@ use sdk_auth_authorization::{
     PrincipalId, Role, ServiceAccount,
 };
 use sdk_auth_core::{
-    AccessTokenRecord, ActivateTotp, ApiKeyAuthentication, AttemptDecision, AuditStore,
-    BootstrapIam, ChallengeStore, ClaimEventsRequest, ClaimedEvent, CompleteFederatedLink,
-    CompleteMfaLogin, CompletePasskeyAuthentication, CompletePasskeyRegistration, CreateApiKey,
-    CreatePermission, CreateRole, CreateServiceAccount, CreateSession, CreateTrustedDevice,
-    CreateUser, EventStore, FederatedIdentity, FederatedIdentityKey, FederatedLinkResolution,
-    FederatedRegistrationResolution, FederatedResolution, FederationStore, IamStore, IdentityStore,
-    LeasedEventStore, LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome,
-    MfaEnrollmentOutcome, MfaStore, OneTimeChallenge, OneTimeOutcome, PasskeyAuthenticationOutcome,
+    AccessValidation, AccountStatus, ActivateTotp, ApiKeyAuthentication, AttemptDecision,
+    AttemptKey, AuditStore, AuthFlow, AuthFlowMutation, AuthFlowStore, BootstrapIam,
+    ChallengeStore, ClaimEventsRequest, ClaimedEvent, CompleteEmailChange, CompleteEmailOtp,
+    CompleteFederatedLink, CompleteMfaLogin, CompletePasskeyAuthentication,
+    CompletePasskeyRegistration, CreateApiKey, CreatePermission, CreateRole, CreateServiceAccount,
+    CreateSession, CreateTrustedDevice, CreateUser, DeleteAccount, DisableAccount,
+    EmailChangeChallenge, EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome,
+    EmailOtpLookup, EmailOtpStore, EnableAccount, EventStore, FederatedIdentity,
+    FederatedIdentityKey, FederatedLinkResolution, FederatedRegistrationResolution,
+    FederatedResolution, FederationStore, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
+    FlowBoundPasswordLogin, FlowReceiptOperation, IamStore, IdentityStore, LeasedEventStore,
+    LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore,
+    MutateAuthFlow, OneTimeChallenge, OneTimeOutcome, PasskeyAuthenticationOutcome,
     PasskeyCeremonyKind, PasskeyCeremonyLookup, PasskeyRegistrationOutcome, PasskeyStore,
-    PendingFederatedLink, PendingPasskeyCeremony, PendingTotpEnrollment, RateLimitStore,
-    RefreshRotation, RegisterFederatedUser, RotateApiKey, RotateTrustedLogin, SessionStore,
-    StoredApiKey, StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser,
-    TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore, VerifiedMfaProof,
+    PendingFederatedLink, PendingPasskeyCeremony, PendingTotpEnrollment, PurgeExpired, PurgeReport,
+    RateLimitStore, RefreshRotation, RegisterFederatedUser, RotateApiKey, RotateRefresh,
+    RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword, StoredApiKey,
+    StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasskey,
+    StoredTotpFactor, StoredUser, TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore,
+    UnlinkFederatedIdentity, UnlinkFederatedIdentityResolution, VerifiedManagementProof,
+    VerifiedMfaProof,
 };
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{
-    ApiKeyId, AuditRecord, AuthEvent, AuthenticationMethod, EventId, MfaEnrollmentId, MfaFactorId,
-    OutboxClaimId, Passkey, PasskeyId, PermissionId, RealmId, RoleId, ServiceAccountId, Session,
-    SessionId, TokenFamilyId, TrustedDevice, TrustedDeviceId, UserId,
+    ApiKeyId, AuditActor, AuditRecord, AuthEvent, AuthFlowId, AuthenticationMethod, EventId,
+    MfaEnrollmentId, MfaFactorId, OutboxClaimId, Passkey, PasskeyId, PermissionId, RealmId, RoleId,
+    ServiceAccountId, Session, SessionId, TokenFamilyId, TrustedDevice, TrustedDeviceId, UserId,
 };
 use tokio::sync::Mutex;
 
@@ -57,6 +65,10 @@ impl UnitOfWorkStore for MemoryAuthStore {
 
 #[derive(Default)]
 struct State {
+    password_revisions: HashMap<(RealmId, UserId), u64>,
+    auth_flows: HashMap<(RealmId, AuthFlowId), AuthFlow>,
+    flow_receipts: HashMap<(RealmId, AuthFlowId, FlowReceiptOperation), StoredFlowReceipt>,
+    flow_receipt_tombstones: HashSet<(RealmId, AuthFlowId, FlowReceiptOperation)>,
     users: HashMap<(RealmId, String), StoredUser>,
     user_emails: HashMap<(RealmId, UserId), String>,
     sessions: HashMap<(RealmId, SessionId), SessionRecord>,
@@ -82,15 +94,133 @@ struct State {
     service_accounts: HashMap<(RealmId, ServiceAccountId), ServiceAccount>,
     api_keys: HashMap<(RealmId, ApiKeyId), StoredApiKey>,
     passkeys: HashMap<(RealmId, PasskeyId), StoredPasskey>,
-    passkey_credential_ids: HashMap<Vec<u8>, (RealmId, PasskeyId)>,
+    passkey_credential_ids: HashMap<(RealmId, Vec<u8>), (RealmId, PasskeyId)>,
     passkey_ceremonies: HashMap<(RealmId, TokenDigest), PasskeyCeremonyRecord>,
     federated_identities: HashMap<(RealmId, String, String), FederatedIdentity>,
     federated_links: HashMap<(RealmId, TokenDigest), FederatedLinkRecord>,
+    email_otp_challenges: HashMap<(RealmId, String), EmailOtpRecord>,
+    account_states: HashMap<(RealmId, UserId), AccountStatus>,
+    email_changes: HashMap<(RealmId, TokenDigest), EmailChangeRecord>,
+}
+
+struct EmailChangeRecord {
+    challenge: EmailChangeChallenge,
+    consumed_at: Option<DateTime<Utc>>,
+}
+
+fn is_disabled(state: &State, realm_id: RealmId, user_id: UserId) -> bool {
+    state
+        .account_states
+        .get(&(realm_id, user_id))
+        .is_some_and(|status| status.disabled_at.is_some())
+}
+
+/// Ends every way the account could still sign in or recover: sessions,
+/// trusted devices and pending one-time challenges.
+fn end_account_access(state: &mut State, realm_id: RealmId, user_id: UserId, now: DateTime<Utc>) {
+    for ((realm, _), record) in &mut state.sessions {
+        if *realm == realm_id && record.session.user_id == user_id {
+            record.session.revoked_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), device) in &mut state.trusted_devices {
+        if *realm == realm_id && device.user_id == user_id {
+            device.revoked_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _, _), record) in &mut state.challenges {
+        if *realm == realm_id && record.challenge.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.mfa_login_challenges {
+        if *realm == realm_id && record.challenge.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.passkey_ceremonies {
+        if *realm == realm_id && record.ceremony.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.federated_links {
+        if *realm == realm_id && record.pending.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.email_changes {
+        if *realm == realm_id && record.challenge.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    state.totp_enrollments.remove(&(realm_id, user_id));
+    consume_email_otp(state, realm_id, user_id, now);
+}
+
+#[async_trait]
+impl AuthFlowStore for MemoryAuthStore {
+    async fn create_auth_flow(&self, flow: AuthFlow) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        let key = (flow.realm_id(), flow.id());
+        if state.auth_flows.contains_key(&key) {
+            return Err(AuthError::new(
+                ErrorCode::Conflict,
+                "authentication flow already exists",
+                false,
+            ));
+        }
+        state.auth_flows.insert(key, flow);
+        Ok(())
+    }
+
+    async fn find_auth_flow(
+        &self,
+        realm_id: RealmId,
+        flow_id: AuthFlowId,
+    ) -> Result<Option<AuthFlow>, AuthError> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .auth_flows
+            .get(&(realm_id, flow_id))
+            .cloned())
+    }
+
+    async fn mutate_auth_flow(&self, command: MutateAuthFlow) -> Result<AuthFlow, AuthError> {
+        let mut state = self.state.lock().await;
+        let flow = state
+            .auth_flows
+            .get_mut(&(command.realm_id, command.flow_id))
+            .ok_or_else(|| {
+                AuthError::new(
+                    ErrorCode::TokenInvalid,
+                    "authentication flow is invalid",
+                    false,
+                )
+            })?;
+        #[allow(unreachable_patterns)]
+        match command.mutation {
+            AuthFlowMutation::Advance(step) => {
+                flow.advance(command.expected_revision, step, command.now)?;
+            }
+            AuthFlowMutation::Cancel => {
+                flow.cancel(command.expected_revision, command.now)?;
+            }
+            _ => return Err(AuthError::invalid_input()),
+        }
+        Ok(flow.clone())
+    }
 }
 
 struct SessionRecord {
     session: Session,
     family_id: TokenFamilyId,
+}
+
+fn stored_user_by_id(state: &State, realm_id: RealmId, user_id: UserId) -> Option<StoredUser> {
+    let email = state.user_emails.get(&(realm_id, user_id))?;
+    state.users.get(&(realm_id, email.clone())).cloned()
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +235,8 @@ struct RefreshLink {
     family_id: TokenFamilyId,
     expires_at: DateTime<Utc>,
     consumed_at: Option<DateTime<Utc>>,
+    /// Token issued when this one was consumed.
+    replaced_by: Option<TokenDigest>,
 }
 
 struct ChallengeRecord {
@@ -127,6 +259,7 @@ struct EventRecord {
 
 struct MfaChallengeRecord {
     challenge: StoredMfaLoginChallenge,
+    password_revision: u64,
     consumed_at: Option<DateTime<Utc>>,
 }
 
@@ -146,8 +279,724 @@ struct FederatedLinkRecord {
     consumed_at: Option<DateTime<Utc>>,
 }
 
+struct EmailOtpRecord {
+    challenge: StoredEmailOtpChallenge,
+    consumed_at: Option<DateTime<Utc>>,
+}
+
 #[async_trait]
 impl IdentityStore for MemoryAuthStore {
+    async fn find_flow_receipt(
+        &self,
+        realm_id: RealmId,
+        flow_id: AuthFlowId,
+        operation: FlowReceiptOperation,
+    ) -> Result<Option<StoredFlowReceipt>, AuthError> {
+        let state = self.state.lock().await;
+        if state
+            .flow_receipt_tombstones
+            .contains(&(realm_id, flow_id, operation))
+        {
+            return Err(AuthError::new(
+                ErrorCode::TokenReused,
+                "authentication flow result is unavailable",
+                false,
+            ));
+        }
+        Ok(state
+            .flow_receipts
+            .get(&(realm_id, flow_id, operation))
+            .cloned())
+    }
+
+    async fn redact_expired_flow_receipts(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u32, AuthError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(AuthError::invalid_input());
+        }
+        let mut state = self.state.lock().await;
+        let expired: Vec<_> = state
+            .flow_receipts
+            .iter()
+            .filter(|(_, receipt)| receipt.expires_at <= now)
+            .take(limit as usize)
+            .map(|(key, _)| *key)
+            .collect();
+        let redacted =
+            u32::try_from(expired.len()).map_err(|_| AuthError::storage_unavailable())?;
+        for key in expired {
+            state.flow_receipts.remove(&key);
+            state.flow_receipt_tombstones.insert(key);
+        }
+        Ok(redacted)
+    }
+
+    async fn find_receipt_auth_flow(
+        &self,
+        realm_id: RealmId,
+        flow_id: AuthFlowId,
+    ) -> Result<Option<AuthFlow>, AuthError> {
+        let state = self.state.lock().await;
+        Ok(state.auth_flows.get(&(realm_id, flow_id)).cloned())
+    }
+
+    async fn find_password_user_by_email(
+        &self,
+        realm_id: RealmId,
+        normalized_email: &str,
+    ) -> Result<Option<sdk_auth_core::StoredPasswordUser>, AuthError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .users
+            .get(&(realm_id, normalized_email.to_owned()))
+            .map(|stored| sdk_auth_core::StoredPasswordUser {
+                revision: password_revision(&state, realm_id, stored.user.id),
+                stored: stored.clone(),
+            }))
+    }
+
+    async fn commit_password_login(
+        &self,
+        guard: sdk_auth_core::PasswordLoginGuard,
+        grant: sdk_auth_core::PasswordLoginGrant,
+    ) -> Result<sdk_auth_core::PasswordLoginCommit, AuthError> {
+        use sdk_auth_core::{PasswordLoginCommit, PasswordLoginGrant};
+        guard.validate_grant(&grant)?;
+        let mut state = self.state.lock().await;
+        let current_factor = state
+            .totp_factors
+            .get(&(guard.realm_id, guard.user_id))
+            .map(|f| f.id);
+        if !state
+            .user_emails
+            .contains_key(&(guard.realm_id, guard.user_id))
+            || password_revision(&state, guard.realm_id, guard.user_id) != guard.revision
+            || current_factor != guard.expected_factor_id
+        {
+            return Err(AuthError::invalid_credentials());
+        }
+        match grant {
+            PasswordLoginGrant::Session(command) => insert_session(&mut state, *command)?,
+            PasswordLoginGrant::Challenge(challenge) => {
+                insert_mfa_challenge(&mut state, *challenge)
+            }
+            PasswordLoginGrant::Trusted(command) => {
+                return rotate_trusted_login(&mut state, *command)
+                    .map(PasswordLoginCommit::Trusted);
+            }
+        }
+        Ok(PasswordLoginCommit::Persisted)
+    }
+
+    async fn commit_flow_password_login(
+        &self,
+        command: FlowBoundPasswordLogin,
+    ) -> Result<AuthFlow, AuthError> {
+        command.validate()?;
+        let mut state = self.state.lock().await;
+        let guard = command.guard;
+        if !state
+            .user_emails
+            .contains_key(&(guard.realm_id, guard.user_id))
+            || password_revision(&state, guard.realm_id, guard.user_id) != guard.revision
+            || state
+                .totp_factors
+                .contains_key(&(guard.realm_id, guard.user_id))
+        {
+            return Err(AuthError::invalid_credentials());
+        }
+        let key = (command.flow.realm_id, command.flow.flow_id);
+        let mut flow = state.auth_flows.get(&key).cloned().ok_or_else(|| {
+            AuthError::new(
+                ErrorCode::TokenInvalid,
+                "authentication flow is invalid",
+                false,
+            )
+        })?;
+        command.validate_flow(&flow)?;
+        flow.advance(
+            command.flow.expected_revision,
+            sdk_auth_core::AuthFlowStepKind::VerifyPrimary,
+            command.flow.now,
+        )?;
+        if state
+            .sessions
+            .contains_key(&(command.session.session.realm_id, command.session.session.id))
+        {
+            return Err(AuthError::new(
+                ErrorCode::Conflict,
+                "session identifier already exists",
+                false,
+            ));
+        }
+        if let Some(receipt) = &command.receipt
+            && state.flow_receipts.contains_key(&(
+                receipt.realm_id,
+                receipt.flow_id,
+                receipt.operation,
+            ))
+        {
+            return Err(AuthError::new(
+                ErrorCode::Conflict,
+                "authentication flow result exists",
+                false,
+            ));
+        }
+        let receipt = command.receipt.clone();
+        insert_session(&mut state, command.session)?;
+        state.auth_flows.insert(key, flow.clone());
+        if let Some(receipt) = receipt {
+            state.flow_receipts.insert(
+                (receipt.realm_id, receipt.flow_id, receipt.operation),
+                receipt,
+            );
+        }
+        Ok(flow)
+    }
+
+    async fn commit_flow_password_challenge(
+        &self,
+        command: FlowBoundPasswordChallenge,
+    ) -> Result<AuthFlow, AuthError> {
+        command.validate()?;
+        let mut state = self.state.lock().await;
+        let guard = command.guard;
+        if !state
+            .user_emails
+            .contains_key(&(guard.realm_id, guard.user_id))
+            || password_revision(&state, guard.realm_id, guard.user_id) != guard.revision
+            || state
+                .totp_factors
+                .get(&(guard.realm_id, guard.user_id))
+                .map(|factor| factor.id)
+                != guard.expected_factor_id
+        {
+            return Err(AuthError::invalid_credentials());
+        }
+        let key = (command.flow.realm_id, command.flow.flow_id);
+        let mut flow = state.auth_flows.get(&key).cloned().ok_or_else(|| {
+            AuthError::new(
+                ErrorCode::TokenInvalid,
+                "authentication flow is invalid",
+                false,
+            )
+        })?;
+        command.validate_flow(&flow)?;
+        flow.complete_password_primary(
+            command.flow.expected_revision,
+            command.appended_second_factor.as_deref(),
+            command.flow.now,
+        )?;
+        if let Some(receipt) = &command.receipt
+            && state.flow_receipts.contains_key(&(
+                receipt.realm_id,
+                receipt.flow_id,
+                receipt.operation,
+            ))
+        {
+            return Err(AuthError::new(
+                ErrorCode::Conflict,
+                "authentication flow result exists",
+                false,
+            ));
+        }
+        let receipt = command.receipt.clone();
+        insert_mfa_challenge(&mut state, command.challenge);
+        state.auth_flows.insert(key, flow.clone());
+        if let Some(receipt) = receipt {
+            state.flow_receipts.insert(
+                (receipt.realm_id, receipt.flow_id, receipt.operation),
+                receipt,
+            );
+        }
+        Ok(flow)
+    }
+
+    async fn change_password(&self, c: sdk_auth_core::ChangePassword) -> Result<bool, AuthError> {
+        let mut state = self.state.lock().await;
+        let Some(email) = state.user_emails.get(&(c.realm_id, c.user_id)).cloned() else {
+            return Ok(false);
+        };
+        let hash_matches = state
+            .users
+            .get(&(c.realm_id, email.clone()))
+            .is_some_and(|u| u.password_hash.as_deref() == Some(c.expected_password_hash.as_str()));
+        let session_active = state
+            .sessions
+            .get(&(c.realm_id, c.session_id))
+            .is_some_and(|s| {
+                s.session.user_id == c.user_id
+                    && s.session.revoked_at.is_none()
+                    && s.session.expires_at > c.now
+            });
+        let factor = state
+            .totp_factors
+            .get(&(c.realm_id, c.user_id))
+            .map(|f| f.id);
+        if !hash_matches || !session_active || factor != c.expected_factor_id {
+            return Ok(false);
+        }
+        let revision = next_password_revision(&state, c.realm_id, c.user_id)?;
+        let stored = state
+            .users
+            .get_mut(&(c.realm_id, email))
+            .ok_or_else(AuthError::storage_unavailable)?;
+        stored.password_hash = Some(c.new_password_hash);
+        stored.user.updated_at = c.now;
+        state
+            .password_revisions
+            .insert((c.realm_id, c.user_id), revision);
+        for ((realm, _), challenge) in &mut state.mfa_login_challenges {
+            if *realm == c.realm_id
+                && challenge.challenge.user_id == c.user_id
+                && challenge.consumed_at.is_none()
+            {
+                challenge.consumed_at = Some(c.now);
+            }
+        }
+        state.totp_enrollments.remove(&(c.realm_id, c.user_id));
+        for ((realm, _), session) in &mut state.sessions {
+            if *realm == c.realm_id
+                && session.session.user_id == c.user_id
+                && session.session.revoked_at.is_none()
+            {
+                session.session.revoked_at = Some(c.now);
+            }
+        }
+        for ((realm, _), device) in &mut state.trusted_devices {
+            if *realm == c.realm_id && device.user_id == c.user_id && device.revoked_at.is_none() {
+                device.revoked_at = Some(c.now);
+            }
+        }
+        for ((realm, _, kind), challenge) in &mut state.challenges {
+            if *realm == c.realm_id
+                && challenge.challenge.user_id == c.user_id
+                && *kind == sdk_auth_core::ChallengeKind::PasswordReset
+                && challenge.consumed_at.is_none()
+            {
+                challenge.consumed_at = Some(c.now);
+            }
+        }
+        consume_email_otp(&mut state, c.realm_id, c.user_id, c.now);
+        push_events(&mut state, vec![c.event]);
+        Ok(true)
+    }
+
+    async fn account_status(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<Option<AccountStatus>, AuthError> {
+        let state = self.state.lock().await;
+        if !state.user_emails.contains_key(&(realm_id, user_id)) {
+            return Ok(None);
+        }
+        Ok(Some(
+            state
+                .account_states
+                .get(&(realm_id, user_id))
+                .copied()
+                .unwrap_or_default(),
+        ))
+    }
+
+    async fn disable_account(&self, command: DisableAccount) -> Result<bool, AuthError> {
+        let DisableAccount {
+            realm_id,
+            user_id,
+            at,
+            delete_after,
+            restore,
+            event,
+        } = command;
+        let mut state = self.state.lock().await;
+        if !state.user_emails.contains_key(&(realm_id, user_id)) {
+            return Ok(false);
+        }
+        let status = state.account_states.entry((realm_id, user_id)).or_default();
+        status.disabled_at.get_or_insert(at);
+        status.deletion_scheduled_at = delete_after;
+        end_account_access(&mut state, realm_id, user_id, at);
+        if let (Some(_), Some((digest, expires_at))) = (delete_after, restore) {
+            let kind = sdk_auth_core::ChallengeKind::AccountRestore;
+            state.challenges.insert(
+                (realm_id, digest, kind),
+                ChallengeRecord {
+                    challenge: OneTimeChallenge {
+                        digest,
+                        kind,
+                        user_id,
+                        expires_at,
+                    },
+                    consumed_at: None,
+                },
+            );
+        }
+        push_events(&mut state, vec![event]);
+        Ok(true)
+    }
+
+    async fn restore_account(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+        mut event: AuthEvent,
+    ) -> Result<OneTimeOutcome, AuthError> {
+        let mut state = self.state.lock().await;
+        let key = (
+            realm_id,
+            digest,
+            sdk_auth_core::ChallengeKind::AccountRestore,
+        );
+        let Some(record) = state.challenges.get(&key) else {
+            return Ok(OneTimeOutcome::Invalid);
+        };
+        if record.consumed_at.is_some() {
+            return Ok(OneTimeOutcome::Reused);
+        }
+        if record.challenge.expires_at <= now {
+            return Ok(OneTimeOutcome::Expired);
+        }
+        let user_id = record.challenge.user_id;
+        let scheduled = state
+            .account_states
+            .get(&(realm_id, user_id))
+            .is_some_and(|status| {
+                status.disabled_at.is_some() && status.deletion_scheduled_at.is_some()
+            });
+        if !scheduled {
+            return Ok(OneTimeOutcome::Invalid);
+        }
+        if let Some(record) = state.challenges.get_mut(&key) {
+            record.consumed_at = Some(now);
+        }
+        state.account_states.remove(&(realm_id, user_id));
+        event.user_id = user_id;
+        push_events(&mut state, vec![event]);
+        Ok(OneTimeOutcome::Consumed(user_id))
+    }
+
+    async fn enable_account(&self, command: EnableAccount) -> Result<bool, AuthError> {
+        let mut state = self.state.lock().await;
+        let Some(status) = state
+            .account_states
+            .get_mut(&(command.realm_id, command.user_id))
+        else {
+            return Ok(false);
+        };
+        if status.disabled_at.is_none() {
+            return Ok(false);
+        }
+        *status = AccountStatus::default();
+        push_events(&mut state, vec![command.event]);
+        Ok(true)
+    }
+
+    async fn due_account_deletions(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<(RealmId, UserId)>, AuthError> {
+        let limit = usize::try_from(limit).map_err(|_| AuthError::invalid_input())?;
+        let state = self.state.lock().await;
+        Ok(state
+            .account_states
+            .iter()
+            .filter(|(_, status)| {
+                status.disabled_at.is_some()
+                    && status.deletion_scheduled_at.is_some_and(|due| due <= now)
+            })
+            .map(|(key, _)| *key)
+            .take(limit)
+            .collect())
+    }
+
+    async fn delete_account(&self, command: DeleteAccount) -> Result<bool, AuthError> {
+        let DeleteAccount {
+            realm_id,
+            user_id,
+            now,
+            event,
+        } = command;
+        let mut state = self.state.lock().await;
+        let due = state
+            .account_states
+            .get(&(realm_id, user_id))
+            .is_some_and(|status| {
+                status.disabled_at.is_some()
+                    && status.deletion_scheduled_at.is_some_and(|due| due <= now)
+            });
+        if !due {
+            return Ok(false);
+        }
+        let Some(email) = state.user_emails.remove(&(realm_id, user_id)) else {
+            return Ok(false);
+        };
+        state.users.remove(&(realm_id, email));
+        state.account_states.remove(&(realm_id, user_id));
+        state.password_revisions.remove(&(realm_id, user_id));
+        let owned = |realm: &RealmId, owner: UserId| *realm == realm_id && owner == user_id;
+        let ended: HashSet<SessionId> = state
+            .sessions
+            .iter()
+            .filter(|((realm, _), record)| owned(realm, record.session.user_id))
+            .map(|((_, id), _)| *id)
+            .collect();
+        state
+            .sessions
+            .retain(|(realm, id), _| *realm != realm_id || !ended.contains(id));
+        state
+            .access
+            .retain(|(realm, _), link| *realm != realm_id || !ended.contains(&link.session_id));
+        state
+            .refresh
+            .retain(|(realm, _), link| *realm != realm_id || !ended.contains(&link.session_id));
+        state
+            .challenges
+            .retain(|(realm, _, _), record| !owned(realm, record.challenge.user_id));
+        state.totp_factors.remove(&(realm_id, user_id));
+        state.totp_enrollments.remove(&(realm_id, user_id));
+        state
+            .mfa_login_challenges
+            .retain(|(realm, _), record| !owned(realm, record.challenge.user_id));
+        state
+            .recovery_codes
+            .retain(|(realm, owner, _), _| !owned(realm, *owner));
+        let devices: HashSet<TrustedDeviceId> = state
+            .trusted_devices
+            .iter()
+            .filter(|((realm, _), device)| owned(realm, device.user_id))
+            .map(|((_, id), _)| *id)
+            .collect();
+        state
+            .trusted_devices
+            .retain(|(realm, id), _| *realm != realm_id || !devices.contains(id));
+        state.trusted_tokens.retain(|(realm, _), record| {
+            *realm != realm_id || !devices.contains(&record.trusted_device_id)
+        });
+        let passkeys: HashSet<PasskeyId> = state
+            .passkeys
+            .iter()
+            .filter(|((realm, _), stored)| owned(realm, stored.passkey.user_id))
+            .map(|((_, id), _)| *id)
+            .collect();
+        state
+            .passkeys
+            .retain(|(realm, id), _| *realm != realm_id || !passkeys.contains(id));
+        state
+            .passkey_credential_ids
+            .retain(|_, (realm, id)| *realm != realm_id || !passkeys.contains(id));
+        state
+            .passkey_ceremonies
+            .retain(|(realm, _), record| !owned(realm, record.ceremony.user_id));
+        state
+            .federated_identities
+            .retain(|(realm, _, _), identity| !owned(realm, identity.user_id));
+        state
+            .federated_links
+            .retain(|(realm, _), record| !owned(realm, record.pending.user_id));
+        state
+            .email_otp_challenges
+            .retain(|(realm, _), record| !owned(realm, record.challenge.user_id));
+        state
+            .email_changes
+            .retain(|(realm, _), record| !owned(realm, record.challenge.user_id));
+        state.principal_roles.retain(|(realm, principal, _)| {
+            *realm != realm_id || *principal != PrincipalId::User(user_id)
+        });
+        // Keep the security history, without the personal data in it.
+        for record in &mut state.audit_records {
+            let actor = matches!(record.actor, AuditActor::User(actor) if actor == user_id);
+            if record.realm_id == realm_id && (actor || record.subject_user_id == Some(user_id)) {
+                "{}".clone_into(&mut record.metadata_json);
+            }
+        }
+        for record in &mut state.events {
+            if record.event.realm_id == realm_id && record.event.user_id == user_id {
+                "{}".clone_into(&mut record.event.payload);
+            }
+        }
+        push_events(&mut state, vec![event]);
+        Ok(true)
+    }
+
+    async fn replace_email_change(
+        &self,
+        realm_id: RealmId,
+        challenge: EmailChangeChallenge,
+        event: AuthEvent,
+    ) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        if !state
+            .user_emails
+            .contains_key(&(realm_id, challenge.user_id))
+            || is_disabled(&state, realm_id, challenge.user_id)
+        {
+            return Err(AuthError::account_disabled());
+        }
+        let now = event.created_at;
+        for ((realm, _), record) in &mut state.email_changes {
+            if *realm == realm_id
+                && record.challenge.user_id == challenge.user_id
+                && record.challenge.kind == EmailChangeKind::Confirm
+            {
+                record.consumed_at.get_or_insert(now);
+            }
+        }
+        state.email_changes.insert(
+            (realm_id, challenge.digest),
+            EmailChangeRecord {
+                challenge,
+                consumed_at: None,
+            },
+        );
+        push_events(&mut state, vec![event]);
+        Ok(())
+    }
+
+    async fn complete_email_change(
+        &self,
+        command: CompleteEmailChange,
+    ) -> Result<EmailChangeOutcome, AuthError> {
+        let CompleteEmailChange {
+            realm_id,
+            digest,
+            kind,
+            now,
+            revert,
+            mut event,
+        } = command;
+        let mut state = self.state.lock().await;
+        let Some(record) = state.email_changes.get(&(realm_id, digest)) else {
+            return Ok(EmailChangeOutcome::Invalid);
+        };
+        if record.challenge.kind != kind
+            || record.consumed_at.is_some()
+            || record.challenge.expires_at <= now
+        {
+            return Ok(EmailChangeOutcome::Invalid);
+        }
+        let challenge = record.challenge.clone();
+        let user_id = challenge.user_id;
+        let (from, to) = match kind {
+            EmailChangeKind::Confirm => (&challenge.old_email, &challenge.new_email),
+            EmailChangeKind::Revert => (&challenge.new_email, &challenge.old_email),
+        };
+        let Some(current) = state.user_emails.get(&(realm_id, user_id)).cloned() else {
+            return Ok(EmailChangeOutcome::Invalid);
+        };
+        if current != from.normalized() || is_disabled(&state, realm_id, user_id) {
+            return Ok(EmailChangeOutcome::Invalid);
+        }
+        let target = (realm_id, to.normalized().to_owned());
+        if state.users.contains_key(&target) {
+            return Ok(EmailChangeOutcome::AddressTaken);
+        }
+        let mut stored = state
+            .users
+            .remove(&(realm_id, current))
+            .ok_or_else(AuthError::storage_unavailable)?;
+        stored.user.email = to.clone();
+        stored.user.email_verified = true;
+        stored.user.updated_at = now;
+        let user = stored.user.clone();
+        state.users.insert(target.clone(), stored);
+        state.user_emails.insert((realm_id, user_id), target.1);
+        for ((realm, _), session) in &mut state.sessions {
+            if *realm == realm_id && session.session.user_id == user_id {
+                session.session.revoked_at.get_or_insert(now);
+            }
+        }
+        for ((realm, _, _), record) in &mut state.challenges {
+            if *realm == realm_id && record.challenge.user_id == user_id {
+                record.consumed_at.get_or_insert(now);
+            }
+        }
+        for ((realm, _), record) in &mut state.mfa_login_challenges {
+            if *realm == realm_id && record.challenge.user_id == user_id {
+                record.consumed_at.get_or_insert(now);
+            }
+        }
+        consume_email_otp(&mut state, realm_id, user_id, now);
+        for ((realm, key), record) in &mut state.email_changes {
+            let this = *key == digest;
+            let drop = match kind {
+                EmailChangeKind::Confirm => record.challenge.kind == EmailChangeKind::Confirm,
+                EmailChangeKind::Revert => true,
+            };
+            if *realm == realm_id && record.challenge.user_id == user_id && (this || drop) {
+                record.consumed_at.get_or_insert(now);
+            }
+        }
+        if kind == EmailChangeKind::Revert {
+            for ((realm, _), device) in &mut state.trusted_devices {
+                if *realm == realm_id && device.user_id == user_id {
+                    device.revoked_at.get_or_insert(now);
+                }
+            }
+        }
+        if let (EmailChangeKind::Confirm, Some((revert_digest, expires_at))) = (kind, revert) {
+            state.email_changes.insert(
+                (realm_id, revert_digest),
+                EmailChangeRecord {
+                    challenge: EmailChangeChallenge {
+                        digest: revert_digest,
+                        user_id,
+                        kind: EmailChangeKind::Revert,
+                        old_email: challenge.old_email.clone(),
+                        new_email: challenge.new_email.clone(),
+                        expires_at,
+                    },
+                    consumed_at: None,
+                },
+            );
+        }
+        event.user_id = user_id;
+        push_events(&mut state, vec![event]);
+        Ok(EmailChangeOutcome::Changed {
+            user,
+            previous_email: from.clone(),
+        })
+    }
+
+    async fn set_initial_password(&self, command: SetInitialPassword) -> Result<bool, AuthError> {
+        let SetInitialPassword {
+            realm_id,
+            user_id,
+            password_hash,
+            at,
+            event,
+        } = command;
+        let mut state = self.state.lock().await;
+        let Some(email) = state.user_emails.get(&(realm_id, user_id)).cloned() else {
+            return Ok(false);
+        };
+        if is_disabled(&state, realm_id, user_id)
+            || state
+                .users
+                .get(&(realm_id, email.clone()))
+                .is_none_or(|stored| stored.password_hash.is_some())
+        {
+            return Ok(false);
+        }
+        let revision = next_password_revision(&state, realm_id, user_id)?;
+        let stored = state
+            .users
+            .get_mut(&(realm_id, email))
+            .ok_or_else(AuthError::storage_unavailable)?;
+        stored.password_hash = Some(password_hash);
+        stored.user.updated_at = at;
+        state
+            .password_revisions
+            .insert((realm_id, user_id), revision);
+        push_events(&mut state, vec![event]);
+        Ok(true)
+    }
+
     async fn create_user(&self, command: CreateUser) -> Result<(), AuthError> {
         let mut state = self.state.lock().await;
         let key = (
@@ -222,12 +1071,32 @@ impl IdentityStore for MemoryAuthStore {
         let Some(email) = state.user_emails.get(&(realm_id, user_id)).cloned() else {
             return Err(AuthError::storage_unavailable());
         };
+        let revision = next_password_revision(&state, realm_id, user_id)?;
         let Some(stored) = state.users.get_mut(&(realm_id, email)) else {
             return Err(AuthError::storage_unavailable());
         };
         stored.password_hash = Some(password_hash);
         stored.user.updated_at = updated_at;
+        state
+            .password_revisions
+            .insert((realm_id, user_id), revision);
         Ok(())
+    }
+
+    async fn rehash_password(&self, c: sdk_auth_core::RehashPassword) -> Result<bool, AuthError> {
+        let mut state = self.state.lock().await;
+        let Some(email) = state.user_emails.get(&(c.realm_id, c.user_id)).cloned() else {
+            return Ok(false);
+        };
+        let Some(stored) = state.users.get_mut(&(c.realm_id, email)) else {
+            return Ok(false);
+        };
+        if stored.password_hash.as_deref() != Some(c.expected_password_hash.as_str()) {
+            return Ok(false);
+        }
+        stored.password_hash = Some(c.new_password_hash);
+        stored.user.updated_at = c.now;
+        Ok(true)
     }
 }
 
@@ -316,12 +1185,26 @@ impl FederationStore for MemoryAuthStore {
             pending.identity.issuer.clone(),
             pending.identity.subject.clone(),
         );
-        if let Some(existing) = state.federated_identities.get(&identity_key) {
-            return if existing.user_id == command.user_id {
-                Ok(FederatedLinkResolution::Reused)
-            } else {
-                Ok(FederatedLinkResolution::Conflict)
+        let reactivated = if let Some(existing) = state.federated_identities.get_mut(&identity_key)
+        {
+            if existing.user_id != command.user_id {
+                return Ok(FederatedLinkResolution::Conflict);
+            }
+            if existing.revoked_at.is_none() {
+                return Ok(FederatedLinkResolution::Reused);
+            }
+            existing.revoked_at = None;
+            Some(existing.clone())
+        } else {
+            None
+        };
+        if let Some(identity) = reactivated {
+            let Some(record) = state.federated_links.get_mut(&record_key) else {
+                return Err(AuthError::storage_unavailable());
             };
+            record.consumed_at = Some(command.now);
+            state.record_audit(command.audit);
+            return Ok(FederatedLinkResolution::Linked(Box::new(identity)));
         }
         let identity = FederatedIdentity {
             id: pending.identity_id,
@@ -342,7 +1225,7 @@ impl FederationStore for MemoryAuthStore {
         state
             .federated_identities
             .insert(identity_key, identity.clone());
-        state.audit_records.push(command.audit);
+        state.record_audit(command.audit);
         Ok(FederatedLinkResolution::Linked(Box::new(identity)))
     }
 
@@ -383,6 +1266,79 @@ impl FederationStore for MemoryAuthStore {
         push_events(&mut state, vec![command.event]);
         Ok(FederatedRegistrationResolution::Registered)
     }
+
+    async fn unlink_federated_identity(
+        &self,
+        command: UnlinkFederatedIdentity,
+    ) -> Result<UnlinkFederatedIdentityResolution, AuthError> {
+        let mut state = self.state.lock().await;
+        let key = (
+            command.realm_id,
+            command.issuer.clone(),
+            command.subject.clone(),
+        );
+        let active = state
+            .federated_identities
+            .get(&key)
+            .is_some_and(|identity| {
+                identity.user_id == command.user_id && identity.revoked_at.is_none()
+            });
+        if !active {
+            return Ok(UnlinkFederatedIdentityResolution::Missing);
+        }
+        let has_password = state.users.values().any(|user| {
+            user.user.realm_id == command.realm_id
+                && user.user.id == command.user_id
+                && user.password_hash.is_some()
+        });
+        let other_identity = state.federated_identities.values().any(|identity| {
+            identity.realm_id == command.realm_id
+                && identity.user_id == command.user_id
+                && identity.revoked_at.is_none()
+                && (identity.issuer != command.issuer || identity.subject != command.subject)
+        });
+        let passkey = state.passkeys.values().any(|passkey| {
+            passkey.passkey.realm_id == command.realm_id
+                && passkey.passkey.user_id == command.user_id
+                && passkey.passkey.revoked_at.is_none()
+        });
+        if !has_password && !other_identity && !passkey {
+            return Ok(UnlinkFederatedIdentityResolution::LastAccessMethod);
+        }
+        let Some(identity) = state.federated_identities.get_mut(&key) else {
+            return Err(AuthError::storage_unavailable());
+        };
+        identity.revoked_at = Some(command.now);
+        let revoked = identity.clone();
+        state.record_audit(command.audit);
+        Ok(UnlinkFederatedIdentityResolution::Revoked(Box::new(
+            revoked,
+        )))
+    }
+
+    async fn list_federated_identities(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<Vec<FederatedIdentity>, AuthError> {
+        let state = self.state.lock().await;
+        let mut identities: Vec<FederatedIdentity> = state
+            .federated_identities
+            .values()
+            .filter(|identity| {
+                identity.realm_id == realm_id
+                    && identity.user_id == user_id
+                    && identity.revoked_at.is_none()
+            })
+            .cloned()
+            .collect();
+        identities.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.as_uuid().cmp(&b.id.as_uuid()))
+        });
+        Ok(identities)
+    }
 }
 
 #[async_trait]
@@ -392,12 +1348,13 @@ impl SessionStore for MemoryAuthStore {
         insert_session(&mut state, command)
     }
 
-    async fn validate_access(
+    async fn authenticate_access(
         &self,
         realm_id: RealmId,
         digest: TokenDigest,
-        now: DateTime<Utc>,
-    ) -> Result<Option<Session>, AuthError> {
+        check: SessionCheck,
+    ) -> Result<Option<AccessValidation>, AuthError> {
+        let now = check.now;
         let mut state = self.state.lock().await;
         let Some(link) = state.access.get(&(realm_id, digest)).copied() else {
             return Ok(None);
@@ -405,64 +1362,131 @@ impl SessionStore for MemoryAuthStore {
         if link.expires_at <= now {
             return Ok(None);
         }
+        let Some(record) = state.sessions.get(&(realm_id, link.session_id)) else {
+            return Ok(None);
+        };
+        let session = &record.session;
+        if session.revoked_at.is_some()
+            || session.expires_at <= now
+            || check
+                .idle_cutoff
+                .is_some_and(|cutoff| session.last_seen_at <= cutoff)
+        {
+            return Ok(None);
+        }
+        if is_disabled(&state, realm_id, session.user_id) {
+            return Ok(None);
+        }
+        let Some(user) = stored_user_by_id(&state, realm_id, session.user_id) else {
+            return Ok(None);
+        };
         let Some(record) = state.sessions.get_mut(&(realm_id, link.session_id)) else {
             return Ok(None);
         };
-        if record.session.revoked_at.is_some() || record.session.expires_at <= now {
-            return Ok(None);
+        if record.session.last_seen_at < check.touch_before {
+            record.session.last_seen_at = now;
         }
-        record.session.last_seen_at = now;
-        Ok(Some(record.session.clone()))
+        Ok(Some(AccessValidation {
+            session: record.session.clone(),
+            user: user.user,
+        }))
     }
 
-    async fn rotate_refresh(
+    async fn is_flow_receipt_refresh_active(
         &self,
         realm_id: RealmId,
-        presented: TokenDigest,
-        replacement: TokenDigest,
-        access: AccessTokenRecord,
+        session_id: SessionId,
+        digest: TokenDigest,
         now: DateTime<Utc>,
-        mut reuse_event: AuthEvent,
-    ) -> Result<RefreshRotation, AuthError> {
+    ) -> Result<bool, AuthError> {
+        let state = self.state.lock().await;
+        let Some(link) = state.refresh.get(&(realm_id, digest)) else {
+            return Ok(false);
+        };
+        let Some(record) = state.sessions.get(&(realm_id, session_id)) else {
+            return Ok(false);
+        };
+        Ok(link.session_id == session_id
+            && link.family_id == record.family_id
+            && link.consumed_at.is_none()
+            && link.expires_at > now
+            && record.session.revoked_at.is_none()
+            && record.session.expires_at > now)
+    }
+
+    async fn rotate_refresh(&self, command: RotateRefresh) -> Result<RefreshRotation, AuthError> {
+        let RotateRefresh {
+            realm_id,
+            presented,
+            replacement,
+            access,
+            check,
+            reuse_grace,
+            mut reuse_event,
+        } = command;
+        let now = check.now;
         let mut state = self.state.lock().await;
         let Some(link) = state.refresh.get(&(realm_id, presented)).copied() else {
             return Ok(RefreshRotation::Invalid);
         };
-        if link.consumed_at.is_some() {
-            let Some(session_record) = state.sessions.get_mut(&(realm_id, link.session_id)) else {
-                return Ok(RefreshRotation::Invalid);
-            };
-            if session_record.family_id != link.family_id {
-                return Err(AuthError::storage_unavailable());
-            }
-            session_record.session.revoked_at = Some(now);
-            reuse_event.user_id = session_record.session.user_id;
-            push_events(&mut state, vec![reuse_event]);
-            return Ok(RefreshRotation::Reused);
-        }
-        let (session_id, family_id, expires_at, updated) = {
-            let Some(session_record) = state.sessions.get_mut(&(realm_id, link.session_id)) else {
-                return Ok(RefreshRotation::Invalid);
-            };
-            if session_record.family_id != link.family_id {
-                return Err(AuthError::storage_unavailable());
-            }
-            if session_record.session.revoked_at.is_some() {
-                return Ok(RefreshRotation::Revoked);
-            }
-            if link.expires_at <= now || session_record.session.expires_at <= now {
-                return Ok(RefreshRotation::Expired);
-            }
-            session_record.session.last_seen_at = now;
-            (
-                session_record.session.id,
-                session_record.family_id,
-                session_record.session.expires_at,
-                session_record.session.clone(),
-            )
+        let Some(record) = state.sessions.get(&(realm_id, link.session_id)) else {
+            return Ok(RefreshRotation::Invalid);
         };
+        if record.family_id != link.family_id {
+            return Err(AuthError::storage_unavailable());
+        }
+        let mut retired = None;
+        if let Some(consumed_at) = link.consumed_at {
+            let successor = link.replaced_by.filter(|successor| {
+                state
+                    .refresh
+                    .get(&(realm_id, *successor))
+                    .is_some_and(|next| next.consumed_at.is_none())
+            });
+            let retry = record.session.revoked_at.is_none()
+                && reuse_grace.is_some_and(|grace| now - consumed_at <= grace);
+            match successor {
+                Some(successor) if retry => retired = Some(successor),
+                _ => {
+                    let user_id = record.session.user_id;
+                    if let Some(record) = state.sessions.get_mut(&(realm_id, link.session_id)) {
+                        record.session.revoked_at.get_or_insert(now);
+                    }
+                    reuse_event.user_id = user_id;
+                    push_events(&mut state, vec![reuse_event]);
+                    return Ok(RefreshRotation::Reused);
+                }
+            }
+        }
+        if record.session.revoked_at.is_some()
+            || is_disabled(&state, realm_id, record.session.user_id)
+        {
+            return Ok(RefreshRotation::Revoked);
+        }
+        if link.expires_at <= now
+            || record.session.expires_at <= now
+            || check
+                .idle_cutoff
+                .is_some_and(|cutoff| record.session.last_seen_at <= cutoff)
+        {
+            return Ok(RefreshRotation::Expired);
+        }
+        let Some(user) = stored_user_by_id(&state, realm_id, record.session.user_id) else {
+            return Ok(RefreshRotation::Invalid);
+        };
+        let (session_id, family_id, expires_at) = (
+            record.session.id,
+            record.family_id,
+            record.session.expires_at,
+        );
+        if let Some(retired) = retired
+            && let Some(next) = state.refresh.get_mut(&(realm_id, retired))
+        {
+            next.consumed_at = Some(now);
+        }
         if let Some(current) = state.refresh.get_mut(&(realm_id, presented)) {
-            current.consumed_at = Some(now);
+            current.consumed_at.get_or_insert(now);
+            current.replaced_by = Some(replacement);
         }
         state.refresh.insert(
             (realm_id, replacement),
@@ -471,6 +1495,7 @@ impl SessionStore for MemoryAuthStore {
                 family_id,
                 expires_at,
                 consumed_at: None,
+                replaced_by: None,
             },
         );
         state.access.insert(
@@ -480,7 +1505,14 @@ impl SessionStore for MemoryAuthStore {
                 expires_at: access.expires_at.min(expires_at),
             },
         );
-        Ok(RefreshRotation::Rotated(updated))
+        let Some(record) = state.sessions.get_mut(&(realm_id, session_id)) else {
+            return Err(AuthError::storage_unavailable());
+        };
+        record.session.last_seen_at = now;
+        Ok(RefreshRotation::Rotated(Box::new(AccessValidation {
+            session: record.session.clone(),
+            user: user.user,
+        })))
     }
 
     async fn revoke_session(
@@ -501,7 +1533,7 @@ impl SessionStore for MemoryAuthStore {
         if record.session.revoked_at.is_none() {
             record.session.revoked_at = Some(now);
         }
-        state.audit_records.push(audit);
+        state.record_audit(audit);
         Ok(true)
     }
 
@@ -509,22 +1541,24 @@ impl SessionStore for MemoryAuthStore {
         &self,
         realm_id: RealmId,
         user_id: UserId,
+        keep: Option<SessionId>,
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<u64, AuthError> {
         let mut state = self.state.lock().await;
         let mut count = 0_u64;
-        for ((session_realm, _), record) in &mut state.sessions {
+        for ((session_realm, session_id), record) in &mut state.sessions {
             if *session_realm == realm_id
                 && record.session.user_id == user_id
                 && record.session.revoked_at.is_none()
+                && keep != Some(*session_id)
             {
                 record.session.revoked_at = Some(now);
                 count += 1;
             }
         }
         if count > 0 {
-            state.audit_records.push(audit);
+            state.record_audit(audit);
         }
         Ok(count)
     }
@@ -546,6 +1580,86 @@ impl SessionStore for MemoryAuthStore {
         sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at));
         Ok(sessions)
     }
+
+    async fn purge_expired(&self, command: PurgeExpired) -> Result<PurgeReport, AuthError> {
+        let PurgeExpired { before, limit } = command;
+        let limit = usize::try_from(limit).map_err(|_| AuthError::invalid_input())?;
+        let mut state = self.state.lock().await;
+        let ended: Vec<_> = state
+            .sessions
+            .iter()
+            .filter(|(_, record)| {
+                record.session.expires_at < before
+                    || record
+                        .session
+                        .revoked_at
+                        .is_some_and(|revoked| revoked < before)
+            })
+            .map(|(key, _)| *key)
+            .take(limit)
+            .collect();
+        for key in &ended {
+            state.sessions.remove(key);
+        }
+        // Cascade, as the SQL stores do.
+        let live: HashSet<(RealmId, SessionId)> = state.sessions.keys().copied().collect();
+        state
+            .access
+            .retain(|(realm_id, _), link| live.contains(&(*realm_id, link.session_id)));
+        state
+            .refresh
+            .retain(|(realm_id, _), link| live.contains(&(*realm_id, link.session_id)));
+        state.passkey_ceremonies.retain(|(realm_id, _), record| {
+            record
+                .ceremony
+                .session_id
+                .is_none_or(|session_id| live.contains(&(*realm_id, session_id)))
+        });
+        let mut report = PurgeReport {
+            sessions: u64::try_from(ended.len()).map_err(|_| AuthError::storage_unavailable())?,
+            ..PurgeReport::default()
+        };
+        report.tokens += purge_where(&mut state.access, limit, |link| link.expires_at < before)?;
+        report.tokens += purge_where(&mut state.refresh, limit, |link| link.expires_at < before)?;
+        report.challenges += purge_where(&mut state.challenges, limit, |record| {
+            record.challenge.expires_at < before
+        })?;
+        report.challenges += purge_where(&mut state.email_otp_challenges, limit, |record| {
+            record.challenge.expires_at < before
+        })?;
+        report.challenges += purge_where(&mut state.mfa_login_challenges, limit, |record| {
+            record.challenge.expires_at < before
+        })?;
+        report.challenges += purge_where(&mut state.passkey_ceremonies, limit, |record| {
+            record.ceremony.expires_at < before
+        })?;
+        report.attempts = purge_where(&mut state.attempts, limit, |record| {
+            record.blocked_until.is_none_or(|until| until < before)
+                && record.timestamps.iter().all(|at| *at < before)
+        })?;
+        Ok(report)
+    }
+}
+
+/// Removes up to `limit` entries matching `expired` and counts them.
+fn purge_where<K, V>(
+    map: &mut HashMap<K, V>,
+    limit: usize,
+    expired: impl Fn(&V) -> bool,
+) -> Result<u64, AuthError>
+where
+    K: std::hash::Hash + Eq + Clone,
+{
+    let keys: Vec<K> = map
+        .iter()
+        .filter(|(_, value)| expired(value))
+        .map(|(key, _)| key.clone())
+        .take(limit)
+        .collect();
+    for key in &keys {
+        map.remove(key);
+    }
+    u64::try_from(keys.len()).map_err(|_| AuthError::storage_unavailable())
 }
 
 #[async_trait]
@@ -609,7 +1723,7 @@ impl ChallengeStore for MemoryAuthStore {
         stored.user.email_verified = true;
         stored.user.updated_at = now;
         audit.subject_user_id = Some(user_id);
-        state.audit_records.push(audit);
+        state.record_audit(audit);
         Ok(OneTimeOutcome::Consumed(user_id))
     }
 
@@ -636,8 +1750,8 @@ impl ChallengeStore for MemoryAuthStore {
         if record.challenge.expires_at <= now {
             return Ok(OneTimeOutcome::Expired);
         }
-        record.consumed_at = Some(now);
         let user_id = record.challenge.user_id;
+        let revision = next_password_revision(&state, realm_id, user_id)?;
         let Some(email) = state.user_emails.get(&(realm_id, user_id)).cloned() else {
             return Err(AuthError::storage_unavailable());
         };
@@ -646,6 +1760,24 @@ impl ChallengeStore for MemoryAuthStore {
         };
         stored.password_hash = Some(new_password_hash);
         stored.user.updated_at = now;
+        state
+            .password_revisions
+            .insert((realm_id, user_id), revision);
+        state
+            .challenges
+            .get_mut(&key)
+            .ok_or_else(AuthError::storage_unavailable)?
+            .consumed_at = Some(now);
+        // A persisted password proof must not create access after recovery.
+        for ((challenge_realm, _), challenge) in &mut state.mfa_login_challenges {
+            if *challenge_realm == realm_id
+                && challenge.challenge.user_id == user_id
+                && challenge.consumed_at.is_none()
+            {
+                challenge.consumed_at = Some(now);
+            }
+        }
+        state.totp_enrollments.remove(&(realm_id, user_id));
         for ((session_realm, _), session) in &mut state.sessions {
             if *session_realm == realm_id && session.session.user_id == user_id {
                 session.session.revoked_at = Some(now);
@@ -656,9 +1788,192 @@ impl ChallengeStore for MemoryAuthStore {
                 device.revoked_at = Some(now);
             }
         }
+        consume_email_otp(&mut state, realm_id, user_id, now);
         event.user_id = user_id;
         push_events(&mut state, vec![event]);
         Ok(OneTimeOutcome::Consumed(user_id))
+    }
+}
+
+#[async_trait]
+impl EmailOtpStore for MemoryAuthStore {
+    async fn replace_email_otp(
+        &self,
+        mut challenge: StoredEmailOtpChallenge,
+        event: AuthEvent,
+        now: DateTime<Utc>,
+    ) -> Result<AttemptDecision, AuthError> {
+        let mut state = self.state.lock().await;
+        state
+            .email_otp_challenges
+            .retain(|_, record| record.challenge.expires_at + chrono::Duration::days(1) > now);
+        let key = (challenge.realm_id, challenge.email.normalized().to_owned());
+        if let Some(current) = state.email_otp_challenges.get(&key)
+            && current.consumed_at.is_none()
+            && current.challenge.expires_at > now
+        {
+            if current.challenge.attempts >= current.challenge.max_attempts {
+                return Ok(AttemptDecision::BlockedUntil(current.challenge.expires_at));
+            }
+            challenge.attempts = current.challenge.attempts;
+            challenge.created_at = current.challenge.created_at;
+        }
+        state.email_otp_challenges.insert(
+            key,
+            EmailOtpRecord {
+                challenge,
+                consumed_at: None,
+            },
+        );
+        push_events(&mut state, vec![event]);
+        Ok(AttemptDecision::Allowed)
+    }
+
+    async fn load_email_otp(
+        &self,
+        realm_id: RealmId,
+        normalized_email: &str,
+        now: DateTime<Utc>,
+    ) -> Result<EmailOtpLookup, AuthError> {
+        let state = self.state.lock().await;
+        let Some(record) = state
+            .email_otp_challenges
+            .get(&(realm_id, normalized_email.to_owned()))
+        else {
+            return Ok(EmailOtpLookup::Invalid);
+        };
+        if record.consumed_at.is_some() {
+            return Ok(EmailOtpLookup::Reused);
+        }
+        if record.challenge.expires_at <= now {
+            return Ok(EmailOtpLookup::Expired);
+        }
+        if record.challenge.attempts >= record.challenge.max_attempts {
+            return Ok(EmailOtpLookup::RateLimited);
+        }
+        Ok(EmailOtpLookup::Active(record.challenge.clone()))
+    }
+
+    async fn complete_email_otp(
+        &self,
+        command: CompleteEmailOtp,
+    ) -> Result<EmailOtpCompletionOutcome, AuthError> {
+        let mut state = self.state.lock().await;
+        let key = (command.realm_id, command.normalized_email.clone());
+        let Some(snapshot) = state
+            .email_otp_challenges
+            .get(&key)
+            .map(|record| (record.challenge.clone(), record.consumed_at))
+        else {
+            return Ok(EmailOtpCompletionOutcome::Invalid);
+        };
+        let (challenge, consumed_at) = snapshot;
+        if consumed_at.is_some() {
+            return Ok(EmailOtpCompletionOutcome::Reused);
+        }
+        if challenge.expires_at <= command.now {
+            return Ok(EmailOtpCompletionOutcome::Expired);
+        }
+        if challenge.attempts >= challenge.max_attempts {
+            return Ok(EmailOtpCompletionOutcome::RateLimited);
+        }
+        if !challenge.digest.constant_time_eq(&command.presented_digest) {
+            let Some(record) = state.email_otp_challenges.get_mut(&key) else {
+                return Err(AuthError::storage_unavailable());
+            };
+            record.challenge.attempts = record.challenge.attempts.saturating_add(1);
+            return Ok(
+                if record.challenge.attempts >= record.challenge.max_attempts {
+                    EmailOtpCompletionOutcome::RateLimited
+                } else {
+                    EmailOtpCompletionOutcome::Invalid
+                },
+            );
+        }
+        if command.consume_without_session {
+            if command.new_user.is_some() || challenge.creates_user {
+                return Err(AuthError::storage_unavailable());
+            }
+            let user_key = (command.realm_id, command.normalized_email.clone());
+            let matches_user = state
+                .users
+                .get(&user_key)
+                .is_some_and(|stored| stored.user.id == challenge.user_id);
+            if !matches_user {
+                return Ok(EmailOtpCompletionOutcome::Invalid);
+            }
+            state.email_otp_challenges.remove(&key);
+            return Ok(EmailOtpCompletionOutcome::Invalid);
+        }
+        if challenge.user_id != command.session.session.user_id
+            || challenge.realm_id != command.session.session.realm_id
+            || challenge.email.normalized() != command.normalized_email
+        {
+            return Err(AuthError::storage_unavailable());
+        }
+        let user_key = (command.realm_id, command.normalized_email.clone());
+        let mut user = match (&command.new_user, challenge.creates_user) {
+            (Some(user), true)
+                if user.id == challenge.user_id
+                    && user.realm_id == command.realm_id
+                    && user.email.normalized() == command.normalized_email
+                    && user.email_verified
+                    && !state.users.contains_key(&user_key) =>
+            {
+                user.clone()
+            }
+            (None, false) => {
+                let Some(stored) = state.users.get(&user_key) else {
+                    return Ok(EmailOtpCompletionOutcome::Invalid);
+                };
+                if stored.user.id != challenge.user_id {
+                    return Ok(EmailOtpCompletionOutcome::Invalid);
+                }
+                stored.user.clone()
+            }
+            _ => return Ok(EmailOtpCompletionOutcome::Invalid),
+        };
+        user.email_verified = true;
+        user.updated_at = command.now;
+        let session_key = (command.realm_id, command.session.session.id);
+        if state.sessions.contains_key(&session_key)
+            || state
+                .access
+                .contains_key(&(command.realm_id, command.session.access.digest))
+            || state
+                .refresh
+                .contains_key(&(command.realm_id, command.session.refresh_digest))
+        {
+            return Err(conflict("authentication token identifier already exists"));
+        }
+        if let Some(new_user) = command.new_user {
+            state.user_emails.insert(
+                (new_user.realm_id, new_user.id),
+                new_user.email.normalized().to_owned(),
+            );
+            state.users.insert(
+                user_key,
+                StoredUser {
+                    user: user.clone(),
+                    password_hash: None,
+                },
+            );
+        } else if let Some(stored) = state.users.get_mut(&user_key) {
+            stored.user = user.clone();
+        }
+        let Some(record) = state.email_otp_challenges.get_mut(&key) else {
+            return Err(AuthError::storage_unavailable());
+        };
+        record.consumed_at = Some(command.now);
+        if let Some(event) = command.registration_event {
+            push_events(&mut state, vec![event]);
+        }
+        let session = command.session.session.clone();
+        insert_session(&mut state, command.session)?;
+        Ok(EmailOtpCompletionOutcome::Completed {
+            user,
+            session: Box::new(session),
+        })
     }
 }
 
@@ -694,6 +2009,70 @@ impl RateLimitStore for MemoryAuthStore {
             .retain(|(candidate_realm, candidate_subject, scope), _| {
                 *candidate_realm != realm_id || candidate_subject != subject || scope != "account"
             });
+        Ok(())
+    }
+
+    async fn release_network_attempt(
+        &self,
+        realm_id: RealmId,
+        network_hash: &str,
+        attempted_at: DateTime<Utc>,
+        policy: LoginAttemptPolicy,
+    ) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        let key = (realm_id, network_hash.to_owned(), "network".to_owned());
+        release_attempt(&mut state.attempts, key, attempted_at, policy);
+        Ok(())
+    }
+
+    async fn record_attempts(
+        &self,
+        realm_id: RealmId,
+        keys: &[AttemptKey<'_>],
+        now: DateTime<Utc>,
+    ) -> Result<AttemptDecision, AuthError> {
+        let mut state = self.state.lock().await;
+        let blocked = keys
+            .iter()
+            .filter_map(|key| {
+                state
+                    .attempts
+                    .get(&attempt_key(realm_id, key.subject))
+                    .and_then(|record| record.blocked_until)
+                    .filter(|until| *until > now)
+            })
+            .max();
+        if let Some(until) = blocked {
+            return Ok(AttemptDecision::BlockedUntil(until));
+        }
+        let mut decision = AttemptDecision::Allowed;
+        for key in keys {
+            let recorded = update_attempt(
+                &mut state.attempts,
+                attempt_key(realm_id, key.subject),
+                now,
+                key.policy,
+            );
+            decision = decision.later(recorded);
+        }
+        Ok(decision)
+    }
+
+    async fn release_attempts(
+        &self,
+        realm_id: RealmId,
+        keys: &[AttemptKey<'_>],
+        attempted_at: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        for key in keys {
+            release_attempt(
+                &mut state.attempts,
+                attempt_key(realm_id, key.subject),
+                attempted_at,
+                key.policy,
+            );
+        }
         Ok(())
     }
 }
@@ -830,6 +2209,38 @@ impl AuditStore for MemoryAuthStore {
             .iter()
             .filter(|record| {
                 record.realm_id == realm_id
+                    && before.is_none_or(|instant| record.occurred_at < instant)
+            })
+            .cloned()
+            .collect();
+        records.sort_by(|left, right| {
+            right
+                .occurred_at
+                .cmp(&left.occurred_at)
+                .then_with(|| right.id.to_string().cmp(&left.id.to_string()))
+        });
+        records.truncate(limit as usize);
+        Ok(records)
+    }
+
+    async fn list_user_audit_records(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+        before: Option<DateTime<Utc>>,
+        limit: u32,
+    ) -> Result<Vec<AuditRecord>, AuthError> {
+        if limit == 0 || limit > 1_000 {
+            return Err(AuthError::invalid_input());
+        }
+        let state = self.state.lock().await;
+        let mut records: Vec<_> = state
+            .audit_records
+            .iter()
+            .filter(|record| {
+                record.realm_id == realm_id
+                    && (record.subject_user_id == Some(user_id)
+                        || record.actor == AuditActor::User(user_id))
                     && before.is_none_or(|instant| record.occurred_at < instant)
             })
             .cloned()
@@ -981,18 +2392,7 @@ impl MfaStore for MemoryAuthStore {
         challenge: StoredMfaLoginChallenge,
     ) -> Result<(), AuthError> {
         let mut state = self.state.lock().await;
-        state.mfa_login_challenges.retain(|_, record| {
-            record.challenge.realm_id != challenge.realm_id
-                || record.challenge.user_id != challenge.user_id
-                || record.consumed_at.is_some()
-        });
-        state.mfa_login_challenges.insert(
-            (challenge.realm_id, challenge.digest),
-            MfaChallengeRecord {
-                challenge,
-                consumed_at: None,
-            },
-        );
+        insert_mfa_challenge(&mut state, challenge);
         Ok(())
     }
 
@@ -1006,7 +2406,10 @@ impl MfaStore for MemoryAuthStore {
         let Some(record) = state.mfa_login_challenges.get(&(realm_id, digest)) else {
             return Ok(MfaChallengeLookup::Invalid);
         };
-        if record.consumed_at.is_some() {
+        if record.consumed_at.is_some()
+            || record.password_revision
+                != password_revision(&state, realm_id, record.challenge.user_id)
+        {
             return Ok(MfaChallengeLookup::Invalid);
         }
         if record.challenge.expires_at <= now {
@@ -1068,6 +2471,12 @@ impl MfaStore for MemoryAuthStore {
         if record.challenge.user_id != user_id {
             return Ok(MfaCompletionOutcome::Invalid);
         }
+        if record.challenge.flow_binding.is_some() {
+            return Ok(MfaCompletionOutcome::Invalid);
+        }
+        if record.password_revision != password_revision(&state, realm_id, user_id) {
+            return Ok(MfaCompletionOutcome::Invalid);
+        }
         if record.challenge.expires_at <= command.now {
             return Ok(MfaCompletionOutcome::Expired);
         }
@@ -1122,56 +2531,163 @@ impl MfaStore for MemoryAuthStore {
         })
     }
 
+    async fn complete_flow_mfa_login(
+        &self,
+        command: FlowBoundMfaCompletion,
+    ) -> Result<MfaCompletionOutcome, AuthError> {
+        command.validate()?;
+        let mut state = self.state.lock().await;
+        let completion = &command.completion;
+        let realm_id = completion.session.session.realm_id;
+        let user_id = completion.session.session.user_id;
+        let Some(record) = state
+            .mfa_login_challenges
+            .get(&(realm_id, completion.challenge_digest))
+        else {
+            return Ok(MfaCompletionOutcome::Invalid);
+        };
+        if record.consumed_at.is_some() {
+            return Ok(MfaCompletionOutcome::Reused);
+        }
+        let challenge = record.challenge.clone();
+        if record.password_revision != password_revision(&state, realm_id, user_id) {
+            return Ok(MfaCompletionOutcome::Invalid);
+        }
+        if challenge.expires_at <= completion.now {
+            return Ok(MfaCompletionOutcome::Expired);
+        }
+        if challenge.attempts >= challenge.max_attempts {
+            return Ok(MfaCompletionOutcome::RateLimited);
+        }
+        let flow_key = (command.flow.realm_id, command.flow.flow_id);
+        let mut flow = state.auth_flows.get(&flow_key).cloned().ok_or_else(|| {
+            AuthError::new(
+                ErrorCode::TokenInvalid,
+                "authentication flow is invalid",
+                false,
+            )
+        })?;
+        command.validate_flow(&challenge, &flow)?;
+        flow.advance(
+            command.flow.expected_revision,
+            sdk_auth_core::AuthFlowStepKind::VerifySecondFactor,
+            completion.now,
+        )?;
+
+        // Validate every fallible insertion before mutating the proof. Holding
+        // the mutex makes the subsequent writes one indivisible section.
+        let session_key = (realm_id, completion.session.session.id);
+        if state.sessions.contains_key(&session_key)
+            || state
+                .access
+                .contains_key(&(realm_id, completion.session.access.digest))
+            || state
+                .refresh
+                .contains_key(&(realm_id, completion.session.refresh_digest))
+            || completion.trusted_device.as_ref().is_some_and(|trusted| {
+                state
+                    .trusted_devices
+                    .contains_key(&(realm_id, trusted.device.id))
+                    || state
+                        .trusted_tokens
+                        .contains_key(&(realm_id, trusted.token_digest))
+            })
+        {
+            return Err(AuthError::new(
+                ErrorCode::Conflict,
+                "authentication grant already exists",
+                false,
+            ));
+        }
+        if let Some(receipt) = &command.receipt
+            && state.flow_receipts.contains_key(&(
+                receipt.realm_id,
+                receipt.flow_id,
+                receipt.operation,
+            ))
+        {
+            return Err(AuthError::new(
+                ErrorCode::Conflict,
+                "authentication flow result exists",
+                false,
+            ));
+        }
+        match completion.proof {
+            VerifiedMfaProof::Totp { factor_id, counter } => {
+                let Some(factor) = state.totp_factors.get(&(realm_id, user_id)) else {
+                    return Ok(MfaCompletionOutcome::Invalid);
+                };
+                if factor.id != factor_id {
+                    return Ok(MfaCompletionOutcome::Invalid);
+                }
+                if factor
+                    .last_accepted_counter
+                    .is_some_and(|last| counter <= last)
+                {
+                    return Ok(MfaCompletionOutcome::Reused);
+                }
+            }
+            VerifiedMfaProof::RecoveryCode(digest) => {
+                let Some(consumed_at) = state.recovery_codes.get(&(realm_id, user_id, digest))
+                else {
+                    return Ok(MfaCompletionOutcome::Invalid);
+                };
+                if consumed_at.is_some() {
+                    return Ok(MfaCompletionOutcome::Reused);
+                }
+            }
+        }
+        let session = completion.session.session.clone();
+        let trusted_device = completion
+            .trusted_device
+            .as_ref()
+            .map(|trusted| trusted.device.clone());
+        insert_session(&mut state, completion.session.clone())?;
+        if let Some(trusted) = completion.trusted_device.clone() {
+            insert_trusted_device(&mut state, trusted)?;
+        }
+        match completion.proof {
+            VerifiedMfaProof::Totp { counter, .. } => {
+                let factor = state
+                    .totp_factors
+                    .get_mut(&(realm_id, user_id))
+                    .ok_or_else(AuthError::storage_unavailable)?;
+                factor.last_accepted_counter = Some(counter);
+                factor.updated_at = completion.now;
+            }
+            VerifiedMfaProof::RecoveryCode(digest) => {
+                let consumed_at = state
+                    .recovery_codes
+                    .get_mut(&(realm_id, user_id, digest))
+                    .ok_or_else(AuthError::storage_unavailable)?;
+                *consumed_at = Some(completion.now);
+            }
+        }
+        state
+            .mfa_login_challenges
+            .get_mut(&(realm_id, completion.challenge_digest))
+            .ok_or_else(AuthError::storage_unavailable)?
+            .consumed_at = Some(completion.now);
+        state.auth_flows.insert(flow_key, flow);
+        push_events(&mut state, completion.events.clone());
+        if let Some(receipt) = command.receipt {
+            state.flow_receipts.insert(
+                (receipt.realm_id, receipt.flow_id, receipt.operation),
+                receipt,
+            );
+        }
+        Ok(MfaCompletionOutcome::Completed {
+            session: Box::new(session),
+            trusted_device: trusted_device.map(Box::new),
+        })
+    }
+
     async fn rotate_trusted_and_create_session(
         &self,
         command: RotateTrustedLogin,
     ) -> Result<TrustedLoginOutcome, AuthError> {
-        let RotateTrustedLogin {
-            realm_id,
-            user_id,
-            presented,
-            replacement,
-            session,
-            now,
-            mut replay_event,
-        } = command;
         let mut state = self.state.lock().await;
-        let Some(token_record) = state.trusted_tokens.get(&(realm_id, presented)).copied() else {
-            return Ok(TrustedLoginOutcome::Invalid);
-        };
-        let key = (realm_id, token_record.trusted_device_id);
-        if token_record.consumed_at.is_some() {
-            if let Some(device) = state.trusted_devices.get_mut(&key) {
-                device.revoked_at = Some(now);
-                replay_event.user_id = device.user_id;
-                push_events(&mut state, vec![replay_event]);
-            }
-            return Ok(TrustedLoginOutcome::Reused);
-        }
-        let Some(device) = state.trusted_devices.get_mut(&key) else {
-            return Ok(TrustedLoginOutcome::Invalid);
-        };
-        if device.user_id != user_id || device.revoked_at.is_some() || device.expires_at <= now {
-            return Ok(TrustedLoginOutcome::Invalid);
-        }
-        device.last_used_at = now;
-        let updated = device.clone();
-        if let Some(current) = state.trusted_tokens.get_mut(&(realm_id, presented)) {
-            current.consumed_at = Some(now);
-        }
-        state.trusted_tokens.insert(
-            (realm_id, replacement),
-            TrustedTokenRecord {
-                trusted_device_id: token_record.trusted_device_id,
-                consumed_at: None,
-            },
-        );
-        let created_session = session.session.clone();
-        insert_session(&mut state, session)?;
-        Ok(TrustedLoginOutcome::Authenticated {
-            session: Box::new(created_session),
-            trusted_device: Box::new(updated),
-        })
+        rotate_trusted_login(&mut state, command)
     }
 
     async fn accept_management_totp(
@@ -1219,6 +2735,8 @@ impl MfaStore for MemoryAuthStore {
         &self,
         realm_id: RealmId,
         user_id: UserId,
+        session_id: SessionId,
+        proof: VerifiedManagementProof,
         digests: Vec<TokenDigest>,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -1230,6 +2748,18 @@ impl MfaStore for MemoryAuthStore {
                 false,
             ));
         }
+        let session_active = state
+            .sessions
+            .get(&(realm_id, session_id))
+            .is_some_and(|record| {
+                record.session.user_id == user_id
+                    && record.session.revoked_at.is_none()
+                    && record.session.expires_at > event.created_at
+            });
+        if !session_active {
+            return Err(AuthError::invalid_credentials());
+        }
+        consume_management_proof(&mut state, realm_id, user_id, proof)?;
         state
             .recovery_codes
             .retain(|(realm, user, _), _| *realm != realm_id || *user != user_id);
@@ -1246,10 +2776,27 @@ impl MfaStore for MemoryAuthStore {
         &self,
         realm_id: RealmId,
         user_id: UserId,
+        session_id: SessionId,
+        proof: VerifiedManagementProof,
         now: DateTime<Utc>,
         event: AuthEvent,
     ) -> Result<bool, AuthError> {
         let mut state = self.state.lock().await;
+        let session_active = state
+            .sessions
+            .get(&(realm_id, session_id))
+            .is_some_and(|record| {
+                record.session.user_id == user_id
+                    && record.session.revoked_at.is_none()
+                    && record.session.expires_at > now
+            });
+        if !session_active {
+            return Err(AuthError::invalid_credentials());
+        }
+        if !state.totp_factors.contains_key(&(realm_id, user_id)) {
+            return Ok(false);
+        }
+        consume_management_proof(&mut state, realm_id, user_id, proof)?;
         if state.totp_factors.remove(&(realm_id, user_id)).is_none() {
             return Ok(false);
         }
@@ -1263,6 +2810,26 @@ impl MfaStore for MemoryAuthStore {
         revoke_user_state(&mut state, realm_id, user_id, now);
         push_events(&mut state, vec![event]);
         Ok(true)
+    }
+
+    async fn trusted_device_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        let state = self.state.lock().await;
+        let Some(token) = state.trusted_tokens.get(&(realm_id, digest)) else {
+            return Ok(None);
+        };
+        if token.consumed_at.is_some() {
+            return Ok(None);
+        }
+        Ok(state
+            .trusted_devices
+            .get(&(realm_id, token.trusted_device_id))
+            .filter(|device| device.revoked_at.is_none() && device.expires_at > now)
+            .map(|device| device.user_id))
     }
 
     async fn list_trusted_devices(
@@ -1493,7 +3060,7 @@ impl PasskeyStore for MemoryAuthStore {
         }
         if state
             .passkey_credential_ids
-            .contains_key(&command.credential.credential_id)
+            .contains_key(&(realm_id, command.credential.credential_id.clone()))
         {
             if let Some(record) = state.passkey_ceremonies.get_mut(&ceremony_key) {
                 record.consumed_at = Some(command.now);
@@ -1505,14 +3072,15 @@ impl PasskeyStore for MemoryAuthStore {
             return Err(conflict("passkey identifier already exists"));
         }
         let public = command.credential.passkey.clone();
-        state
-            .passkey_credential_ids
-            .insert(command.credential.credential_id.clone(), passkey_key);
+        state.passkey_credential_ids.insert(
+            (realm_id, command.credential.credential_id.clone()),
+            passkey_key,
+        );
         state.passkeys.insert(passkey_key, command.credential);
         if let Some(record) = state.passkey_ceremonies.get_mut(&ceremony_key) {
             record.consumed_at = Some(command.now);
         }
-        state.audit_records.push(command.audit);
+        state.record_audit(command.audit);
         Ok(PasskeyRegistrationOutcome::Completed(Box::new(public)))
     }
 
@@ -1561,7 +3129,7 @@ impl PasskeyStore for MemoryAuthStore {
             if let Some(record) = state.passkey_ceremonies.get_mut(&ceremony_key) {
                 record.consumed_at = Some(command.now);
             }
-            state.audit_records.push(command.clone_audit);
+            state.record_audit(command.clone_audit);
             return Ok(PasskeyAuthenticationOutcome::CloneSuspected);
         }
         let session_key = (realm_id, command.session.session.id);
@@ -1625,7 +3193,7 @@ impl PasskeyStore for MemoryAuthStore {
             return Ok(false);
         }
         passkey.passkey.label = label;
-        state.audit_records.push(audit);
+        state.record_audit(audit);
         Ok(true)
     }
 
@@ -1645,7 +3213,7 @@ impl PasskeyStore for MemoryAuthStore {
             return Ok(false);
         }
         passkey.passkey.revoked_at = Some(revoked_at);
-        state.audit_records.push(audit);
+        state.record_audit(audit);
         Ok(true)
     }
 }
@@ -2334,7 +3902,113 @@ fn permission_denied() -> AuthError {
     AuthError::new(ErrorCode::PermissionDenied, "permission denied", false)
 }
 
+fn password_revision(state: &State, realm: RealmId, user: UserId) -> u64 {
+    state
+        .password_revisions
+        .get(&(realm, user))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn next_password_revision(state: &State, realm: RealmId, user: UserId) -> Result<u64, AuthError> {
+    password_revision(state, realm, user)
+        .checked_add(1)
+        .filter(|revision| *revision <= i64::MAX as u64)
+        .ok_or_else(AuthError::storage_unavailable)
+}
+
+fn insert_mfa_challenge(state: &mut State, challenge: StoredMfaLoginChallenge) {
+    let revision = password_revision(state, challenge.realm_id, challenge.user_id);
+    state.mfa_login_challenges.retain(|_, record| {
+        record.challenge.realm_id != challenge.realm_id
+            || record.challenge.user_id != challenge.user_id
+            || record.consumed_at.is_some()
+            || record.challenge.flow_binding.is_some()
+    });
+    state.mfa_login_challenges.insert(
+        (challenge.realm_id, challenge.digest),
+        MfaChallengeRecord {
+            challenge,
+            password_revision: revision,
+            consumed_at: None,
+        },
+    );
+}
+
+fn rotate_trusted_login(
+    state: &mut State,
+    command: RotateTrustedLogin,
+) -> Result<TrustedLoginOutcome, AuthError> {
+    let RotateTrustedLogin {
+        realm_id,
+        user_id,
+        presented,
+        replacement,
+        session,
+        now,
+        mut replay_event,
+    } = command;
+    let Some(token_record) = state.trusted_tokens.get(&(realm_id, presented)).copied() else {
+        return Ok(TrustedLoginOutcome::Invalid);
+    };
+    let key = (realm_id, token_record.trusted_device_id);
+    let Some(device) = state.trusted_devices.get_mut(&key) else {
+        return Ok(TrustedLoginOutcome::Invalid);
+    };
+    // Ownership must be established before replay can revoke or audit a device.
+    if device.user_id != user_id {
+        return Ok(TrustedLoginOutcome::Invalid);
+    }
+    if token_record.consumed_at.is_some() {
+        device.revoked_at = Some(now);
+        replay_event.user_id = user_id;
+        push_events(state, vec![replay_event]);
+        return Ok(TrustedLoginOutcome::Reused);
+    }
+    if device.revoked_at.is_some() || device.expires_at <= now {
+        return Ok(TrustedLoginOutcome::Invalid);
+    }
+    device.last_used_at = now;
+    let updated = device.clone();
+    if let Some(current) = state.trusted_tokens.get_mut(&(realm_id, presented)) {
+        current.consumed_at = Some(now);
+    }
+    state.trusted_tokens.insert(
+        (realm_id, replacement),
+        TrustedTokenRecord {
+            trusted_device_id: token_record.trusted_device_id,
+            consumed_at: None,
+        },
+    );
+    let created_session = session.session.clone();
+    insert_session(state, session)?;
+    Ok(TrustedLoginOutcome::Authenticated {
+        session: Box::new(created_session),
+        trusted_device: Box::new(updated),
+    })
+}
+
 fn insert_session(state: &mut State, command: CreateSession) -> Result<(), AuthError> {
+    if is_disabled(state, command.session.realm_id, command.session.user_id) {
+        return Err(AuthError::account_disabled());
+    }
+    // Read before the new session exists: any earlier session, and one from this device.
+    let new_device = command.new_device.filter(|_| {
+        let session = &command.session;
+        let mut earlier = state
+            .sessions
+            .values()
+            .filter(|record| {
+                record.session.realm_id == session.realm_id
+                    && record.session.user_id == session.user_id
+            })
+            .peekable();
+        earlier.peek().is_some()
+            && !earlier.any(|record| {
+                record.session.device.user_agent == session.device.user_agent
+                    && record.session.device.network_hash == session.device.network_hash
+            })
+    });
     let key = (command.session.realm_id, command.session.id);
     if state.sessions.contains_key(&key) {
         return Err(AuthError::new(
@@ -2357,6 +4031,7 @@ fn insert_session(state: &mut State, command: CreateSession) -> Result<(), AuthE
             family_id: command.family_id,
             expires_at: command.session.expires_at,
             consumed_at: None,
+            replaced_by: None,
         },
     );
     state.sessions.insert(
@@ -2366,7 +4041,10 @@ fn insert_session(state: &mut State, command: CreateSession) -> Result<(), AuthE
             family_id: command.family_id,
         },
     );
-    state.audit_records.push(command.audit);
+    state.record_audit(command.audit);
+    if let Some(event) = new_device {
+        push_events(state, vec![event]);
+    }
     Ok(())
 }
 
@@ -2393,6 +4071,65 @@ fn insert_trusted_device(
     Ok(command.device)
 }
 
+fn consume_management_proof(
+    state: &mut State,
+    realm_id: RealmId,
+    user_id: UserId,
+    proof: VerifiedManagementProof,
+) -> Result<(), AuthError> {
+    let invalid = || {
+        AuthError::new(
+            ErrorCode::SecondFactorInvalid,
+            "second-factor verification failed",
+            false,
+        )
+    };
+    match proof {
+        VerifiedManagementProof::Totp { factor_id, counter } => {
+            let factor = state
+                .totp_factors
+                .get_mut(&(realm_id, user_id))
+                .ok_or_else(invalid)?;
+            if factor.id != factor_id
+                || factor
+                    .last_accepted_counter
+                    .is_some_and(|last| counter <= last)
+            {
+                return Err(invalid());
+            }
+            factor.last_accepted_counter = Some(counter);
+        }
+        VerifiedManagementProof::RecoveryCode { digest, used_event } => {
+            let consumed_at = state
+                .recovery_codes
+                .get_mut(&(realm_id, user_id, digest))
+                .ok_or_else(invalid)?;
+            if consumed_at.is_some() {
+                return Err(invalid());
+            }
+            *consumed_at = Some(used_event.created_at);
+            push_events(state, vec![used_event]);
+        }
+    }
+    Ok(())
+}
+
+impl State {
+    /// Keeps the audit record and, for a published one, its outbox event.
+    fn record_audit(&mut self, audit: AuditRecord) {
+        if let Some(event) = audit.published_event() {
+            self.events.push(EventRecord {
+                event,
+                delivered_at: None,
+                claim_id: None,
+                _consumer_id: None,
+                lease_expires_at: None,
+            });
+        }
+        self.audit_records.push(audit);
+    }
+}
+
 fn push_events(state: &mut State, events: Vec<AuthEvent>) {
     for event in events {
         state
@@ -2405,6 +4142,17 @@ fn push_events(state: &mut State, events: Vec<AuthEvent>) {
             _consumer_id: None,
             lease_expires_at: None,
         });
+    }
+}
+
+fn consume_email_otp(state: &mut State, realm_id: RealmId, user_id: UserId, now: DateTime<Utc>) {
+    for ((otp_realm, _), record) in &mut state.email_otp_challenges {
+        if *otp_realm == realm_id
+            && record.challenge.user_id == user_id
+            && record.consumed_at.is_none()
+        {
+            record.consumed_at = Some(now);
+        }
     }
 }
 
@@ -2435,7 +4183,11 @@ fn update_attempt(
         if blocked_until > now {
             return AttemptDecision::BlockedUntil(blocked_until);
         }
-        record.timestamps.clear();
+        // A progressive key keeps counting across cooldowns so the next
+        // cooldown grows; a fixed lockout starts over.
+        if !policy.progressive {
+            record.timestamps.clear();
+        }
         record.blocked_until = None;
     }
     let cutoff = now - policy.window;
@@ -2447,12 +4199,62 @@ fn update_attempt(
         record.timestamps.pop_front();
     }
     record.timestamps.push_back(now);
-    if record.timestamps.len() > policy.max_failures as usize {
-        let blocked_until = now + policy.lockout;
+    let limit = policy.max_failures as usize;
+    if record.timestamps.len() > limit {
+        let blocked_until = now + policy.cooldown(record.timestamps.len() - limit);
         record.blocked_until = Some(blocked_until);
-        AttemptDecision::BlockedUntil(blocked_until)
+        // A progressive key lets this attempt through and makes the next one
+        // wait; a fixed lockout refuses the attempt that crosses the limit.
+        if policy.progressive {
+            AttemptDecision::Allowed
+        } else {
+            AttemptDecision::BlockedUntil(blocked_until)
+        }
     } else {
         AttemptDecision::Allowed
+    }
+}
+
+fn attempt_key(realm_id: RealmId, subject: &str) -> (RealmId, String, String) {
+    (realm_id, subject.to_owned(), "account".to_owned())
+}
+
+/// Drops the observation made at `attempted_at` unless the key is blocked.
+fn release_attempt(
+    attempts: &mut HashMap<(RealmId, String, String), AttemptRecord>,
+    key: (RealmId, String, String),
+    attempted_at: DateTime<Utc>,
+    policy: LoginAttemptPolicy,
+) {
+    let remove =
+        {
+            let Some(record) = attempts.get_mut(&key) else {
+                return;
+            };
+            if record
+                .blocked_until
+                .is_some_and(|blocked_until| blocked_until > attempted_at)
+            {
+                return;
+            }
+            let cutoff = attempted_at - policy.window;
+            while record
+                .timestamps
+                .front()
+                .is_some_and(|timestamp| *timestamp < cutoff)
+            {
+                record.timestamps.pop_front();
+            }
+            if let Some(position) = record.timestamps.iter().rposition(|timestamp| {
+                timestamp.timestamp_micros() == attempted_at.timestamp_micros()
+            }) {
+                record.timestamps.remove(position);
+            }
+            record.blocked_until = None;
+            record.timestamps.is_empty()
+        };
+    if remove {
+        attempts.remove(&key);
     }
 }
 

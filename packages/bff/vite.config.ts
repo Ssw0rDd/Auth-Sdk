@@ -7,10 +7,12 @@ export default defineConfig({
         index: 'src/index.ts',
         node: 'src/node.ts',
         stores: 'src/stores.ts',
+        adapters: 'src/adapters.ts',
       },
       formats: ['es'],
     },
     rollupOptions: {
+      external: [/^node:/u],
       output: { entryFileNames: '[name].js' },
     },
     sourcemap: false,

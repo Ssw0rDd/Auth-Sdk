@@ -6,7 +6,7 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
   - package-ecosystem: npm
-    directory: /crates/sdk-auth-node
+    directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
@@ -15,4 +15,20 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
-
+  # Base images of the sdk-auth-server image. The Rust tag follows
+  # rust-toolchain.toml and is changed by hand; only its digest moves here.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: rust
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+  # The example deployment. docker-compose.test.yml stays out: its digests
+  # move together with the CI job that uses the same images.
+  - package-ecosystem: docker-compose
+    directory: /examples/server
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2

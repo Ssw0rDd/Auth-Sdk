@@ -1,0 +1,13 @@
+{
+  "browser": { "file": "packages/browser/dist/index.js", "maxGzipBytes": 7050 },
+  "bff": { "file": "packages/bff/dist/index.js", "platform": "node", "maxGzipBytes": 20500 },
+  "bff/node": { "file": "packages/bff/dist/node.js", "platform": "node", "maxGzipBytes": 15000 },
+  "bff/stores": { "file": "packages/bff/dist/stores.js", "platform": "node", "maxGzipBytes": 15000 },
+  "bff/adapters": { "file": "packages/bff/dist/adapters.js", "platform": "node", "maxGzipBytes": 15000 },
+  "ui (login)": { "file": "packages/ui/dist/index.js", "maxGzipBytes": 18400 },
+  "ui/entry": { "file": "packages/ui/dist/entry.js", "maxGzipBytes": 12000 },
+  "ui/link": { "file": "packages/ui/dist/link.js", "maxGzipBytes": 12000 },
+  "ui/identities": { "file": "packages/ui/dist/identities.js", "maxGzipBytes": 20500 },
+  "ui/react": { "file": "packages/ui/dist/react.js", "maxGzipBytes": 16700 },
+  "ui/theme.css": { "file": "packages/ui/dist/theme.css", "maxGzipBytes": 3000 }
+}
