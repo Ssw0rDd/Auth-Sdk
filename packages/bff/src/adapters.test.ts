@@ -163,4 +163,22 @@ describe('fetch-native adapters', () => {
     expect((await handlers.GET(request)).status).toBe(201)
     expect((await honoHandler(echo)({ req: { raw: request.clone() } })).status).toBe(201)
   })
+
+  it('discard the client address header a client wrote, keeping the rest of the request', async () => {
+    const forged = () => new Request('https://app.example.com/auth/password', {
+      method: 'POST',
+      headers: { [CLIENT_ADDRESS_HEADER]: '203.0.113.9', cookie: 'a=1' },
+      body: 'payload',
+    })
+    for (const response of [
+      await nextRouteHandlers(echo).POST(forged()),
+      await honoHandler(echo)({ req: { raw: forged() } }),
+    ]) {
+      const seen = (await response.json()) as Echo
+      expect(seen.client).toBeNull()
+      expect(seen.cookie).toBe('a=1')
+      expect(seen.body).toBe('payload')
+      expect(seen.method).toBe('POST')
+    }
+  })
 })

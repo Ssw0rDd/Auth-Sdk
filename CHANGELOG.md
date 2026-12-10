@@ -73,7 +73,12 @@ each one below has upgrade steps in
   `sdk-auth-server` serves a Node host too. `NAME_FILE` secrets, the same
   floors and ceilings as the Rust side, and a `MisconfiguredError` that names
   the variable and never its value. A test keeps the variables it reads equal
-  to the schema.
+  to the schema. An `SDK_AUTH_*` variable it does not read is refused, not
+  ignored; `SDK_AUTH_EMAIL_OTP_KEY_B64` (with `deliverEmailOtp`) and
+  `SDK_AUTH_BREACH_CHECK*` (Pwned Passwords through the BFF) are read. The
+  client address for the network lock comes from `auth.nodeHandler()` (TCP peer
+  or trusted proxy hops) or, on the Fetch `handler` of Next.js and Hono, from
+  the `fetchClientAddress` option; no request header is trusted there.
 - Production templates. `examples/production` runs `sdk-auth-server` behind
   Caddy with PostgreSQL and Redis over TLS 1.3 (verified by name), Docker
   secrets read through `*_FILE`, read-only containers with every capability

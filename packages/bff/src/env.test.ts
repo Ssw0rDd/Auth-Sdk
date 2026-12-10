@@ -1,10 +1,14 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { ENV_VARIABLES, MisconfiguredError, createSdkAuthFromEnv, type NativeModule } from './env.js'
+import { honoHandler, nextRouteHandlers } from './adapters.js'
+import { MemoryBrowserSessionStore, networkHash } from './core.js'
+import { ENV_VARIABLES, MisconfiguredError, SERVER_ONLY_VARIABLES, createSdkAuthFromEnv, type NativeModule } from './env.js'
 
 const key = (byte: number) => Buffer.alloc(32, byte).toString('base64')
 const KEYS = { vault: key(1), retired: key(2), bff: key(3), index: key(4), network: key(5), redis: key(6) }
@@ -68,6 +72,7 @@ async function reason(env: Record<string, string | undefined>, native = fakeNati
 const dirs: string[] = []
 afterEach(() => {
   vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 const file = (content: string) => {
@@ -351,7 +356,7 @@ describe('createSdkAuthFromEnv', () => {
     vi.stubEnv('NODE_ENV', 'production')
     const auth = await createSdkAuthFromEnv(withKeys, { native, blobs: blobs as never })
     expect((await auth.handler(new Request('https://app.example.com/auth/csrf'))).status).toBe(200)
-    expect((await reason({ ...production }, native).catch(() => null)) === null).toBe(true)
+    expect((await reason({ ...production }, native)).variable).toBe('SDK_AUTH_BFF_KEY_B64')
     await expect(createSdkAuthFromEnv({ ...production }, { native, blobs: blobs as never }))
       .rejects.toMatchObject({ variable: 'SDK_AUTH_BFF_KEY_B64' })
     await expect(createSdkAuthFromEnv({ ...withKeys, SDK_AUTH_BFF_INDEX_KEY_B64: KEYS.bff }, { native, blobs: blobs as never }))
@@ -403,21 +408,314 @@ describe('the variables env.ts reads match docs/config/env.schema.json', () => {
     }
   })
 
-  it('leaves out only variables that make no sense for a Node host', () => {
+  it('leaves out only the variables of the standalone server', () => {
     const left = schema.variables
-      .filter((variable) => variable.consumer !== 'test' && !(variable.name in ENV_VARIABLES) && !variable.name.startsWith('SDK_AUTH_BREACH_CHECK'))
+      .filter((variable) => variable.consumer !== 'test' && !(variable.name in ENV_VARIABLES))
       .map((variable) => variable.name)
       .sort()
-    expect(left).toEqual([
-      'SDK_AUTH_ADMIN_ADDR',
-      'SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST',
-      'SDK_AUTH_DELIVERY_WEBHOOK_SECRET',
-      'SDK_AUTH_DELIVERY_WEBHOOK_URL',
-      'SDK_AUTH_EMAIL_OTP_KEY_B64',
-      'SDK_AUTH_LISTEN_ADDR',
-      'SDK_AUTH_LOG',
-      'SDK_AUTH_LOG_JSON',
-      'SDK_AUTH_POSTGRES_MAX_CONNECTIONS',
+    expect(left).toEqual([...SERVER_ONLY_VARIABLES].sort())
+  })
+})
+
+/** A service that remembers every device the BFF handed to `login`, and which stores it opened. */
+function recorder() {
+  const devices: unknown[] = []
+  const events: string[] = []
+  const service = {
+    login: async (_realm: string, _email: string, _password: string, _remember: boolean, device: unknown) => {
+      devices.push(device)
+      throw Object.assign(new Error('INVALID_CREDENTIALS:x'), { code: 'GenericFailure' })
+    },
+    close: async () => { events.push('closed') },
+  }
+  const native = {
+    NodeAuthService: class {
+      constructor() { events.push('opened'); return service as never }
+      static async connectPostgres() { events.push('opened'); return service as never }
+    },
+    migrateSqlite: () => { events.push('migrated') },
+    migratePostgres: async () => { events.push('migrated') },
+  } as unknown as NativeModule
+  return { native, devices, events }
+}
+
+type Route = (request: Request) => Promise<Response>
+
+/** A CSRF-valid password sign-in; `extra` rides along as request headers. */
+async function signIn(route: Route, extra: Record<string, string> = {}) {
+  const csrf = await route(new Request('https://app.example.com/auth/csrf'))
+  const token = ((await csrf.json()) as { csrfToken: string }).csrfToken
+  const cookie = (csrf.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+  return route(new Request('https://app.example.com/auth/password', {
+    method: 'POST',
+    headers: { origin: 'https://app.example.com', 'content-type': 'application/json', 'x-csrf-token': token, cookie, ...extra },
+    body: JSON.stringify({ email: 'victim@example.com', password: 'wrong-password' }),
+  }))
+}
+
+const hashOf = (device: unknown) => (device as { networkHash?: string } | undefined)?.networkHash
+const FORGED = 'x-sdk-auth-client-address'
+
+describe('the client address', () => {
+  it('is never taken from a header on the Fetch path (Next.js, Hono, a bare handler)', async () => {
+    const { native, devices } = recorder()
+    const auth = await createSdkAuthFromEnv(production, { native })
+    const next = nextRouteHandlers(auth.handler)
+    const hono = honoHandler(auth.handler)
+    await signIn((request) => next.POST(request), { [FORGED]: '198.51.100.7' })
+    await signIn((request) => hono({ req: { raw: request } }), { [FORGED]: '198.51.100.8' })
+    await signIn(auth.handler, { [FORGED]: '198.51.100.9' })
+    expect(devices.map(hashOf)).toEqual([undefined, undefined, undefined])
+  })
+
+  it('comes from fetchClientAddress on the Fetch path, and an unreadable answer means unknown', async () => {
+    const { native, devices } = recorder()
+    const seen: string[] = []
+    const answers: Array<string | null | undefined | 'throw'> = ['198.51.100.7', '2001:db8::1', 'not-an-ip', null, 'throw']
+    const auth = await createSdkAuthFromEnv(production, {
+      native,
+      fetchClientAddress: (request) => {
+        seen.push(request.headers.get('x-real-ip') ?? '')
+        const answer = answers.shift()
+        if (answer === 'throw') throw new Error('proxy header missing')
+        return answer
+      },
+    })
+    const route = nextRouteHandlers(auth.handler).POST
+    for (let attempt = 0; attempt < 5; attempt += 1) await signIn(route, { 'x-real-ip': `h${attempt}`, [FORGED]: '198.51.100.99' })
+    const key = Buffer.alloc(32, 5)
+    expect(devices.map(hashOf)).toEqual([
+      await networkHash('198.51.100.7', key), await networkHash('2001:db8::1', key), undefined, undefined, undefined,
     ])
+    expect(seen.filter((value) => value !== '')).toEqual(['h0', 'h1', 'h2', 'h3', 'h4'])
+  })
+
+  it('comes from the TCP peer, or the proxy hops, on nodeHandler, whatever the client writes', async () => {
+    const key = Buffer.alloc(32, 5)
+    const servers: Server[] = []
+    const serve = async (env: Record<string, string | undefined>) => {
+      const { native, devices } = recorder()
+      const auth = await createSdkAuthFromEnv(env, { native })
+      const server = createServer((request, response) => { void auth.nodeHandler()(request, response) })
+      servers.push(server)
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const port = (server.address() as AddressInfo).port
+      const route: Route = (request) => fetch(`http://127.0.0.1:${port}${new URL(request.url).pathname}`, {
+        method: request.method,
+        headers: request.headers,
+        ...(request.method === 'POST' ? { body: request.body, duplex: 'half' } as object : {}),
+      })
+      return { devices, route }
+    }
+    try {
+      const direct = await serve(production)
+      await signIn(direct.route, { [FORGED]: '198.51.100.7', 'x-forwarded-for': '198.51.100.8' })
+      expect(direct.devices.map(hashOf)).toEqual([await networkHash('127.0.0.1', key)])
+      const proxied = await serve({ ...production, SDK_AUTH_TRUSTED_PROXY_HOPS: '1' })
+      await signIn(proxied.route, { [FORGED]: '198.51.100.7', 'x-forwarded-for': '198.51.100.8, 203.0.113.5' })
+      await signIn(proxied.route, { 'x-forwarded-for': 'garbage' })
+      expect(proxied.devices.map(hashOf)).toEqual([await networkHash('203.0.113.5', key), undefined])
+    } finally {
+      for (const server of servers) await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('sends a clean user agent, as the Rust server does', async () => {
+    const { native, devices } = recorder()
+    const auth = await createSdkAuthFromEnv(production, { native })
+    await signIn(auth.handler, { 'user-agent': `  Agent/1.0 ${'x'.repeat(400)}  ` })
+    await signIn(auth.handler, { 'user-agent': 'caf\u00e9' })
+    const first = devices[0] as { userAgent?: string }
+    expect(first.userAgent?.startsWith('Agent/1.0 x')).toBe(true)
+    expect(first.userAgent?.length).toBe(256)
+    expect(devices[1]).toBeUndefined()
+  })
+})
+
+describe('what is checked before the database opens', () => {
+  it('refuses a base path the BFF would refuse, with a variable, and opens nothing', async () => {
+    const { native, events } = recorder()
+    for (const bad of ['/auth.v2', '/Auth', '/a//b', '/auth/']) {
+      const error = await reason({ ...production, SDK_AUTH_BASE_PATH: bad }, native)
+      expect(error.variable).toBe('SDK_AUTH_BASE_PATH')
+    }
+    expect(events).toEqual([])
+  })
+
+  it('applies the production guard of the BFF first: a MisconfiguredError, nothing opened or migrated', async () => {
+    vi.stubEnv('NODE_ENV', 'production')
+    const { native, events } = recorder()
+    const error = await reason(production, native).catch((caught: unknown) => caught as Error)
+    await expect(createSdkAuthFromEnv(production, { native, migrate: true })).rejects.toBeInstanceOf(MisconfiguredError)
+    expect(error).toBeInstanceOf(MisconfiguredError)
+    expect(events).toEqual([])
+  })
+
+  it('closes the service when the BFF still refuses after it opened', async () => {
+    const { native, events } = recorder()
+    let calls = 0
+    const bff = { get genericResponseFloorMs() { calls += 1; if (calls > 1) throw new Error('late refusal'); return 0 } }
+    await expect(createSdkAuthFromEnv(production, { native, bff })).rejects.toBeInstanceOf(MisconfiguredError)
+    expect(events).toEqual(['opened', 'closed'])
+  })
+
+  it('wipes the vault keys even when the native module refuses them', async () => {
+    const { native, calls } = fakeNative({ fail: Object.assign(new Error('STORAGE_UNAVAILABLE:database is down'), { code: 'GenericFailure' }) })
+    const material = new Uint8Array(32).fill(7)
+    const refusing = {
+      ...native,
+      NodeAuthService: class { constructor(options: Record<string, unknown>) { const keys = options.vaultKeys as Array<{ material: Uint8Array }>; material.set(keys[0]?.material ?? []); throw new Error('boom') } },
+    } as unknown as NativeModule
+    const error = await reason(production, refusing)
+    expect(error.message).toContain('error')
+    expect(material.every((byte) => byte === 1)).toBe(true)
+    expect(calls).toEqual([])
+  })
+
+  it('reports only the code in front of a native message', async () => {
+    const failing = fakeNative({ fail: Object.assign(new Error(`STORAGE_UNAVAILABLE:host ${CANARY} refused`), { code: 'GenericFailure' }) })
+    const error = await reason(production, failing.native)
+    expect(error.message).toContain('STORAGE_UNAVAILABLE')
+    expect(error.message).not.toContain('GenericFailure')
+    expect(JSON.stringify([error.message, error.stack])).not.toContain(CANARY)
+  })
+})
+
+describe('secret files and values', () => {
+  const bytes = (content: string | Buffer) => {
+    const dir = mkdtempSync(join(tmpdir(), 'ska-env-'))
+    dirs.push(dir)
+    const path = join(dir, 'secret')
+    writeFileSync(path, content)
+    return path
+  }
+  const withVaultFile = (path: string) => ({ ...production, SDK_AUTH_VAULT_KEY_B64: undefined, SDK_AUTH_VAULT_KEY_B64_FILE: path })
+
+  it('refuses a file over 64 KiB, a directory and a byte-order mark', async () => {
+    expect((await reason(withVaultFile(bytes(Buffer.alloc(70 * 1024, 0x41))))).message).toContain('64 KiB')
+    expect((await reason(withVaultFile(mkdtempSync(join(tmpdir(), 'ska-dir-'))))).variable).toBe('SDK_AUTH_VAULT_KEY_B64_FILE')
+    const marked = await reason(withVaultFile(bytes(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(`${KEYS.vault}\r\n`)]))))
+    expect(marked.variable).toBe('SDK_AUTH_VAULT_KEY_B64')
+    await expect(createSdkAuthFromEnv(withVaultFile(bytes(`${KEYS.vault}\r\n`)), { native: fakeNative().native })).resolves.toBeDefined()
+  })
+
+  it.skipIf(process.platform === 'win32')('refuses a device file without waiting on it', async () => {
+    expect((await reason(withVaultFile('/dev/zero'))).variable).toBe('SDK_AUTH_VAULT_KEY_B64_FILE')
+  })
+
+  it('accepts the three base64 forms of Rust and nothing else', async () => {
+    const raw = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 37 + 251) & 255))
+    const standard = raw.toString('base64')
+    const urlSafe = raw.toString('base64url')
+    expect(/[+/]/u.test(standard)).toBe(true)
+    const { native } = fakeNative()
+    for (const good of [standard, `${urlSafe}=`, urlSafe]) {
+      await expect(createSdkAuthFromEnv({ ...production, SDK_AUTH_VAULT_KEY_B64: good }, { native }), good).resolves.toBeDefined()
+    }
+    // No padding on the standard alphabet, two alphabets at once, non-canonical trailing bits.
+    for (const value of [standard.replace(/=$/u, ''), standard.replace('+', '-'), `${urlSafe.slice(0, 42)}B`]) {
+      expect((await reason({ ...production, SDK_AUTH_VAULT_KEY_B64: value })).variable, value).toBe('SDK_AUTH_VAULT_KEY_B64')
+    }
+  })
+
+  it('normalizes PUBLIC_ORIGIN like Rust: a trailing slash and an upper-case host', async () => {
+    const { native } = fakeNative()
+    for (const value of ['https://app.example.com/', 'https://App.Example.com', 'https://app.example.com']) {
+      const auth = await createSdkAuthFromEnv({ ...production, SDK_AUTH_PUBLIC_ORIGIN: value }, { native })
+      expect(auth.publicOrigin, value).toBe('https://app.example.com')
+    }
+    for (const value of ['https://app.example.com//', 'https://app.example.com/?x=1', 'https://app.example.com/#a', 'https://u@app.example.com']) {
+      expect((await reason({ ...production, SDK_AUTH_PUBLIC_ORIGIN: value })).variable, value).toBe('SDK_AUTH_PUBLIC_ORIGIN')
+    }
+  })
+
+  it('refuses a date that does not exist', async () => {
+    const { native } = fakeNative()
+    for (const value of ['2026-02-30T00:00:00Z', '2026-13-01T00:00:00Z', '2026-12-31T24:00:00Z', '2026-12-31T23:59:61Z', '2026-12-31T23:59:59+24:00']) {
+      expect((await reason({ ...production, SDK_AUTH_SESSION_ISSUED_AFTER: value })).variable, value).toBe('SDK_AUTH_SESSION_ISSUED_AFTER')
+    }
+    for (const value of ['2026-12-08T07:00:00-03:00', '2024-02-29T00:00:00Z', '2016-12-31T23:59:60Z']) {
+      await expect(createSdkAuthFromEnv({ ...production, SDK_AUTH_SESSION_ISSUED_AFTER: value }, { native }), value).resolves.toBeDefined()
+    }
+  })
+})
+
+describe('every SDK_AUTH_* variable is read or refused', () => {
+  it('refuses a variable it does not read, and _FILE where it is not allowed', async () => {
+    expect((await reason({ ...production, SDK_AUTH_PASSWORD_MIN_LENGHT: '12' })).variable).toBe('SDK_AUTH_PASSWORD_MIN_LENGHT')
+    expect((await reason({ ...production, SDK_AUTH_REALM_ID_FILE: '/run/secrets/realm' })).variable).toBe('SDK_AUTH_REALM_ID_FILE')
+    // The standalone server's own settings may share the file.
+    await expect(createSdkAuthFromEnv({
+      ...production,
+      SDK_AUTH_LISTEN_ADDR: '0.0.0.0:8080',
+      SDK_AUTH_LOG: 'debug',
+      SDK_AUTH_DELIVERY_WEBHOOK_URL_FILE: '/run/secrets/hook',
+      SDK_AUTH_TEST_POSTGRES_URL: 'postgres://x',
+    }, { native: fakeNative().native })).resolves.toBeDefined()
+  })
+
+  it('hands the email one-time-code key to the binding, and refuses it without a way to deliver', async () => {
+    const { native, calls } = fakeNative()
+    const env = { ...production, SDK_AUTH_EMAIL_OTP_KEY_B64: KEYS.index }
+    expect((await reason(env, native)).variable).toBe('SDK_AUTH_EMAIL_OTP_KEY_B64')
+    await expect(createSdkAuthFromEnv(production, { native, deliverEmailOtp: async () => undefined }))
+      .rejects.toMatchObject({ variable: 'SDK_AUTH_EMAIL_OTP_KEY_B64' })
+    const auth = await createSdkAuthFromEnv(env, { native, deliverEmailOtp: async () => undefined })
+    expect(calls[0]?.options.emailOtp).toMatchObject({ mode: 'existing_users_only' })
+    const capabilities = (await (await auth.handler(new Request('https://app.example.com/auth/capabilities'))).json()) as Record<string, unknown>
+    expect(JSON.stringify(capabilities)).toContain('emailOtp')
+  })
+
+  it('maps the breach check: api and strict look the password up, off does not, a custom source is refused', async () => {
+    const { native } = fakeNative()
+    const lookups: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => { lookups.push(url); throw new Error('network down') })
+    const register = async (extra: Record<string, string>, bff: Record<string, unknown> = {}) => {
+      const auth = await createSdkAuthFromEnv({ ...production, ...extra }, {
+        native,
+        deliverVerification: async () => undefined,
+        bff: { genericResponseFloorMs: 0, ...bff },
+      })
+      const csrf = await auth.handler(new Request('https://app.example.com/auth/csrf'))
+      const token = ((await csrf.json()) as { csrfToken: string }).csrfToken
+      const cookie = (csrf.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+      return auth.handler(new Request('https://app.example.com/auth/register', {
+        method: 'POST',
+        headers: { origin: 'https://app.example.com', 'content-type': 'application/json', 'x-csrf-token': token, cookie },
+        body: JSON.stringify({ email: 'new@example.com', password: 'correct horse battery staple' }),
+      })).catch(() => undefined)
+    }
+    expect((await register({ SDK_AUTH_BREACH_CHECK: 'strict' }))?.status).toBe(503)
+    expect(lookups.length).toBe(1)
+    expect(lookups[0]).toContain('https://api.pwnedpasswords.com/range/')
+    await register({ SDK_AUTH_BREACH_CHECK: 'api', SDK_AUTH_BREACH_CHECK_TIMEOUT_MS: '2000', SDK_AUTH_BREACH_CHECK_MIN_COUNT: '5' })
+    expect(lookups.length).toBe(2)
+    await register({ SDK_AUTH_BREACH_CHECK: 'off', SDK_AUTH_BREACH_CHECK_URL: 'https://mirror.example.com/range/' })
+    expect(lookups.length).toBe(2)
+    for (const [name, value] of [
+      ['SDK_AUTH_BREACH_CHECK_URL', 'https://mirror.example.com/range/'],
+      ['SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST', '1'],
+      ['SDK_AUTH_BREACH_CHECK', 'sometimes'],
+      ['SDK_AUTH_BREACH_CHECK_TIMEOUT_MS', '499'],
+      ['SDK_AUTH_BREACH_CHECK_MIN_COUNT', '1001'],
+    ] as const) {
+      expect((await reason({ ...production, [name]: value }, native)).variable, name).toBe(name)
+    }
+    const checker = { isBreached: async () => false }
+    await expect(createSdkAuthFromEnv(production, { native, bff: { passwordBreach: { checker } } })).resolves.toBeDefined()
+    await expect(createSdkAuthFromEnv({ ...production, SDK_AUTH_BREACH_CHECK: 'off' }, { native, bff: { passwordBreach: { checker } } }))
+      .rejects.toMatchObject({ variable: 'SDK_AUTH_BREACH_CHECK' })
+  })
+
+  it('keeps providers from options.bff, and refuses what the environment owns', async () => {
+    const { native } = fakeNative()
+    const providers = { google: { issuer: 'https://accounts.google.com', clientId: 'id', clientSecret: 'secret', scopes: ['openid'] } }
+    const auth = await createSdkAuthFromEnv(production, { native, bff: { providers: providers as never } })
+    const capabilities = (await (await auth.handler(new Request('https://app.example.com/auth/capabilities'))).json()) as { providers?: unknown }
+    expect(JSON.stringify(capabilities.providers)).toContain('google')
+    const device = async () => ({ networkHash: 'x'.repeat(32) })
+    for (const owned of [{ device }, { sessions: new MemoryBrowserSessionStore() }, { backend: {} }, { publicOrigin: 'https://evil.example.com' }, { basePath: '/x' }]) {
+      await expect(createSdkAuthFromEnv(production, { native, bff: owned as never }), Object.keys(owned)[0]).rejects.toMatchObject({ variable: 'options.bff' })
+    }
   })
 })

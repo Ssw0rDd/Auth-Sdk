@@ -30,19 +30,27 @@ install) on SQLite or PostgreSQL and builds the BFF over it:
 
 ```js
 import { createServer } from 'node:http'
-import { toNodeHandler } from '@sdk-auth/bff/adapters'
 import { createSdkAuthFromEnv } from '@sdk-auth/bff/env'
 
 const auth = await createSdkAuthFromEnv(process.env, {
   migrate: true, // additive schema migrations at start; leave out when you migrate elsewhere
   deliverVerification: async ({ email, token }) => { /* send it; never log it */ },
 })
-const handle = toNodeHandler(auth.handler, { publicOrigin: auth.publicOrigin, clientAddress: auth.clientAddress })
+const handle = auth.nodeHandler() // Express, Fastify and node:http; mount it before any body parser
 createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res) : void res.writeHead(404).end())).listen(3100)
 ```
 
 - Secrets may come from `NAME_FILE` (Docker and Kubernetes secrets). The file
-  is read and trimmed; setting both `NAME` and `NAME_FILE` is an error.
+  must be a regular file of at most 64 KiB, is read and trimmed like the Rust
+  server does (a byte-order mark is not removed, so it is refused); setting both
+  `NAME` and `NAME_FILE` is an error. Keys are base64 of 32 bytes in one of the
+  three forms Rust reads (standard with padding, URL-safe with or without), and
+  `SDK_AUTH_PUBLIC_ORIGIN` may end in a slash or have an upper-case host: it is
+  normalized.
+- An `SDK_AUTH_*` variable this host does not read is an error, so a typo does
+  not silently turn a setting off. Only the standalone server's own variables
+  (listener, admin address, logs, `_DELIVERY_WEBHOOK_*`, `_POSTGRES_MAX_CONNECTIONS`)
+  and the test suites' variables may share the file.
 - A bad or missing variable throws `MisconfiguredError` (`code`
   `MISCONFIGURED`, `variable` the name). The message never holds a value.
 - Read: the store (`SDK_AUTH_STORE`, `_SQLITE_PATH`, `_POSTGRES_URL` and its
@@ -52,16 +60,60 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
   `_APP_NAME`), `_PUBLIC_ORIGIN` and its insecure-localhost flag, `_REALM_ID`,
   `_BASE_PATH`, `_TOTP_ISSUER`, the network key and `_TRUSTED_PROXY_HOPS`, the
   BFF keys, and HSTS.
+- `SDK_AUTH_EMAIL_OTP_KEY_B64` turns on sign-in by email code and needs the
+  `deliverEmailOtp` option (and the other way round).
+- `SDK_AUTH_BREACH_CHECK` (`api` by default, `strict`, `off`),
+  `_BREACH_CHECK_TIMEOUT_MS` and `_BREACH_CHECK_MIN_COUNT` look new passwords up
+  in Pwned Passwords through the BFF; `strict` refuses the request while the
+  source does not answer. `_BREACH_CHECK_URL` and its insecure-localhost flag
+  have no equivalent here (the Rust server pins the resolved address): they are
+  refused, and `bff: { passwordBreach }` takes your own checker instead.
 - Not read: the listener, admin address and logs (the server's own);
-  `_DELIVERY_WEBHOOK_*` (you pass `deliverVerification` and `deliverReset`;
-  without them sign-up and reset are not offered); `_EMAIL_OTP_KEY_B64` and
-  `_BREACH_CHECK*` (pass `bff: { passwordBreach }` and `emailOtp` yourself);
+  `_DELIVERY_WEBHOOK_*` (you pass `deliverVerification`, `deliverReset` and
+  `deliverEmailOtp`; without them the matching routes are not offered);
   `_POSTGRES_MAX_CONNECTIONS` (the native pool is fixed).
+- `options.bff` takes anything else `createAuthBff` does (providers, flows,
+  observe, ...). What the environment owns (`publicOrigin`, `basePath`, the
+  stores, `backend`, `device`) is refused there with a `MisconfiguredError`.
+- Every check, and building the BFF, happens before the database is opened or
+  migrated; if something fails once the service is open it is closed again.
 - The browser state is held in memory, which the BFF refuses in production.
   Pass `blobs` (for example `createRedisAtomicBlobStore(client)`) to seal it
   with `SDK_AUTH_BFF_KEY_B64` and `SDK_AUTH_BFF_INDEX_KEY_B64`.
 - The Node binding has no memory store: `SDK_AUTH_STORE=memory` is refused;
   use a SQLite file in a temporary folder for development.
+
+### The client address
+
+The network fingerprint (the lock that tells one network from another) needs
+the client's address, and a request header is not a trustworthy source: a
+client can write it. So the address is taken only where the server knows it.
+
+- **Express, Fastify, `node:http`:** `auth.nodeHandler()` uses the TCP peer, or
+  `X-Forwarded-For` as far as `SDK_AUTH_TRUSTED_PROXY_HOPS` says, and discards
+  what the client sent under the internal header.
+- **Next.js, Hono, Bun, Deno, Cloudflare (the Fetch `handler`):** pass
+  `fetchClientAddress`, returning what your platform or proxy reports. Without
+  it the handler knows no network, and the lock covers the whole account (it
+  stays safe, but one attacker can lock out the owner).
+
+```js
+// Next.js, behind a platform that sets x-real-ip itself (never one a client can set)
+const auth = await createSdkAuthFromEnv(process.env, {
+  fetchClientAddress: (request) => request.headers.get('x-real-ip'),
+})
+export const { GET, POST } = nextRouteHandlers(auth.handler)
+
+// Hono behind a proxy that overwrites x-forwarded-for: take the last hop it added
+const hono = await createSdkAuthFromEnv(process.env, {
+  fetchClientAddress: (request) => request.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim(),
+})
+app.all('/auth/*', honoHandler(hono.handler))
+```
+
+An answer that is not an IP address counts as unknown. A handler built by hand
+with `createAuthBff` and `toNodeHandler` keeps working as before; there, the
+`device` hook may read `CLIENT_ADDRESS_HEADER` because the adapter sets it.
 
 The optional `flows` port exposes a resumable, secret-free snapshot through
 `GET/POST /auth/flow`. The host chooses the ordered steps; the browser submits
