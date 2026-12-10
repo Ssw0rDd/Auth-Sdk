@@ -169,6 +169,11 @@ each one below has upgrade steps in
   so a wrong code costs the same three store operations as for an address
   without an account, and the right code on it is not redeemed. Deleting it
   let a timing difference tell the two apart (since 0.8).
+- `@sdk-auth/browser`: a response `{"error":"aborted"}` (or any other
+  client-side code) from a proxy, WAF or CDN is now `request_failed`; only the
+  codes the BFF sends are read from a response. The signal and `timeoutMs` now
+  also cut a body that never finishes, and `timeoutMs` above 2147483647 throws
+  in the constructor. `retryAfter` is at least 1 (`Retry-After: 0` reads as 1).
 
 ## [0.9.0] - Unreleased (not published)
 

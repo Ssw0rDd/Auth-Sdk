@@ -50,8 +50,8 @@ export interface BrowserAuthClientOptions {
    */
   humanVerification?: (action: BrowserHumanVerificationAction) => Promise<string | null>
   /**
-   * Milliseconds each HTTP request may take until the response headers arrive;
-   * a timeout rejects with `network_error`. Defaults to 30000; `0` turns it
+   * Milliseconds each HTTP request may take, response body included; a
+   * timeout rejects with `network_error`. Up to 2147483647. Defaults to 30000; `0` turns it
    * off. A call that needs a fresh CSRF token or a human check makes more than
    * one request, each with its own limit.
    */
@@ -114,15 +114,16 @@ const PASSWORD_REASONS: ReadonlySet<string> = new Set<PasswordRejectedReason>([
   'too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised',
 ])
 
-const ERROR_CODES: ReadonlySet<string> = new Set<BrowserAuthErrorCode>([
-  'aborted',
+// Only what the BFF sends. The client's own codes (`aborted`, `network_error`,
+// `ceremony_cancelled`, ...) are never read from a response: a proxy, WAF or CDN
+// that answers `{"error":"aborted"}` must not pass for a cancel.
+const SERVER_ERROR_CODES: ReadonlySet<string> = new Set<BrowserAuthErrorCode>([
   'account_pair_unavailable', 'authentication_failed', 'authentication_required', 'email_change_failed',
   'flow_in_progress', 'flow_not_available', 'flow_step_conflict', 'human_verification_required',
   'invalid_oauth_response', 'invalid_request', 'last_access_method', 'method_not_allowed',
   'no_pending_challenge', 'no_pending_flow', 'no_pending_link', 'not_found', 'password_compromised',
   'password_rejected', 'provider_unavailable', 'rate_limited', 'request_rejected', 'reset_failed', 'restore_failed',
-  'temporarily_unavailable', 'verification_failed', 'ceremony_cancelled', 'invalid_credential',
-  'invalid_provider', 'invalid_response', 'network_error', 'passkey_unavailable', 'request_failed',
+  'temporarily_unavailable', 'verification_failed',
 ])
 
 /** Narrows an unknown failure to a {@link BrowserAuthError}, optionally of one code. */
@@ -349,8 +350,8 @@ export class BrowserAuthError extends Error {
   readonly reason: PasswordRejectedReason | undefined
   /**
    * Seconds the server asked to wait (`Retry-After`) on a 429 or 503: a whole
-   * number from 0 to 3600, larger values capped. `undefined` when the header
-   * is absent or not a plain number of seconds.
+   * number from 1 to 3600 (`0` reads as 1, larger values are capped).
+   * `undefined` when the header is absent or not a plain number of seconds.
    */
   readonly retryAfter: number | undefined
 
@@ -414,7 +415,9 @@ export class BrowserAuthClient {
       (typeof navigator === 'undefined' ? null : navigator.credentials)
     this.#humanVerification = options.humanVerification
     const timeoutMs = options.timeoutMs ?? 30_000
-    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('timeoutMs must be 0 or a positive number')
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647) {
+      throw new Error('timeoutMs must be 0 or a number of milliseconds up to 2147483647')
+    }
     this.#timeoutMs = timeoutMs
     this.#ctx = {
       mutation: (path, body, options) => this.#mutation(path, body, options),
@@ -896,7 +899,7 @@ export class BrowserAuthClient {
     caller?.addEventListener('abort', cancel, { once: true })
     const timer = this.#timeoutMs > 0 ? setTimeout(cancel, this.#timeoutMs) : undefined
     try {
-      return await this.#fetch(`${this.#baseUrl}${path}`, {
+      const response = await this.#fetch(`${this.#baseUrl}${path}`, {
         ...init,
         signal: controller.signal,
         cache: 'no-store',
@@ -909,8 +912,16 @@ export class BrowserAuthClient {
           ...headersObject(init.headers),
         },
       })
+      // The body is read here, still under the signal and the timeout, so a
+      // response that never finishes is cut like one that never starts.
+      const body = response.body === null ? null : await abortable(response.arrayBuffer(), controller.signal)
+      return new Response(body === null || body.byteLength === 0 ? null : body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      })
     } catch (error) {
-      if (error instanceof BrowserAuthError) throw error
+      if (error instanceof BrowserAuthError && error.code !== 'aborted') throw error
       throw new BrowserAuthError(0, callerAborted(caller) ? 'aborted' : 'network_error')
     } finally {
       clearTimeout(timer)
@@ -1133,19 +1144,19 @@ async function humanAction(response: Response): Promise<BrowserHumanVerification
   }
 }
 
-/** `Retry-After` as whole seconds in 0-3600; only a plain number of seconds counts. */
+/** `Retry-After` as whole seconds in 1-3600; only a plain number of seconds counts. */
 function retryAfterSeconds(response: Response): number | undefined {
   if (response.status !== 429 && response.status !== 503) return undefined
   const header = response.headers.get('retry-after')?.trim()
   if (header === undefined || !/^\d{1,20}$/u.test(header)) return undefined
-  return Math.min(Number(header), 3_600)
+  return Math.min(Math.max(Number(header), 1), 3_600)
 }
 
 export async function responseError(response: Response): Promise<BrowserAuthError> {
   const retryAfter = retryAfterSeconds(response)
   try {
     const body = await responseJson(response)
-    const code = typeof body?.error === 'string' && ERROR_CODES.has(body.error)
+    const code = typeof body?.error === 'string' && SERVER_ERROR_CODES.has(body.error)
       ? (body.error as BrowserAuthErrorCode)
       : 'request_failed'
     const reason = typeof body?.reason === 'string' && PASSWORD_REASONS.has(body.reason) &&

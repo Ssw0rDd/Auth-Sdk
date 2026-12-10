@@ -162,9 +162,54 @@ describe('timeoutMs', () => {
   })
 
   it('refuses a negative or non-finite limit', () => {
-    for (const timeoutMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const timeoutMs of [-1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648, 1e12]) {
       expect(() => client(vi.fn(), { timeoutMs })).toThrow('timeoutMs')
     }
+    expect(() => client(vi.fn(), { timeoutMs: 2_147_483_647 })).not.toThrow()
+  })
+})
+
+/** Headers arrive at once; the body never ends (until the fetch's own signal aborts it, like a real one). */
+const stalledBody = (init: RequestInit | undefined, status = 200) =>
+  new Response(new ReadableStream({ start() {} }), { status, headers: { 'content-type': 'application/json' } })
+
+describe('the body is under the signal and the timeout', () => {
+  it('rejects with aborted soon after the caller aborts a body that never ends', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => stalledBody(init))
+    const controller = new AbortController()
+    const startedAt = performance.now()
+    const pending = failure(client(fetcher, { timeoutMs: 0 }).session({ signal: controller.signal }))
+    setTimeout(() => controller.abort(), 50)
+    expect((await pending).code).toBe('aborted')
+    expect(performance.now() - startedAt).toBeLessThan(1_000)
+  })
+
+  it('times out a body that never ends as network_error', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => stalledBody(init))
+    const startedAt = performance.now()
+    const error = await failure(client(fetcher, { timeoutMs: 80 }).session())
+    expect(error.code).toBe('network_error')
+    expect(performance.now() - startedAt).toBeLessThan(1_000)
+  })
+
+  it('still reads a normal body, an empty one and a 204', async () => {
+    const auth = client(vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith('/csrf') ? json({ csrfToken }) : new Response(null, { status: 204 })))
+    await expect(auth.logout()).resolves.toBeUndefined()
+    await expect(client(vi.fn(async () => json({ authenticated: false }))).session()).resolves.toEqual({ authenticated: false })
+  })
+})
+
+describe('error codes from the wire', () => {
+  it('reads only the codes the BFF sends; every client-side code becomes request_failed', async () => {
+    for (const code of ['aborted', 'network_error', 'ceremony_cancelled', 'invalid_response', 'passkey_unavailable', 'made_up']) {
+      const fetcher = vi.fn(async () => json({ error: code }, 500))
+      const error = await failure(client(fetcher).session())
+      expect(error.code, code).toBe('request_failed')
+      expect(error.status).toBe(500)
+    }
+    const known = vi.fn(async () => json({ error: 'rate_limited' }, 429))
+    expect((await failure(client(known).session())).code).toBe('rate_limited')
   })
 })
 
@@ -180,7 +225,7 @@ describe('retryAfter', () => {
     expect((await retry(429, '30')).retryAfter).toBe(30)
     expect((await retry(503, '120')).retryAfter).toBe(120)
     expect((await retry(429, ' 7 ')).retryAfter).toBe(7)
-    expect((await retry(429, '0')).retryAfter).toBe(0)
+    expect((await retry(429, '0')).retryAfter).toBe(1)
     expect((await retry(429, '3600')).retryAfter).toBe(3_600)
     const error = await retry(429, '30')
     expect(error.code).toBe('rate_limited')
