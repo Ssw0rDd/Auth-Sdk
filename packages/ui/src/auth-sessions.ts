@@ -1,6 +1,7 @@
 import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
 import { LocaleController, formatDateTime, msg } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
 import { useExtraMessages } from './i18n-extra.js'
 
 useExtraMessages()
@@ -88,10 +89,10 @@ export class SdkAuthSessions extends LitElement {
 
   protected render(): TemplateResult {
     return html`
-      <section class="sessions" aria-busy=${String(this.busy)} aria-labelledby="sessions-heading">
+      <section class="sessions" part="container" aria-busy=${String(this.busy)} aria-labelledby="sessions-heading">
         <div class="edge" aria-hidden="true"></div>
         <header><span class="index">${msg('sessions.index')}</span></header>
-        <h2 id="sessions-heading">${this.heading}</h2>
+        <h2 part="heading" id="sessions-heading">${this.heading}</h2>
         <p class="lede">${msg('sessions.lede')}</p>
         ${this.sessions.length === 0
           ? html`<p class="empty">${this.busy ? msg('sessions.loading') : msg('sessions.empty')}</p>`
@@ -108,7 +109,7 @@ export class SdkAuthSessions extends LitElement {
                       expiresAt: formatDateTime(session.expiresAt),
                     })}</span>
                   </div>
-                  <button
+                  <button part="button-secondary"
                     type="button"
                     class="revoke"
                     aria-label=${session.current
@@ -123,41 +124,32 @@ export class SdkAuthSessions extends LitElement {
               )}
             </ul>`}
         ${this.hasMore
-          ? html`<button type="button" class="more" ?disabled=${this.busy} @click=${this.loadMore}>${msg('sessions.loadMore')}</button>`
+          ? html`<button part="button-secondary" type="button" class="more" ?disabled=${this.busy} @click=${this.loadMore}>${msg('sessions.loadMore')}</button>`
           : nothing}
         ${this.bulkActions && this.sessions.length > 0
           ? html`<div class="bulk">
               ${this.hasMore || this.sessions.some((session) => !session.current)
-                ? html`<button type="button" class="more" ?disabled=${this.busy}
+                ? html`<button part="button-secondary" type="button" class="more" ?disabled=${this.busy}
                     @click=${() => this.signal('sdk-auth:revoke-other-sessions')}>${msg('sessions.revokeOthers')}</button>`
                 : nothing}
-              <button type="button" class="more danger" ?disabled=${this.busy}
+              <button part="button-secondary" type="button" class="more danger" ?disabled=${this.busy}
                 @click=${() => this.signal('sdk-auth:logout-everywhere')}>${msg('sessions.logoutEverywhere')}</button>
             </div>`
           : nothing}
         ${this.error
-          ? html`<p id="sessions-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+          ? html`<p id="sessions-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
           : html`<p class="status" aria-live="polite">${this.busy && this.sessions.length > 0 ? msg('sessions.refreshing') : ''}</p>`}
       </section>
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       --_ease: var(--ska-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -277,7 +269,7 @@ export class SdkAuthSessions extends LitElement {
     .more {
       min-height: 2.75rem;
       padding: 0 1rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: transparent;
       color: var(--_bone);
@@ -346,7 +338,7 @@ export class SdkAuthSessions extends LitElement {
         transition: none !important;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-sessions')) {

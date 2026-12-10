@@ -1,6 +1,7 @@
 import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
 import { LocaleController, msg, msgParts } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
 import { useExtraMessages } from './i18n-extra.js'
 
 useExtraMessages()
@@ -101,59 +102,50 @@ export class SdkAuthRegister extends LitElement {
 
   protected render(): TemplateResult {
     return html`
-      <section class="register" aria-busy=${String(this.busy)} aria-labelledby="register-heading">
+      <section class="register" part="container" aria-busy=${String(this.busy)} aria-labelledby="register-heading">
         <div class="edge" aria-hidden="true"></div>
         <header><span class="index">${msg('register.index')}</span></header>
         ${this.stage === 'form'
-          ? html`<h2 id="register-heading">${this.heading}</h2>
+          ? html`<h2 part="heading" id="register-heading">${this.heading}</h2>
               <p class="lede">${msg('register.lede')}</p>
-              <form @submit=${this.submit} novalidate>
-                <div class="field">
-                  <label for="email">${msg('common.email')}</label>
-                  <input id="email" name="email" type="email" autocomplete="email" inputmode="email" spellcheck="false" ?disabled=${this.busy} required />
+              <form part="form" @submit=${this.submit} novalidate>
+                <div class="field" part="field">
+                  <label part="label" for="email">${msg('common.email')}</label>
+                  <input part="input" id="email" name="email" type="email" autocomplete="email" inputmode="email" spellcheck="false" ?disabled=${this.busy} required />
                 </div>
-                <div class="field">
-                  <label for="password">${msg('register.password')}</label>
-                  <input id="password" name="password" type="password" autocomplete="new-password" minlength=${this.minPasswordLength} aria-describedby="password-hint" ?disabled=${this.busy} required />
+                <div class="field" part="field">
+                  <label part="label" for="password">${msg('register.password')}</label>
+                  <input part="input" id="password" name="password" type="password" autocomplete="new-password" minlength=${this.minPasswordLength} aria-describedby="password-hint" ?disabled=${this.busy} required />
                   <span id="password-hint" class="hint">${msg('register.password.hint', { min: this.minPasswordLength })}</span>
                 </div>
-                <div class="field">
-                  <label for="confirmPassword">${msg('register.confirmPassword')}</label>
-                  <input id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" ?disabled=${this.busy} required />
+                <div class="field" part="field">
+                  <label part="label" for="confirmPassword">${msg('register.confirmPassword')}</label>
+                  <input part="input" id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" ?disabled=${this.busy} required />
                 </div>
                 ${this.error
-                  ? html`<p id="register-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+                  ? html`<p id="register-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
                   : html`<p class="status" aria-live="polite">${this.busy ? msg('register.busy.status') : ''}</p>`}
-                <button class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('register.busy.button') : msg('register.submit')}</span></button>
+                <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('register.busy.button') : msg('register.submit')}</span></button>
               </form>
               <div class="alt"><slot name="sign-in"></slot></div>`
-          : html`<h2 id="register-heading">${msg('common.checkEmail')}</h2>
+          : html`<h2 part="heading" id="register-heading">${msg('common.checkEmail')}</h2>
               <p class="lede">${msgParts('register.sent.lede', { email: html`<strong>${this.sentTo}</strong>` })}</p>
               ${this.error
-                ? html`<p id="register-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+                ? html`<p id="register-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
                 : html`<p class="status" aria-live="polite">${this.busy ? msg('register.resend.status') : ''}</p>`}
-              <button class="submit" type="button" ?disabled=${this.busy} @click=${this.resend}><span>${this.busy ? msg('register.resend.busy') : msg('register.resend')}</span></button>
-              <button class="link-button" type="button" ?disabled=${this.busy} @click=${this.reset}>${msg('common.useAnotherEmail')}</button>`}
+              <button part="button-primary" class="submit" type="button" ?disabled=${this.busy} @click=${this.resend}><span>${this.busy ? msg('register.resend.busy') : msg('register.resend')}</span></button>
+              <button part="link" class="link-button" type="button" ?disabled=${this.busy} @click=${this.reset}>${msg('common.useAnotherEmail')}</button>`}
       </section>
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       --_ease: var(--ska-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -235,7 +227,7 @@ export class SdkAuthRegister extends LitElement {
     input {
       min-height: 2.75rem;
       padding: 0 0.85rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: var(--_void);
       color: var(--_bone);
@@ -254,7 +246,7 @@ export class SdkAuthRegister extends LitElement {
       border: 1px solid transparent;
       border-radius: 0.65rem;
       background: linear-gradient(135deg, var(--_flare), var(--_ember));
-      color: #140406;
+      color: var(--_on-ember);
       font-weight: 700;
       cursor: pointer;
     }
@@ -310,7 +302,7 @@ export class SdkAuthRegister extends LitElement {
         transition: none !important;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-register')) {

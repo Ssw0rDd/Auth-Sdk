@@ -2,6 +2,7 @@ import { LitElement, css, html, nothing, type PropertyValues, type TemplateResul
 
 import type { ChallengeMethod } from './auth-challenge.js'
 import { LocaleController, msg } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
 import { useExtraMessages } from './i18n-extra.js'
 
 useExtraMessages()
@@ -104,19 +105,19 @@ export class SdkAuthLink extends LitElement {
   protected render(): TemplateResult {
     const provider = providerLabels[this.providerId] ?? (this.providerId || msg('link.providerFallback'))
     return html`
-      <section class="link" aria-busy=${String(this.busy)} aria-labelledby="link-heading">
+      <section class="link" part="container" aria-busy=${String(this.busy)} aria-labelledby="link-heading">
         <div class="edge" aria-hidden="true"></div>
         <header><span class="index">${msg('link.index')}</span></header>
-        <h2 id="link-heading">${this.heading}</h2>
+        <h2 part="heading" id="link-heading">${this.heading}</h2>
         <p class="lede">${msg('link.lede', { provider })}</p>
         ${this.requireSignIn
           ? html`<p class="status">${msg('link.signInFirst')}</p>
               <slot name="sign-in"></slot>`
-          : html`<form @submit=${this.submit} novalidate aria-labelledby="link-heading">
+          : html`<form part="form" @submit=${this.submit} novalidate aria-labelledby="link-heading">
               ${this.proofMode === 'password'
-                ? html`<div class="field">
-                      <label for="password">${msg('common.currentPassword')}</label>
-                      <input
+                ? html`<div class="field" part="field">
+                      <label part="label" for="password">${msg('common.currentPassword')}</label>
+                      <input part="input"
                         id="password"
                         name="password"
                         type="password"
@@ -127,49 +128,40 @@ export class SdkAuthLink extends LitElement {
                       />
                     </div>
                     ${this.requireSecondFactor
-                      ? html`<div class="field">
-                          <label for="secondFactor">${msg('common.secondFactor.label')}</label>
+                      ? html`<div class="field" part="field">
+                          <label part="label" for="secondFactor">${msg('common.secondFactor.label')}</label>
                           <div class="second-factor">
-                            <select name="secondFactorMethod" aria-label=${msg('common.secondFactor.type')} ?disabled=${this.busy}>
+                            <select part="input" name="secondFactorMethod" aria-label=${msg('common.secondFactor.type')} ?disabled=${this.busy}>
                               <option value="totp">${msg('common.secondFactor.totp')}</option>
                               <option value="recovery_code">${msg('common.secondFactor.recoveryCode')}</option>
                             </select>
-                            <input id="secondFactor" name="secondFactor" type="text" autocomplete="one-time-code" spellcheck="false" ?disabled=${this.busy} required />
+                            <input part="input" id="secondFactor" name="secondFactor" type="text" autocomplete="one-time-code" spellcheck="false" ?disabled=${this.busy} required />
                           </div>
                         </div>`
                       : nothing}`
                 : html`<p class="status">${msg('common.sessionProof')}</p>`}
               ${this.error
-                ? html`<p id="link-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+                ? html`<p id="link-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
                 : html`<p class="status" aria-live="polite">${this.busy ? msg('link.busy.status') : ''}</p>`}
-              <button class="submit" type="submit" ?disabled=${this.busy}>
+              <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}>
                 <span>${this.busy ? msg('link.busy.button') : msg('link.submit', { provider })}</span>
               </button>
             </form>`}
         ${this.requireSignIn && this.error
-          ? html`<p id="link-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+          ? html`<p id="link-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
           : nothing}
-        <button class="link-button" type="button" ?disabled=${this.busy} @click=${this.cancel}>${msg('link.decline')}</button>
+        <button part="link" class="link-button" type="button" ?disabled=${this.busy} @click=${this.cancel}>${msg('link.decline')}</button>
       </section>
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       --_ease: var(--ska-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -247,7 +239,7 @@ export class SdkAuthLink extends LitElement {
     select {
       min-height: 2.75rem;
       padding: 0 0.85rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: var(--_void);
       color: var(--_bone);
@@ -273,7 +265,7 @@ export class SdkAuthLink extends LitElement {
       border: 1px solid transparent;
       border-radius: 0.65rem;
       background: linear-gradient(135deg, var(--_flare), var(--_ember));
-      color: #140406;
+      color: var(--_on-ember);
       font-weight: 700;
       cursor: pointer;
     }
@@ -331,7 +323,7 @@ export class SdkAuthLink extends LitElement {
         transition: none !important;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-link')) {

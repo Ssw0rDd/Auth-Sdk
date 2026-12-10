@@ -2,6 +2,7 @@ import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
 import type { ChallengeMethod } from './auth-challenge.js'
 import { LocaleController, formatDate, msg } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
 import { useExtraMessages } from './i18n-extra.js'
 
 useExtraMessages()
@@ -186,78 +187,78 @@ export class SdkAuthMfa extends LitElement {
   }
 
   private renderPasswordField() {
-    return html`<div class="field">
-      <label for="password">${msg('common.currentPassword')}</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" ?disabled=${this.busy} required />
+    return html`<div class="field" part="field">
+      <label part="label" for="password">${msg('common.currentPassword')}</label>
+      <input part="input" id="password" name="password" type="password" autocomplete="current-password" ?disabled=${this.busy} required />
     </div>`
   }
 
   private renderSecondFactorField() {
-    return html`<div class="field">
-      <label for="proof">${msg('common.secondFactor.label')}</label>
+    return html`<div class="field" part="field">
+      <label part="label" for="proof">${msg('common.secondFactor.label')}</label>
       <div class="second-factor">
-        <select name="method" aria-label=${msg('common.secondFactor.type')} ?disabled=${this.busy}>
+        <select part="input" name="method" aria-label=${msg('common.secondFactor.type')} ?disabled=${this.busy}>
           <option value="totp">${msg('common.secondFactor.totp')}</option>
           <option value="recovery_code">${msg('common.secondFactor.recoveryCode')}</option>
         </select>
-        <input id="proof" name="proof" type="text" autocomplete="one-time-code" spellcheck="false" ?disabled=${this.busy} required />
+        <input part="input" id="proof" name="proof" type="text" autocomplete="one-time-code" spellcheck="false" ?disabled=${this.busy} required />
       </div>
     </div>`
   }
 
   private renderStatus() {
     return this.error
-      ? html`<p id="mfa-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+      ? html`<p id="mfa-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
       : html`<p class="status" aria-live="polite">${this.busy ? msg('common.processing') : ''}</p>`
   }
 
   private renderPanel() {
     switch (this.panel) {
       case 'password':
-        return html`<form @submit=${this.submit} novalidate aria-labelledby="mfa-panel-heading">
+        return html`<form part="form" @submit=${this.submit} novalidate aria-labelledby="mfa-panel-heading">
           <h3 id="mfa-panel-heading">${msg('mfa.password.heading')}</h3>
           <p class="status">${msg('mfa.password.notice')}</p>
           ${this.renderPasswordField()}
-          <div class="field">
-            <label for="newPassword">${msg('common.newPassword')}</label>
-            <input id="newPassword" name="newPassword" type="password" autocomplete="new-password" ?disabled=${this.busy} required />
+          <div class="field" part="field">
+            <label part="label" for="newPassword">${msg('common.newPassword')}</label>
+            <input part="input" id="newPassword" name="newPassword" type="password" autocomplete="new-password" ?disabled=${this.busy} required />
           </div>
-          <div class="field">
-            <label for="confirmPassword">${msg('common.confirmNewPassword')}</label>
-            <input id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" ?disabled=${this.busy} required />
+          <div class="field" part="field">
+            <label part="label" for="confirmPassword">${msg('common.confirmNewPassword')}</label>
+            <input part="input" id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" ?disabled=${this.busy} required />
           </div>
           ${this.mfaEnabled ? this.renderSecondFactorField() : nothing}
           ${this.renderStatus()}
-          <button class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('mfa.password.busy') : msg('mfa.password.submit')}</span></button>
+          <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('mfa.password.busy') : msg('mfa.password.submit')}</span></button>
         </form>`
       case 'begin':
       case 'replace':
-        return html`<form @submit=${this.submit} novalidate aria-labelledby="mfa-panel-heading">
+        return html`<form part="form" @submit=${this.submit} novalidate aria-labelledby="mfa-panel-heading">
           <h3 id="mfa-panel-heading">${this.panel === 'begin' ? msg('mfa.begin.heading') : msg('mfa.replace.heading')}</h3>
           ${this.renderPasswordField()}
           ${this.panel === 'replace' ? this.renderSecondFactorField() : nothing}
           ${this.renderStatus()}
-          <button class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('mfa.begin.busy') : msg('mfa.begin.submit')}</span></button>
+          <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('mfa.begin.busy') : msg('mfa.begin.submit')}</span></button>
         </form>`
       case 'confirm': {
         const enrollment = this.enrollment
         if (!enrollment) return nothing
-        return html`<form @submit=${this.submit} novalidate aria-labelledby="mfa-panel-heading">
+        return html`<form part="form" @submit=${this.submit} novalidate aria-labelledby="mfa-panel-heading">
           <h3 id="mfa-panel-heading">${msg('mfa.confirm.heading')}</h3>
           <p class="status">${msg('mfa.confirm.notice', { expiresAt: formatDate(enrollment.expiresAt) })}</p>
           <slot name="qr"></slot>
           <p class="secret" aria-label=${msg('mfa.confirm.secret')}><code>${enrollment.base32Secret}</code></p>
-          <div class="field">
-            <label for="code">${msg('mfa.confirm.code')}</label>
-            <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" ?disabled=${this.busy} required />
+          <div class="field" part="field">
+            <label part="label" for="code">${msg('mfa.confirm.code')}</label>
+            <input part="input" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" ?disabled=${this.busy} required />
           </div>
-          <label class="trust">
-            <input name="trustCurrentDevice" type="checkbox" ?disabled=${this.busy} />
+          <label part="label" class="trust">
+            <input part="checkbox" name="trustCurrentDevice" type="checkbox" ?disabled=${this.busy} />
             <span>${msg('common.trustDevice')}</span>
           </label>
           ${this.renderStatus()}
-          <button class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('mfa.confirm.busy') : msg('mfa.confirm.submit')}</span></button>
-          <button class="link" type="button" ?disabled=${this.busy} @click=${this.dismiss}>${msg('common.cancel')}</button>
+          <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('mfa.confirm.busy') : msg('mfa.confirm.submit')}</span></button>
+          <button part="link" class="link" type="button" ?disabled=${this.busy} @click=${this.dismiss}>${msg('common.cancel')}</button>
         </form>`
       }
       case 'codes': {
@@ -269,12 +270,12 @@ export class SdkAuthMfa extends LitElement {
             ${codes.map((code) => html`<li><code>${code}</code></li>`)}
           </ol>
           <slot name="download"></slot>
-          <button class="submit" type="button" @click=${this.dismiss}><span>${msg('mfa.codes.done')}</span></button>
+          <button part="button-primary" class="submit" type="button" @click=${this.dismiss}><span>${msg('mfa.codes.done')}</span></button>
         </section>`
       }
       case 'regenerate':
       case 'disable':
-        return html`<form @submit=${this.submit} novalidate aria-labelledby="mfa-panel-heading">
+        return html`<form part="form" @submit=${this.submit} novalidate aria-labelledby="mfa-panel-heading">
           <h3 id="mfa-panel-heading">${this.panel === 'regenerate' ? msg('mfa.regenerate.heading') : msg('mfa.disable.heading')}</h3>
           ${this.panel === 'regenerate'
             ? html`<p class="status">${msg('mfa.regenerate.notice')}</p>`
@@ -282,33 +283,33 @@ export class SdkAuthMfa extends LitElement {
           ${this.renderPasswordField()}
           ${this.renderSecondFactorField()}
           ${this.renderStatus()}
-          <button class=${this.panel === 'disable' ? 'submit danger' : 'submit'} type="submit" ?disabled=${this.busy}>
+          <button part="button-primary" class=${this.panel === 'disable' ? 'submit danger' : 'submit'} type="submit" ?disabled=${this.busy}>
             <span>${this.busy ? msg('mfa.busy') : this.panel === 'regenerate' ? msg('mfa.regenerate.submit') : msg('mfa.disable.submit')}</span>
           </button>
         </form>`
       default:
         return this.error
-          ? html`<p id="mfa-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+          ? html`<p id="mfa-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
           : nothing
     }
   }
 
   protected render(): TemplateResult {
     return html`
-      <section class="mfa" aria-busy=${String(this.busy)} aria-labelledby="mfa-heading">
+      <section class="mfa" part="container" aria-busy=${String(this.busy)} aria-labelledby="mfa-heading">
         <div class="edge" aria-hidden="true"></div>
         <header><span class="index">${msg('mfa.index')}</span></header>
-        <h2 id="mfa-heading">${this.heading}</h2>
+        <h2 part="heading" id="mfa-heading">${this.heading}</h2>
         <p class="lede">${this.mfaEnabled ? msg('mfa.lede.enabled') : msg('mfa.lede.disabled')}</p>
         <div class="actions" role="group" aria-label=${msg('mfa.actions')}>
           ${this.hasPassword
-            ? html`<button type="button" class="action" aria-pressed=${String(this.panel === 'password')} ?disabled=${this.busy} @click=${() => this.open('password')}>${msg('mfa.action.changePassword')}</button>`
+            ? html`<button part="button-secondary" type="button" class="action" aria-pressed=${String(this.panel === 'password')} ?disabled=${this.busy} @click=${() => this.open('password')}>${msg('mfa.action.changePassword')}</button>`
             : nothing}
           ${this.mfaEnabled
-            ? html`<button type="button" class="action" aria-pressed=${String(this.panel === 'replace')} ?disabled=${this.busy} @click=${() => this.open('replace')}>${msg('mfa.action.replace')}</button>
-                <button type="button" class="action" aria-pressed=${String(this.panel === 'regenerate')} ?disabled=${this.busy} @click=${() => this.open('regenerate')}>${msg('mfa.action.regenerate')}</button>
-                <button type="button" class="action danger" aria-pressed=${String(this.panel === 'disable')} ?disabled=${this.busy} @click=${() => this.open('disable')}>${msg('mfa.action.disable')}</button>`
-            : html`<button type="button" class="action primary" aria-pressed=${String(this.panel === 'begin')} ?disabled=${this.busy} @click=${() => this.open('begin')}>${msg('mfa.action.enable')}</button>`}
+            ? html`<button part="button-secondary" type="button" class="action" aria-pressed=${String(this.panel === 'replace')} ?disabled=${this.busy} @click=${() => this.open('replace')}>${msg('mfa.action.replace')}</button>
+                <button part="button-secondary" type="button" class="action" aria-pressed=${String(this.panel === 'regenerate')} ?disabled=${this.busy} @click=${() => this.open('regenerate')}>${msg('mfa.action.regenerate')}</button>
+                <button part="button-secondary" type="button" class="action danger" aria-pressed=${String(this.panel === 'disable')} ?disabled=${this.busy} @click=${() => this.open('disable')}>${msg('mfa.action.disable')}</button>`
+            : html`<button part="button-secondary" type="button" class="action primary" aria-pressed=${String(this.panel === 'begin')} ?disabled=${this.busy} @click=${() => this.open('begin')}>${msg('mfa.action.enable')}</button>`}
         </div>
         ${this.renderPanel()}
         ${this.mfaEnabled
@@ -325,7 +326,7 @@ export class SdkAuthMfa extends LitElement {
                             expiresAt: formatDate(device.expiresAt),
                           })}</span>
                         </div>
-                        <button type="button" class="action" aria-label=${msg('mfa.devices.revoke.label', { device: device.name || msg('common.device.unnamedInline') })} ?disabled=${this.busy} @click=${() => this.revokeDevice(device.id)}>${msg('mfa.devices.revoke')}</button>
+                        <button part="button-secondary" type="button" class="action" aria-label=${msg('mfa.devices.revoke.label', { device: device.name || msg('common.device.unnamedInline') })} ?disabled=${this.busy} @click=${() => this.revokeDevice(device.id)}>${msg('mfa.devices.revoke')}</button>
                       </li>`,
                     )}
                   </ul>`}`
@@ -334,22 +335,13 @@ export class SdkAuthMfa extends LitElement {
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       --_ease: var(--ska-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -428,7 +420,7 @@ export class SdkAuthMfa extends LitElement {
     .submit {
       min-height: 2.75rem;
       padding: 0 1rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: transparent;
       color: var(--_bone);
@@ -449,7 +441,7 @@ export class SdkAuthMfa extends LitElement {
     .action.primary,
     .submit {
       background: linear-gradient(135deg, var(--_flare), var(--_ember));
-      color: #140406;
+      color: var(--_on-ember);
       font-weight: 700;
     }
 
@@ -511,7 +503,7 @@ export class SdkAuthMfa extends LitElement {
     select {
       min-height: 2.75rem;
       padding: 0 0.85rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: var(--_void);
       color: var(--_bone);
@@ -641,7 +633,7 @@ export class SdkAuthMfa extends LitElement {
         transition: none !important;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-mfa')) {

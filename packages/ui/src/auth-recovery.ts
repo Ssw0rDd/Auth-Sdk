@@ -1,6 +1,7 @@
 import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
 import { LocaleController, msg, msgParts } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
 import { useExtraMessages } from './i18n-extra.js'
 
 useExtraMessages()
@@ -96,47 +97,47 @@ export class SdkAuthRecovery extends LitElement {
 
   private renderStatus() {
     return this.error
-      ? html`<p id="recovery-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+      ? html`<p id="recovery-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
       : html`<p class="status" aria-live="polite">${this.busy ? msg('common.processing') : ''}</p>`
   }
 
   protected render(): TemplateResult {
     return html`
-      <section class="recovery" aria-busy=${String(this.busy)} aria-labelledby="recovery-heading">
+      <section class="recovery" part="container" aria-busy=${String(this.busy)} aria-labelledby="recovery-heading">
         <div class="edge" aria-hidden="true"></div>
         <header><span class="index">${msg('recovery.index')}</span></header>
         ${this.stage === 'request'
-          ? html`<h2 id="recovery-heading">${msg('recovery.request.heading')}</h2>
+          ? html`<h2 part="heading" id="recovery-heading">${msg('recovery.request.heading')}</h2>
               <p class="lede">${msg('recovery.request.lede')}</p>
-              <form @submit=${this.submitRequest} novalidate>
-                <div class="field">
-                  <label for="email">${msg('common.email')}</label>
-                  <input id="email" name="email" type="email" autocomplete="email" inputmode="email" spellcheck="false" ?disabled=${this.busy} required />
+              <form part="form" @submit=${this.submitRequest} novalidate>
+                <div class="field" part="field">
+                  <label part="label" for="email">${msg('common.email')}</label>
+                  <input part="input" id="email" name="email" type="email" autocomplete="email" inputmode="email" spellcheck="false" ?disabled=${this.busy} required />
                 </div>
                 ${this.renderStatus()}
-                <button class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('recovery.request.busy') : msg('recovery.request.submit')}</span></button>
+                <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('recovery.request.busy') : msg('recovery.request.submit')}</span></button>
               </form>`
           : this.stage === 'sent'
-            ? html`<h2 id="recovery-heading">${msg('common.checkEmail')}</h2>
+            ? html`<h2 part="heading" id="recovery-heading">${msg('common.checkEmail')}</h2>
                 <p class="lede">${msgParts('recovery.sent.lede', { email: html`<strong>${this.sentTo}</strong>` })}</p>
                 ${this.renderStatus()}
-                <button class="link-button" type="button" ?disabled=${this.busy} @click=${() => { this.stage = 'request'; this.sentTo = ''; this.error = '' }}>${msg('common.useAnotherEmail')}</button>`
+                <button part="link" class="link-button" type="button" ?disabled=${this.busy} @click=${() => { this.stage = 'request'; this.sentTo = ''; this.error = '' }}>${msg('common.useAnotherEmail')}</button>`
             : this.stage === 'reset'
-              ? html`<h2 id="recovery-heading">${msg('recovery.reset.heading')}</h2>
+              ? html`<h2 part="heading" id="recovery-heading">${msg('recovery.reset.heading')}</h2>
                   <p class="lede">${msg('recovery.reset.lede')}</p>
-                  <form @submit=${this.submitReset} novalidate>
-                    <div class="field">
-                      <label for="newPassword">${msg('common.newPassword')}</label>
-                      <input id="newPassword" name="newPassword" type="password" autocomplete="new-password" minlength=${this.minPasswordLength} ?disabled=${this.busy} required />
+                  <form part="form" @submit=${this.submitReset} novalidate>
+                    <div class="field" part="field">
+                      <label part="label" for="newPassword">${msg('common.newPassword')}</label>
+                      <input part="input" id="newPassword" name="newPassword" type="password" autocomplete="new-password" minlength=${this.minPasswordLength} ?disabled=${this.busy} required />
                     </div>
-                    <div class="field">
-                      <label for="confirmPassword">${msg('common.confirmNewPassword')}</label>
-                      <input id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" ?disabled=${this.busy} required />
+                    <div class="field" part="field">
+                      <label part="label" for="confirmPassword">${msg('common.confirmNewPassword')}</label>
+                      <input part="input" id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" ?disabled=${this.busy} required />
                     </div>
                     ${this.renderStatus()}
-                    <button class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('recovery.reset.busy') : msg('recovery.reset.submit')}</span></button>
+                    <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}><span>${this.busy ? msg('recovery.reset.busy') : msg('recovery.reset.submit')}</span></button>
                   </form>`
-              : html`<h2 id="recovery-heading">${msg('recovery.done.heading')}</h2>
+              : html`<h2 part="heading" id="recovery-heading">${msg('recovery.done.heading')}</h2>
                   <p class="lede">${msg('recovery.done.lede')}</p>
                   <div class="alt"><slot name="sign-in"></slot></div>`}
         ${this.stage === 'done' ? nothing : html`<div class="alt"><slot name="back"></slot></div>`}
@@ -144,21 +145,12 @@ export class SdkAuthRecovery extends LitElement {
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -235,7 +227,7 @@ export class SdkAuthRecovery extends LitElement {
     input {
       min-height: 2.75rem;
       padding: 0 0.85rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: var(--_void);
       color: var(--_bone);
@@ -254,7 +246,7 @@ export class SdkAuthRecovery extends LitElement {
       border: 1px solid transparent;
       border-radius: 0.65rem;
       background: linear-gradient(135deg, var(--_flare), var(--_ember));
-      color: #140406;
+      color: var(--_on-ember);
       font-weight: 700;
       cursor: pointer;
     }
@@ -310,7 +302,7 @@ export class SdkAuthRecovery extends LitElement {
         transition: none !important;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-recovery')) {
