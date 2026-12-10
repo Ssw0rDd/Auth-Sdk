@@ -180,6 +180,31 @@ if it wants one, and the component drops both when the user leaves the panel.
 
 React bindings for these screens come from `@sdk-auth/ui/identities/react`.
 
+## Single-screen entries
+
+The entries above bundle a group of screens. To ship exactly one, import its
+own entry: only that screen (plus `lit` and the shared i18n core) is loaded.
+
+| Entry | Screen | gzip (approx.) |
+| --- | --- | --- |
+| `@sdk-auth/ui/login` | `sdk-auth-login`, `connectAuthLogin` | 10.6 kB |
+| `@sdk-auth/ui/challenge` | `sdk-auth-challenge`, `connectAuthChallenge` | 7.0 kB |
+| `@sdk-auth/ui/register` | `sdk-auth-register`, `connectAuthRegister` | 8.3 kB |
+| `@sdk-auth/ui/recovery` | `sdk-auth-recovery`, `connectAuthRecovery` | 8.3 kB |
+| `@sdk-auth/ui/account` | `sdk-auth-account` (Account Center), `connectAuthAccount` | 9.8 kB |
+| `@sdk-auth/ui/account/identities` | `sdk-auth-identities`, `connectAuthIdentities` | 9.1 kB |
+| `@sdk-auth/ui/account/sessions` | `sdk-auth-sessions`, `connectAuthSessions` | 8.4 kB |
+| `@sdk-auth/ui/account/passkeys` | `sdk-auth-passkeys`, `connectAuthPasskeys` | 9.6 kB |
+| `@sdk-auth/ui/account/mfa` | `sdk-auth-mfa`, `connectAuthMfa` | 10.4 kB |
+| `@sdk-auth/ui/account/profile` | `sdk-auth-profile`, `connectAuthProfile` | 9.2 kB |
+
+React bindings sit next to each one (`@sdk-auth/ui/login/react`,
+`@sdk-auth/ui/account/mfa/react`, and so on; the profile screen has none yet).
+The existing entries (`.`, `./entry`, `./link`, `./identities` and their `/react`
+twins) keep working unchanged. Mixing old and new entries is safe: every element
+registers once, so a second import (even a second copy of a module) does not
+throw, and `setSdkAuthLocale` from any entry switches every mounted screen.
+
 See the repository [Getting started](https://github.com/Ssw0rDd/Auth-Sdk/blob/main/docs/GETTING_STARTED.md) for wiring
 examples.
 

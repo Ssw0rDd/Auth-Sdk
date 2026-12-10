@@ -48,6 +48,12 @@ exportação mudou de lugar.
   muda quando ele chega (as telas montadas re-renderizam nesse momento). `pt-BR`
   continua imediato. Quem lê `msg()` ou `getSdkAuthLocale()` logo depois de
   trocar para `en` deve fazer `await setSdkAuthLocale('en')`.
+- **`@sdk-auth/ui`:** novas entradas por tela (`@sdk-auth/ui/login`,
+  `/challenge`, `/register`, `/recovery`, `/account`, `/account/identities`,
+  `/account/sessions`, `/account/passkeys`, `/account/mfa`, `/account/profile`,
+  com `/react` ao lado). Opcional: quem importa só uma tela carrega só ela
+  (login 10,6 kB gzip, identidades 9,1 kB). As entradas antigas continuam
+  iguais, e misturar antigas e novas não registra um elemento duas vezes.
 - **`@sdk-auth/bff`:** as rotas de conta, MFA, passkeys, Flow, OAuth/vínculo e
   cadastro/recuperação ficam em módulos carregados por `import()` na primeira
   requisição de cada grupo. Comportamento e API iguais; a primeira chamada de

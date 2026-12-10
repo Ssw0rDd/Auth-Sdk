@@ -30,6 +30,25 @@
     "./dist/identities.js",
     "./dist/link.js",
     "./dist/entry.js",
+    "./dist/login.js",
+    "./dist/login-react.js",
+    "./dist/challenge.js",
+    "./dist/challenge-react.js",
+    "./dist/register.js",
+    "./dist/register-react.js",
+    "./dist/recovery.js",
+    "./dist/recovery-react.js",
+    "./dist/account.js",
+    "./dist/account-react.js",
+    "./dist/account-identities.js",
+    "./dist/account-identities-react.js",
+    "./dist/account-sessions.js",
+    "./dist/account-sessions-react.js",
+    "./dist/account-passkeys.js",
+    "./dist/account-passkeys-react.js",
+    "./dist/account-mfa.js",
+    "./dist/account-mfa-react.js",
+    "./dist/account-profile.js",
     "./dist/auth-*.js"
   ],
   "files": [
@@ -69,6 +88,82 @@
     "./entry/react": {
       "types": "./dist/entry-react.d.ts",
       "import": "./dist/entry-react.js"
+    },
+    "./login": {
+      "types": "./dist/login.d.ts",
+      "import": "./dist/login.js"
+    },
+    "./login/react": {
+      "types": "./dist/login-react.d.ts",
+      "import": "./dist/login-react.js"
+    },
+    "./challenge": {
+      "types": "./dist/challenge.d.ts",
+      "import": "./dist/challenge.js"
+    },
+    "./challenge/react": {
+      "types": "./dist/challenge-react.d.ts",
+      "import": "./dist/challenge-react.js"
+    },
+    "./register": {
+      "types": "./dist/register.d.ts",
+      "import": "./dist/register.js"
+    },
+    "./register/react": {
+      "types": "./dist/register-react.d.ts",
+      "import": "./dist/register-react.js"
+    },
+    "./recovery": {
+      "types": "./dist/recovery.d.ts",
+      "import": "./dist/recovery.js"
+    },
+    "./recovery/react": {
+      "types": "./dist/recovery-react.d.ts",
+      "import": "./dist/recovery-react.js"
+    },
+    "./account": {
+      "types": "./dist/account.d.ts",
+      "import": "./dist/account.js"
+    },
+    "./account/react": {
+      "types": "./dist/account-react.d.ts",
+      "import": "./dist/account-react.js"
+    },
+    "./account/identities": {
+      "types": "./dist/account-identities.d.ts",
+      "import": "./dist/account-identities.js"
+    },
+    "./account/identities/react": {
+      "types": "./dist/account-identities-react.d.ts",
+      "import": "./dist/account-identities-react.js"
+    },
+    "./account/sessions": {
+      "types": "./dist/account-sessions.d.ts",
+      "import": "./dist/account-sessions.js"
+    },
+    "./account/sessions/react": {
+      "types": "./dist/account-sessions-react.d.ts",
+      "import": "./dist/account-sessions-react.js"
+    },
+    "./account/passkeys": {
+      "types": "./dist/account-passkeys.d.ts",
+      "import": "./dist/account-passkeys.js"
+    },
+    "./account/passkeys/react": {
+      "types": "./dist/account-passkeys-react.d.ts",
+      "import": "./dist/account-passkeys-react.js"
+    },
+    "./account/mfa": {
+      "types": "./dist/account-mfa.d.ts",
+      "import": "./dist/account-mfa.js"
+    },
+    "./account/mfa/react": {
+      "types": "./dist/account-mfa-react.d.ts",
+      "import": "./dist/account-mfa-react.js"
+    },
+    "./account/profile": {
+      "types": "./dist/account-profile.d.ts",
+      "import": "./dist/account-profile.js"
     },
     "./theme.css": "./dist/theme.css",
     "./theme-tokens": {
