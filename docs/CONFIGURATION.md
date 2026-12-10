@@ -244,6 +244,16 @@ Configured in host code when calling `createAuthBff` / store factories:
 - `hsts` — `false`, or `{ maxAgeSeconds, includeSubDomains }`: the
   `Strict-Transport-Security` header for an `https`, non-local public origin
   (default one year, no `preload`)
+- `clearSiteData` — what the browser forgets when the BFF ends its session
+  (`Clear-Site-Data`). Default `['storage']`: local storage, session storage,
+  IndexedDB and service workers of the origin. `'cookies'` is opt-in and
+  clears the cookies of the **whole registered domain** (subdomains and other
+  apps included); `'cache'` is opt-in and can freeze Chrome for seconds. `false`
+  sends nothing; `'*'` and any other directive are refused with a `TypeError`.
+  Sent on logout, logout everywhere, revoking the current session, requesting
+  account deletion, changing the password, turning MFA off, confirming or
+  reverting an email change and finishing a password reset that drops local
+  access; never on a passive 401, a CSRF 403 or `GET /session`.
 - `allowInMemoryStoresInProduction` — accepts the in-memory stores in
   production; off by default (see [MIGRATION-0.9.md](MIGRATION-0.9.md))
 - `passkeyRpId` — RP ID durável; use explicitamente quando for um domínio pai

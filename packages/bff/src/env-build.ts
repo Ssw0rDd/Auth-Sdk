@@ -300,16 +300,17 @@ const OWNED_BY_ENV = [
 
 /** An `SDK_AUTH_*` variable this host does not read is a typo or a setting that would be lost: refuse it. */
 function refuseUnknownVariables(env: Env): void {
+  const serverOnly: readonly string[] = SERVER_ONLY_VARIABLES
   for (const [name, value] of Object.entries(env)) {
     if (!name.startsWith('SDK_AUTH_') || value === undefined || trimmed(value) === '') continue
-    if (name in ENV_VARIABLES || (SERVER_ONLY_VARIABLES as readonly string[]).includes(name) || TEST_VARIABLES.includes(name)) continue
+    if (name in ENV_VARIABLES || serverOnly.includes(name) || TEST_VARIABLES.includes(name)) continue
     if (name.endsWith('_FILE')) {
       const base = name.slice(0, -5)
       if (base in ENV_VARIABLES) {
-        if (!ENV_VARIABLES[base as Name][1]) fail(name, 'is not allowed: this variable cannot be read from a file')
+        if (!ENV_VARIABLES[base as Name][1]) fail(name, 'cannot be read from a file')
         continue
       }
-      if ((SERVER_ONLY_VARIABLES as readonly string[]).includes(base)) continue
+      if (serverOnly.includes(base)) continue
     }
     fail(name, 'is not a variable this host reads')
   }

@@ -72,7 +72,10 @@ paths:
               properties:
                 id: { type: string, format: uuid }
       responses:
-        '204': { description: Owned session revoked. Clears browser cookie only if the native service confirms it was the current session. }
+        '204':
+          description: Owned session revoked. Clears browser cookie only if the native service confirms it was the current session.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
         '403': { $ref: '#/components/responses/RequestRejected' }
@@ -108,7 +111,10 @@ paths:
       description: Ends every session of the account, this one included, and clears the browser cookie. The body is ignored.
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       responses:
-        '204': { description: Every session revoked; browser cookie cleared. }
+        '204':
+          description: Every session revoked; browser cookie cleared.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '404': { description: Capability absent. }
@@ -159,7 +165,10 @@ paths:
               properties:
                 token: { type: string, minLength: 32, maxLength: 512 }
       responses:
-        '204': { description: Address changed; the previous address receives an undo link. }
+        '204':
+          description: Address changed; the previous address receives an undo link.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { description: 'email_change_failed: invalid, expired or used token, or the address was taken meanwhile.' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '404': { description: Capability absent. }
@@ -182,7 +191,10 @@ paths:
               properties:
                 token: { type: string, minLength: 32, maxLength: 512 }
       responses:
-        '204': { description: Address restored. }
+        '204':
+          description: Address restored.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { description: 'email_change_failed: invalid, expired or used token.' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '404': { description: Capability absent. }
@@ -209,6 +221,8 @@ paths:
                 proof: { $ref: '#/components/schemas/FederatedLinkProof' }
       responses:
         '200':
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
           description: Deletion scheduled; browser cookie cleared.
           content:
             application/json:
@@ -348,6 +362,8 @@ paths:
                 proof: { type: string, minLength: 1, maxLength: 512, writeOnly: true }
       responses:
         '204':
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
           description: >-
             Current password and fresh second factor (when enabled) verified.
             Password replaced conditionally, active sessions and trusted devices
@@ -499,7 +515,10 @@ paths:
                 token: { type: string, minLength: 32, maxLength: 512 }
                 newPassword: { type: string, minLength: 1, maxLength: 4096 }
       responses:
-        '204': { description: Password changed and the one-time reset token consumed. }
+        '204':
+          description: Password changed and the one-time reset token consumed.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -562,6 +581,8 @@ paths:
                 newPassword: { type: string, minLength: 1, maxLength: 4096 }
       responses:
         '204':
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
           description: >-
             Password changed and the code consumed. Clears the selector cookie and, on this browser,
             the browser session and any half-finished sign-in.
@@ -718,7 +739,10 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/StrongMfaProof' }
       responses:
-        '204': { description: MFA disabled; all browser/backend sessions and trusted grants revoked. }
+        '204':
+          description: MFA disabled; all browser/backend sessions and trusted grants revoked.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
         '403': { $ref: '#/components/responses/RequestRejected' }
@@ -1312,13 +1336,50 @@ paths:
               schema: { $ref: '#/components/schemas/BrowserSession' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /account-pair:
+    get:
+      operationId: getAccountPair
+      summary: Read the paired second account
+      description: >-
+        Whether this account is paired with another one of the same person at a different
+        provider, and whether a new pairing may start now (`canLink`: a recent sign-in is
+        required). Served only when the host configures `accountPairs`.
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: The pairing state.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [provider, canLink]
+                properties:
+                  provider: { type: [string, 'null'], description: 'Name of the provider of the paired account, or null when none.' }
+                  canLink: { type: boolean }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '404': { description: Account pairing not configured. }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      operationId: unlinkAccountPair
+      summary: Remove the pairing
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      responses:
+        '204': { description: The pairing is removed. }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Account pairing not configured. }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /logout:
     post:
       operationId: logout
       summary: Sign out of this browser
       security: [{ csrfCookie: [], csrfHeader: [] }]
       responses:
-        '204': { description: Local browser session cleared; backend revocation attempted. }
+        '204':
+          description: Local browser session cleared; backend revocation attempted.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /register:
@@ -1650,6 +1711,13 @@ components:
         action:
           description: Only with human_verification_required; the widget action to render.
           enum: [register, login, email_otp, password_reset]
+  headers:
+    ClearSiteData:
+      description: >-
+        `"storage"` by default (local storage, session storage, IndexedDB and service workers of
+        the origin); the host may add `"cookies"` or `"cache"` or turn it off. Sent only on a
+        response that ended this browser's session, never on a 401, a 403 or `GET /session`.
+      schema: { type: string, example: '"storage"' }
   parameters:
     HumanVerification:
       in: header

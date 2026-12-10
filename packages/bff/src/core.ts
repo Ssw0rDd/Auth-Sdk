@@ -1064,6 +1064,19 @@ export interface AuthBffConfig {
    */
   hsts?: false | { maxAgeSeconds?: number; includeSubDomains?: boolean }
   /**
+   * What the browser forgets when this BFF ends its session (`Clear-Site-Data`
+   * on logout, logout everywhere, revoking the current session, requesting
+   * account deletion, changing the password, turning MFA off and finishing a
+   * password reset that drops local access). Never on a passive 401, a CSRF
+   * 403 or `GET /session`. Default `['storage']`: local storage, session
+   * storage, IndexedDB and service workers of the origin. `'cookies'` clears
+   * the cookies of the whole registered domain, subdomains and other apps
+   * included, and also the ones this response sets; `'cache'` can freeze Chrome
+   * for seconds. Both are opt-in. `false` sends nothing; `'*'` and every other
+   * directive are refused with a `TypeError`.
+   */
+  clearSiteData?: false | Array<'storage' | 'cookies' | 'cache'>
+  /**
    * The `Memory*Store` classes keep state in one process and lose it on
    * restart, so the BFF refuses them in production: when `NODE_ENV` is
    * `production` (case and spaces ignored), or when `publicOrigin` is HTTPS on
@@ -1146,6 +1159,8 @@ export interface ResolvedConfig {
   secureCookies: boolean
   /** `Strict-Transport-Security` value; empty when not sent. */
   hsts: string
+  /** `Clear-Site-Data` value of a response that ends the browser session; empty when not sent. */
+  clearSiteData: string
   observe?: (event: Readonly<AuthBffObservation>) => void | Promise<void>
   guards: ResolvedGuards
 }
@@ -1674,7 +1689,7 @@ export async function dropLocalAccessAfterCredentialReset(
     } catch {
       // The new password is already stored. The cookie still has to leave.
     }
-    clearSession(config, response)
+    clearSession(config, response, true)
   }
   await dropLocalCeremonies(config, request, response)
 }
@@ -2078,7 +2093,7 @@ async function logout(config: ResolvedConfig, request: Request): Promise<Respons
       }
     })
   }
-  return clearAuthFlow(config, clearSession(config, json(204, undefined)))
+  return clearAuthFlow(config, clearSession(config, json(204, undefined), true))
 }
 
 export async function installBrowserSession(
@@ -2196,8 +2211,14 @@ async function readTrustedDeviceToken(
   return stored?.token ?? null
 }
 
-export function clearSession(config: ResolvedConfig, response: Response): Response {
+/**
+ * Expires the session cookie. `endsBrowserSession` marks a response to an
+ * accepted POST that ends this browser's session: only then `Clear-Site-Data`
+ * goes out. A passive 401 or an empty `GET /session` must not wipe the host's storage.
+ */
+export function clearSession(config: ResolvedConfig, response: Response, endsBrowserSession?: boolean): Response {
   clearCookie(config, response, config.cookieNames.session, true, 'Lax')
+  if (endsBrowserSession && config.clearSiteData) response.headers.set('clear-site-data', config.clearSiteData)
   return response
 }
 
@@ -2583,6 +2604,15 @@ function validateSessionAssurance(assurance: SessionAssuranceView): void {
   }
 }
 
+function clearSiteDataValue(value: AuthBffConfig['clearSiteData']): string {
+  if (value === false) return ''
+  const list: readonly string[] = value ?? ['storage']
+  if (!Array.isArray(list) || list.some((entry) => !['storage', 'cookies', 'cache'].includes(entry))) {
+    throw new TypeError('clearSiteData')
+  }
+  return list.map((entry) => `"${entry}"`).join(', ')
+}
+
 function resolveConfig(config: AuthBffConfig): ResolvedConfig {
   const publicUrl = new URL(config.publicOrigin)
   if (publicUrl.username || publicUrl.password || publicUrl.search || publicUrl.hash) {
@@ -2710,6 +2740,7 @@ function resolveConfig(config: AuthBffConfig): ResolvedConfig {
     hsts: publicHttps && hstsMaxAge > 0
       ? `max-age=${hstsMaxAge}${config.hsts && config.hsts.includeSubDomains === true ? '; includeSubDomains' : ''}`
       : '',
+    clearSiteData: clearSiteDataValue(config.clearSiteData),
     guards: resolveGuards(config.humanVerification, config.passwordBreach),
     ...(config.observe === undefined ? {} : { observe: config.observe }),
   }

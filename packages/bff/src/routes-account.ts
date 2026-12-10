@@ -74,7 +74,7 @@ export async function revokeAccountSession(config: ResolvedConfig, request: Requ
     if (!result.revoked) return problem(404, 'not_found')
     if (!result.current) return json(204, undefined)
     await config.sessions.delete(sessionId)
-    return clearSession(config, json(204, undefined))
+    return clearSession(config, json(204, undefined), true)
   })
 }
 
@@ -101,7 +101,7 @@ export async function logoutEverywhere(config: ResolvedConfig, request: Request)
       throw new Error('invalid session revocation')
     }
     await config.sessions.delete(sessionId)
-    return clearSession(config, json(204, undefined))
+    return clearSession(config, json(204, undefined), true)
   })
   if (response.status === 204) await dropLocalCeremonies(config, request, response)
   return response
@@ -172,7 +172,7 @@ export async function requestAccountDeletion(config: ResolvedConfig, request: Re
       throw new Error('invalid deletion schedule')
     }
     await config.sessions.delete(sessionId)
-    return clearSession(config, json(200, { deleteAt: scheduled.deleteAt }))
+    return clearSession(config, json(200, { deleteAt: scheduled.deleteAt }), true)
   })
   if (response.status === 200) await dropLocalCeremonies(config, request, response)
   return response
@@ -279,7 +279,7 @@ export async function changePassword(config: ResolvedConfig, request: Request): 
     const stored = await config.sessions.get(sessionId)
     await config.sessions.delete(sessionId)
     if (stored !== null) await config.backend.revoke(stored.backend).catch(() => {})
-    return clearSession(config, json(204, undefined))
+    return clearSession(config, json(204, undefined), true)
   })
   if (response.status === 204) await dropLocalCeremonies(config, request, response)
   return response
@@ -380,7 +380,7 @@ export async function disableMfa(config: ResolvedConfig, request: Request): Prom
     const stored = await config.sessions.get(sessionId)
     await config.sessions.delete(sessionId)
     if (stored !== null) await config.backend.revoke(stored.backend).catch(() => {})
-    return clearSession(config, json(204, undefined))
+    return clearSession(config, json(204, undefined), true)
   })
   if (response.status === 204) await dropLocalCeremonies(config, request, response)
   return response

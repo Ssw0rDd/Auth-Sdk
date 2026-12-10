@@ -69,6 +69,14 @@ each one below has upgrade steps in
 
 ### Added
 
+- `@sdk-auth/bff`: `Clear-Site-Data` when the BFF ends the browser session.
+  `clearSiteData` is `['storage']` by default; `'cookies'` and `'cache'` are
+  opt-in, `false` turns it off, and `'*'` or any other directive throws a
+  `TypeError`. It goes on the accepted POSTs that end the session (logout,
+  logout everywhere, revoking the current session, account deletion request,
+  password change, MFA off, email change confirm or revert, password reset that
+  drops local access) and never on a passive 401, a CSRF 403 or `GET /session`.
+  `docs/openapi/bff.yaml` declares it on those responses.
 - Reproducible, signed server image. `scripts/release/check-reproducible.sh`
   builds the image twice from a clean export of a ref, each build with its own
   cache, and fails if the server binary or the image digest differ (two builds

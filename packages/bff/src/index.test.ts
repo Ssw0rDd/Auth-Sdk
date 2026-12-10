@@ -327,7 +327,7 @@ const accountSessionId = 'ae8b07d6-bf65-4347-953f-68d1f6042433'
 const accountSession = { id: accountSessionId, current: true, deviceName: 'Notebook',
   createdAt: '2026-01-01T00:00:00Z', lastSeenAt: '2026-01-01T00:00:00Z', expiresAt: '2099-01-01T00:00:00Z' }
 
-async function accountFixture() {
+async function accountFixture(extra: object = {}) {
   const management: AccountManagementBackend = {
     accountSecurity: vi.fn(async () => ({ emailVerified: true, hasPassword: true, mfaEnabled: true, accessToken: 'never-public' })),
     listSessions: vi.fn(async () => ({ sessions: [{ ...accountSession, refreshToken: 'never-public' }], nextCursor: accountSessionId })),
@@ -349,7 +349,7 @@ async function accountFixture() {
   const sessions = new MemoryBrowserSessionStore()
   const pendingFlows = new MemoryPendingFlowStore()
   const handle = createAuthBff({ publicOrigin: origin, providers: {}, backend: new FakeBackend(),
-    transactions: new MemoryOAuthTransactionStore(), sessions, pendingFlows, management })
+    transactions: new MemoryOAuthTransactionStore(), sessions, pendingFlows, management, ...extra })
   const issued = await csrf(handle)
   const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
   const id = cookieValue(login, '__Host-ska-session')
@@ -4542,5 +4542,91 @@ describe('the password reset by code', () => {
   it('answers a plain rejection of the core as reset_failed, not as a policy failure (V10)', async () => {
     const t = await setup({ complete: async () => { throw new AuthenticationRejectedError() } })
     expect((await t.submit(t.code, good)).body).toBe(JSON.stringify({ error: 'reset_failed' }))
+  })
+})
+
+describe('Clear-Site-Data', () => {
+  const header = (response: Response) => response.headers.get('clear-site-data')
+  const stale = `__Host-ska-session=${'a'.repeat(43)}`
+
+  it('goes out as "storage" on the actions that end the browser session, and only on accepted ones', async () => {
+    const { handle, cookies, issued, management } = await accountFixture()
+    const forged = await handle(post('/auth/logout', {}, issued.token, cookies, { origin: 'https://attacker.example' }))
+    expect([forged.status, header(forged)]).toEqual([403, null])
+    const unauthorized = await handle(post('/auth/logout/all', {}, issued.token, `${issued.cookie}; ${stale}`))
+    expect([unauthorized.status, header(unauthorized)]).toEqual([401, null])
+    vi.mocked(management.revokeSession!).mockResolvedValueOnce({ revoked: true, current: false })
+    const other = await handle(post('/auth/sessions/revoke', { id: accountSessionId }, issued.token, cookies))
+    expect([other.status, header(other)]).toEqual([204, null])
+    vi.mocked(management.revokeSession!).mockResolvedValueOnce({ revoked: true, current: true })
+    const own = await handle(post('/auth/sessions/revoke', { id: accountSessionId }, issued.token, cookies))
+    expect([own.status, header(own)]).toEqual([204, '"storage"'])
+  })
+
+  it('logs out everywhere and logs out with the header, even when the session is already gone', async () => {
+    const everywhere = await accountFixture()
+    const all = await everywhere.handle(post('/auth/logout/all', {}, everywhere.issued.token, everywhere.cookies))
+    expect([all.status, header(all)]).toEqual([204, '"storage"'])
+    const { handle, issued, cookies } = await accountFixture()
+    const first = await handle(post('/auth/logout', {}, issued.token, cookies))
+    expect([first.status, header(first)]).toEqual([204, '"storage"'])
+    const again = await handle(post('/auth/logout', {}, issued.token, cookies))
+    expect([again.status, header(again), again.headers.get('set-cookie')]).toEqual([
+      204, '"storage"', expect.stringContaining('Max-Age=0'),
+    ])
+    const bare = await handle(post('/auth/logout', {}, issued.token, issued.cookie))
+    expect([bare.status, header(bare)]).toEqual([204, '"storage"'])
+  })
+
+  it('never goes out on a passive 401 or an empty session read', async () => {
+    const { handle, issued } = await accountFixture()
+    const none = await handle(new Request(`${origin}/auth/session`, { headers: { cookie: issued.cookie } }))
+    expect(header(none)).toBeNull()
+    const expired = await handle(new Request(`${origin}/auth/session`, { headers: { cookie: `${issued.cookie}; ${stale}` } }))
+    expect([expired.status, header(expired), expired.headers.get('set-cookie')]).toEqual([
+      200, null, expect.stringContaining('Max-Age=0'),
+    ])
+    const listing = await handle(new Request(`${origin}/auth/sessions`, { headers: { cookie: `${issued.cookie}; ${stale}` } }))
+    expect([listing.status, header(listing)]).toEqual([401, null])
+  })
+
+  it('is configurable: cookies and cache are opt-in, false turns it off, and nothing new is set', async () => {
+    const wide = await accountFixture({ clearSiteData: ['storage', 'cookies', 'cache'] })
+    const response = await wide.handle(post('/auth/logout', {}, wide.issued.token, wide.cookies))
+    expect(header(response)).toBe('"storage", "cookies", "cache"')
+    const cookiesSet = (response.headers.get('set-cookie') ?? '').split(/,(?=\s*__Host-)/u)
+    expect(cookiesSet.length).toBeGreaterThan(0)
+    for (const line of cookiesSet) expect(line).toContain('Max-Age=0')
+    const off = await accountFixture({ clearSiteData: false })
+    expect(header(await off.handle(post('/auth/logout', {}, off.issued.token, off.cookies)))).toBeNull()
+  })
+
+  it('goes out when a password reset drops local access, and only then', async () => {
+    const reset = { request: vi.fn(async () => {}), complete: vi.fn(async () => true) }
+    const sessions = new MemoryBrowserSessionStore()
+    const handle = createAuthBff({ publicOrigin: origin, providers: {}, backend: new FakeBackend(),
+      transactions: new MemoryOAuthTransactionStore(), sessions, pendingFlows: new MemoryPendingFlowStore(), passwordResetCode: reset })
+    const issued = await csrf(handle)
+    const started = await handle(post('/auth/password/reset/code/request', { email: 'user@example.com' }, issued.token, issued.cookie))
+    const selector = cookieValue(started, '__Host-ska-reset-code')
+    const body = { code: '12345678', newPassword: 'a-long-new-password' }
+    const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+    const withSession = `${issued.cookie}; __Host-ska-reset-code=${selector}; __Host-ska-session=${cookieValue(login, '__Host-ska-session')}`
+    const dropped = await handle(post('/auth/password/reset/code/complete', body, issued.token, withSession))
+    expect([dropped.status, header(dropped)]).toEqual([204, '"storage"'])
+    const nobody = await handle(post('/auth/password/reset/code/complete', body, issued.token, `${issued.cookie}; __Host-ska-reset-code=${selector}`))
+    expect([nobody.status, header(nobody)]).toEqual([204, null])
+  })
+
+  it('refuses "*" and every other directive when the BFF is built', () => {
+    const build = (clearSiteData: unknown) => () => createAuthBff({
+      publicOrigin: origin, providers: {}, backend: new FakeBackend(), clearSiteData: clearSiteData as never,
+      transactions: new MemoryOAuthTransactionStore(), sessions: new MemoryBrowserSessionStore(),
+      pendingFlows: new MemoryPendingFlowStore(),
+    })
+    for (const bad of [['*'], ['executionContexts'], ['clientHints'], ['storage', '*'], 'storage', 'cookies', ['Storage']]) {
+      expect(build(bad), JSON.stringify(bad)).toThrow(TypeError)
+    }
+    expect(build(['cache'])).not.toThrow()
   })
 })
