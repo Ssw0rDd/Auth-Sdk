@@ -97,6 +97,8 @@ jobs:
           cache: npm
       - run: npm install --global --ignore-scripts npm@11.16.0
       - run: npm ci --ignore-scripts
+      - name: Lint the BFF OpenAPI contract (redocly.yaml)
+        run: npm run openapi:lint
       - run: npm run bff:check
       - run: npm run browser:check
       - run: npm run ui:check
