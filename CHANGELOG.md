@@ -113,17 +113,6 @@ each one below has upgrade steps in
   automatically: a mutation is sent once, and the host decides about a GET.
   The account chunk that fails to load now rejects with `BrowserAuthError`
   (`network_error`) instead of a bare `Error`.
-- `@sdk-auth/ui`: light and dark themes. Components follow
-  `prefers-color-scheme` by themselves (dark when the page says nothing); a
-  host forces one with `data-theme="light|dark"` on the component (wins) or on
-  an ancestor (needs `theme.css`, which now defines both palettes). Both meet
-  WCAG AA (text 4.5:1, control borders, focus ring and accent 3:1). Two new
-  tokens: `--ska-control` (borders of inputs and outline buttons, now solid
-  and 3:1 instead of a 30% mix) and `--ska-on-ember`. New stable `::part`
-  names on every screen (`container`, `heading`, `form`, `field`, `label`,
-  `input`, `checkbox`, `button-primary`, `button-secondary`, `link`, `error`).
-  The README lists the tokens with both values and the parts. The default
-  locale is unchanged.
 
 ### Changed
 
