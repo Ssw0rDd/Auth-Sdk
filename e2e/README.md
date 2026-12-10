@@ -1,20 +1,33 @@
 # Browser end-to-end tests
 
 Playwright and axe against the real UI (`@sdk-auth/ui`), the real browser
-client (`@sdk-auth/browser`) and the real BFF over the native binding, on one
-`http://localhost` origin. Kept out of the root workspaces, like
-`tools/openapi-lint`.
+client (`@sdk-auth/browser`) and a real backend, all on one `localhost`
+origin. Kept out of the root workspaces, like `tools/openapi-lint`.
+
+Three projects run the same page:
+
+| Project | Backend | Origin | Specs |
+|---|---|---|---|
+| `ts` | the BFF (`createAuthBff`) over the native binding, SQLite in a temp dir | `http://localhost:4317` | journey, password policy, axe |
+| `rust` | the `sdk-auth-server` binary, SQLite in a temp dir, e-mail by signed webhook, behind a reverse proxy in the host | `http://localhost:4318` | journey, password policy, axe |
+| `ts-https` | as `ts`, with a throwaway self-signed certificate | `https://localhost:4319` | passkey (virtual authenticator over CDP) |
+
+WebAuthn accepts https origins only, which is why the passkey test has its own
+project. `E2E_TARGETS=ts,rust` narrows the run.
 
 ```sh
 npm run build                      # root: the host page bundles the packages' dist
+cargo build -p sdk-auth-server     # the `rust` project
+npm run build --workspace @sdk-auth/node
 npm ci --prefix e2e
 npx --prefix e2e playwright install chromium
-npm --prefix e2e test
+SDK_AUTH_E2E_SERVER_BIN=target/debug/sdk-auth-server npm --prefix e2e test
 ```
 
-On Windows, put OpenSSL's `bin` folder on `PATH` first (the binding loads it).
-`SDK_AUTH_E2E_NODE_BINDING` points at another `index.js` of the binding (the
-default is `crates/sdk-auth-node/index.js`); `E2E_PORT` changes the port (4317).
+On Windows, put OpenSSL's `bin` folder on `PATH` (the binding loads it, and the
+https project calls `openssl` for its certificate), and use `sdk-auth-server.exe`.
+`SDK_AUTH_E2E_NODE_BINDING` points at another `index.js` of the binding (default
+`crates/sdk-auth-node/index.js`).
 
 `host/server.mjs` serves the page and `/auth/*`, and a development-only
 `/__mail/take?email=` that hands the test the verification token a real app

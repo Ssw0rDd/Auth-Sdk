@@ -1,6 +1,17 @@
 import { defineConfig } from '@playwright/test'
 
-const port = Number(process.env.E2E_PORT ?? 4317)
+// ts and rust run the whole journey over http://localhost. ts-https runs the
+// passkey test only: WebAuthn accepts https origins alone, so that host serves
+// a throwaway self-signed certificate.
+const targets = [
+  { name: 'ts', port: Number(process.env.E2E_PORT_TS ?? 4317), tls: false },
+  { name: 'rust', port: Number(process.env.E2E_PORT_RUST ?? 4318), tls: false },
+  { name: 'ts-https', port: Number(process.env.E2E_PORT_TS_HTTPS ?? 4319), tls: true },
+] as const
+
+// E2E_TARGETS=ts (or any comma list) narrows the run; the default runs all.
+const selected = (process.env.E2E_TARGETS ?? targets.map((target) => target.name).join(',')).split(',').map((name) => name.trim())
+const active = targets.filter((target) => selected.includes(target.name))
 
 export default defineConfig({
   testDir: './tests',
@@ -8,16 +19,23 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   reporter: [['list'], ['json', { outputFile: 'test-results/report.json' }]],
-  use: {
-    baseURL: `http://localhost:${port}`,
-    browserName: 'chromium',
-    trace: 'retain-on-failure',
-  },
-  webServer: {
-    command: 'node host/build.mjs && node host/server.mjs',
-    url: `http://localhost:${port}/`,
+  use: { browserName: 'chromium', trace: 'retain-on-failure' },
+  projects: active.map((target) => ({
+    name: target.name,
+    use: { baseURL: `${target.tls ? 'https' : 'http'}://localhost:${target.port}`, ignoreHTTPSErrors: target.tls },
+    ...(target.tls ? { testMatch: /passkey\.spec\.ts/ } : { testIgnore: /passkey\.spec\.ts/ }),
+  })),
+  webServer: active.map((target, index) => ({
+    // The first server also bundles the host page; the others wait for it.
+    command: `${index === 0 ? 'node host/build.mjs && ' : ''}node host/server.mjs`,
+    url: `${target.tls ? 'https' : 'http'}://localhost:${target.port}/`,
+    ignoreHTTPSErrors: target.tls,
     reuseExistingServer: false,
-    timeout: 60_000,
-    env: { E2E_PORT: String(port) },
-  },
+    timeout: 120_000,
+    env: {
+      E2E_TARGET: target.name === 'rust' ? 'rust' : 'ts',
+      E2E_PORT: String(target.port),
+      E2E_TLS: target.tls ? '1' : '0',
+    },
+  })),
 })

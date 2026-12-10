@@ -2,6 +2,7 @@
 import { BrowserAuthClient } from '@sdk-auth/browser'
 import { SdkAuthLogin, connectAuthLogin, setSdkAuthLocale } from '@sdk-auth/ui/login'
 import { SdkAuthRegister, connectAuthRegister } from '@sdk-auth/ui/register'
+import { SdkAuthPasskeys, connectAuthPasskeys } from '@sdk-auth/ui/account/passkeys'
 
 setSdkAuthLocale('en')
 const client = new BrowserAuthClient({ baseUrl: `${window.location.origin}/auth` })
@@ -38,6 +39,7 @@ connectAuthLogin(document.querySelector('sdk-auth-login'), client, {
   },
 })
 connectAuthRegister(document.querySelector('sdk-auth-register'), client)
+connectAuthPasskeys(document.querySelector('sdk-auth-passkeys'), client)
 
 document.getElementById('logout').addEventListener('click', async () => {
   await client.logout()
@@ -49,3 +51,4 @@ route()
 // Keep the imports from being tree-shaken: they register the custom elements.
 void SdkAuthLogin
 void SdkAuthRegister
+void SdkAuthPasskeys

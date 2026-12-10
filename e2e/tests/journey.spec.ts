@@ -22,7 +22,7 @@ test('sign-up, e-mail verification, password sign-in, visible session, sign-out'
   await page.goto('/#/login')
   await page.locator('sdk-auth-login').getByLabel('Email', { exact: true }).fill(email)
   await page.locator('sdk-auth-login').getByLabel('Password', { exact: true }).fill(GOOD_PASSWORD)
-  await page.locator('sdk-auth-login').getByRole('button', { name: /^Sign in/ }).click()
+  await page.locator('sdk-auth-login').getByRole('button', { name: 'Sign in with password' }).click()
 
   await expect(page.getByRole('heading', { name: 'Signed in' })).toBeVisible()
   await expect(page.locator('#session-email')).toHaveText(email)

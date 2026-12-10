@@ -14,7 +14,7 @@
   <body class="ska-forge">
     <main>
       <section id="login-view" hidden>
-        <sdk-auth-login>
+        <sdk-auth-login show-passkey>
           <a slot="register" href="#/register">Create an account</a>
         </sdk-auth-login>
       </section>
@@ -26,6 +26,7 @@
       <section id="session-view" hidden aria-labelledby="session-heading">
         <h1 id="session-heading">Signed in</h1>
         <p>Session for <output id="session-email"></output></p>
+        <sdk-auth-passkeys></sdk-auth-passkeys>
         <button id="logout" type="button">Sign out</button>
       </section>
     </main>

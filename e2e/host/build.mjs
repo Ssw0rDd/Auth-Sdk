@@ -9,7 +9,7 @@ const root = resolve(here, '../..')
 const out = resolve(here, '../.build')
 const dist = (pkg, file) => join(root, 'packages', pkg, 'dist', file)
 
-for (const file of [dist('browser', 'index.js'), dist('ui', 'login.js'), dist('ui', 'register.js'), dist('ui', 'theme.css')]) {
+for (const file of [dist('browser', 'index.js'), dist('ui', 'login.js'), dist('ui', 'register.js'), dist('ui', 'account-passkeys.js'), dist('ui', 'theme.css')]) {
   if (!existsSync(file)) throw new Error(`${file} is missing: run "npm run build" at the repository root first`)
 }
 mkdirSync(out, { recursive: true })
@@ -23,6 +23,7 @@ await build({
     '@sdk-auth/browser': dist('browser', 'index.js'),
     '@sdk-auth/ui/login': dist('ui', 'login.js'),
     '@sdk-auth/ui/register': dist('ui', 'register.js'),
+    '@sdk-auth/ui/account/passkeys': dist('ui', 'account-passkeys.js'),
   },
   logLevel: 'warning',
 })
