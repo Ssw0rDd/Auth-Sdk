@@ -120,6 +120,11 @@ object your route handler passed in (also when a client wrote the internal
 header and the adapter had to copy the request), so a host `WeakMap` or
 `getConnInfo` keyed on it keeps working.
 
+Never read `CLIENT_ADDRESS_HEADER` inside `fetchClientAddress`: on the Fetch
+path it holds whatever the client wrote. The `device` hook runs more than once
+for a request (twice for a sign-up: the breached-password check and the call to
+`register` each ask for the network), so keep it cheap and free of side effects.
+
 An answer that is not an IP address counts as unknown. A handler built by hand
 with `createAuthBff` and `toNodeHandler` keeps working as before; there, the
 `device` hook may read `CLIENT_ADDRESS_HEADER` because the adapter sets it.

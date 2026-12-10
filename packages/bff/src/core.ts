@@ -531,6 +531,31 @@ export interface AuthBffObservation {
    * passed unchecked is visible.
    */
   guardUnavailable?: ReadonlyArray<'human_verification' | 'breach_check'>
+  /**
+   * What this request did to the attack counters, one entry per event and only
+   * what the BFF itself decides (the human check, the breached-password check).
+   * Every value is from a closed set: no user, network or path text, so each
+   * one is safe as a metric label. Absent when there is nothing to count.
+   */
+  signals?: ReadonlyArray<SdkAuthSecuritySignal>
+}
+
+/** `unavailable` is the source being down; `busy` is this process refusing more lookups. */
+export type SdkAuthSecuritySignal =
+  | { name: 'sdk_auth_breach_check_total'; stage: 'set'; outcome: 'clean' | 'breached' | 'unavailable' | 'busy' }
+  | { name: 'sdk_auth_password_compromised_total'; stage: 'set' }
+  | {
+      name: 'sdk_auth_human_verification_total'
+      action: 'register' | 'login' | 'email_otp' | 'password_reset'
+      outcome: 'pass' | 'required' | 'failed' | 'unavailable' | 'open'
+    }
+
+const SIGNALS = new WeakMap<Request, SdkAuthSecuritySignal[]>()
+
+function signal(request: Request, event: SdkAuthSecuritySignal): void {
+  const marked = SIGNALS.get(request)
+  if (marked === undefined) SIGNALS.set(request, [event])
+  else marked.push(event)
 }
 
 /** Requests on which a guard could not run; read once by `emitObservation`. */
@@ -1213,7 +1238,8 @@ async function guardedRequest(config: ResolvedConfig, request: Request): Promise
     request.headers.get(HUMAN_VERIFICATION_HEADER),
     new URL(config.origin).hostname,
   )
-  if (gate === 'required') return json(403, { error: 'human_verification_required', action })
+  signal(request, { name: 'sdk_auth_human_verification_total', action, outcome: gate })
+  if (gate === 'required' || gate === 'failed') return json(403, { error: 'human_verification_required', action })
   if (gate === 'unavailable' || gate === 'open') markGuardUnavailable(request, 'human_verification')
   if (gate === 'unavailable') return unavailable()
   const response = await handleRequest(config, request)
@@ -1301,24 +1327,29 @@ export async function passwordGate(
  * and adds the `reason` of `password_rejected`; 0.11 moves it to that code.
  */
 export async function breachResponse(config: ResolvedConfig, request: Request, password: string): Promise<Response | null> {
-  const budget = config.guards.breach?.budget
-  // A network that already had its refusals gets no more lookups; one that
-  // cannot be told apart is not limited, so nobody can spend a shared budget.
-  const network = budget === undefined ? undefined : await requestDevice(config, request).then((device) => device?.networkHash, () => undefined)
-  const wait = budget?.wait(network) ?? 0
+  const breach = config.guards.breach
+  if (breach === undefined) return null
+  // The lookup is reserved before it starts, so a burst cannot get past the limit.
+  // A network that cannot be told apart has no hourly limit, so nobody can spend a shared one.
+  const network = await requestDevice(config, request).then((device) => device?.networkHash, () => undefined)
+  const { wait, busy, done } = breach.budget.enter(network)
   if (wait > 0) return rateLimited(new RateLimitedError(wait))
-  if (budget?.enter() === false) {
+  if (busy) {
+    signal(request, { name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'busy' })
     markGuardUnavailable(request, 'breach_check')
-    return unavailable(new ServiceBusyError(5))
+    // Like a source that is down: `allow` goes on unchecked, `reject` asks to retry.
+    return breach.onUnavailable === 'reject' ? unavailable(new ServiceBusyError(5)) : null
   }
-  let outcome: Awaited<ReturnType<typeof passwordBreachCheck>>
+  let outcome: Awaited<ReturnType<typeof passwordBreachCheck>> | undefined
   try {
     outcome = await passwordBreachCheck(config.guards, password)
   } finally {
-    budget?.leave()
+    done(outcome === 'breached')
   }
+  const result = outcome === 'ok' ? 'clean' : outcome === 'breached' ? outcome : 'unavailable'
+  signal(request, { name: 'sdk_auth_breach_check_total', stage: 'set', outcome: result })
   if (outcome === 'breached') {
-    budget?.spend(network)
+    signal(request, { name: 'sdk_auth_password_compromised_total', stage: 'set' })
     return json(400, { error: 'password_compromised', reason: 'compromised' })
   }
   if (outcome === 'ok') return null
@@ -2782,7 +2813,9 @@ async function emitObservation(
     // The bounded fallback contains no attacker-controlled request data.
   }
   const guardUnavailable = GUARD_UNAVAILABLE.get(request)
+  const signals = SIGNALS.get(request)
   const event: Readonly<AuthBffObservation> = Object.freeze({
+    ...(signals === undefined ? {} : { signals: Object.freeze(signals.map((entry) => Object.freeze({ ...entry }))) }),
     ...(guardUnavailable === undefined ? {} : { guardUnavailable: Object.freeze([...guardUnavailable]) }),
     operation,
     outcome:

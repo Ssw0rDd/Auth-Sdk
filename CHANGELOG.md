@@ -67,11 +67,15 @@ each one below has upgrade steps in
   two rows, which ASVS 5.0 appendix C does not list. Shared vectors:
   `security/conformance/argon2-floor.json`.
 - `@sdk-auth/bff`: the breach check is no open proxy to the source. A password
-  refused as breached spends one of 5 per network and hour (in memory, per
-  process); after that, `429 rate_limited` with `Retry-After` and no lookup. At
-  most 32 lookups run at once; the next is `503` with `Retry-After: 5`, never
-  "let it pass". A request whose network is unknown is not limited per network.
-  Nothing is cached, so no answer depends on an earlier lookup.
+  refused as breached spends one of 5 per network and hour, and every lookup
+  counts toward 20 per network and hour, reserved before it starts (in memory,
+  per process); after that, `429 rate_limited` with `Retry-After` and no lookup.
+  At most 4 lookups per network and 32 in all run at once, so one network cannot
+  hold every place; a lookup with no place follows `onUnavailable` (`allow` goes
+  on unchecked, `reject` answers `503` with `Retry-After: 5`) and the `busy`
+  signal. A checker that does not answer in 5 seconds counts as down and frees
+  its place. A request whose network is unknown has no hourly limit. Nothing is
+  cached, so no answer depends on an earlier lookup.
 
 ### Added
 
@@ -86,6 +90,12 @@ each one below has upgrade steps in
   `_ITERATIONS` and `_PARALLELISM` (all three or none, integers) and passes them
   to the native service; a cost outside the OWASP table is a
   `MisconfiguredError` for `SDK_AUTH_ARGON2_*`.
+- `@sdk-auth/bff`: the `observe` event gains `signals`, the attack counters the
+  BFF decides itself (`sdk_auth_human_verification_total`,
+  `sdk_auth_breach_check_total` with `busy` apart from `unavailable`, and
+  `sdk_auth_password_compromised_total`), all with closed label values. A human
+  check that ran and rejected the token is `failed`; a missing token stays
+  `required`.
 - `@sdk-auth/bff`: `Clear-Site-Data` when the BFF ends the browser session.
   `clearSiteData` is `['storage']` by default; `'cookies'` and `'cache'` are
   opt-in, `false` turns it off, and `'*'` or any other directive throws a

@@ -53,6 +53,7 @@ export type {
   AuthBffAuthorization,
   AuthBffConfig,
   AuthBffObservation,
+  SdkAuthSecuritySignal,
   AuthBffResolution,
   AuthBffRuntime,
   AuthFlowBackend,

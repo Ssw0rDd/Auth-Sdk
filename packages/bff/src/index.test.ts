@@ -3633,6 +3633,86 @@ describe('abuse guards', () => {
     expect(events.at(-1)!.guardUnavailable).toEqual(['human_verification', 'breach_check'])
   })
 
+  describe('observe.signals', () => {
+    const registration = () => ({
+      register: vi.fn(async () => {}),
+      requestEmailVerification: vi.fn(async () => {}),
+      verifyEmail: vi.fn(async () => {}),
+    })
+    async function signUp(config: Parameters<typeof minimalBff>[0], headers: Record<string, string> = {}) {
+      const events: AuthBffObservation[] = []
+      const handle = minimalBff({ registration: registration(), observe: (event) => { events.push(event) }, ...config })
+      const issued = await csrf(handle)
+      const response = await handle(post('/auth/register', { email: 'canary@example.com', password: 'password123' },
+        issued.token, issued.cookie, { 'x-forwarded-for': '203.0.113.9', ...headers }))
+      return { response, events, signals: events.at(-1)?.signals }
+    }
+    const checker = (breached: boolean | Error) => ({
+      isBreached: async () => { if (breached instanceof Error) throw breached; return breached },
+    })
+
+    it('counts the breach check by outcome, and a breached password once more', async () => {
+      expect((await signUp({ passwordBreach: { checker: checker(false) } })).signals).toEqual([
+        { name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'clean' },
+      ])
+      expect((await signUp({ passwordBreach: { checker: checker(true) } })).signals).toEqual([
+        { name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'breached' },
+        { name: 'sdk_auth_password_compromised_total', stage: 'set' },
+      ])
+      expect((await signUp({ passwordBreach: { checker: checker(new Error('down')) } })).signals).toEqual([
+        { name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'unavailable' },
+      ])
+      expect((await signUp({})).signals).toBeUndefined()
+    })
+
+    it('tells a full lookup queue (busy) from a source that is down (unavailable)', async () => {
+      let open: () => void = () => {}
+      const blocked = new Promise<void>((resolve) => { open = resolve })
+      const events: AuthBffObservation[] = []
+      const handle = minimalBff({
+        registration: registration(),
+        passwordBreach: { checker: { isBreached: async () => { await blocked; return false } }, onUnavailable: 'reject' },
+        device: async () => ({ networkHash: 'n'.padEnd(24, 'x') }),
+        observe: (event) => { events.push(event) },
+      })
+      const issued = await csrf(handle)
+      const attempt = () => handle(post('/auth/register', { email: 'a@example.com', password: 'password123' }, issued.token, issued.cookie))
+      const held = Array.from({ length: 4 }, attempt)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect((await attempt()).status).toBe(503)
+      expect(events.at(-1)?.signals).toEqual([{ name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'busy' }])
+      open()
+      await Promise.all(held)
+    })
+
+    it('counts the human check as pass, required, failed or unavailable', async () => {
+      const verifier = { verify: async ({ token }: { token: string }) => token === 'human-ok' }
+      const config = { humanVerification: { verifier, require: 'always' as const } }
+      const outcome = async (headers: Record<string, string>, extra = config) => (await signUp(extra, headers)).signals
+      expect(await outcome({ 'x-human-verification': 'human-ok' })).toEqual([
+        { name: 'sdk_auth_human_verification_total', action: 'register', outcome: 'pass' },
+      ])
+      expect(await outcome({})).toEqual([{ name: 'sdk_auth_human_verification_total', action: 'register', outcome: 'required' }])
+      expect(await outcome({ 'x-human-verification': 'bot' })).toEqual([{ name: 'sdk_auth_human_verification_total', action: 'register', outcome: 'failed' }])
+      const down = { humanVerification: { verifier: { verify: async () => { throw new Error('down') } }, require: 'always' as const } }
+      expect(await outcome({ 'x-human-verification': 'x' }, down)).toEqual([{ name: 'sdk_auth_human_verification_total', action: 'register', outcome: 'unavailable' }])
+    })
+
+    it('carries no e-mail, address or free text, and an observe that throws changes nothing', async () => {
+      const { events, response } = await signUp({
+        passwordBreach: { checker: checker(true) },
+        humanVerification: { verifier: { verify: async () => true }, require: 'always' },
+      }, { 'x-human-verification': 'human-ok' })
+      const text = JSON.stringify(events)
+      expect(text).not.toMatch(/@|203\.0\.113|canary/u)
+      expect(response.status).toBe(400)
+      const thrown = await signUp({ observe: () => { throw new Error('boom') } })
+      expect(thrown.response.status).toBe(204)
+      const rejected = await signUp({ observe: async () => { throw new Error('boom') } })
+      expect(rejected.response.status).toBe(204)
+    })
+  })
+
   it('sends only a five-character hash prefix to HIBP and ignores padding', async () => {
     const hash = await sha1Hex('password123')
     const fetcher = vi.fn(async (url: string | URL | Request) => {
@@ -4673,16 +4753,21 @@ describe('what the breach source is shown', () => {
     let lookups = 0
     const handle = minimalBff({
       registration: registration(),
-      passwordBreach: { checker: { isBreached: async (password) => (lookups += 1, isBreached(password)) } },
+      passwordBreach: { checker: { isBreached: async (password) => (lookups += 1, isBreached(password)) }, ...extra },
       device: async (request) => networkOf(request),
       genericResponseFloorMs: 0,
-      ...extra,
     })
     const issued = await csrf(handle)
     const signUp = (net?: string) => handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
       issued.token, issued.cookie, net === undefined ? {} : { 'x-net': net }))
     return { signUp, lookups: () => lookups }
   }
+  const held = () => {
+    let open: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { open = resolve })
+    return { gate, open }
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
 
   it('spends one of five refusals per network and hour, then answers 429 without a lookup', async () => {
     const { signUp, lookups } = await setup(async () => true)
@@ -4695,6 +4780,28 @@ describe('what the breach source is shown', () => {
     // Another network has its own budget, and the first lookup of the other is still made.
     expect((await signUp('net-b')).status).toBe(400)
     expect(lookups()).toBe(6)
+  })
+
+  it('allows 20 lookups per network and hour whatever the answer, then 429 without a lookup', async () => {
+    const { signUp, lookups } = await setup(async () => false)
+    for (let attempt = 0; attempt < 20; attempt += 1) expect((await signUp('net-a')).status).toBe(204)
+    const limited = await signUp('net-a')
+    expect([limited.status, await limited.json()]).toEqual([429, { error: 'rate_limited' }])
+    expect(lookups()).toBe(20)
+    expect((await signUp('net-b')).status).toBe(204)
+  })
+
+  it('reserves the lookup before it starts: a burst from one network makes at most four', async () => {
+    const { gate, open } = held()
+    const { signUp, lookups } = await setup(async () => { await gate; return true })
+    const burst = Array.from({ length: 12 }, () => signUp('net-a'))
+    await settle()
+    expect(lookups()).toBe(4)
+    open()
+    const statuses = (await Promise.all(burst)).map((response) => response.status).sort()
+    // Four were looked up and refused; the rest found no place and went on unchecked (allow).
+    expect(statuses.filter((status) => status === 400)).toHaveLength(4)
+    expect(lookups()).toBe(4)
   })
 
   it('opens again an hour later, and keeps no memory of what it was told before', async () => {
@@ -4711,27 +4818,79 @@ describe('what the breach source is shown', () => {
     }
   })
 
-  it('spends nothing on a password that is not breached, and limits no network it cannot tell', async () => {
+  it('spends no refusal on a password that is not breached, and does not limit a network it cannot tell per hour', async () => {
     const clean = await setup(async () => false)
     for (let attempt = 0; attempt < 9; attempt += 1) expect((await clean.signUp('net-a')).status).toBe(204)
     expect(clean.lookups()).toBe(9)
     const unknown = await setup(async () => true)
-    for (let attempt = 0; attempt < 9; attempt += 1) expect((await unknown.signUp()).status).toBe(400)
-    expect(unknown.lookups()).toBe(9)
+    for (let attempt = 0; attempt < 25; attempt += 1) expect((await unknown.signUp()).status).toBe(400)
+    expect(unknown.lookups()).toBe(25)
   })
 
-  it('takes at most 32 lookups at once; the next one is busy, not "source down", and makes no lookup', async () => {
-    let open: () => void = () => {}
-    const blocked = new Promise<void>((resolve) => { open = resolve })
-    const { signUp, lookups } = await setup(async () => { await blocked; return false })
-    const pending = Array.from({ length: 32 }, () => signUp('net-a'))
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(lookups()).toBe(32)
+  it('does not cut the places of a host that cannot tell networks apart to four', async () => {
+    const { gate, open } = held()
+    const { signUp, lookups } = await setup(async () => { await gate; return false }, { onUnavailable: 'reject' })
+    const pending = Array.from({ length: 8 }, () => signUp())
+    await settle()
+    expect(lookups()).toBe(8)
+    open()
+    expect((await Promise.all(pending)).map((response) => response.status)).toEqual(Array(8).fill(204))
+  })
+
+  it('keeps one network from holding the places of the others', async () => {
+    const { gate, open } = held()
+    const { signUp, lookups } = await setup(async () => { await gate; return false }, { onUnavailable: 'reject' })
+    const first = Array.from({ length: 4 }, () => signUp('net-a'))
+    await settle()
+    expect(lookups()).toBe(4)
     const busy = await signUp('net-a')
     expect([busy.status, busy.headers.get('retry-after')]).toEqual([503, '5'])
-    expect(lookups()).toBe(32)
+    expect(lookups()).toBe(4)
+    const other = signUp('net-b')
+    await settle()
+    expect(lookups()).toBe(5)
+    open()
+    expect((await Promise.all([...first, other])).map((response) => response.status)).toEqual([204, 204, 204, 204, 204])
+  })
+
+  it('takes at most 32 lookups at once; busy is 503 with Retry-After 5 in strict mode and goes on unchecked in allow mode', async () => {
+    const { gate, open } = held()
+    const strict = await setup(async () => { await gate; return false }, { onUnavailable: 'reject' })
+    const pending = Array.from({ length: 32 }, (_, index) => strict.signUp(`net-${Math.floor(index / 4)}`))
+    await settle()
+    expect(strict.lookups()).toBe(32)
+    const busy = await strict.signUp('net-9')
+    expect([busy.status, busy.headers.get('retry-after')]).toEqual([503, '5'])
+    expect(strict.lookups()).toBe(32)
     open()
     expect((await Promise.all(pending)).map((response) => response.status)).toEqual(Array(32).fill(204))
-    expect((await signUp('net-a')).status).toBe(204)
+
+    const second = held()
+    const allow = await setup(async () => { await second.gate; return true })
+    const crowd = Array.from({ length: 32 }, (_, index) => allow.signUp(`net-${Math.floor(index / 4)}`))
+    await settle()
+    const unchecked = await allow.signUp('net-9')
+    expect(unchecked.status).toBe(204)
+    expect(allow.lookups()).toBe(32)
+    second.open()
+    await Promise.all(crowd)
+  })
+
+  it('counts a checker that never answers as down after 5 seconds, and frees its place', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      let stuck = true
+      const { signUp, lookups } = await setup(async () => (stuck ? new Promise<boolean>(() => {}) : false), { onUnavailable: 'reject' })
+      const hanging = Array.from({ length: 4 }, () => signUp('net-a'))
+      await vi.advanceTimersByTimeAsync(10)
+      expect(lookups()).toBe(4)
+      expect((await signUp('net-a')).status).toBe(503)
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect((await Promise.all(hanging)).map((response) => response.status)).toEqual([503, 503, 503, 503])
+      stuck = false
+      expect((await signUp('net-a')).status).toBe(204)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

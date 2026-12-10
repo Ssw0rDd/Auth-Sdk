@@ -214,6 +214,17 @@ native error instead: map `POOL_EXHAUSTED` to the same answer.
 - **Guards that cannot run.** When the human check or the breached-password
   source is down, the BFF's `observe` event carries `guardUnavailable`, a list
   of the guards that did not run. Alert on it.
+- **Attack counters.** The `observe` event also carries `signals`, one entry per
+  event the BFF itself decided on that request, every value from a closed set
+  (no user, network or path text), so it is safe as a metric label. Count them
+  by `name` and the other fields:
+  `sdk_auth_human_verification_total{action, outcome}` (`pass`, `required`,
+  `failed`, `unavailable`, `open`), `sdk_auth_breach_check_total{stage="set",
+  outcome}` (`clean`, `breached`, `unavailable`, `busy`) and
+  `sdk_auth_password_compromised_total{stage="set"}`. `busy` is this process
+  refusing a 33rd lookup, `unavailable` is the source being down: they call for
+  different fixes. What the core decides (token reuse, second factor, lockout)
+  comes from `service.securityCounters()`, so nothing is counted twice.
 
 ## Framework adapters (`@sdk-auth/bff/adapters`)
 

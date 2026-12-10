@@ -193,18 +193,25 @@ strict line format, and `503` with `Retry-After: 5` in `strict` mode. It does
 not read `_URL` or `_ALLOW_INSECURE_LOCALHOST` (the BFF cannot pin the resolved
 address); pass `bff: { passwordBreach }` with your own checker for a mirror.
 One difference remains: the Rust core looks the password up inside sign-up, so
-a breached password spends the 5-per-hour sign-up budget. The BFF checks before
+a breached password spends the core's sign-up budget (30 per network and 5 per
+address, per hour). The BFF checks before
 it calls the native `register`, so it keeps its own budget for the source: a
-password refused as breached spends one of 5 per network per hour, and with
-the budget spent the BFF answers `429 rate_limited` with `Retry-After` before it
-asks the source. A password that is not breached spends nothing here and goes on
-to the native budget. At most 32 lookups run at once per process; with all 32
-taken the next one is `503` with `Retry-After: 5` (busy, not "source down")
-and the source is not asked, so `allow` mode does not open under load. Both
-limits live in memory, per process and per replica, and nothing is cached: an
-answer that came faster for a password someone else tried would be a timing
-oracle. The network is the one `fetchClientAddress` (or `nodeHandler()`) gives;
-without it there is no per-network limit, so configure one to have it.
+password refused as breached spends one of 5 per network per hour. Every
+lookup, whatever the answer, also counts toward 20 per network per hour, taken
+before the lookup starts so a burst cannot pass the limit. With either budget
+spent the BFF answers `429 rate_limited` with `Retry-After` before it asks the
+source, so a password that is not breached cannot keep asking the source after
+the native budget says 429. At most 4 lookups per network and 32 per process run
+at once, so one network cannot take every place (networks that cannot be told
+apart share one entry, so only the 32 apply to them). A lookup with no place follows
+`onUnavailable` like a source that is down: `allow` goes on unchecked (and the
+`busy` signal says so), `reject` answers `503` with `Retry-After: 5`. A checker
+that does not answer in 5 seconds counts as down and frees its place. The limits
+live in memory, per process and per replica, and nothing is cached: an answer
+that came faster for a password someone else tried would be a timing oracle. The
+network is the one `fetchClientAddress` (or `nodeHandler()`) gives; without it
+there is no hourly limit and no limit of 4, only the 32 in flight shared by all
+unknown networks, so configure one to have it.
 
 In code, a kit starts with `HibpBreachChecker` at the default URL in `api`
 mode. `AuthKitBuilder::breach_check(checker, mode)` replaces it with any
