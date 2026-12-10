@@ -380,6 +380,21 @@ export interface NodeApplicationPermissionSpec {
   description: string
 }
 
+/**
+ * Argon2id cost for new password hashes. It must sit on the OWASP equivalence
+ * table (at least 46 MiB with 1 pass, 19 MiB with 2, 12 MiB with 3, 9 MiB with 4,
+ * 7 MiB with 5), at most 1 GiB, 10 passes and 8 lanes. Anything else is refused at
+ * construction with `MISCONFIGURED:`; there is no clamp and no fallback.
+ */
+export interface NodeArgon2Options {
+  /** Memory in KiB. */
+  memoryKib: number
+  /** Passes over the memory. */
+  iterations: number
+  /** Lanes, 1 to 8. It does not count toward the floor. */
+  parallelism: number
+}
+
 /** Successful authentication or refresh result. */
 export interface NodeAuthentication {
   /** Authenticated user identifier. */
@@ -550,6 +565,11 @@ export interface NodeAuthOptions {
    * either. Pass the TOTP issuer when there is no other.
    */
   appName?: string
+  /**
+   * Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
+   * 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
+   */
+  argon2?: NodeArgon2Options
 }
 
 /** Successful authorization result. */
@@ -873,6 +893,11 @@ export interface NodePostgresAuthOptions {
    * either. Pass the TOTP issuer when there is no other.
    */
   appName?: string
+  /**
+   * Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
+   * 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
+   */
+  argon2?: NodeArgon2Options
 }
 
 /** Non-secret PostgreSQL pool occupancy exposed for readiness and load gates. */

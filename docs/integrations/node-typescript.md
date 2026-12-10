@@ -164,6 +164,25 @@ const native = await NodeAuthService.connectPostgres({
 })
 ```
 
+Both constructors also take `argon2`, the cost of new password hashes:
+
+```ts
+const native = new NodeAuthService({
+  sqlitePath,
+  activeKeyId,
+  vaultKeys,
+  // Default: { memoryKib: 19_456, iterations: 2, parallelism: 1 }.
+  argon2: { memoryKib: 7_168, iterations: 5, parallelism: 1 },
+})
+```
+
+The three fields are required together and must sit on the OWASP equivalence
+table (at least 47104 KiB with 1 pass, 19456 with 2, 12288 with 3, 9216 with 4,
+7168 with 5 to 10), with at most 1 GiB, 10 passes and 8 lanes. Anything else
+fails the constructor with `MISCONFIGURED:` and never falls back to the default.
+Hashes already stored keep verifying and are rehashed at login when they are
+below the new cost.
+
 A value outside its range fails the constructor with `MISCONFIGURED:` and names
 the option, never its value. A login that waits longer than the timeout, or a
 request that finds the connection pool full, fails with the retryable

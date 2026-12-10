@@ -75,6 +75,17 @@ each one below has upgrade steps in
 
 ### Added
 
+- `SDK_AUTH_ARGON2_MEMORY_KIB`, `SDK_AUTH_ARGON2_ITERATIONS` and
+  `SDK_AUTH_ARGON2_PARALLELISM` (all three or none) set the Argon2id cost of new
+  hashes for the server and `AuthKitBuilder::from_env`, and `NodeAuthService`
+  takes `argon2: { memoryKib, iterations, parallelism }`. A cost outside the OWASP
+  table stops the start with `MISCONFIGURED`. The server warns at startup for the
+  rows with 4 and 5 passes, which ASVS 5.0 appendix C does not list, and when
+  memory per hash times concurrent hashes passes 8 GiB.
+- `@sdk-auth/bff/env`: `createSdkAuthFromEnv` reads `SDK_AUTH_ARGON2_MEMORY_KIB`,
+  `_ITERATIONS` and `_PARALLELISM` (all three or none, integers) and passes them
+  to the native service; a cost outside the OWASP table is a
+  `MisconfiguredError` for `SDK_AUTH_ARGON2_*`.
 - `@sdk-auth/bff`: `Clear-Site-Data` when the BFF ends the browser session.
   `clearSiteData` is `['storage']` by default; `'cookies'` and `'cache'` are
   opt-in, `false` turns it off, and `'*'` or any other directive throws a
@@ -256,6 +267,10 @@ each one below has upgrade steps in
 
 ### Security
 
+- A stored Argon2 hash that declares t above 64, memory above 4 GiB or p above
+  64 is treated as a wrong password (with a warning, on the timing path of an
+  unknown account) instead of being run: a row written straight into the
+  database can no longer pin a CPU or ask the allocator for terabytes.
 - Reset by link: `PasswordResetBackend.checkPassword` takes only
   `{ newPassword }`. Before, a valid and an unknown token answered
   differently (and one of them made a breach lookup), which told an attacker

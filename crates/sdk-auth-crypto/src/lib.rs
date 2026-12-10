@@ -666,6 +666,14 @@ const ARGON2_MAX_MEMORY_KIB: u32 = 1_048_576;
 const ARGON2_MAX_ITERATIONS: u32 = 10;
 const ARGON2_MAX_PARALLELISM: u32 = 8;
 
+/// Ceilings on the cost a *stored* hash may declare, read before it is verified.
+/// Far above what [`Argon2Settings::validate`] accepts, because deployments from
+/// before the table could hold t above 10; they only stop a tampered hash from
+/// allocating terabytes or looping for hours at login.
+const STORED_MAX_MEMORY_KIB: u32 = 4 * 1_048_576;
+const STORED_MAX_ITERATIONS: u32 = 64;
+const STORED_MAX_PARALLELISM: u32 = 64;
+
 impl Argon2Settings {
     /// Checks the parameters against the OWASP equivalence table.
     ///
@@ -760,6 +768,26 @@ impl PasswordEngine for Argon2PasswordEngine {
 
     fn verify(&self, password: &SecretString, encoded: &str) -> Result<bool, AuthError> {
         let parsed = PasswordHash::new(encoded).map_err(|_| AuthError::crypto_failure())?;
+        let beyond = |name: &str, ceiling: u32| {
+            parsed
+                .params
+                .get_decimal(name)
+                .is_some_and(|stored| stored > ceiling)
+        };
+        if beyond("m", STORED_MAX_MEMORY_KIB)
+            || beyond("t", STORED_MAX_ITERATIONS)
+            || beyond("p", STORED_MAX_PARALLELISM)
+        {
+            // A tampered or corrupt record: answer as for a wrong password, on the
+            // same time path as an unknown account (a verify against the dummy).
+            tracing::warn!(
+                "a stored password hash declares an Argon2 cost beyond the verification ceiling; treated as a wrong password"
+            );
+            if !std::ptr::eq(encoded, self.dummy_hash.as_str()) {
+                let _verified = self.verify(password, &self.dummy_hash)?;
+            }
+            return Ok(false);
+        }
         Ok(self
             .argon2()?
             .verify_password(password.expose_secret().as_bytes(), &parsed)
@@ -1077,6 +1105,37 @@ mod tests {
         })?;
         assert!(stronger.needs_rehash(&encoded));
 
+        Ok(())
+    }
+
+    /// A stored hash may declare any cost up to a ceiling far above the table, but
+    /// not beyond it: a tampered record must not hang or exhaust the login.
+    #[test]
+    fn a_stored_hash_beyond_the_ceiling_is_a_wrong_password() -> Result<(), AuthError> {
+        let engine = Argon2PasswordEngine::recommended()?;
+        let password = SecretString::new("a sufficiently long password");
+        let encoded = engine.hash(&password)?;
+        assert!(engine.verify(&password, &encoded)?);
+        for (from, to) in [
+            ("t=2", "t=4294967295"),
+            ("t=2", "t=65"),
+            ("m=19456", "m=4294967295"),
+            ("m=19456", "m=4194305"),
+            ("p=1", "p=65"),
+            ("p=1", "p=536870912"),
+        ] {
+            let tampered = encoded.replacen(from, to, 1);
+            assert_ne!(tampered, encoded, "{to}");
+            assert!(!engine.verify(&password, &tampered)?, "{to}");
+        }
+        // The ceilings themselves still verify: only t=64 is cheap enough to run.
+        let at_ceiling = Argon2PasswordEngine::new(Argon2Settings {
+            memory_kib: 7_168,
+            iterations: 10,
+            parallelism: 1,
+        })?;
+        let ten_passes = at_ceiling.hash(&password)?;
+        assert!(engine.verify(&password, &ten_passes)?);
         Ok(())
     }
 

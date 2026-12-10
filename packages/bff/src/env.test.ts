@@ -97,6 +97,32 @@ describe('createSdkAuthFromEnv', () => {
     await auth.close()
   })
 
+  describe('Argon2 cost', () => {
+    const cost = { SDK_AUTH_ARGON2_MEMORY_KIB: '7168', SDK_AUTH_ARGON2_ITERATIONS: '5', SDK_AUTH_ARGON2_PARALLELISM: '2' }
+
+    it('passes the three together to the native service, and nothing when none is set', async () => {
+      const set = fakeNative()
+      await createSdkAuthFromEnv({ ...base, ...cost }, { native: set.native })
+      expect(set.calls[0]?.options.argon2).toEqual({ memoryKib: 7168, iterations: 5, parallelism: 2 })
+      const unset = fakeNative()
+      await createSdkAuthFromEnv(base, { native: unset.native })
+      expect(unset.calls[0]?.options).not.toHaveProperty('argon2')
+    })
+
+    it.each(Object.keys(cost))('refuses %s alone, before it opens a database', async (name) => {
+      const { native, calls } = fakeNative()
+      const alone = { [name]: (cost as Record<string, string>)[name] }
+      await expect(createSdkAuthFromEnv({ ...base, ...alone }, { native })).rejects.toMatchObject({ name: 'MisconfiguredError', variable: 'SDK_AUTH_ARGON2_*' })
+      expect(calls).toEqual([])
+    })
+
+    it('names the Argon2 variables when the native service refuses a pair outside the OWASP table', async () => {
+      const { native } = fakeNative({ fail: new Error('MISCONFIGURED: argon2id parameters are outside the OWASP equivalence table') })
+      await expect(createSdkAuthFromEnv({ ...base, SDK_AUTH_ARGON2_MEMORY_KIB: '7168', SDK_AUTH_ARGON2_ITERATIONS: '1', SDK_AUTH_ARGON2_PARALLELISM: '1' }, { native }))
+        .rejects.toMatchObject({ name: 'MisconfiguredError', variable: 'SDK_AUTH_ARGON2_*' })
+    })
+  })
+
   it('wipes the key bytes it handed over, and passes retired keys and the policy through', async () => {
     const { native, calls } = fakeNative()
     const env = {
@@ -203,6 +229,13 @@ describe('createSdkAuthFromEnv', () => {
     ['SDK_AUTH_PASSWORD_CONTEXT_WORDS', Array.from({ length: 101 }, (_, index) => `word${index}`).join(',')],
     ['SDK_AUTH_APP_NAME', 'bad\u0000name'],
     ['SDK_AUTH_TOTP_ISSUER', 'x'.repeat(81)],
+    ['SDK_AUTH_ARGON2_MEMORY_KIB', '7167'],
+    ['SDK_AUTH_ARGON2_MEMORY_KIB', '1048577'],
+    ['SDK_AUTH_ARGON2_MEMORY_KIB', '19456.5'],
+    ['SDK_AUTH_ARGON2_ITERATIONS', '0'],
+    ['SDK_AUTH_ARGON2_ITERATIONS', '11'],
+    ['SDK_AUTH_ARGON2_PARALLELISM', '0'],
+    ['SDK_AUTH_ARGON2_PARALLELISM', '9'],
     ['SDK_AUTH_MAX_CONCURRENT_HASHES', '0'],
     ['SDK_AUTH_MAX_CONCURRENT_HASHES', '257'],
     ['SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', '99'],

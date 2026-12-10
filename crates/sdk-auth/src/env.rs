@@ -21,6 +21,7 @@
 //! | `SDK_AUTH_SESSION_ISSUED_AFTER` | RFC 3339 instant; sessions created earlier are refused (after a restore or a key compromise) |
 //! | `SDK_AUTH_MAX_CONCURRENT_HASHES` | password hashes at once, 1 to 256 (feature `tokio`) |
 //! | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` | wait for a hashing slot, 100 to 30000, default 2000 (feature `tokio`) |
+//! | `SDK_AUTH_ARGON2_MEMORY_KIB`, `SDK_AUTH_ARGON2_ITERATIONS`, `SDK_AUTH_ARGON2_PARALLELISM` | Argon2id cost: all three or none, default 19456, 2, 1; must sit on the OWASP equivalence table, at most 1 GiB, 10 passes and 8 lanes |
 //! | `SDK_AUTH_PASSWORD_MIN_LENGTH` | fewest characters a new password may have, 8 to 64, default 12 |
 //! | `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | comma-separated words a new password must not be (product, company, brand): at most 100, each of 3 to 64 characters |
 //! | `SDK_AUTH_APP_NAME` | name users see for the service, which a new password must not be either |
@@ -68,6 +69,12 @@ const MAX_SESSION_FLOOR_LEAD_MINUTES: i64 = 5;
 pub const MAX_CONCURRENT_HASHES_ENV: &str = "SDK_AUTH_MAX_CONCURRENT_HASHES";
 /// Longest wait for a hashing slot in milliseconds, 100 to 30000.
 pub const HASH_QUEUE_TIMEOUT_MS_ENV: &str = "SDK_AUTH_HASH_QUEUE_TIMEOUT_MS";
+/// Argon2id memory in KiB; set with the two variables below, or none of the three.
+pub const ARGON2_MEMORY_KIB_ENV: &str = "SDK_AUTH_ARGON2_MEMORY_KIB";
+/// Argon2id iterations.
+pub const ARGON2_ITERATIONS_ENV: &str = "SDK_AUTH_ARGON2_ITERATIONS";
+/// Argon2id degree of parallelism.
+pub const ARGON2_PARALLELISM_ENV: &str = "SDK_AUTH_ARGON2_PARALLELISM";
 /// Fewest characters a new password may have, 8 to 64, default 12.
 pub const PASSWORD_MIN_LENGTH_ENV: &str = "SDK_AUTH_PASSWORD_MIN_LENGTH";
 /// Comma-separated words a new password must not be: at most 100, each of
@@ -294,6 +301,9 @@ impl AuthKitBuilder {
         }
         if let Some(floor) = session_floor(env, chrono::Utc::now())? {
             builder = builder.session_issued_after(floor);
+        }
+        if let Some(settings) = argon2_settings(env)? {
+            builder = builder.argon2(settings);
         }
         builder = with_hashing(builder, env)?;
         builder = with_password_policy(builder, env)?;
@@ -593,6 +603,45 @@ fn with_breach_check(
     Ok(builder)
 }
 
+/// The Argon2id cost named by the three Argon2 variables: `None` when none of the three
+/// is set (the kit then uses its default), an error when only some are set or
+/// the values fall outside the OWASP equivalence table
+/// ([`sdk_auth_crypto::Argon2Settings::validate`]).
+///
+/// # Errors
+///
+/// `Misconfigured` for a partial set, a value that is not a number, or a cost
+/// outside the table.
+pub fn argon2_settings(
+    env: &dyn EnvSource,
+) -> Result<Option<sdk_auth_crypto::Argon2Settings>, AuthError> {
+    let names = [
+        ARGON2_MEMORY_KIB_ENV,
+        ARGON2_ITERATIONS_ENV,
+        ARGON2_PARALLELISM_ENV,
+    ];
+    let values = names.map(|name| plain(env, name));
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let [Some(memory), Some(iterations), Some(parallelism)] = values else {
+        return Err(misconfigured(
+            "SDK_AUTH_ARGON2_MEMORY_KIB, SDK_AUTH_ARGON2_ITERATIONS and SDK_AUTH_ARGON2_PARALLELISM are set all together or not at all",
+        ));
+    };
+    let number = |text: &str| {
+        text.parse::<u32>()
+            .map_err(|_| misconfigured("the Argon2 cost variables must be whole numbers"))
+    };
+    let settings = sdk_auth_crypto::Argon2Settings {
+        memory_kib: number(&memory)?,
+        iterations: number(&iterations)?,
+        parallelism: number(&parallelism)?,
+    };
+    settings.validate()?;
+    Ok(Some(settings))
+}
+
 #[cfg(feature = "tokio")]
 fn with_hashing(
     mut builder: AuthKitBuilder,
@@ -668,6 +717,90 @@ mod tests {
     }
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn argon2_cost_is_all_three_variables_or_none() -> Result<(), AuthError> {
+        assert_eq!(argon2_settings(&env(&[]))?, None);
+        let settings = argon2_settings(&env(&[
+            (ARGON2_MEMORY_KIB_ENV, " 7168 "),
+            (ARGON2_ITERATIONS_ENV, "5"),
+            (ARGON2_PARALLELISM_ENV, "1"),
+        ]))?
+        .ok_or_else(|| misconfigured("expected settings"))?;
+        assert_eq!(
+            (
+                settings.memory_kib,
+                settings.iterations,
+                settings.parallelism
+            ),
+            (7_168, 5, 1)
+        );
+        let all = [
+            (ARGON2_MEMORY_KIB_ENV, "19456"),
+            (ARGON2_ITERATIONS_ENV, "2"),
+            (ARGON2_PARALLELISM_ENV, "1"),
+        ];
+        for skipped in 0..all.len() {
+            let partial: Vec<_> = all
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != skipped)
+                .map(|(_, pair)| *pair)
+                .collect();
+            assert!(
+                argon2_settings(&env(&partial)).is_err(),
+                "without {skipped}"
+            );
+            assert!(argon2_settings(&env(&partial[..1])).is_err());
+        }
+        for garbage in ["twelve", "-1", "1.5", "4294967296"] {
+            let bad = [
+                (ARGON2_MEMORY_KIB_ENV, garbage),
+                (ARGON2_ITERATIONS_ENV, "2"),
+                (ARGON2_PARALLELISM_ENV, "1"),
+            ];
+            assert!(argon2_settings(&env(&bad)).is_err(), "{garbage}");
+        }
+        Ok(())
+    }
+
+    /// The shared vectors of `security/conformance/argon2-floor.json`, through the
+    /// environment variables.
+    #[test]
+    fn the_shared_argon2_vectors_hold_for_the_environment() -> Result<(), Box<dyn std::error::Error>>
+    {
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            name: String,
+            memory_kib: u32,
+            iterations: u32,
+            parallelism: u32,
+            accepted: bool,
+        }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../security/conformance/argon2-floor.json"
+        );
+        let vectors: Vec<Vector> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        assert!(!vectors.is_empty());
+        for vector in &vectors {
+            let (memory, iterations, parallelism) = (
+                vector.memory_kib.to_string(),
+                vector.iterations.to_string(),
+                vector.parallelism.to_string(),
+            );
+            let result = argon2_settings(&env(&[
+                (ARGON2_MEMORY_KIB_ENV, memory.as_str()),
+                (ARGON2_ITERATIONS_ENV, iterations.as_str()),
+                (ARGON2_PARALLELISM_ENV, parallelism.as_str()),
+            ]));
+            assert_eq!(result.is_ok(), vector.accepted, "{}", vector.name);
+            if let Err(error) = result {
+                assert_eq!(error.code(), ErrorCode::Misconfigured, "{}", vector.name);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn store_is_inferred_and_never_memory_by_default() -> Result<(), AuthError> {

@@ -3038,6 +3038,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 

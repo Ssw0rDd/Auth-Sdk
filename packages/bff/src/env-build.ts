@@ -279,7 +279,7 @@ function native<T>(operation: () => T | Promise<T>): Promise<T> {
       const prefix = typeof message === 'string' ? /^([A-Z][A-Z_]*):/u.exec(message)?.[1] : undefined
       const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined
       throw new MisconfiguredError(
-        'SDK_AUTH_*',
+        typeof message === 'string' && /argon2/iu.test(message) ? 'SDK_AUTH_ARGON2_*' : 'SDK_AUTH_*',
         `the native service refused its configuration (${prefix ?? (typeof code === 'string' ? code : 'error')})`,
       )
     })
@@ -408,6 +408,13 @@ export async function buildSdkAuthFromEnv(
   if (emailOtpKey === undefined && options.deliverEmailOtp !== undefined) {
     fail('SDK_AUTH_EMAIL_OTP_KEY_B64', 'is required with the deliverEmailOtp option')
   }
+  // All three or none: a cost judged from one or two of them would hide a typo.
+  const memoryKib = integer(env, 'SDK_AUTH_ARGON2_MEMORY_KIB', 7_168, 1_048_576)
+  const iterations = integer(env, 'SDK_AUTH_ARGON2_ITERATIONS', 1, 10)
+  const parallelism = integer(env, 'SDK_AUTH_ARGON2_PARALLELISM', 1, 8)
+  const given = [memoryKib, iterations, parallelism].filter((value) => value !== undefined).length
+  if (given > 0 && given < 3) fail('SDK_AUTH_ARGON2_*', 'needs all three SDK_AUTH_ARGON2_* or none')
+  const argon2 = given === 3 ? { memoryKib, iterations, parallelism } : undefined
   const nativeOptions: Record<string, unknown> = {
     activeKeyId: vaultKeyId,
     vaultKeys,
@@ -417,6 +424,7 @@ export async function buildSdkAuthFromEnv(
     passwordMinLength: integer(env, 'SDK_AUTH_PASSWORD_MIN_LENGTH', 8, 64),
     passwordContextWords: contextWords(env),
     appName,
+    ...(argon2 === undefined ? {} : { argon2 }),
     ...(emailOtpKey === undefined ? {} : { emailOtp: { mode: 'existing_users_only', pepper: emailOtpKey } }),
   }
   const redisUrl = url(env, 'SDK_AUTH_REDIS_URL', ['redis', 'rediss'])

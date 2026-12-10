@@ -271,6 +271,40 @@ pub async fn serve(
     start(env, config, shutdown).await?.wait().await
 }
 
+/// Warnings about the Argon2 cost at startup; refuses nothing.
+fn warn_about_argon2(env: &dyn EnvSource) -> Result<(), AuthError> {
+    let configured = sdk_auth::env::argon2_settings(env)?;
+    if configured.is_some_and(|settings| !settings.meets_asvs_appendix_c()) {
+        // Rows 4 and 5 of the OWASP table are accepted (short memory, hashes
+        // imported from Keycloak) but are not in ASVS 5.0 appendix C.
+        tracing::warn!(
+            "argon2id cost is outside appendix C of ASVS 5.0 (requirement 11.4.2); OWASP equivalence table only"
+        );
+    }
+    let memory_kib = configured.unwrap_or_default().memory_kib;
+    let slots = sdk_auth::env::plain_var(env, sdk_auth::env::MAX_CONCURRENT_HASHES_ENV)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(2, |cpus| cpus.get().max(2) as u64)
+        });
+    if let Some(peak_gib) = peak_hashing_memory_gib(memory_kib, slots) {
+        tracing::warn!(
+            peak_gib,
+            concurrent_hashes = slots,
+            "argon2 peak memory can reach {peak_gib} GiB (memory per hash times concurrent hashes); lower SDK_AUTH_MAX_CONCURRENT_HASHES or the memory cost if the host has less"
+        );
+    }
+    Ok(())
+}
+
+/// The peak memory in whole GiB when hashing at full concurrency, if it is over
+/// the 8 GiB a host is usually sized for.
+fn peak_hashing_memory_gib(memory_kib: u32, slots: u64) -> Option<u64> {
+    const WARN_ABOVE_KIB: u64 = 8 * 1_048_576;
+    let peak = u64::from(memory_kib).saturating_mul(slots);
+    (peak > WARN_ABOVE_KIB).then(|| peak.div_ceil(1_048_576))
+}
+
 /// Connects the store, binds both listeners and serves in the background.
 /// Fails before binding when the configuration or a dependency is wrong.
 pub async fn start(
@@ -280,6 +314,7 @@ pub async fn start(
 ) -> Result<Running, AuthError> {
     let browser_config = browser_config(&config)?;
     let mut kit = AuthKitBuilder::from_env_source(env).await?;
+    warn_about_argon2(env)?;
     // The service name a password must not be: the TOTP issuer, unless the
     // operator named the app.
     if sdk_auth::env::plain_var(env, sdk_auth::env::APP_NAME_ENV).is_none() {
@@ -375,4 +410,18 @@ pub async fn start(
         admin: admin_address,
         task,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peak_hashing_memory_gib;
+
+    #[test]
+    fn the_peak_memory_warning_starts_above_eight_gib() {
+        // 19456 KiB x 256 = 4.75 GiB: quiet. 1 GiB x 9 hashes: warns.
+        assert_eq!(peak_hashing_memory_gib(19_456, 256), None);
+        assert_eq!(peak_hashing_memory_gib(1_048_576, 8), None);
+        assert_eq!(peak_hashing_memory_gib(1_048_576, 9), Some(9));
+        assert_eq!(peak_hashing_memory_gib(47_104, 256), Some(12));
+    }
 }

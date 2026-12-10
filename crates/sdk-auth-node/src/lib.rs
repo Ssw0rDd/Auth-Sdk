@@ -131,6 +131,33 @@ fn hash_executor(
     Ok(executor)
 }
 
+/// Argon2id cost for new password hashes. It must sit on the OWASP equivalence
+/// table (at least 46 MiB with 1 pass, 19 MiB with 2, 12 MiB with 3, 9 MiB with 4,
+/// 7 MiB with 5), at most 1 GiB, 10 passes and 8 lanes. Anything else is refused at
+/// construction with `MISCONFIGURED:`; there is no clamp and no fallback.
+#[napi(object)]
+pub struct NodeArgon2Options {
+    /// Memory in KiB.
+    pub memory_kib: u32,
+    /// Passes over the memory.
+    pub iterations: u32,
+    /// Lanes, 1 to 8. It does not count toward the floor.
+    pub parallelism: u32,
+}
+
+/// The engine for `options`, or the default cost (19456 KiB, 2 passes, 1 lane).
+fn argon2_engine(options: Option<NodeArgon2Options>) -> Result<Argon2PasswordEngine> {
+    match options {
+        None => Argon2PasswordEngine::recommended(),
+        Some(cost) => Argon2PasswordEngine::new(sdk_auth_crypto::Argon2Settings {
+            memory_kib: cost.memory_kib,
+            iterations: cost.iterations,
+            parallelism: cost.parallelism,
+        }),
+    }
+    .map_err(node_error)
+}
+
 /// Constructor options for the server-side authentication service.
 #[napi(object)]
 pub struct NodeAuthOptions {
@@ -159,6 +186,9 @@ pub struct NodeAuthOptions {
     /// Name users see for the service, which a new password must not be
     /// either. Pass the TOTP issuer when there is no other.
     pub app_name: Option<String>,
+    /// Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
+    /// 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
+    pub argon2: Option<NodeArgon2Options>,
 }
 
 /// Asynchronous PostgreSQL composition options for a server-side Node host.
@@ -193,6 +223,9 @@ pub struct NodePostgresAuthOptions {
     /// Name users see for the service, which a new password must not be
     /// either. Pass the TOTP issuer when there is no other.
     pub app_name: Option<String>,
+    /// Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
+    /// 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
+    pub argon2: Option<NodeArgon2Options>,
 }
 
 /// Rows removed by one `purgeExpired` call.
@@ -1087,6 +1120,7 @@ impl NodeAuthService {
                     options.password_context_words,
                     options.app_name,
                 )?,
+                password_engine: argon2_engine(options.argon2)?,
             },
         )
     }
@@ -1108,6 +1142,7 @@ impl NodeAuthService {
             options.password_context_words,
             options.app_name,
         )?;
+        let password_engine = argon2_engine(options.argon2)?;
         let mut postgres_config = PostgresConfig::new(SecretString::new(options.database_url));
         postgres_config.allow_insecure_localhost =
             options.allow_insecure_localhost.unwrap_or(false);
@@ -1149,6 +1184,7 @@ impl NodeAuthService {
                     session_issued_after,
                     hashing,
                     password_policy,
+                    password_engine,
                 },
             )
         })
@@ -3100,6 +3136,7 @@ struct NodeServiceInputs {
     session_issued_after: Option<DateTime<Utc>>,
     hashing: sdk_auth_crypto::TokioBlockingExecutor,
     password_policy: PasswordPolicy,
+    password_engine: Argon2PasswordEngine,
 }
 
 /// The default password policy with the host's minimum, context words and
@@ -3144,8 +3181,8 @@ where
         session_issued_after,
         hashing,
         password_policy,
+        password_engine,
     } = inputs;
-    let password_engine = Argon2PasswordEngine::recommended().map_err(node_error)?;
     let mut keys = Vec::with_capacity(vault_keys.len());
     for key in vault_keys {
         keys.push(VaultKey::new(key.key_id, key.material).map_err(node_error)?);

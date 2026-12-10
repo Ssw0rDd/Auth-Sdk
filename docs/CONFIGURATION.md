@@ -123,6 +123,7 @@ password set before a higher minimum still signs in.
 
 | Variable | Purpose |
 |----------|---------|
+| `SDK_AUTH_ARGON2_MEMORY_KIB` / `SDK_AUTH_ARGON2_ITERATIONS` / `SDK_AUTH_ARGON2_PARALLELISM` | Argon2id cost of new password hashes. Set all three or none (one or two stop startup); unset means 19456 KiB, 2 passes, 1 lane. Must sit on the OWASP equivalence table (see "Argon2id cost" below), at most 1 GiB, 10 passes and 8 lanes; anything else, or a value that is not a whole number, stops startup. |
 | `SDK_AUTH_PASSWORD_MIN_LENGTH` | Fewest characters a new password may have, counted as Unicode code points: 8 to 64, default 12. The most is always 128. A value out of range, or not a whole number, stops startup with `MISCONFIGURED`. |
 | `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | Comma-separated words a new password must not be, such as product, company or brand names. At most 100 words, each of 3 to 64 characters; blank entries are skipped. More words, or a word out of range, stops startup with `MISCONFIGURED`, and the message never repeats a word. |
 | `SDK_AUTH_APP_NAME` | Name users see for the service; a new password must not be it either. `sdk-auth-server` defaults it to the TOTP issuer (`SDK_AUTH_TOTP_ISSUER`, else the host of `SDK_AUTH_PUBLIC_ORIGIN`). A name shorter than 3 characters adds nothing. |
@@ -250,6 +251,29 @@ logins wait without holding a thread, up to `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`
 (100 to 30000, default 2000 ms), then fail with the retryable `POOL_EXHAUSTED`
 (`503` with `Retry-After: 1`). `SDK_AUTH_MAX_CONCURRENT_HASHES` (1 to 256)
 sets the cap from the environment.
+
+### Argon2id cost
+
+New hashes use 19456 KiB, 2 passes and 1 lane unless `AuthKitBuilder::argon2(..)`
+or `SDK_AUTH_ARGON2_*` says otherwise. A cost is accepted when it reaches one row
+of the OWASP table (memory in KiB, passes), with 1 to 8 lanes, at most 1 GiB
+and 10 passes:
+
+| Passes | At least |
+|---|---|
+| 1 | 47104 KiB |
+| 2 | 19456 KiB |
+| 3 | 12288 KiB |
+| 4 | 9216 KiB |
+| 5 to 10 | 7168 KiB |
+
+Anything else fails with `MISCONFIGURED` ("argon2id parameters are outside the
+OWASP equivalence table"): no clamp, no fallback to the default. The rows with
+4 and 5 passes are not in ASVS 5.0 appendix C (requirement 11.4.2), so the
+server logs a warning at startup when it runs one. Hashes already stored keep
+verifying with the parameters they carry, and are rehashed at the next login
+when any dimension is below the configured cost. See
+[MIGRATION-0.10](MIGRATION-0.10.md#parâmetros-do-argon2-pela-tabela-da-owasp).
 
 - `AuthKitBuilder::max_concurrent_hashes(n)` changes the cap.
 - `AuthKitBuilder::offload_hashing(false)` hashes inline on the calling task.

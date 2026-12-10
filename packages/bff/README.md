@@ -60,7 +60,9 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
   password policy (`_PASSWORD_MIN_LENGTH`, `_PASSWORD_CONTEXT_WORDS`,
   `_APP_NAME`), `_PUBLIC_ORIGIN` and its insecure-localhost flag, `_REALM_ID`,
   `_BASE_PATH`, `_TOTP_ISSUER`, the network key and `_TRUSTED_PROXY_HOPS`, the
-  BFF keys, and HSTS.
+  BFF keys, and HSTS. The Argon2 cost is `_ARGON2_MEMORY_KIB`, `_ARGON2_ITERATIONS`
+  and `_ARGON2_PARALLELISM`: all three or none, and a cost outside the OWASP
+  table stops the start with `MISCONFIGURED` naming `SDK_AUTH_ARGON2_*`.
 - `SDK_AUTH_EMAIL_OTP_KEY_B64` turns on sign-in by email code and needs the
   `deliverEmailOtp` option (and the other way round).
 - `SDK_AUTH_BREACH_CHECK` (`api` by default, `strict`, `off`),
