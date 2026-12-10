@@ -260,6 +260,11 @@ origin only logs a warning. The refusal reads a brand on the store: a host
 wrapper around a memory store loses it, and can copy it with
 `Object.defineProperty(wrapper, Symbol.for('@sdk-auth/bff.in-memory-store'), { value: true })`.
 
+With `SDK_AUTH_*` variables in the environment (the same ones
+`sdk-auth-server` reads), `createSdkAuthFromEnv` from `@sdk-auth/bff/env` does
+the wiring above for you; see the
+[`@sdk-auth/bff` README](../packages/bff/README.md#from-the-environment).
+
 TypeScript: the type declarations work with `nodenext` and `bundler` module
 resolution. Since TypeScript 6, `@types` packages are no longer loaded by
 default, so list `"types": ["node"]`: `@sdk-auth/bff/adapters` uses the

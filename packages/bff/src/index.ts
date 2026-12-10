@@ -34,6 +34,7 @@ export {
   AccountConstraintError,
   AuthenticationRejectedError,
   InvalidInputError,
+  MisconfiguredError,
   RateLimitedError,
   SealedRecordUnreadableError,
   ServiceBusyError,

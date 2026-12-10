@@ -20,6 +20,49 @@ single-process development only. Production stores must preserve atomic
 `putIfAbsent`, `getAndDelete` and per-session `runExclusive` semantics across
 all replicas.
 
+## From the environment
+
+`createSdkAuthFromEnv` in `@sdk-auth/bff/env` reads the same `SDK_AUTH_*`
+variables as `sdk-auth-server` (see
+[docs/config/env.schema.json](../../docs/config/env.schema.json)), so one
+`.env` serves either. It opens the native service (`@sdk-auth/node`, which you
+install) on SQLite or PostgreSQL and builds the BFF over it:
+
+```js
+import { createServer } from 'node:http'
+import { toNodeHandler } from '@sdk-auth/bff/adapters'
+import { createSdkAuthFromEnv } from '@sdk-auth/bff/env'
+
+const auth = await createSdkAuthFromEnv(process.env, {
+  migrate: true, // additive schema migrations at start; leave out when you migrate elsewhere
+  deliverVerification: async ({ email, token }) => { /* send it; never log it */ },
+})
+const handle = toNodeHandler(auth.handler, { publicOrigin: auth.publicOrigin, clientAddress: auth.clientAddress })
+createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res) : void res.writeHead(404).end())).listen(3100)
+```
+
+- Secrets may come from `NAME_FILE` (Docker and Kubernetes secrets). The file
+  is read and trimmed; setting both `NAME` and `NAME_FILE` is an error.
+- A bad or missing variable throws `MisconfiguredError` (`code`
+  `MISCONFIGURED`, `variable` the name). The message never holds a value.
+- Read: the store (`SDK_AUTH_STORE`, `_SQLITE_PATH`, `_POSTGRES_URL` and its
+  insecure-localhost flag), Redis rate limits (PostgreSQL only), the vault keys
+  and their retired pair, `_SESSION_ISSUED_AFTER`, the hashing limits, the
+  password policy (`_PASSWORD_MIN_LENGTH`, `_PASSWORD_CONTEXT_WORDS`,
+  `_APP_NAME`), `_PUBLIC_ORIGIN` and its insecure-localhost flag, `_REALM_ID`,
+  `_BASE_PATH`, `_TOTP_ISSUER`, the network key and `_TRUSTED_PROXY_HOPS`, the
+  BFF keys, and HSTS.
+- Not read: the listener, admin address and logs (the server's own);
+  `_DELIVERY_WEBHOOK_*` (you pass `deliverVerification` and `deliverReset`;
+  without them sign-up and reset are not offered); `_EMAIL_OTP_KEY_B64` and
+  `_BREACH_CHECK*` (pass `bff: { passwordBreach }` and `emailOtp` yourself);
+  `_POSTGRES_MAX_CONNECTIONS` (the native pool is fixed).
+- The browser state is held in memory, which the BFF refuses in production.
+  Pass `blobs` (for example `createRedisAtomicBlobStore(client)`) to seal it
+  with `SDK_AUTH_BFF_KEY_B64` and `SDK_AUTH_BFF_INDEX_KEY_B64`.
+- The Node binding has no memory store: `SDK_AUTH_STORE=memory` is refused;
+  use a SQLite file in a temporary folder for development.
+
 The optional `flows` port exposes a resumable, secret-free snapshot through
 `GET/POST /auth/flow`. The host chooses the ordered steps; the browser submits
 only an intent. A separate `HttpOnly`, `SameSite=Strict` cookie contains a random

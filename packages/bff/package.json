@@ -51,6 +51,10 @@
       "types": "./dist/adapters.d.ts",
       "import": "./dist/adapters.js"
     },
+    "./env": {
+      "types": "./dist/env.d.ts",
+      "import": "./dist/env.js"
+    },
     "./openapi.yaml": "./openapi.yaml",
     "./package.json": "./package.json"
   },

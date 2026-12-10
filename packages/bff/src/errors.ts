@@ -96,3 +96,16 @@ export class SealedRecordUnreadableError extends Error {
     this.name = 'SealedRecordUnreadableError'
   }
 }
+
+/**
+ * An environment variable is missing or malformed. `variable` names the
+ * variable; neither the message nor any property ever holds its value.
+ */
+export class MisconfiguredError extends Error {
+  readonly code = 'MISCONFIGURED'
+
+  constructor(readonly variable: string, reason: string) {
+    super(`${variable}: ${reason}`)
+    this.name = 'MisconfiguredError'
+  }
+}

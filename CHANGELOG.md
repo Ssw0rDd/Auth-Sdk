@@ -43,6 +43,13 @@ each one below has upgrade steps in
 
 ### Added
 
+- `@sdk-auth/bff/env`: `createSdkAuthFromEnv(env = process.env, options)` builds
+  the native service (SQLite or PostgreSQL) and the BFF from the `SDK_AUTH_*`
+  variables of `docs/config/env.schema.json`, so the `.env` of
+  `sdk-auth-server` serves a Node host too. `NAME_FILE` secrets, the same
+  floors and ceilings as the Rust side, and a `MisconfiguredError` that names
+  the variable and never its value. A test keeps the variables it reads equal
+  to the schema.
 - Production templates. `examples/production` runs `sdk-auth-server` behind
   Caddy with PostgreSQL and Redis over TLS 1.3 (verified by name), Docker
   secrets read through `*_FILE`, read-only containers with every capability
