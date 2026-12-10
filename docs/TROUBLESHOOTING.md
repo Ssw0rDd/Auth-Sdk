@@ -319,7 +319,7 @@ passwords or sign-ups from one network, or one of your own guards.
 | `Retry-After` | Cause | Fix |
 |---|---|---|
 | `1` | The core is busy (`POOL_EXHAUSTED`): the password-hashing queue waited past its limit, or the PostgreSQL pool is full. From the Node binding: `POOL_EXHAUSTED:password hashing is busy` or `POOL_EXHAUSTED:authentication storage pool is exhausted` | Retry after a second, with backoff. If it persists under normal load, raise the hash slots (`SDK_AUTH_MAX_CONCURRENT_HASHES` / `maxConcurrentHashes`; each Argon2 hash uses about 19 MiB), the queue wait (`SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` / `hashQueueTimeoutMs`) or the pool (`SDK_AUTH_POSTGRES_MAX_CONNECTIONS`) |
-| absent | A dependency is down or failed: the database, Redis, the BFF session store, the human-check service or the breached-password check | Fix the dependency. Use `/readyz` on the server and the `observe` hook on the BFF. When a guard could not run, the BFF's observe event carries `guardUnavailable`, a list with `'human_verification'` and/or `'breach_check'`. It is set even when `onUnavailable` let the request through, and also when the guard's code failed to load (a lazy chunk your packager dropped) |
+| absent | A dependency is down or failed: the database, Redis, the BFF session store, the human-check service or the breached-password check. Or a Flow step ran on a node whose clock is more than 2 s behind the node that wrote the previous step (log line `authentication flow clock differs from the last writer`) | Fix the dependency; for the clock, run NTP on every node. Use `/readyz` on the server and the `observe` hook on the BFF. When a guard could not run, the BFF's observe event carries `guardUnavailable`, a list with `'human_verification'` and/or `'breach_check'`. It is set even when `onUnavailable` let the request through, and also when the guard's code failed to load (a lazy chunk your packager dropped) |
 
 A custom BFF backend that is only busy should throw `ServiceBusyError` (from
 `@sdk-auth/bff`) to get the `Retry-After` header. Any other error becomes a
@@ -380,10 +380,12 @@ carries:
 - its versions are not the expected sequence;
 - or a stored checksum differs from the build's copy of that migration.
 
-PostgreSQL migrations are checksummed as text. Before that is fixed, a binary
-built on Windows from a checkout with `core.autocrlf=true` (CRLF line endings)
-records different checksums than a Linux build, such as the Docker image. A
-database migrated by one is then refused by the other.
+PostgreSQL migrations are checksummed as text. Before 0.9, a binary built on
+Windows from a checkout with `core.autocrlf=true` (CRLF line endings) recorded
+different checksums than a Linux build, such as the Docker image, and each
+refused a database migrated by the other. Since 0.9 the checksum is taken over
+the text with LF line endings, and checksums recorded by CRLF builds stay
+accepted: upgrading both sides to 0.9 fixes it.
 
 **Fix.** Migrate and run every database with builds from the same platform
 and version. During development, start from a fresh database. Never edit

@@ -7,7 +7,7 @@ authorization URL with PKCE S256, exchange the code and return verified
 claims. [`@sdk-auth/bff`](https://github.com/Ssw0rDd/Auth-Sdk/tree/main/packages/bff)
 uses them for federated sign-in.
 
-**Status:** 0.8, not published to npm yet. Build it from a clone of the
+**Status:** 0.9, not published to npm yet. Build it from a clone of the
 repository (below). Node 22 or later.
 
 ## Build

@@ -157,6 +157,12 @@ login em popup e lê `window.opener` de outra origem: o COOP corta esse vínculo
 **O que fazer.** Confirme que o host público só atende por `https` antes do
 deploy. Use `includeSubDomains` só quando todos os subdomínios já forem `https`.
 
+O HSTS vai nas respostas do SDK: o router de browser do `sdk-auth-axum`, o BFF
+e o `sdk-auth-server`. O navegador o aplica ao host inteiro depois da primeira
+resposta, mas uma visita que nunca passa por uma rota do SDK não o recebe. Para
+cobrir as rotas do seu app, mande o mesmo valor nelas
+(`BrowserConfig::strict_transport_security()` no axum) ou no proxy.
+
 ## Servidor: chave de network-hash obrigatória
 
 **O que muda.** O `sdk-auth-server` não sobe sem
@@ -210,7 +216,9 @@ origem `https` sempre exige a chave, mesmo com essa flag.
   disso, tira porta, colchetes e zone id, como o servidor faz ao ler o socket
   e o `X-Forwarded-For` (`[fe80::1%eth0]:443` vira `fe80::/64`;
   `203.0.113.7:443` vira `203.0.113.7`). Para o comportamento antigo, passe
-  `{ groupIpv6By64: false }`.
+  `{ groupIpv6By64: false }`. Um IPv6 com porta e sem colchetes
+  (`::ffff:203.0.113.7:51234`) passa a lançar `invalid network address`, em
+  vez de virar um balde só dele: escreva `[v6]:porta`.
 
 **Quem é afetado.**
 
@@ -220,6 +228,8 @@ origem `https` sempre exige a chave, mesmo com essa flag.
   `guardUnavailable`. Alerte quando ele aparecer.
 - Redis sem TLS fora do loopback, inclusive `redis://host` com
   `socket: { tls: true }`: escreva `rediss://`.
+- Quem entrega ao `networkHash` um IPv6 com porta sem colchetes: corrija o
+  formato, ou a chamada lança.
 - Clientes IPv6, e endereços que chegavam com porta: a impressão de rede muda
   uma vez, então os contadores por rede e o estado da verificação humana
   desses clientes recomeçam do zero.
@@ -229,6 +239,18 @@ agrupava por `/64` antes de chamar `networkHash`, o resultado só se mantém
 se o valor estava escrito exatamente como `2001:db8:1:2::/64` (com o sufixo
 `/64` e sem zeros à esquerda). Outra grafia, como `2001:db8:1:2::`, passa a
 dar outra impressão; nesse caso, entregue o endereço cru.
+
+## BFF: `verifyWebhook` recusa tolerância inválida
+
+**O que muda.** `verifyWebhook` lança `TypeError` quando `toleranceSeconds`
+não é um inteiro de 0 a 3600, ou quando `now()` não devolve um número
+finito. Antes, um `NaN` desligava a checagem de horário, e uma assinatura
+antiga passava. Sem a opção, a tolerância continua 300 s.
+
+**Quem é afetado.** Quem lê a tolerância de configuração sem validar: uma
+variável vazia vira `NaN`.
+
+**O que fazer.** Valide o número na inicialização, ou não passe a opção.
 
 ## Pacotes nativos: erro claro quando falta o binário
 
@@ -243,14 +265,17 @@ original fica em `cause`. Os
 pacotes empacotam só binários com nome de plataforma
 (`sdk-auth-node.<plataforma>.node`).
 
-**Quem é afetado.** Quem importava `@sdk-auth/node/index.js` pelo caminho: siga
-importando `@sdk-auth/node`.
+**Quem é afetado.** Quem importava `@sdk-auth/node/index.js` (ou
+`@sdk-auth/oauth-node/index.js`) pelo caminho. Os dois pacotes declaram
+`exports` com só a raiz e o `package.json`, então esse import falha com
+`ERR_PACKAGE_PATH_NOT_EXPORTED`: importe `@sdk-auth/node`.
 
 **Também muda.** Os loaders deixam de procurar pacotes por plataforma
 (`@sdk-auth/node-<plataforma>`, `@sdk-auth/oauth-node-<plataforma>` e o pacote
 WASI). Nenhum deles foi publicado, e quem registrasse um desses nomes teria
-o próprio código nativo carregado. Agora só valem os `.node` ao lado do
-`index.js` e o `NAPI_RS_NATIVE_LIBRARY_PATH`. O `npm run build` dos dois
+o próprio código nativo carregado. Agora só valem arquivos ao lado do
+`index.js` (os `.node` e um `<nome>.wasi.cjs`, que os pacotes não trazem) e o
+`NAPI_RS_NATIVE_LIBRARY_PATH`. O `npm run build` dos dois
 pacotes passa por `scripts/release/build-native.mjs`, que gera o loader e
 remove esses `require`. Um `napi build` chamado direto devolve o loader
 antigo, e o `npm test` falha.
@@ -348,9 +373,12 @@ Vale para tudo que conecta pelo `sdk-auth-postgres`: `PostgresAuthStore`,
 só `protocol` (`2`, `3`, `resp2` ou `resp3`). Qualquer outra chave dá
 `MISCONFIGURED`, sem repetir o nome dela. O crate `redis` lê o número do banco
 só do caminho: um `?db=3` abria o banco 0 sem aviso, e duas instalações com o
-mesmo `namespace` passavam a dividir contadores.
+mesmo `namespace` passavam a dividir contadores. Uma URL com fragmento também
+dá `MISCONFIGURED`: o crate lia `rediss://...#insecure` como "não verificar o
+certificado".
 
-**Quem é afetado.** URLs Redis com query, como `?db=3` ou `?ssl_cert_reqs=...`.
+**Quem é afetado.** URLs Redis com query, como `?db=3` ou `?ssl_cert_reqs=...`,
+ou com fragmento.
 
 **O que fazer.** Ponha o banco no caminho (`rediss://host:6380/3`) e tire as
 outras chaves. A verificação de certificado não se desliga pela URL.

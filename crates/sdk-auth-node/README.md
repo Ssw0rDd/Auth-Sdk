@@ -6,7 +6,7 @@ or PostgreSQL. It runs on a trusted server, usually behind
 [`@sdk-auth/bff`](https://github.com/Ssw0rDd/Auth-Sdk/tree/main/packages/bff), which keeps tokens away from the
 browser.
 
-**Status:** 0.8, not published to npm yet. Build it from a clone of the
+**Status:** 0.9, not published to npm yet. Build it from a clone of the
 repository (below). Node 22 or later.
 
 ## Build

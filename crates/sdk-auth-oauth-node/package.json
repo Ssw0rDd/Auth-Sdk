@@ -26,6 +26,13 @@
   "license": "MIT OR Apache-2.0",
   "main": "loader.cjs",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./loader.cjs"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "loader.cjs",
     "index.js",
@@ -38,7 +45,7 @@
   "scripts": {
     "build": "node ../../scripts/release/build-native.mjs",
     "build:ci": "node ../../scripts/release/build-native.mjs -- --locked",
-    "test": "node test/smoke.cjs"
+    "test": "node test/smoke.cjs && node --test test/exports.cjs"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.8.2"

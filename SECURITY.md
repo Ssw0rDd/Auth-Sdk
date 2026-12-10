@@ -86,9 +86,17 @@ Detalhes e provas estão em [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
 - A URL do PostgreSQL só aceita os parâmetros que o sqlx lê, e nenhum valor
   vai para log ou mensagem.
 - O SDK monta o transporte do Redis, e a URL não consegue desligar a
-  verificação de certificado.
+  verificação de certificado. A query da URL só aceita `protocol`.
+- Uma linha malformada do pgpass recusa a configuração (`MISCONFIGURED`), em
+  vez de ir, com a senha, para o log do sqlx.
+- Refresh e validação de acesso trocam por agora um `last_seen_at` mais de
+  2 s no futuro, então um nó adiantado não estica a inatividade.
 - Os loaders nativos não tentam pacotes de plataforma não publicados
-  (dependency confusion).
+  (dependency confusion), e os pacotes nativos declaram `exports`: só a raiz
+  (o loader) e o `package.json` são importáveis.
+- O binário da imagem leva a própria lista de dependências (`cargo
+  auditable`). O CI varre a imagem com Trivy, que falha em HIGH ou CRITICAL
+  com correção e em segredo, e gera SBOMs dela.
 - O `cargo audit` está limpo, salvo as duas exceções do `deny.toml`.
 
 ## Controles do 0.8

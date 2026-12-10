@@ -170,8 +170,9 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `#insecure`. Fragmento, `valkey`, `valkeys` e esquemas de socket Unix
   continuam recusados, e a query só aceita `protocol` (o crate lê o banco só
   do caminho, então `?db=` abria o banco 0).
-  Prova: `url_fragments_are_refused` e
-  `the_transport_comes_from_the_validated_url`, em
+  Prova: `url_fragments_are_refused`,
+  `the_transport_comes_from_the_validated_url` e
+  `only_the_protocol_query_parameter_is_accepted`, em
   `sdk-auth-redis/src/lib.rs` e em `sdk-auth-axum/src/redis_store.rs`.
 - **Loaders nativos sem pacote de plataforma.** O `index.js` que o napi gera
   para os dois pacotes nativos tentava `@sdk-auth/<pacote>-<plataforma>` em
@@ -279,10 +280,13 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
     memória menor derruba o processo por OOM, sem login nem conta. Defina a
     variável e dimensione a memória (base + vagas × 20 MiB). A 0.10 limita o
     padrão por um orçamento de memória.
-  - **`PGHOSTADDR` trocado e restaurado durante a partida:** o SDK relê a
-    variável depois que o sqlx monta as opções e recusa uma mudança, mas uma
-    troca desfeita entre as duas leituras não aparece. Exige código do
-    próprio processo mudando o ambiente (no Node, `process.env`).
+  - **Ambiente trocado e restaurado durante a partida:** o SDK relê o
+    `PGHOSTADDR` depois que o sqlx monta as opções e recusa uma mudança. Um
+    endereço julgado fica fixado, mas um `PGHOSTADDR` que aparece e some
+    entre as duas leituras não aparece. O mesmo vale para `PGPASSWORD`,
+    `PGPASSFILE`, `HOME` e `APPDATA` entre a checagem do pgpass e a leitura do
+    sqlx. Exige código do próprio processo mudando o ambiente (no Node,
+    `process.env`).
   - **`PostgresConfig::connect_options()` público:** o `Debug` do
     `PgConnectOptions` do sqlx mostra a senha. Não registre o valor
     devolvido.

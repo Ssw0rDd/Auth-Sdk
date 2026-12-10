@@ -128,8 +128,9 @@ steps in [docs/MIGRATION-0.10.md](docs/MIGRATION-0.10.md).
 ## [0.9.0] - Unreleased (not published)
 
 Hardening on top of 0.8. Breaking changes are accepted in the 0.x line when they
-close a security or availability gap. Every item below is described with
-upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
+close a security or availability gap. Every change that asks something of
+callers or operators is described, with upgrade steps, in
+[docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 
 ### Breaking
 
@@ -149,8 +150,9 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   `allowInMemoryStoresInProduction`) and Redis clients without `rediss://` off
   loopback. `networkHash` groups IPv6 by `/64` and strips port, brackets and
   zone id, so network fingerprints change once.
-- `@sdk-auth/node` and `@sdk-auth/oauth-node` use `loader.cjs` as `main`; deep
-  imports of `index.js` stop working.
+- `@sdk-auth/node` and `@sdk-auth/oauth-node` use `loader.cjs` as `main` and
+  declare `exports` (the root and `./package.json`); deep imports of `index.js`
+  fail with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 - `sdk-auth-migrate` exits with code 2 and prints usage on invalid arguments
   (was 1).
 - PostgreSQL URLs accept only the query parameters sqlx reads; any other fails
@@ -179,6 +181,11 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   `latest_trusted_last_seen_at` do the arithmetic). The built-in stores do; a
   custom store that keeps the 0.8 rule fails the `session_contract` exercise
   `exercise_access_touch_under_skew`.
+- Inputs that the security fixes below now refuse: a Redis URL with a
+  fragment (`MISCONFIGURED`); in `networkHash`, an unbracketed IPv6 address
+  and port that do not parse as an address (`invalid network address`; write
+  `[v6]:port`); and a `verifyWebhook` `toleranceSeconds` that is not an
+  integer from 0 to 3600, or a non-finite `now()` (`TypeError`).
 
 ### Security
 
@@ -193,9 +200,10 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 - The native loaders (`@sdk-auth/node`, `@sdk-auth/oauth-node`) no longer fall
   back to `@sdk-auth/<package>-<platform>` packages, which are not published:
   anyone who registered one of those names could have had native code loaded by
-  a `require`. Only the local `<name>.<platform>.node` files and
-  `NAPI_RS_NATIVE_LIBRARY_PATH` are tried. `scripts/release/build-native.mjs`
-  strips the generated requires after `napi build`, and a test fails if one
+  a `require`. Only files next to `index.js` (`<name>.<platform>.node`, and a
+  `<name>.wasi.cjs` the packages do not ship) and `NAPI_RS_NATIVE_LIBRARY_PATH`
+  are tried. `scripts/release/build-native.mjs` runs `napi build` without a
+  shell, strips the generated requires afterwards, and a test fails if one
   returns.
 - BFF `networkHash` throws `invalid network address` for an IPv6 address with
   an unbracketed port (`::ffff:203.0.113.7:51234`) instead of hashing it raw,
@@ -203,7 +211,8 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   `[v6]:port`.
 - The Pwned Passwords checker treats an answer without a body, or with a line
   that is not `<35 hex>:<count>`, as an outage (`guardUnavailable`,
-  `onUnavailable: 'reject'` honoured) instead of "not breached".
+  `onUnavailable: 'reject'` honoured) instead of "not breached". The answer
+  is read as a stream and cut at 2 MB; a longer one is an outage too.
 - A human-check memory that cannot record a rate limit is reported as
   `guardUnavailable: ['human_verification']`.
 - The BFF warns once when in-memory stores run on a public https origin with
@@ -215,6 +224,18 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   switch the timestamp check off.
 - `RateLimitedError` and `ServiceBusyError` give `Retry-After: 1` for a
   non-finite value instead of `NaN`.
+- Dependencies: quinn-proto 0.11.19 (RUSTSEC-2026-0523, RUSTSEC-2026-0524),
+  quinn-udp 0.5.16 (RUSTSEC-2026-0538) and rustix 1.1.6 (RUSTSEC-2026-0486);
+  serde 1.0.229 (yanked) is replaced by 1.0.230. `cargo audit` lists only the
+  two `deny.toml` exceptions.
+- Supply chain: the server binary is built with `cargo auditable`, so it
+  carries its dependency list (`cargo audit bin`, Trivy and Syft read it), on
+  a distroless cc-debian13 base pinned by digest. CI scans the image with
+  Trivy, failing on fixable HIGH or CRITICAL
+  vulnerabilities and on secrets, and uploads CycloneDX and SPDX SBOMs; both
+  tools are pinned by version and SHA-256. `release.yml` builds the
+  TypeScript packages explicitly, packs them with `npm pack --ignore-scripts`,
+  and `verify-ts-package` refuses a tarball that misses a declared file.
 - Workflow hardening: `persist-credentials: false` on every checkout that does
   not push, and every third-party action pinned by full SHA with a version
   comment.
@@ -245,7 +266,8 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   tracing's fallback to the `log` crate, so log-only applications would lose
   every later event.
 - `PGHOSTADDR` is read again after sqlx builds the options; a change in between
-  refuses plaintext, so the address judged is the one dialed.
+  refuses plaintext, so the address judged is the one dialed, unless a change
+  is undone between the two reads.
 - A refresh or an access check keeps a session `last_seen_at` at most 2 s
   ahead of its own clock and replaces one further ahead with its own time, so
   once a correct node sees the session, a node whose clock runs far ahead no
@@ -260,6 +282,9 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
   `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS`, with builder and Node equivalents
   (`maxConcurrentHashes`, `hashQueueTimeoutMs`).
 - `BrowserConfig::hsts` and the BFF `hsts` option.
+  `BrowserConfig::strict_transport_security()` returns the value the browser
+  routes send, for hosts that serve their own routes next to them (the router
+  sets HSTS only on its own responses).
 - `SDK_AUTH_NATIVE_BINDING_MISSING` and `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`
   errors with build instructions.
 - `AuthError::hashing_busy()`.
@@ -278,6 +303,10 @@ upgrade steps in [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
 
 ### Fixed
 
+- PostgreSQL migration checksums are taken over the text with LF line
+  endings, so a binary built from a CRLF checkout (Windows with
+  `core.autocrlf=true`) and the Linux image accept the same database.
+  Checksums recorded by CRLF builds before 0.9 stay valid.
 - `createNativeOAuthAdapter` accepts the `NodeOidcProvider` that
   `@sdk-auth/oauth-node` generates: `emailEvidence` is typed `string` there
   and the adapter already validates it at run time. The documented composition

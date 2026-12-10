@@ -29,7 +29,7 @@ body:
     id: version
     attributes:
       label: Version or commit
-      description: For example 0.8.0, or the git commit you built from.
+      description: For example 0.9.0, or the git commit you built from.
     validations:
       required: true
   - type: textarea
