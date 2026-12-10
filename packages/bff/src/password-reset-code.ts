@@ -1,5 +1,5 @@
-import { dispatchDelivery, type DeliveryErrorHandler } from './delivery'
-import type { PendingFlowStore } from './index'
+import { dispatchDelivery, type DeliveryErrorHandler } from './delivery.js'
+import type { PendingFlowStore } from './index.js'
 
 const SELECTOR = /^[A-Za-z0-9_-]{32,512}$/u
 const CODE = /^\d{8}$/u

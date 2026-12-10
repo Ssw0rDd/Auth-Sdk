@@ -7,7 +7,8 @@
 //! - **No session cookie:** `401 authentication_required`.
 //! - **Session ended:** the same, and the cookie leaves.
 //! - **Token rejected by the core:** `401 authentication_failed`.
-//! - **Undecided** (store, crypto): `503`.
+//! - **Undecided** (store, crypto): `503`, with `Retry-After` when a
+//!   bounded pool is only full.
 
 use axum::extract::{Request, State as Extract};
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -24,7 +25,7 @@ use super::{
     Failure, LEASE, Shared, State, failure, invalid_request, not_found_response, request_rejected,
     unavailable,
 };
-use crate::response::{empty, json, problem, rate_limited};
+use crate::response::{busy, empty, json, problem, rate_limited};
 use crate::store::Lease;
 
 /// Sessions per page, as in the TypeScript BFF.
@@ -51,6 +52,7 @@ pub(super) fn answer(error: &AuthError) -> Response {
         Failure::RateLimited => rate_limited(1),
         Failure::InvalidInput => invalid_request(),
         Failure::Rejected => problem(StatusCode::UNAUTHORIZED, "authentication_failed"),
+        Failure::Busy => busy(),
         Failure::Unavailable => unavailable(),
     }
 }

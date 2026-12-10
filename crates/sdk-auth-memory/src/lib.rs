@@ -32,7 +32,7 @@ use sdk_auth_core::{
     StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasskey,
     StoredTotpFactor, StoredUser, TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore,
     UnlinkFederatedIdentity, UnlinkFederatedIdentityResolution, VerifiedManagementProof,
-    VerifiedMfaProof,
+    VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -1383,13 +1383,31 @@ impl SessionStore for MemoryAuthStore {
         let Some(record) = state.sessions.get_mut(&(realm_id, link.session_id)) else {
             return Ok(None);
         };
-        if record.session.last_seen_at < check.touch_before {
+        if check.touches(record.session.last_seen_at) {
             record.session.last_seen_at = now;
         }
         Ok(Some(AccessValidation {
             session: record.session.clone(),
             user: user.user,
         }))
+    }
+
+    async fn find_access_session(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(UserId, SessionId)>, AuthError> {
+        let state = self.state.lock().await;
+        let Some(link) = state.access.get(&(realm_id, digest)) else {
+            return Ok(None);
+        };
+        Ok(state
+            .sessions
+            .get(&(realm_id, link.session_id))
+            .map(|record| &record.session)
+            .filter(|session| session.revoked_at.is_none() && session.expires_at > now)
+            .map(|session| (session.user_id, session.id)))
     }
 
     async fn is_flow_receipt_refresh_active(
@@ -1444,7 +1462,8 @@ impl SessionStore for MemoryAuthStore {
                     .is_some_and(|next| next.consumed_at.is_none())
             });
             let retry = record.session.revoked_at.is_none()
-                && reuse_grace.is_some_and(|grace| now - consumed_at <= grace);
+                && reuse_grace
+                    .is_some_and(|grace| within_refresh_reuse_grace(consumed_at, now, grace));
             match successor {
                 Some(successor) if retry => retired = Some(successor),
                 _ => {
@@ -1508,7 +1527,7 @@ impl SessionStore for MemoryAuthStore {
         let Some(record) = state.sessions.get_mut(&(realm_id, session_id)) else {
             return Err(AuthError::storage_unavailable());
         };
-        record.session.last_seen_at = now;
+        record.session.last_seen_at = refreshed_last_seen_at(record.session.last_seen_at, now);
         Ok(RefreshRotation::Rotated(Box::new(AccessValidation {
             session: record.session.clone(),
             user: user.user,

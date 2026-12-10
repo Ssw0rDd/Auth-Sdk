@@ -1,6 +1,6 @@
-import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
-import { LocaleController, msg, msgParts } from './i18n'
+import { LocaleController, msg, msgParts } from './i18n.js'
 
 export type BuiltInAuthProvider =
   | 'google'
@@ -215,7 +215,7 @@ export class SdkAuthLogin extends LitElement {
     })
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     const configuredProviders = [...new Set(this.providers.filter(validProviderId))].slice(0, 8)
     const providerButtons = configuredProviders.map(
       (provider) => html`

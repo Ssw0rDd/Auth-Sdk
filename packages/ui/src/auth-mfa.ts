@@ -1,7 +1,7 @@
-import { LitElement, css, html, nothing } from 'lit'
+import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
-import type { ChallengeMethod } from './auth-challenge'
-import { LocaleController, formatDate, msg } from './i18n'
+import type { ChallengeMethod } from './auth-challenge.js'
+import { LocaleController, formatDate, msg } from './i18n.js'
 
 /** Password plus the current second factor; the strong proof every MFA mutation requires. */
 export interface StrongMfaProof {
@@ -290,7 +290,7 @@ export class SdkAuthMfa extends LitElement {
     }
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     return html`
       <section class="mfa" aria-busy=${String(this.busy)} aria-labelledby="mfa-heading">
         <div class="edge" aria-hidden="true"></div>

@@ -219,21 +219,22 @@ fn policy_versions_are_bounded_plain_keys() {
     }
 }
 
+/// Within `MAX_CLOCK_SKEW` of the last transition, see `flow.rs`.
 #[test]
-fn a_transition_dated_before_the_last_one_is_refused() -> Result<(), AuthError> {
+fn a_transition_dated_further_back_than_the_skew_tolerance_is_refused() -> Result<(), AuthError> {
     let mut flow = plan(vec![AuthFlowStep::Identify, AuthFlowStep::VerifyEmail])?;
     flow.advance(0, AuthFlowStepKind::Identify, now() + Duration::seconds(30))?;
     assert_eq!(
         code(flow.advance(
             1,
             AuthFlowStepKind::VerifyEmail,
-            now() + Duration::seconds(29)
+            now() + Duration::seconds(27)
         )),
-        Some(ErrorCode::InvalidInput)
+        Some(ErrorCode::DependencyUnavailable)
     );
     assert_eq!(
         code(flow.cancel(1, now() + Duration::seconds(10))),
-        Some(ErrorCode::InvalidInput)
+        Some(ErrorCode::DependencyUnavailable)
     );
     assert_eq!(flow.revision(), 1);
     assert_eq!(flow.status(), AuthFlowStatus::Pending);

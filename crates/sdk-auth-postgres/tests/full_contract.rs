@@ -12,9 +12,9 @@ use sdk_auth_error::AuthError;
 use sdk_auth_postgres::PostgresAuthStore;
 use sdk_auth_testing::contracts::{
     account as account_contract, auth as auth_contract, federation as federation_contract,
-    flow as flow_contract, flow_password as flow_password_contract, iam as iam_contract,
-    passkey as passkey_contract, session as session_contract, throttle as throttle_contract,
-    totp as totp_support,
+    flow as flow_contract, flow_clock_skew as flow_clock_skew_contract,
+    flow_password as flow_password_contract, iam as iam_contract, passkey as passkey_contract,
+    session as session_contract, throttle as throttle_contract, totp as totp_support,
 };
 use sdk_auth_types::SecretString;
 use support::with_database;
@@ -47,6 +47,7 @@ contract_tests! {
         account_contract::exercise_passwordless_account(store.clone(), store)
     };
     session_issued_after_floor => |store, database| auth_contract::restore_floor(store);
+    trusted_device_floor => |store, database| auth_contract::trusted_device_floor(store);
     auth_contract_core => |store, database| async {
         auth_contract::exercise_contract(auth_contract::service(shared(store))?).await
     };
@@ -84,15 +85,33 @@ contract_tests! {
     refresh_reuse_without_grace => |store, database| {
         session_contract::exercise_refresh_reuse_without_grace(shared(store))
     };
+    refresh_last_seen_under_skew => |store, database| {
+        session_contract::exercise_refresh_last_seen_under_skew(shared(store))
+    };
+    access_touch_under_skew => |store, database| {
+        session_contract::exercise_access_touch_under_skew(shared(store))
+    };
+    refresh_reuse_grace_under_skew => |store, database| {
+        session_contract::exercise_refresh_reuse_grace_under_skew(shared(store))
+    };
     parallel_refresh_single_winner => |store, database| {
         session_contract::exercise_parallel_refresh_single_winner(shared(store))
     };
     purge_expired => |store, database| session_contract::exercise_purge_expired(shared(store));
+    logout_with_expired_access => |store, database| {
+        session_contract::exercise_logout_with_expired_access(shared(store))
+    };
     federation => |store, database| federation_contract::federation_contract(store);
     flow => |store, database| flow_contract::exercise(store);
     flow_password => |store, database| async {
         let peer = database.connect().await?;
         let result = flow_password_contract::exercise(store, Arc::clone(&peer)).await;
+        peer.close().await;
+        result
+    };
+    flow_clock_skew => |store, database| async {
+        let peer = database.connect().await?;
+        let result = flow_clock_skew_contract::exercise(store, Arc::clone(&peer)).await;
         peer.close().await;
         result
     };

@@ -1,15 +1,15 @@
-# Integração Node.js + TypeScript
+# Node.js + TypeScript integration
 
-Esta é a composição recomendada para 0.7: Rust cuida das regras e persistência,
-o binding N-API faz somente tradução, o BFF possui cookies/CSRF e TypeScript
-conecta o framework HTTP e a UI.
+This is the recommended composition: Rust owns the rules and persistence, the
+N-API binding only translates, the BFF owns cookies and CSRF, and TypeScript
+connects your HTTP framework and the UI.
 
-Variáveis de ambiente: copie [`.env.example`](../../.env.example) e leia
-[CONFIGURATION.md](../CONFIGURATION.md). Setup geral:
+Environment variables: copy [`.env.example`](../../.env.example) and read
+[CONFIGURATION.md](../CONFIGURATION.md). General setup:
 [GETTING_STARTED.md](../GETTING_STARTED.md).
 
-> Os pacotes nativos continuam privados durante o alpha. Use o workspace ou
-> prebuilds verificados; não publique um binário local como release oficial.
+> The native packages stay private during the alpha. Use the workspace or
+> verified prebuilds; do not publish a local binary as an official release.
 
 ```ts
 import { NodeAuthService, migrateSqlite } from '@sdk-auth/node'
@@ -66,8 +66,8 @@ const stores = createEncryptedBffStores({
   prefix: 'production-main',
   activeKeyId: 'bff-2026-08',
   keys: { 'bff-2026-08': bffKeyFromSecretManager },
-  // Chave HMAC separada, de 32 bytes, que não rotaciona com `keys`: o Redis
-  // guarda HMAC(indexKey, id) em vez do valor do cookie.
+  // A separate 32-byte HMAC key that does not rotate with `keys`: Redis holds
+  // HMAC(indexKey, id) instead of the cookie value.
   indexKey: bffIndexKeyFromSecretManager,
 })
 
@@ -75,8 +75,9 @@ export const authFetch = createAuthBff({
   publicOrigin: origin,
   providers: { google },
   backend: createNodeAuthBackend({ realmId, service: native }),
-  // Rede e user-agent de cada login. Sem isto o bloqueio por senha vale para
-  // a conta inteira. `clientAddress` vem da sua lista de proxies confiáveis.
+  // The network and user agent of each login. Without this the password lock
+  // applies to the whole account. `clientAddress` comes from your list of
+  // trusted proxies.
   device: async (request) => ({
     networkHash: await networkHash(clientAddress(request), networkKeyFromSecretManager),
     userAgent: request.headers.get('user-agent')?.slice(0, 512) || undefined,
@@ -84,7 +85,7 @@ export const authFetch = createAuthBff({
   emailOtp: createNodeEmailOtpBackend({
     realmId,
     service: native,
-    // A entrega roda em segundo plano: a resposta não espera o SMTP.
+    // Delivery runs in the background: the response does not wait for SMTP.
     deliverEmailOtp: async ({ email, code, expiresAt }) => {
       await mailQueue.enqueueEmailOtp(email, code, expiresAt)
     },
@@ -106,37 +107,105 @@ export const authFetch = createAuthBff({
 })
 ```
 
-Com `registration` configurado o browser chama:
+With `registration` configured the browser calls:
 
-- `POST /auth/register` via `BrowserAuthClient.register({ email, password })`
-- `POST /auth/email/verify` via `BrowserAuthClient.verifyEmail({ token })`
+- `POST /auth/register` through `BrowserAuthClient.register({ email, password })`
+- `POST /auth/email/verify` through `BrowserAuthClient.verifyEmail({ token })`
 
+Your framework adapter must build the `Request` from the already validated
+public origin and return every `Set-Cookie` header. Do not trust `X-Forwarded-*`
+directly; configure a list of trusted proxies. Google, Microsoft and GitHub
+require a callback exactly equal to the one registered with the provider.
 
-O adapter do framework deve construir `Request` com a origem pública já
-validada e devolver todos os headers `Set-Cookie`. Não confie diretamente em
-`X-Forwarded-*`; configure uma lista de proxies confiáveis. Google, Microsoft e
-GitHub exigem callback exatamente igual à configurada no provider.
+Never log options, native return values, password or MFA bodies, or the
+contents of the stores. `mfaKeyFromSecretManager`, `bffKeyFromSecretManager`,
+`bffIndexKeyFromSecretManager`, `networkKeyFromSecretManager` and
+`emailOtpPepperFromSecretManager` must be independent secrets and must not live
+in SQLite or Redis.
 
-Nunca logue options, retornos nativos, body de senha/MFA ou conteúdo dos stores.
-`mfaKeyFromSecretManager`, `bffKeyFromSecretManager` e
-`emailOtpPepperFromSecretManager` devem ser segredos independentes e não podem
-morar no SQLite/Redis.
+For Apple, create `NodeOidcProvider.apple(...)` with a current JWT client secret
+and pass `responseMode: 'form_post'` to `createNativeOAuthAdapter`. For Hotmail,
+use `NodeOidcProvider.microsoftConsumers(...)`; for corporate Entra, pin the
+tenant with `microsoftTenant(...)` instead of inferring the authority from the
+email.
 
-Para Apple, crie `NodeOidcProvider.apple(...)` com um client-secret JWT atual e
-passe `responseMode: 'form_post'` ao `createNativeOAuthAdapter`. Para Hotmail,
-use `NodeOidcProvider.microsoftConsumers(...)`; para Entra corporativo, fixe o
-tenant com `microsoftTenant(...)` em vez de inferir autoridade pelo e-mail.
+## Loading the native binding
 
-## Adaptadores de framework (`@sdk-auth/bff/adapters`)
+The loader of `@sdk-auth/node` and `@sdk-auth/oauth-node` loads the file
+`NAPI_RS_NATIVE_LIBRARY_PATH` names when that variable is set (and then tries
+nothing else), and otherwise the `<name>.<platform>.node` file next to `index.js`
+(what `npm run build --workspace @sdk-auth/node` writes). It loads no
+`@sdk-auth/*-<platform>` package: none is published, and a name someone else
+registers must not become native code in your process.
 
-O BFF é um handler Fetch, `(Request) => Promise<Response>`. Next.js (App
-Router), Hono, Bun, Deno e Cloudflare usam esse formato direto. Para Express,
-Fastify e `node:http`, use `toNodeHandler`:
+When no binary is found the error has `code === 'SDK_AUTH_NATIVE_BINDING_MISSING'`
+and says how to build one; a binary that exists but fails to load (a missing
+shared OpenSSL, another architecture) is `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`.
+See [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
+
+Point `NAPI_RS_NATIVE_LIBRARY_PATH` only at a binary you built yourself. It is
+loaded and runs as native code, so never take it from user-supplied
+configuration.
+
+## Hashing queue and busy responses
+
+Password hashing (Argon2) runs on a bounded queue so a burst of logins cannot
+exhaust memory. Both constructors take two options:
+
+```ts
+const native = await NodeAuthService.connectPostgres({
+  databaseUrl,
+  activeKeyId,
+  vaultKeys,
+  // Password hashes computed at once, 1 to 256. Default: one per CPU, at least two.
+  maxConcurrentHashes: 4,
+  // Milliseconds a login waits for a slot, 100 to 30000. Default: 2000.
+  hashQueueTimeoutMs: 1_500,
+})
+```
+
+A value outside its range fails the constructor with `MISCONFIGURED:` and names
+the option, never its value. A login that waits longer than the timeout, or a
+request that finds the connection pool full, fails with the retryable
+`POOL_EXHAUSTED`. The BFF turns it into `503 temporarily_unavailable` with a
+`Retry-After` header (a `ServiceBusyError`), so a client or load balancer backs
+off instead of retrying at once. A host that calls the binding directly sees the
+native error instead: map `POOL_EXHAUSTED` to the same answer.
+
+## Production guards
+
+- **In-memory stores.** `createAuthBff` refuses the `Memory*Store` classes in
+  production: they lose every session on restart and do not work across
+  replicas. It counts as production when `NODE_ENV` is `production` (case and
+  spaces ignored), or when `publicOrigin` is an `https` host other than
+  loopback, `localhost.` or `*.localhost` and `NODE_ENV` is anything but
+  `development` or `test` (unset, `prod` and `staging` included). Use
+  `createEncryptedBffStores` over Redis, or set `allowInMemoryStoresInProduction`
+  for a deliberate single-process deployment. `development` or `test` on a
+  public origin only logs one warning. The check reads a brand on the store: a
+  wrapper object around a memory store loses it, and can copy it with
+  `Object.defineProperty(wrapper, Symbol.for('@sdk-auth/bff.in-memory-store'), { value: true })`.
+- **Network key.** `networkHash(address, key)` is an HMAC-SHA256 of the client
+  address under a secret of at least 32 bytes, so a database or Redis dump never
+  holds an address. An IPv6 address counts as its /64 network and an IPv4-mapped
+  one as its IPv4 address. Write an IPv6 address with a port in brackets
+  (`[2001:db8::1]:443`); an unbracketed port that makes the address invalid
+  throws `invalid network address`. Use a key of its own: it must not be the
+  vault, BFF, index, Redis or OTP key.
+- **Guards that cannot run.** When the human check or the breached-password
+  source is down, the BFF's `observe` event carries `guardUnavailable`, a list
+  of the guards that did not run. Alert on it.
+
+## Framework adapters (`@sdk-auth/bff/adapters`)
+
+The BFF is a Fetch handler, `(Request) => Promise<Response>`. Next.js (App
+Router), Hono, Bun, Deno and Cloudflare use that shape directly. For Express,
+Fastify and `node:http`, use `toNodeHandler`:
 
 ```ts
 import { CLIENT_ADDRESS_HEADER, honoHandler, nextRouteHandlers, toNodeHandler } from '@sdk-auth/bff/adapters'
 
-// Express: monte antes de express.json(). Um corpo já lido é recusado.
+// Express: mount before express.json(). A body that was already read is refused.
 app.use('/auth', toNodeHandler(authFetch, { publicOrigin: origin }))
 
 // Fastify
@@ -153,17 +222,17 @@ export const { GET, POST } = nextRouteHandlers(authFetch)
 app.all('/auth/*', honoHandler(authFetch))
 ```
 
-Proteções do `toNodeHandler`:
+What `toNodeHandler` protects:
 
-- **URL.** Sai do `publicOrigin` e do caminho, nunca do header `Host`. Alvo em
-  forma absoluta (`GET http://outro/...`) recebe 400.
-- **Corpo.** O limite padrão é 1 MiB; acima disso a resposta é 413.
-- **Cookies.** Todos os `Set-Cookie` são devolvidos.
-- **Endereço do cliente.** Vai no header `x-sdk-auth-client-address`
-  (`CLIENT_ADDRESS_HEADER`). O valor vem do par TCP, ou da função
-  `clientAddress(req)` quando o app está atrás de um proxy confiável. O adaptador
-  descarta antes qualquer valor que o cliente tenha mandado com esse nome, então
-  o hook `device` pode confiar nele:
+- **URL.** It comes from `publicOrigin` and the path, never from the `Host`
+  header. An absolute-form target (`GET http://other/...`) gets 400.
+- **Body.** The default limit is 1 MiB; above it the answer is 413.
+- **Cookies.** Every `Set-Cookie` is returned.
+- **Client address.** It goes in the `x-sdk-auth-client-address` header
+  (`CLIENT_ADDRESS_HEADER`). The value comes from the TCP peer, or from your
+  `clientAddress(req)` function when the app sits behind a trusted proxy. The
+  adapter first drops any value the client sent under that name, so the `device`
+  hook can trust it:
 
   ```ts
   device: async (request) => ({
@@ -172,33 +241,33 @@ Proteções do `toNodeHandler`:
   }),
   ```
 
-  Nos adaptadores Fetch nativos (Next, Hono), o endereço vem da plataforma, por
-  exemplo `x-forwarded-for` reescrito pelo proxy da Vercel ou da Cloudflare.
-  Nunca use um valor que o cliente possa escrever.
+  With the native Fetch adapters (Next, Hono) the address comes from the
+  platform, for example `x-forwarded-for` rewritten by Vercel's or Cloudflare's
+  proxy. Never use a value the client can write.
 
-## Password + MFA em AuthFlow (alpha, somente servidor)
+## Password + MFA in AuthFlow (alpha, server only)
 
-O binding Node expõe `loginInFlow(realmId, email, password, rememberMe,
-flowId, expectedRevision)` e `completeLoginInFlow(realmId, challengeToken,
-proofKind, proof, trustDevice, flowId, expectedRevision)`. Ambos delegam ao
-Core; não chame `advanceAuthFlow` depois deles, pois a revisão já foi avançada
-na mesma transação que a sessão ou o challenge. Um token vinculado não pode ser
-concluído por `completeLogin` legado.
+The Node binding exposes `loginInFlow(realmId, email, password, rememberMe,
+flowId, expectedRevision)` and `completeLoginInFlow(realmId, challengeToken,
+proofKind, proof, trustDevice, flowId, expectedRevision)`. Both delegate to the
+Core; do not call `advanceAuthFlow` after them, because the revision was already
+advanced in the same transaction as the session or the challenge. A bound token
+cannot be completed by the legacy `completeLogin`.
 
-`createNodeAuthFlowBackend({ realmId, service: native, plan })` detecta esses
-dois métodos e disponibiliza `password`/`completeSecondFactor` ao BFF somente
-quando ambos existem. Os endpoints legados `/password` e `/mfa/complete`
-continuam disponíveis.
-Não encaminhe challenge token, bearer ou proof ao JavaScript do browser.
+`createNodeAuthFlowBackend({ realmId, service: native, plan })` detects those
+two methods and gives the BFF `password` and `completeSecondFactor` only when
+both exist. The legacy `/password` and `/mfa/complete` endpoints stay available.
+Do not forward the challenge token, a bearer or a proof to the browser's
+JavaScript.
 
-Para hosts Node confiáveis, o binding também expõe
-`loginInFlowIdempotent(request)` e `completeLoginInFlowIdempotent(request)`.
-Cada operação requer uma `retryKey` aleatória, independente, de 32–256 bytes
-em ASCII; gere-a e mantenha-a no servidor. Uma repetição com a mesma key e
-o mesmo pedido pode recuperar o mesmo resultado enquanto o receipt e a sessão
-ou challenge ainda forem válidos. Pedido alterado causa `CONFLICT`; mudança de
-segurança da conta, revogação ou expiração podem causar `TOKEN_REUSED`.
-`completeLoginInFlowIdempotent` não cria dispositivo confiável.
+For trusted Node hosts the binding also exposes
+`loginInFlowIdempotent(request)` and `completeLoginInFlowIdempotent(request)`.
+Each operation needs a random, independent `retryKey` of 32 to 256 ASCII bytes;
+generate it and keep it on the server. A repeat with the same key and the same
+request can recover the same result while the receipt and the session or
+challenge are still valid. A changed request causes `CONFLICT`; an account
+security change, a revocation or an expiry can cause `TOKEN_REUSED`.
+`completeLoginInFlowIdempotent` does not create a trusted device.
 
 ```ts
 import { randomBytes } from 'node:crypto'
@@ -213,37 +282,37 @@ const outcome = await native.loginInFlowIdempotent({
   rememberMe: false,
   retryKey,
 })
-// Persistir retryKey junto ao binding servidor-side antes de tentar o submit.
-// Em retry, reutilizar exatamente o mesmo objeto; não gerar outra key.
+// Persist retryKey with the server-side binding before trying the submit.
+// On a retry, reuse exactly the same object; do not generate another key.
 ```
 
-O BFF agora fornece `/auth/flow/password` e `/auth/flow/mfa` somente quando
-`flows` expõe **ambos** os métodos idempotentes e `pendingFlows` fornece
-`runAuthFlowExclusive`. Ele persiste keys, challenge e um ID de sessão estável
-no store criptografado antes do commit, exige o cookie de posse, Origin/CSRF e
-recupera o mesmo cookie após resposta perdida. O browser usa
-`submitFlowPassword`/`submitFlowSecondFactor` e não vê `retryKey`, `flowId`
-como prova de posse ou bearer.
+The BFF provides `/auth/flow/password` and `/auth/flow/mfa` only when `flows`
+exposes **both** idempotent methods and `pendingFlows` provides
+`runAuthFlowExclusive`. It persists keys, the challenge and a stable session ID
+in the encrypted store before the commit, requires the possession cookie and
+Origin/CSRF, and recovers the same cookie after a lost response. The browser
+uses `submitFlowPassword` and `submitFlowSecondFactor` and never sees
+`retryKey`, or `flowId` as proof of possession, or a bearer.
 
-Para `sign_in`, configure `createNodeAuthFlowBackend.plan` com o mesmo plano
-inicial `[{ kind: 'verify_primary', methods: [{ kind: 'password' }] }]` para
-todos os usuários. O Core conclui a sessão sem MFA ou anexa
-`verify_second_factor` **depois** da senha válida, sem revelar enrollment no
-snapshot inicial. Memory e SQLite passaram no contrato condicional; ainda
-faltam smoke com binário Node recém-compilado e execução PostgreSQL real desse
-novo branch. Portanto, mantenha o modo Flow como opt-in alpha e não anuncie
-`sign_up`/`recover` no coordenador enquanto suas ações de submit continuarem
-legadas. Veja [ADR 0015](../adr/0015-conditional-mfa-after-primary-proof.md).
+For `sign_in`, give `createNodeAuthFlowBackend.plan` the same initial plan
+`[{ kind: 'verify_primary', methods: [{ kind: 'password' }] }]` for every user.
+The Core completes the session without MFA, or appends `verify_second_factor`
+**after** a valid password, without revealing enrollment in the initial
+snapshot. Memory and SQLite passed the conditional contract; a smoke run with a
+freshly built Node binary and a real PostgreSQL run of this new branch are still
+missing. So keep Flow mode opt-in alpha, and do not announce `sign_up` or
+`recover` on the coordinator while their submit actions stay legacy. See
+[ADR 0015](../adr/0015-conditional-mfa-after-primary-proof.md).
 
-O `runExclusive` do store é parte da segurança de refresh rotation. Não troque o
-adapter Redis por um mutex em memória quando houver mais de um processo.
+The store's `runExclusive` is part of the security of refresh rotation. Do not
+swap the Redis adapter for an in-memory mutex when more than one process runs.
 
-## PostgreSQL e encerramento gracioso
+## PostgreSQL and graceful shutdown
 
-Migrações continuam sendo um job único, antes do startup das réplicas. Em cada
-processo, `connectPostgres` mantém um pool limitado. `postgresPoolStatus()` expõe
-somente ocupação não secreta para readiness/load gates e retorna `null` no modo
-SQLite:
+Migrations remain a single job, before the replicas start. In each process,
+`connectPostgres` keeps a bounded pool. `postgresPoolStatus()` exposes only
+non-secret occupancy for readiness and load gates, and returns `null` in SQLite
+mode:
 
 ```ts
 const pool = native.postgresPoolStatus()
@@ -253,9 +322,9 @@ metrics.authPoolIdle.set(pool.idle)
 metrics.authPoolMax.set(pool.max)
 ```
 
-Não registre a configuração de conexão nem use essas métricas como substituto de
-uma query funcional. No `SIGTERM`/`SIGINT`, primeiro retire a réplica do tráfego,
-pare novas requisições e então aguarde todos os recursos, mesmo que um falhe:
+Do not log the connection configuration, and do not use these metrics instead
+of a functional query. On `SIGTERM` or `SIGINT`, first take the replica out of
+traffic, stop new requests, then wait for every resource even if one fails:
 
 ```ts
 const results = await Promise.allSettled([
@@ -266,43 +335,63 @@ const failures = results.filter((result) => result.status === 'rejected')
 if (failures.length > 0) throw new AggregateError(failures, 'auth shutdown failed')
 ```
 
-`close()` é idempotente. O gate de shutdown PostgreSQL deve observar
-`closed === true` e `size === 0`; após o close, não reutilize a instância.
+`close()` is idempotent. The PostgreSQL shutdown gate should observe
+`closed === true` and `size === 0`; after the close, do not reuse the instance.
 
-## Restore de backup e piso de sessão
+## Backup restore and the session floor
 
-Revogação de sessão vive só no banco. Restaurar um dump anterior devolve ao
-estado ativo qualquer sessão revogada depois daquele ponto. Para fechar essa
-janela, o processo recebe um piso fora do backup:
+Session revocation lives only in the database. Restoring an earlier dump brings
+back to the active state any session revoked after that point. To close that
+window, the process receives a floor kept outside the backup:
 
 ```ts
 const native = await NodeAuthService.connectPostgres({
   databaseUrl,
   activeKeyId,
   vaultKeys,
-  // Gravado pelo operador no momento do restore, fora do banco.
+  // Written by the operator at restore time, outside the database.
   sessionIssuedAfter: process.env.SDK_AUTH_SESSION_ISSUED_AFTER,
 })
 ```
 
-Sessão criada antes desse instante responde `SESSION_REVOKED` em
-`validateAccess` e em `refresh`; um login novo depois do piso passa. Data
-inválida falha no construtor com `INVALID_INPUT`. O piso não substitui a
-revogação explícita.
+A session created before that instant answers `SESSION_REVOKED` in
+`validateAccess` and in `refresh`; a new login after the floor passes. The floor
+is an RFC 3339 time with an offset. An invalid value, or one more than five
+minutes in the future (it would refuse every session until then), fails the
+constructor with `MISCONFIGURED:`. The floor does not replace explicit
+revocation.
 
-## Identidades externas ligadas
+## Linked external identities
 
-`listFederatedIdentities(realm, accessToken)` devolve as identidades ativas da
-conta da sessão. `unlinkFederatedIdentity(realm, accessToken, issuer, subject,
-proof)` exige a mesma prova fresca do link e recusa com
-`CONFLICT:federated identity is the last access method` quando a conta não tem
-senha, passkey ativa nem outra identidade ativa. O subject revogado deixa de
-autenticar; um novo link com prova, para a mesma conta, reativa a linha. No BFF,
-`createNodeAccountManagementBackend` expõe os dois métodos quando o binding os
-tem, e as rotas são `GET /auth/identities` e `POST /auth/identities/unlink`.
+`listFederatedIdentities(realm, accessToken)` returns the active identities of
+the session's account. `unlinkFederatedIdentity(realm, accessToken, issuer,
+subject, proof)` requires the same fresh proof as the link and refuses with
+`CONFLICT:federated identity is the last access method` when the account has no
+password, no active passkey and no other active identity. The revoked subject
+stops authenticating; a new link with proof, for the same account, reactivates
+the row. In the BFF, `createNodeAccountManagementBackend` exposes both methods
+when the binding has them, and the routes are `GET /auth/identities` and
+`POST /auth/identities/unlink`.
 
-O adapter OAuth classifica o e-mail do provider em `hint`,
-`provider_verified` ou `authoritative` (`emailEvidence` em
-`@sdk-auth/oauth-node`). Só `authoritative` cadastra ou localiza conta para link;
-Microsoft e Google fora de `gmail.com` ficam em `provider_verified` e seguem
-para cadastro com verificação local.
+The OAuth adapter grades the provider's email as `hint`, `provider_verified` or
+`authoritative` (`emailEvidence` in `@sdk-auth/oauth-node`). Only
+`authoritative` registers or finds an account to link; Microsoft, and Google
+outside `gmail.com`, stay `provider_verified` and go on to registration with
+local verification.
+
+## Errors from the binding
+
+A native error is a JavaScript `Error` whose `message` starts with the SDK
+error code, then a colon (`POOL_EXHAUSTED:...`, `INVALID_INPUT:invalid input`,
+`MISCONFIGURED:...`). Its `code` property is napi's status name
+(`GenericFailure` or `InvalidArg`), not the SDK code, so read the prefix of the
+message:
+
+```ts
+const sdkCode = (error: unknown): string =>
+  error instanceof Error ? /^([A-Z_]+):/u.exec(error.message)?.[1] ?? '' : ''
+```
+
+The `@sdk-auth/bff/node` backends already do this and translate the codes that
+matter to the browser (`INVALID_CREDENTIALS`, `RATE_LIMITED`, `POOL_EXHAUSTED`,
+...); a host that calls the binding directly parses the prefix itself.

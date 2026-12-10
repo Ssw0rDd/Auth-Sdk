@@ -3,12 +3,12 @@ export {
   type LinkedIdentityView,
   type UnlinkIdentityDetail,
   type UnlinkProof,
-} from './auth-identities'
+} from './auth-identities.js'
 export {
   SdkAuthSessions,
   type AccountSessionView,
   type RevokeSessionDetail,
-} from './auth-sessions'
+} from './auth-sessions.js'
 export {
   SdkAuthPasskeys,
   type PasskeyProof,
@@ -16,7 +16,7 @@ export {
   type RegisterPasskeyDetail,
   type RenamePasskeyDetail,
   type RevokePasskeyDetail,
-} from './auth-passkeys'
+} from './auth-passkeys.js'
 export {
   SdkAuthMfa,
   type BeginTotpDetail,
@@ -25,7 +25,7 @@ export {
   type StrongMfaProof,
   type TotpEnrollmentView,
   type TrustedDeviceView,
-} from './auth-mfa'
+} from './auth-mfa.js'
 export {
   SdkAuthProfile,
   type ProfileCapabilities,
@@ -33,8 +33,8 @@ export {
   type ProofOnlyDetail,
   type RequestEmailChangeDetail,
   type SetPasswordDetail,
-} from './auth-profile'
-export { SdkAuthAccount, type AccountSection } from './auth-account'
+} from './auth-profile.js'
+export { SdkAuthAccount, type AccountSection } from './auth-account.js'
 export {
   connectAuthAccount,
   connectAuthIdentities,
@@ -54,7 +54,7 @@ export {
   type TokenBlindPasskeysClient,
   type TokenBlindProfileClient,
   type TokenBlindSessionsClient,
-} from './connect-account'
+} from './connect-account.js'
 export {
   LocaleController,
   errorMessage,
@@ -64,4 +64,4 @@ export {
   type SdkAuthLocale,
   type SdkAuthMessageKey,
   type SdkAuthMessages,
-} from './i18n'
+} from './i18n.js'

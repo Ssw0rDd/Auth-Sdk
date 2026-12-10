@@ -12,9 +12,13 @@ use serde::Serialize;
 
 const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
     HeaderName::from_static("cross-origin-resource-policy");
+const CROSS_ORIGIN_OPENER_POLICY: HeaderName =
+    HeaderName::from_static("cross-origin-opener-policy");
+const PERMISSIONS_POLICY: HeaderName = HeaderName::from_static("permissions-policy");
 
 /// Adds the headers every auth response carries: never cached, never framed,
-/// never sniffed, never sent with a referrer.
+/// never sniffed, never sent with a referrer, in a browsing context of its
+/// own. The permissions policy leaves the passkey features at their default.
 pub fn security_headers(headers: &mut HeaderMap) {
     for (name, value) in [
         (CACHE_CONTROL, "no-store, max-age=0"),
@@ -22,7 +26,12 @@ pub fn security_headers(headers: &mut HeaderMap) {
             CONTENT_SECURITY_POLICY,
             "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         ),
+        (CROSS_ORIGIN_OPENER_POLICY, "same-origin"),
         (CROSS_ORIGIN_RESOURCE_POLICY, "same-origin"),
+        (
+            PERMISSIONS_POLICY,
+            "camera=(), geolocation=(), microphone=(), payment=(), usb=()",
+        ),
         (PRAGMA, "no-cache"),
         (REFERRER_POLICY, "no-referrer"),
         (VARY, "Origin, Sec-Fetch-Site"),
@@ -77,6 +86,17 @@ pub(crate) fn rate_limited(retry_after_seconds: u64) -> Response {
         RETRY_AFTER,
         HeaderValue::from(retry_after_seconds.clamp(1, 3_600)),
     );
+    response
+}
+
+/// `503 temporarily_unavailable` with `Retry-After: 1`, for a bounded pool
+/// (password hashing or storage connections) that stayed full: the server is
+/// busy, not broken. The TypeScript BFF sends the same answer.
+pub(crate) fn busy() -> Response {
+    let mut response = problem(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
 

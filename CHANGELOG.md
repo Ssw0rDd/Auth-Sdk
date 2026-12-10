@@ -2,7 +2,310 @@
 
 Todas as mudanças relevantes são registradas neste arquivo.
 
-## [Unreleased]
+## [0.9.0] - Unreleased (not published)
+
+Hardening on top of 0.8. Breaking changes are accepted in the 0.x line when they
+close a security or availability gap. Every change that asks something of
+callers or operators is described, with upgrade steps, in
+[docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
+
+### Breaking
+
+- Password hashing: the wait for an Argon2 slot is bounded (2 s by default).
+  A full queue fails fast with `POOL_EXHAUSTED` (`retryable`), served as
+  `503 {"error":"temporarily_unavailable"}`. `AuthKitBuilder::max_concurrent_hashes`
+  above 256 now fails at `build`; hand-built Tokio runtimes need the time driver.
+- `SessionStore` gains `find_access_session` (the default returns `None`, which
+  keeps the 0.8 behaviour). Custom stores should implement it.
+- Node `sessionIssuedAfter` errors are now `MISCONFIGURED:sessionIssuedAfter ...`
+  (was `INVALID_INPUT`), and a floor more than 5 minutes ahead is refused.
+- Every BFF and `sdk-auth-axum` response carries `Cross-Origin-Opener-Policy` and
+  `Permissions-Policy`; HSTS is sent on public `https` origins.
+- `sdk-auth-server` refuses to start without `SDK_AUTH_NETWORK_HASH_KEY_B64`
+  (except in the insecure-localhost development mode).
+- BFF in production refuses in-memory stores (override:
+  `allowInMemoryStoresInProduction`) and Redis clients without `rediss://` off
+  loopback. `networkHash` groups IPv6 by `/64` and strips port, brackets and
+  zone id, so network fingerprints change once.
+- `@sdk-auth/node` and `@sdk-auth/oauth-node` use `loader.cjs` as `main` and
+  declare `exports` (the root and `./package.json`); deep imports of `index.js`
+  fail with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+- `sdk-auth-migrate` exits with code 2 and prints usage on invalid arguments
+  (was 1).
+- PostgreSQL URLs accept only the query parameters sqlx reads; any other fails
+  with `MISCONFIGURED`. A few harmless libpq ones (`connect_timeout`,
+  `channel_binding=prefer`, ...) are removed with a warning, and those sqlx
+  cannot honor (`channel_binding=require`, `sslcrl`, a standby
+  `target_session_attrs`, ...) are refused by name. URLs copied from Neon,
+  Prisma-style or JDBC setups need editing once; see
+  [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
+- A flow step on a node whose clock is more than 2 s (`MAX_CLOCK_SKEW`) behind
+  the node that made the previous step fails with a retryable
+  `DEPENDENCY_UNAVAILABLE` (a `503` in the BFF, as in `sdk-auth-axum`) instead
+  of `INVALID_INPUT`, and changes nothing. Within 2 s it now succeeds and the
+  flow keeps the later time. Run NTP on every node; see
+  [docs/MIGRATION-0.9.md](docs/MIGRATION-0.9.md).
+- Redis URLs accept only `protocol` (`2`, `3`, `resp2`, `resp3`) in the query,
+  in the rate limiter and the blob store. `?db=3` used to open database 0
+  without a word; any other key is now `MISCONFIGURED`. Put the database
+  number in the path (`/3`).
+- With no password in the PostgreSQL URL, in its `password` parameter or in
+  `PGPASSWORD`, a pgpass file sqlx would read (`PGPASSFILE`, then the
+  default one) with a malformed line refuses the configuration with
+  `MISCONFIGURED`; a warning gives the line number.
+- `SessionStore::authenticate_access` must also rewrite a stored
+  `last_seen_at` more than 2 s ahead to now (`SessionCheck::touches` and
+  `latest_trusted_last_seen_at` do the arithmetic). The built-in stores do; a
+  custom store that keeps the 0.8 rule fails the `session_contract` exercise
+  `exercise_access_touch_under_skew`.
+- Inputs that the security fixes below now refuse: a Redis URL with a
+  fragment (`MISCONFIGURED`); in `networkHash`, an unbracketed IPv6 address
+  and port that do not parse as an address (`invalid network address`; write
+  `[v6]:port`); and a `verifyWebhook` `toleranceSeconds` that is not an
+  integer from 0 to 3600, or a non-finite `now()` (`TypeError`).
+
+### Security
+
+- Logout with an expired access token revokes the session and its refresh token.
+- OIDC JWKS is refreshed (cache by `max-age`, 5 min to 24 h; one forced refresh
+  per 5 min per provider on an unknown `kid`; the last good set survives a
+  failed refresh).
+- Session floor `session_issued_after` can be set with
+  `SDK_AUTH_SESSION_ISSUED_AFTER` and `AuthKitBuilder::session_issued_after`.
+- COOP, Permissions-Policy and HSTS headers, identical in the TypeScript BFF and
+  the Rust server.
+- The native loaders (`@sdk-auth/node`, `@sdk-auth/oauth-node`) no longer fall
+  back to `@sdk-auth/<package>-<platform>` packages, which are not published:
+  anyone who registered one of those names could have had native code loaded by
+  a `require`. Only files next to `index.js` (`<name>.<platform>.node`, and a
+  `<name>.wasi.cjs` the packages do not ship) and `NAPI_RS_NATIVE_LIBRARY_PATH`
+  are tried. `scripts/release/build-native.mjs` runs `napi build` without a
+  shell, strips the generated requires afterwards, and a test fails if one
+  returns.
+- BFF `networkHash` throws `invalid network address` for an IPv6 address with
+  an unbracketed port (`::ffff:203.0.113.7:51234`) instead of hashing it raw,
+  which gave every connection its own bucket. Write IPv6 with a port as
+  `[v6]:port`.
+- The Pwned Passwords checker treats an answer without a body, or with a line
+  that is not `<35 hex>:<count>`, as an outage (`guardUnavailable`,
+  `onUnavailable: 'reject'` honoured) instead of "not breached". The answer
+  is read as a stream and cut at 2 MB; a longer one is an outage too.
+- A human-check memory that cannot record a rate limit is reported as
+  `guardUnavailable: ['human_verification']`.
+- The BFF warns once when in-memory stores run on a public https origin with
+  `NODE_ENV` `development` or `test`; a host wrapper around a memory store
+  loses its brand and must copy it (see `allowInMemoryStoresInProduction`).
+  An unreadable `NODE_ENV` counts as unset.
+- `verifyWebhook` throws `TypeError` for a `toleranceSeconds` that is not an
+  integer from 0 to 3600 and for a `now()` that is not finite; `NaN` used to
+  switch the timestamp check off.
+- `RateLimitedError` and `ServiceBusyError` give `Retry-After: 1` for a
+  non-finite value instead of `NaN`.
+- Dependencies: quinn-proto 0.11.19 (RUSTSEC-2026-0523, RUSTSEC-2026-0524),
+  quinn-udp 0.5.16 (RUSTSEC-2026-0538) and rustix 1.1.6 (RUSTSEC-2026-0486);
+  serde 1.0.229 (yanked) is replaced by 1.0.230. `cargo audit` lists only the
+  two `deny.toml` exceptions.
+- Supply chain: the server binary is built with `cargo auditable`, so it
+  carries its dependency list (`cargo audit bin`, Trivy and Syft read it), on
+  a distroless cc-debian13 base pinned by digest. CI scans the image with
+  Trivy, failing on fixable HIGH or CRITICAL
+  vulnerabilities and on secrets, and uploads CycloneDX and SPDX SBOMs; both
+  tools are pinned by version and SHA-256. `release.yml` builds the
+  TypeScript packages explicitly, packs them with `npm pack --ignore-scripts`,
+  and `verify-ts-package` refuses a tarball that misses a declared file.
+- Workflow hardening: `persist-credentials: false` on every checkout that does
+  not push, and every third-party action pinned by full SHA with a version
+  comment.
+- PostgreSQL `allow_insecure_localhost` also requires the `host` and `hostaddr`
+  URL query overrides and `PGHOSTADDR` to be loopback, since sqlx dials them
+  instead of the URL host; a Unix-socket path is refused. The rule judges the
+  options sqlx built (socket, host, `hostaddr`) and pins the address it
+  judged. `PostgresConfig::connect_options` is public, and `sdk-auth-migrate`
+  connects through it, so it makes the same TLS decision (and accepts `[::1]`).
+- Redis URLs with a fragment are refused by the rate limiter and the blob
+  store: the redis crate reads `rediss://...#insecure` as "skip certificate and
+  hostname checks". This workspace builds redis without
+  `tls-rustls-insecure`, so such a URL failed at startup, but an app whose
+  dependency graph enables that feature (Cargo unifies features) would have
+  connected without verifying the server. Both now set the transport
+  themselves (TLS with certificate and hostname checks for `rediss`, plain TCP
+  only for loopback `redis`), so no option the redis crate reads from the URL
+  can change it.
+- PostgreSQL URL query parameters sqlx does not read no longer reach the log:
+  sqlx logged each one at WARN with its value (a `sslpassword=...` or a
+  mistyped `pasword=...` in plain text). They are now refused or removed
+  before sqlx parses the URL, and no SDK message repeats a value or an unknown
+  parameter name.
+- A malformed pgpass line no longer reaches the log: sqlx logs such a line at
+  WARN, password included. Every pgpass file sqlx would read is checked first
+  with sqlx's own line rules. Parsing under a scoped `NoSubscriber` was
+  rejected: any tracing dispatcher, even a scoped one, permanently ends
+  tracing's fallback to the `log` crate, so log-only applications would lose
+  every later event.
+- `PGHOSTADDR` is read again after sqlx builds the options; a change in between
+  refuses plaintext, so the address judged is the one dialed, unless a change
+  is undone between the two reads.
+- A refresh or an access check keeps a session `last_seen_at` at most 2 s
+  ahead of its own clock and replaces one further ahead with its own time, so
+  once a correct node sees the session, a node whose clock runs far ahead no
+  longer stretches the idle timeout. A refresh token `consumed_at` more
+  than 2 s in the future is outside the reuse grace: presenting the token again
+  revokes the family.
+
+### Added
+
+- `SDK_AUTH_MAX_CONCURRENT_HASHES`, `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`,
+  `SDK_AUTH_SESSION_ISSUED_AFTER`, `SDK_AUTH_HSTS_MAX_AGE_SECONDS` and
+  `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS`, with builder and Node equivalents
+  (`maxConcurrentHashes`, `hashQueueTimeoutMs`).
+- `BrowserConfig::hsts` and the BFF `hsts` option.
+  `BrowserConfig::strict_transport_security()` returns the value the browser
+  routes send, for hosts that serve their own routes next to them (the router
+  sets HSTS only on its own responses).
+- `SDK_AUTH_NATIVE_BINDING_MISSING` and `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`
+  errors with build instructions.
+- `AuthError::hashing_busy()`.
+- `MAX_CLOCK_SKEW`, `refreshed_last_seen_at` and `within_refresh_reuse_grace`
+  in `sdk-auth-core`.
+- Clock warnings with time figures only: `PostgresAuthStore::connect` compares
+  the node clock with PostgreSQL's once, in the background, and warns past 1 s
+  plus half the round trip; a flow step refused for a clock behind logs at most
+  one line a minute per process.
+- `@sdk-auth/ui/theme-tokens`: the `--ska-*` custom properties as types
+  (`SdkAuthThemeToken`, `SdkAuthThemeOverrides`). Types only; no JavaScript.
+- BFF `observe` events carry `guardUnavailable`, a list of `'human_verification'`
+  and/or `'breach_check'`, when a human check or the password breach check could not
+  run, whether the provider was down or its lazily loaded code failed to load.
+  Both cases follow `onUnavailable`; neither passes silently.
+
+### Fixed
+
+- PostgreSQL migration checksums are taken over the text with LF line
+  endings, so a binary built from a CRLF checkout (Windows with
+  `core.autocrlf=true`) and the Linux image accept the same database.
+  Checksums recorded by CRLF builds before 0.9 stay valid.
+- `createNativeOAuthAdapter` accepts the `NodeOidcProvider` that
+  `@sdk-auth/oauth-node` generates: `emailEvidence` is typed `string` there
+  and the adapter already validates it at run time. The documented composition
+  did not type-check before. `scripts/check-consumer-types.mjs` now compiles it.
+- `docs/integrations/node-typescript.md` is in English and covers the hashing
+  queue, `POOL_EXHAUSTED`, `NAPI_RS_NATIVE_LIBRARY_PATH`, the production guards,
+  the network key and native error codes.
+- PostgreSQL serialization failures, deadlocks and lock waits past
+  `lock_timeout` (40001, 40P01, 55P03) still fail as retryable
+  `STORAGE_UNAVAILABLE`, now with the message `storage contention; retry`, so
+  they can be told apart from an outage. They stay STORAGE_UNAVAILABLE on
+  purpose: every consumer reads CONFLICT as a rejection (logout, or the
+  constant 204 of sign-up).
+- A `503 {"error":"temporarily_unavailable"}` caused by `POOL_EXHAUSTED`
+  (password-hashing queue or PostgreSQL pool timeout) now carries
+  `Retry-After: 1`, in `sdk-auth-axum` (browser routes and the `AuthUser`
+  extractor), `sdk-auth-server` and the TypeScript BFF. Other 503s are unchanged
+  and carry no header. The BFF exports `ServiceBusyError` so custom backends can
+  signal the same.
+- A forced-logout with an expired access token no longer leaves the refresh
+  token valid.
+- An unknown account and an existing one answer the same when the hash queue is
+  full.
+- The type declarations of `@sdk-auth/bff`, `@sdk-auth/browser` and
+  `@sdk-auth/ui` resolve under `"moduleResolution": "nodenext"` (relative
+  imports carry `.js`), and `<sdk-auth-account>` is in `HTMLElementTagNameMap`.
+  `scripts/check-consumer-types.mjs` type-checks the packed packages the way a
+  strict consumer does.
+
+## [0.8.0] - Unreleased (not published)
+
+Breaking changes are accepted in the 0.x line when they close a security or
+performance gap. Every item below is described with upgrade steps in
+[docs/MIGRATION-0.8.md](docs/MIGRATION-0.8.md). One version, `0.8.0`, now covers
+every crate, npm package and the BFF OpenAPI contract.
+
+### Added
+
+- `sdk-auth-axum`: `AuthUser` extractor for `Authorization: Bearer` routes and a
+  `browser::router` that serves the BFF contract (`docs/openapi/bff.yaml`) to
+  `@sdk-auth/browser`, with in-memory or Redis route state.
+- `sdk-auth-server`: standalone binary that serves the same browser contract
+  without writing Rust, plus a Docker image, `examples/server/compose.yaml` and
+  test services in `docker-compose.test.yml`.
+- `AuthKit::from_env()` and `AuthKitBuilder::from_env()`, with `NAME_FILE`
+  variants for every secret and a machine-readable catalog in
+  `docs/config/env.schema.json`.
+- `AuthKit::health_check()` readiness probes.
+- Account lifecycle: disable, enable and restore, scheduled deletion, email
+  change with revert, first password for passwordless accounts, session
+  revocation (others, all) and account data export. Matching optional BFF
+  routes, browser client methods and the `<sdk-auth-profile>` screen.
+- Webhooks in the Standard Webhooks format (`sdk_auth::webhook`, `verifyWebhook`
+  in `@sdk-auth/bff`), more outbox events and the `NewDeviceSignIn` event.
+- BFF adapters in `@sdk-auth/bff/adapters` for Node (Express, Fastify,
+  `node:http`), Next.js App Router and Hono.
+- Optional BFF guards: `humanVerification` (Turnstile, hCaptcha or custom) and
+  `passwordBreach` (k-anonymity).
+- `networkHash` helper and `device` hook in the BFF.
+- Typed errors: `BrowserAuthErrorCode`, `BffErrorCode` and
+  `ErrorCode::http_status()`.
+- UI i18n catalog (`pt-BR` and `en`) with `setSdkAuthLocale`.
+- Conformance suite (`security/conformance`, `npm run conformance`) that runs the
+  same HTTP cases against the TypeScript BFF and the Rust server.
+- Optional `vendored-openssl` features that link OpenSSL 3 statically.
+- Native packages load through the NAPI-RS `index.js` loader; CI jobs for
+  conformance, the server image and a release dry-run.
+
+### Changed
+
+- Version `0.8.0` everywhere (crates were `0.6.0`, npm packages and OpenAPI were
+  `0.7.0-alpha.1`).
+- Schema v14 for SQLite and PostgreSQL: `users.disabled_at`,
+  `users.deletion_scheduled_at`, `refresh_tokens.replaced_by`, expiry indexes,
+  `email_change_challenges`, and passkey credential IDs unique per realm.
+- `SessionStore::validate_access` is replaced by `authenticate_access`;
+  `rotate_refresh` takes a `RotateRefresh` and implements a reuse grace window.
+- Login attempt policy uses three keys (account + network, network, account);
+  `AuthConfig` and `LoginAttemptPolicy` gain required fields.
+- `RegisterRequest` gains `device`; sign-ups are limited per network.
+- `createEncryptedBffStores` and `createPasswordResetCode` require `indexKey`;
+  existing BFF records become unreachable and each browser signs in once again.
+- BFF delivery runs in the background (`onDeliveryError`) and generic responses
+  have a minimum response time (`genericResponseFloorMs`).
+- Argon2 runs outside async threads behind a bounded `BlockingExecutor`;
+  `OffloadedPasswordEngine` is deprecated.
+- SQLite opens read-only connections next to a group-committing writer.
+- PostgreSQL records login attempts in one statement; a password login now
+  costs 12 statements instead of 24.
+- Redis rate limit timestamps are documented and tested at millisecond
+  granularity.
+- BFF returns `400 invalid_request` (not `401`) for malformed input on account
+  management routes and for unknown `GET /sessions` cursors; passkey routes
+  follow `/capabilities` and answer `404` without a passkey backend.
+- `@sdk-auth/ui`: `react` is an optional peer dependency.
+- npm packages gain repository metadata and `publishConfig` with provenance.
+- Dependencies: `openidconnect` 4.1.0, `rusqlite` 0.41, `url` 2.5.9 or newer and
+  `serde_json` 1.0.157 or newer.
+- The documented `SDK_AUTH_EMAIL_OTP_PEPPER_B64` was never read by the SDK; the
+  variable is `SDK_AUTH_EMAIL_OTP_KEY_B64`.
+
+### Security
+
+- Password lockout no longer lets a third party who only knows an email lock the
+  owner out from another network; the per-account key only applies a
+  progressive delay.
+- Second-factor failures are counted per account across challenges, and
+  email-verification and password-reset requests are limited per address
+  without revealing whether the account exists.
+- BFF keys in Redis are HMAC of the cookie ID, and the reset-code digest is a
+  keyed HMAC.
+- `complete_federated_link` locks the user before the challenge, closing a
+  deadlock with `begin_federated_link`.
+- Database restore floor `session_issued_after` rejects sessions created before
+  the configured instant.
+- `deny.toml` is the single list of advisory exceptions; RUSTSEC-2026-0387,
+  RUSTSEC-2026-0459, RUSTSEC-2026-0592, RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650 are fixed by the dependency updates above.
+- PostgreSQL and Redis contract tests fail in CI when the service is missing
+  (`SDK_AUTH_REQUIRE_SERVICES=1`) instead of passing without running.
+
+## [0.7.0] - 2026-08-08 (alpha, not published)
 
 ### Added
 

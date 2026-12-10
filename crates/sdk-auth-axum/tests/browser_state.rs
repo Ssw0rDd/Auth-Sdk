@@ -948,7 +948,19 @@ async fn the_shared_response_helpers_fail_closed() -> TestResult {
             .and_then(|value| value.to_str().ok()),
         Some("no-store, max-age=0")
     );
-    assert_eq!(headers.len(), 8);
+    assert_eq!(
+        headers
+            .get("cross-origin-opener-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        headers
+            .get("permissions-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("camera=(), geolocation=(), microphone=(), payment=(), usb=()")
+    );
+    assert_eq!(headers.len(), 10);
 
     // Routes reject other methods in JSON, with Allow.
     let harness = harness().await?;

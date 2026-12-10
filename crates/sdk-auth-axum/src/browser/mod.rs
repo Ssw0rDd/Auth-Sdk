@@ -19,8 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::header::STRICT_TRANSPORT_SECURITY;
 use axum::http::request::Parts;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 use sdk_auth::types::{DeviceContext, RealmId};
@@ -51,7 +52,13 @@ pub struct BrowserConfig {
     device: Option<DeviceHook>,
     delivery: Option<Arc<dyn Delivery>>,
     totp_issuer: String,
+    hsts: Option<HeaderValue>,
 }
+
+/// Longest `Strict-Transport-Security` max-age accepted: two years.
+pub const MAX_HSTS_MAX_AGE_SECONDS: u32 = 63_072_000;
+/// `Strict-Transport-Security` max-age when none is set: one year.
+pub const DEFAULT_HSTS_MAX_AGE_SECONDS: u32 = 31_536_000;
 
 fn misconfigured(message: &'static str) -> AuthError {
     AuthError::new(ErrorCode::Misconfigured, message, false)
@@ -82,6 +89,7 @@ impl BrowserConfig {
         let secure = url.scheme() == "https";
         let host = url.host_str().unwrap_or_default().to_owned();
         let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+        let hsts_allowed = secure && !local_host(&host);
         if !secure && !(loopback && url.scheme() == "http" && is_loopback) {
             return Err(misconfigured("public origin must use HTTPS"));
         }
@@ -99,6 +107,9 @@ impl BrowserConfig {
             delivery: None,
             // A host has no control characters; the longest are cut to fit.
             totp_issuer: host.chars().take(80).collect(),
+            hsts: hsts_allowed
+                .then(|| hsts_value(DEFAULT_HSTS_MAX_AGE_SECONDS, false))
+                .flatten(),
         })
     }
 
@@ -176,6 +187,55 @@ impl BrowserConfig {
         issuer.clone_into(&mut self.totp_issuer);
         Ok(self)
     }
+
+    /// `Strict-Transport-Security` of every response (default one year, no
+    /// `includeSubDomains`). Zero turns it off; at most two years. It is
+    /// never sent for an `http` or loopback origin, whatever this says.
+    pub fn hsts(
+        mut self,
+        max_age_seconds: u32,
+        include_subdomains: bool,
+    ) -> Result<Self, AuthError> {
+        if max_age_seconds > MAX_HSTS_MAX_AGE_SECONDS {
+            return Err(misconfigured("HSTS max-age must be at most two years"));
+        }
+        let allowed = self.secure
+            && Url::parse(&self.origin).is_ok_and(|url| !url.host_str().is_some_and(local_host));
+        self.hsts = allowed
+            .then(|| hsts_value(max_age_seconds, include_subdomains))
+            .flatten();
+        Ok(self)
+    }
+
+    /// The `Strict-Transport-Security` value the browser routes send, if any,
+    /// for a host that serves other routes next to them.
+    #[must_use]
+    pub fn strict_transport_security(&self) -> Option<&HeaderValue> {
+        self.hsts.as_ref()
+    }
+}
+
+/// `max-age=N[; includeSubDomains]`, or `None` for zero.
+fn hsts_value(max_age_seconds: u32, include_subdomains: bool) -> Option<HeaderValue> {
+    if max_age_seconds == 0 {
+        return None;
+    }
+    let suffix = if include_subdomains {
+        "; includeSubDomains"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!("max-age={max_age_seconds}{suffix}")).ok()
+}
+
+/// Whether HSTS stays off for `host` (as parsed: lowercase, IPv6 in
+/// brackets): `localhost`, a name under it or a loopback address, one
+/// trailing dot ignored. A browser keeps HSTS for the whole host, and other
+/// local apps run there over plain http. The TypeScript BFF uses the same
+/// rule.
+fn local_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost")
 }
 
 impl fmt::Debug for BrowserConfig {
@@ -185,6 +245,7 @@ impl fmt::Debug for BrowserConfig {
             .field("origin", &self.origin)
             .field("base_path", &self.base_path)
             .field("realm_id", &self.realm_id)
+            .field("hsts", &self.hsts)
             .finish_non_exhaustive()
     }
 }
@@ -230,6 +291,7 @@ pub fn router(
 ) -> Router {
     let keys = Arc::new(keys);
     let base_path = config.base_path.clone();
+    let hsts = config.hsts.clone();
     let state: Shared = Arc::new(State {
         kit,
         cookies: CookieNames::new(config.secure),
@@ -308,6 +370,20 @@ pub fn router(
         )
         .fallback(|| async { not_found_response() })
         .with_state(state);
+    let routes = match hsts {
+        Some(value) => routes.layer(axum::middleware::map_response(
+            move |mut response: Response| {
+                let value = value.clone();
+                async move {
+                    response
+                        .headers_mut()
+                        .insert(STRICT_TRANSPORT_SECURITY, value);
+                    response
+                }
+            },
+        )),
+        None => routes,
+    };
     Router::new().nest(&base_path, routes)
 }
 
@@ -351,6 +427,8 @@ enum Failure {
     InvalidInput,
     /// Credentials, token or state rejected.
     Rejected,
+    /// A bounded pool stayed full: `503` with `Retry-After`.
+    Busy,
     /// The decision could not be made: `503`.
     Unavailable,
 }
@@ -359,6 +437,7 @@ fn failure(error: &AuthError) -> Failure {
     match error.code() {
         ErrorCode::RateLimited => Failure::RateLimited,
         ErrorCode::InvalidInput => Failure::InvalidInput,
+        ErrorCode::PoolExhausted => Failure::Busy,
         _ if rejected(error) => Failure::Rejected,
         _ => Failure::Unavailable,
     }
@@ -382,5 +461,109 @@ impl State {
             .device
             .as_ref()
             .map_or_else(DeviceContext::default, |hook| hook(parts))
+    }
+}
+
+#[cfg(test)]
+mod hsts_tests {
+    use super::*;
+
+    fn value(config: &BrowserConfig) -> Option<&str> {
+        config.hsts.as_ref().and_then(|value| value.to_str().ok())
+    }
+
+    #[test]
+    fn hsts_is_on_for_a_public_https_origin_only() -> Result<(), AuthError> {
+        let realm = RealmId::new();
+        let public = BrowserConfig::new("https://app.example", realm)?;
+        assert_eq!(value(&public), Some("max-age=31536000"));
+        for origin in [
+            "http://127.0.0.1:8080",
+            "http://localhost:3000",
+            "https://localhost",
+            "https://[::1]:8443",
+        ] {
+            let local = BrowserConfig::insecure_loopback(origin, realm)?.hsts(600, true)?;
+            assert_eq!(value(&local), None, "{origin}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hsts_is_tunable_within_two_years() -> Result<(), AuthError> {
+        let realm = RealmId::new();
+        let config = || BrowserConfig::new("https://app.example", realm);
+        assert_eq!(
+            value(&config()?.hsts(63_072_000, true)?),
+            Some("max-age=63072000; includeSubDomains")
+        );
+        assert_eq!(value(&config()?.hsts(0, true)?), None);
+        assert!(config()?.hsts(63_072_001, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hsts_is_off_for_every_localhost_name() -> Result<(), AuthError> {
+        let realm = RealmId::new();
+        for origin in [
+            "https://localhost.",
+            "https://app.localhost",
+            "https://APP.LOCALHOST",
+            "https://app.localhost.:8443",
+            "https://127.0.0.1",
+            "https://[::1]",
+        ] {
+            let config = BrowserConfig::new(origin, realm)?;
+            assert_eq!(value(&config), None, "{origin}");
+            assert_eq!(value(&config.hsts(600, true)?), None, "{origin}");
+        }
+        for origin in ["https://localhost.example.com", "https://notlocalhost"] {
+            let config = BrowserConfig::new(origin, realm)?;
+            assert_eq!(value(&config), Some("max-age=31536000"), "{origin}");
+            assert_eq!(
+                value(&config.hsts(600, true)?),
+                Some("max-age=600; includeSubDomains"),
+                "{origin}"
+            );
+        }
+        // Plain http stays limited to the exact loopback hosts.
+        for origin in ["http://app.localhost", "http://localhost."] {
+            assert!(
+                BrowserConfig::insecure_loopback(origin, realm).is_err(),
+                "{origin}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_pool_is_busy_not_down() {
+        for full in [AuthError::hashing_busy(), AuthError::pool_exhausted()] {
+            assert!(matches!(failure(&full), Failure::Busy));
+        }
+        for down in [
+            AuthError::storage_unavailable(),
+            AuthError::crypto_failure(),
+        ] {
+            assert!(matches!(failure(&down), Failure::Unavailable));
+        }
+    }
+
+    /// A flow step on a node whose clock is behind the last writer is a 503
+    /// to retry, never a rejected login.
+    #[test]
+    fn a_flow_clock_behind_is_unavailable_not_rejected() {
+        let behind = AuthError::new(
+            ErrorCode::DependencyUnavailable,
+            "authentication flow clock is behind",
+            true,
+        );
+        assert!(matches!(failure(&behind), Failure::Unavailable));
+        assert!(!rejected(&behind));
     }
 }

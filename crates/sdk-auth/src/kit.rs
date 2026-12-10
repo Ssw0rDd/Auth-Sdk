@@ -309,6 +309,7 @@ pub struct AuthKitBuilder {
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
     passkey_store: Option<Arc<dyn PasskeyStore>>,
     clock: Option<Arc<dyn Clock>>,
+    session_issued_after: Option<chrono::DateTime<chrono::Utc>>,
     deferred_error: Option<AuthError>,
     health: Vec<HealthProbe>,
     #[cfg(feature = "email-otp")]
@@ -323,6 +324,8 @@ pub struct AuthKitBuilder {
     inline_hashing: bool,
     #[cfg(feature = "tokio")]
     max_concurrent_hashes: Option<std::num::NonZeroUsize>,
+    #[cfg(feature = "tokio")]
+    hash_queue_timeout: Option<std::time::Duration>,
 }
 
 impl AuthKitBuilder {
@@ -457,6 +460,15 @@ impl AuthKitBuilder {
         self
     }
 
+    /// Refuses sessions created before `floor`, even ones the database still
+    /// marks active. Set it to the restore time after restoring a backup, or
+    /// to now after a key compromise. Keep it outside the database. Survives
+    /// a later [`Self::auth_config`]; when both set a floor, the later wins.
+    pub fn session_issued_after(mut self, floor: chrono::DateTime<chrono::Utc>) -> Self {
+        self.session_issued_after = Some(floor);
+        self
+    }
+
     /// Deterministic clock for tests.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
@@ -470,12 +482,21 @@ impl AuthKitBuilder {
         self
     }
 
-    /// Caps concurrent Argon2 calls (default: one per CPU, at least two).
-    /// Each call holds ~19 MiB, so the cap bounds hashing memory; extra
-    /// logins wait without holding a thread.
+    /// Caps concurrent Argon2 calls (default: one per CPU, at least two;
+    /// at most 256). Each call holds ~19 MiB, so the cap bounds hashing
+    /// memory; extra logins wait without holding a thread.
     #[cfg(feature = "tokio")]
     pub fn max_concurrent_hashes(mut self, limit: std::num::NonZeroUsize) -> Self {
         self.max_concurrent_hashes = Some(limit);
+        self
+    }
+
+    /// How long a login waits for a hashing slot (default 2 s, 100 ms to
+    /// 30 s). Past it the call fails with the retryable `POOL_EXHAUSTED`
+    /// error, which HTTP adapters answer with `503`.
+    #[cfg(feature = "tokio")]
+    pub fn hash_queue_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.hash_queue_timeout = Some(timeout);
         self
     }
 
@@ -680,8 +701,14 @@ impl AuthKitBuilder {
             Arc::new(vault),
         );
 
-        #[cfg_attr(not(feature = "email-otp"), allow(unused_mut))]
         let mut auth_config = self.auth_config;
+        if let Some(floor) = self.session_issued_after {
+            auth_config.session_issued_after = Some(
+                auth_config
+                    .session_issued_after
+                    .map_or(floor, |configured| configured.max(floor)),
+            );
+        }
         #[cfg(feature = "email-otp")]
         if let Some(mode) = self.email_otp_mode {
             auth_config.email_otp_mode = mode;
@@ -707,10 +734,20 @@ impl AuthKitBuilder {
         }
         #[cfg(feature = "tokio")]
         if !self.inline_hashing {
-            let executor = match self.max_concurrent_hashes {
+            let mut executor = match self.max_concurrent_hashes {
+                Some(limit) if !sdk_auth_crypto::CONCURRENT_HASHES.contains(&limit.get()) => {
+                    return Err(misconfigured("max_concurrent_hashes must be 1 to 256"));
+                }
                 Some(limit) => sdk_auth_crypto::TokioBlockingExecutor::new(limit),
                 None => sdk_auth_crypto::TokioBlockingExecutor::recommended(),
             };
+            if let Some(timeout) = self.hash_queue_timeout {
+                let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                if !sdk_auth_crypto::HASH_QUEUE_TIMEOUT_MS.contains(&millis) {
+                    return Err(misconfigured("hash_queue_timeout must be 100 ms to 30 s"));
+                }
+                executor = executor.with_queue_timeout(timeout);
+            }
             builder = builder.blocking_executor(Arc::new(executor));
         }
 

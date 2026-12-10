@@ -4,7 +4,9 @@ import { fileURLToPath } from "node:url";
 const source = fileURLToPath(new URL("../docs/openapi/bff.yaml", import.meta.url));
 const destination = fileURLToPath(new URL("../packages/bff/openapi.yaml", import.meta.url));
 const packagePath = fileURLToPath(new URL("../packages/bff/package.json", import.meta.url));
-const contract = await readFile(source, "utf8");
+// A Windows checkout with core.autocrlf has CRLF; the package always ships LF,
+// byte-identical to the file in git.
+const contract = (await readFile(source, "utf8")).replaceAll("\r\n", "\n");
 const packageManifest = JSON.parse(await readFile(packagePath, "utf8"));
 const declaredVersion = `  version: ${packageManifest.version}`;
 

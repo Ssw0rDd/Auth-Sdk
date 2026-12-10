@@ -42,7 +42,8 @@ pub enum ErrorCode {
     StorageUnavailable,
     /// A required external dependency is temporarily unavailable.
     DependencyUnavailable,
-    /// A bounded connection pool could not supply a connection in time.
+    /// A bounded pool (storage connections or password-hashing slots) could
+    /// not supply a slot in time.
     PoolExhausted,
     /// The persistent schema cannot be read or written by this SDK version.
     SchemaIncompatible,
@@ -217,6 +218,13 @@ impl AuthError {
         )
     }
 
+    /// Creates the failure for a password hash that waited too long for a
+    /// hashing slot. Retryable: the server is busy, not broken.
+    #[must_use]
+    pub const fn hashing_busy() -> Self {
+        Self::new(ErrorCode::PoolExhausted, "password hashing is busy", true)
+    }
+
     /// Creates a sanitized schema compatibility failure.
     #[must_use]
     pub const fn schema_incompatible() -> Self {
@@ -270,6 +278,8 @@ mod tests {
         );
         assert_eq!(ErrorCode::RateLimited.http_status(), 429);
         assert_eq!(ErrorCode::PoolExhausted.http_status(), 503);
+        assert_eq!(AuthError::hashing_busy().code(), ErrorCode::PoolExhausted);
+        assert!(AuthError::hashing_busy().retryable());
         assert_eq!(ErrorCode::Internal.http_status(), 500);
         assert!(
             [

@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { SealedRecordUnreadableError, type AuthFlowBindingTransaction } from './index'
+import { SealedRecordUnreadableError, type AuthFlowBindingTransaction } from './index.js'
 import {
   createEncryptedBffStores,
   createRedisAtomicBlobStore,
   type AtomicBlobStore,
-} from './stores'
+} from './stores.js'
 
 class FakeBlobs implements AtomicBlobStore {
   readonly values = new Map<string, { value: string; expiresAt: number }>()
@@ -275,5 +275,50 @@ describe('encrypted BFF stores', () => {
       }),
     ).rejects.toThrow(/lease lost/u)
     expect(renewalCount).toBeGreaterThan(0)
+  })
+})
+
+describe('Redis transport', () => {
+  // node-redis keeps the URL it was created with in `options.url`.
+  const client = (url: unknown) => ({ sendCommand: async () => 'OK', options: { url } })
+
+  it('requires rediss:// unless the Redis host is loopback', () => {
+    expect(() => createRedisAtomicBlobStore(client('redis://cache.internal:6379'))).toThrow(
+      /rediss:\/\//u,
+    )
+    expect(() => createRedisAtomicBlobStore(client('redis://10.0.0.5:6379/0'))).toThrow(/rediss/u)
+    expect(() => createRedisAtomicBlobStore(client('redis://localhost.evil.example'))).toThrow(
+      /rediss/u,
+    )
+    for (const url of [
+      'rediss://cache.internal:6380',
+      'redis://localhost:6379',
+      'redis://LOCALHOST:6379',
+      'redis://localhost.:6379',
+      'redis://127.0.0.1:6380/1',
+      'redis://[::1]:6379',
+      // node-redis reads an empty URL as none.
+      '',
+    ]) {
+      expect(() => createRedisAtomicBlobStore(client(url))).not.toThrow()
+    }
+  })
+
+  it('never echoes the URL, which carries the password', () => {
+    for (const url of ['redis://default:canary-password@cache.internal:6379', 'canary-password not a url']) {
+      let message = ''
+      try {
+        createRedisAtomicBlobStore(client(url))
+      } catch (error) {
+        message = (error as Error).message
+      }
+      expect(message).toMatch(/Redis URL/u)
+      expect(message).not.toContain('canary-password')
+    }
+  })
+
+  it('checks only a client that exposes its URL', () => {
+    expect(() => createRedisAtomicBlobStore({ sendCommand: async () => 'OK' })).not.toThrow()
+    expect(() => createRedisAtomicBlobStore(client(undefined))).not.toThrow()
   })
 })

@@ -12,12 +12,25 @@
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="Licença" /></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-MSRV%201.94+-orange?logo=rust" alt="Rust MSRV" /></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D22-brightgreen?logo=node.js" alt="Node.js" /></a>
-  <img src="https://img.shields.io/badge/status-0.7.0--alpha-red" alt="Status alpha" />
+  <img src="https://img.shields.io/badge/status-0.9.0--alpha-red" alt="Status alpha" />
 </p>
 
 SDK de autenticação modular com **Core em Rust** e adapters para Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API), WebAssembly, além de **BFF token-blind em TypeScript**, cliente browser e UI Lit/React.
 
-Linha atual: `0.8.0`, a mesma versão para todo crate e pacote npm (ainda não publicados). Os crates seguem com `publish = false` até revisão independente da API e da segurança. Os pacotes TypeScript são alphas de workspace e **ainda não** estão aprovados para uso crítico em produção.
+Linha atual: `0.9.0`, a mesma versão para todo crate e pacote npm (ainda não publicados). Os crates seguem com `publish = false` até revisão independente da API e da segurança. Os pacotes TypeScript são alphas de workspace e **ainda não** estão aprovados para uso crítico em produção.
+
+## Escolha seu caminho
+
+| Se você quer... | Use | Comece por |
+|---|---|---|
+| Autenticação como biblioteca num app Rust, com extractor axum | crate `sdk-auth` (e `sdk-auth-axum`) | [`crates/sdk-auth/README.md`](crates/sdk-auth/README.md), [`crates/sdk-auth-axum/README.md`](crates/sdk-auth-axum/README.md) |
+| Um BFF em Node/TypeScript | `@sdk-auth/bff` + `@sdk-auth/node` | [Integração Node + TypeScript](docs/integrations/node-typescript.md) |
+| Um servidor pronto, em Docker, sem escrever Rust | `sdk-auth-server` | [`crates/sdk-auth-server/README.md`](crates/sdk-auth-server/README.md), [`examples/server`](examples/server/README.md) |
+| Outra linguagem (Python, Go, Java...) | servidor ou BFF como sidecar atrás do seu proxy | [Outras linguagens](docs/integrations/other-languages.md) |
+
+Os três primeiros caminhos servem o mesmo contrato de navegador
+([`bff.yaml`](docs/openapi/bff.yaml)), então o front-end com `@sdk-auth/browser` e
+`@sdk-auth/ui` não muda.
 
 ## Por que SDK-Auth
 
@@ -30,8 +43,10 @@ Linha atual: `0.8.0`, a mesma versão para todo crate e pacote npm (ainda não p
 ```mermaid
 flowchart LR
   Browser["Browser / UI"] -->|same-origin| BFF["@sdk-auth/bff"]
+  Browser -->|"same-origin, mesmo contrato"| Server["sdk-auth-server / sdk-auth-axum (Rust)"]
   BFF --> Node["Binding N-API"]
   Node --> Core["sdk-auth-core"]
+  Server --> Core
   Core --> Store["SQLite / Postgres / Memory"]
   Core --> Redis["Redis rate limit"]
   Core --> OAuth["Adapters OAuth"]
@@ -55,14 +70,18 @@ Detalhes: [Arquitetura](docs/ARCHITECTURE.md) · [Modelo de ameaças](docs/THREA
 
 ## Início rápido
 
-**Requisitos:** Rust ≥ 1.94 (pin em `rust-toolchain.toml`), Node.js ≥ 22, bibliotecas de desenvolvimento do OpenSSL 3 para builds completos com WebAuthn/Node.
+**Pré-requisitos:**
+
+- **Node.js 22 ou mais novo.** O `.nvmrc` fixa o 22 (`nvm use`), e a CI roda o 24. O npm 11.16.0 vem do `packageManager` do `package.json`.
+- **Rust pelo rustup.** O `rust-toolchain.toml` fixa o 1.97.1, e o rustup o instala no primeiro comando `cargo`. A MSRV é 1.94.
+- **OpenSSL: não é preciso para os passos abaixo.** Só os passkeys (WebAuthn) e o build padrão do `@sdk-auth/node` precisam dele. Eles pedem os arquivos de desenvolvimento do OpenSSL 3, ou Perl e um compilador C para o build vendorizado. No Windows, veja o [Troubleshooting](docs/TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows).
 
 ```bash
 git clone https://github.com/Ssw0rDd/Auth-Sdk.git
 cd Auth-Sdk
-cp .env.example .env   # preencha localmente — nunca faça commit do .env
-cargo test             # membros portáteis do workspace padrão
-npm install
+cp .env.example .env       # preencha localmente — nunca faça commit do .env
+cargo test                 # membros portáteis do workspace padrão
+npm ci --ignore-scripts    # versões exatas do package-lock.json, como na CI
 npm run bff:test && npm run browser:test && npm run ui:test
 ```
 
@@ -97,7 +116,7 @@ recuperação, TOTP e IAM vêm sempre. Detalhes em
 
 ### Compose manual mínimo em Rust (memória)
 
-```rust,no_run
+```rust
 use std::sync::Arc;
 use sdk_auth_core::{AuthConfig, SdkAuth};
 use sdk_auth_crypto::{
@@ -106,24 +125,25 @@ use sdk_auth_crypto::{
 use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_types::SecretBytes;
 
-# fn build(key_material: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
-let vault = XChaCha20Vault::new(
-    "auth-v1",
-    vec![VaultKey::new("auth-v1", SecretBytes::new(key_material))?],
-)?;
-let crypto = SoftwareCryptoProvider::new(
-    Arc::new(Argon2PasswordEngine::recommended()?),
-    Arc::new(OsTokenGenerator),
-    Arc::new(vault),
-);
-let sdk = SdkAuth::builder()
-    .store(Arc::new(MemoryAuthStore::new()))
-    .crypto_provider(Arc::new(crypto))
-    .auth_config(AuthConfig::default())
-    .build()?;
-# let _ = sdk;
-# Ok(())
-# }
+fn build(key_material: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+    let vault = XChaCha20Vault::new(
+        "auth-v1",
+        vec![VaultKey::new("auth-v1", SecretBytes::new(key_material))?],
+    )?;
+    let crypto = SoftwareCryptoProvider::new(
+        Arc::new(Argon2PasswordEngine::recommended()?),
+        Arc::new(OsTokenGenerator),
+        Arc::new(vault),
+    );
+    let sdk = SdkAuth::builder()
+        .store(Arc::new(MemoryAuthStore::new()))
+        .crypto_provider(Arc::new(crypto))
+        .auth_config(AuthConfig::default())
+        .build()?;
+    // Guarde `sdk` e compartilhe com seus handlers.
+    let _ = sdk;
+    Ok(())
+}
 ```
 
 Forneça uma **chave de vault de 32 bytes gerida pelo host**. Nunca grave essa chave no banco.
@@ -167,10 +187,13 @@ Em produção, use `@sdk-auth/bff/stores` (`createEncryptedBffStores`) sobre um 
 | [Getting started](docs/GETTING_STARTED.md) | Pré-requisitos, clone, primeiro build |
 | [Configuration](docs/CONFIGURATION.md) | `.env.example`, chaves vault/BFF, OAuth, cookies |
 | [Local development](docs/LOCAL_DEVELOPMENT.md) | Scripts npm, testes, Postgres/Redis, pentest |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Binding nativo e builds com OpenSSL, cookies em http, 403/404/429/503, guardas de inicialização (em inglês) |
 | [Contributing](CONTRIBUTING.md) | Quality gates e expectativas de PR |
-| [Integração Node + TypeScript](docs/integrations/node-typescript.md) | Stack recomendada 0.7 |
+| [Integração Node + TypeScript](docs/integrations/node-typescript.md) | Stack recomendada |
 | [Browser + React](docs/integrations/browser-react.md) | Wiring do frontend |
 | [Outras linguagens](docs/integrations/other-languages.md) | Host sidecar / proxy |
+| [Migração 0.8 → 0.9](docs/MIGRATION-0.9.md) | Quebras do endurecimento: fila do Argon2, cabeçalhos, guardas do servidor e do BFF |
+| [Migração 0.7 → 0.8](docs/MIGRATION-0.8.md) | Quebras de segurança e desempenho, esquema v14 |
 | [Migração 0.6 → 0.7](docs/MIGRATION-0.7.md) | Schema e operações |
 | [Arquitetura e auditorias](docs/) | ADR, threat model, audits por versão |
 | [Política de segurança](SECURITY.md) | Relato de vulnerabilidades |

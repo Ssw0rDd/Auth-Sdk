@@ -17,6 +17,15 @@ maintainer explicitly turns publishing on.
 | Public API | `crates` | `cargo semver-checks` against the base branch on pull requests (report only: 0.x allows breaking changes, which go to the migration guide) |
 | Inventory | `npm-packages`, `crates` | `SHA256SUMS` for tarballs and binaries; CycloneDX SBOMs for the npm packages and for every crate |
 
+**Until the first npm publish.** Since 0.9 the committed loaders try no
+platform package (dependency confusion: none of those names is owned yet), so
+the `consumer` job of a dry run cannot load a main package from the platform
+tarballs and fails with `SDK_AUTH_NATIVE_BINDING_MISSING`. That is expected.
+Before the first publish: own the `@sdk-auth` npm scope, bring the platform
+fallback back limited to the exact names in `optionalDependencies`, and drop
+`scripts/release/strip-platform-requires.mjs`. The server image gets its own
+CycloneDX and SPDX SBOMs in the CI `server-image` job.
+
 Platforms (`napi.targets` in each native `package.json`):
 
 | npm suffix | Rust target | Built on | Checked on |

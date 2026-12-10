@@ -6,9 +6,9 @@ import type {
   PasskeySubmitDetail,
   ProviderSubmitDetail,
   SdkAuthLogin,
-} from './auth-login'
-import type { ChallengeMethod, SecondFactorSubmitDetail, SdkAuthChallenge } from './auth-challenge'
-import { run, type Failure } from './connect-shared'
+} from './auth-login.js'
+import type { ChallengeMethod, SecondFactorSubmitDetail, SdkAuthChallenge } from './auth-challenge.js'
+import { run, type Failure } from './connect-shared.js'
 
 export interface TokenBlindPasswordProgress {
   status: 'authenticated' | 'second_factor_required'

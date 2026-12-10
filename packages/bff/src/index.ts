@@ -8,7 +8,7 @@ import {
   type HumanVerificationOptions,
   type PasswordBreachOptions,
   type ResolvedGuards,
-} from './guards'
+} from './guards.js'
 
 export interface OAuthTransaction {
   state: string
@@ -353,18 +353,18 @@ export interface PasswordResetCodeBackend {
   complete(selector: string, code: string, password: string): Promise<boolean>
 }
 
-export { createPasswordResetCode } from './password-reset-code'
-export type { PasswordResetCodeOptions } from './password-reset-code'
-export type { DeliveryErrorHandler, DeliveryKind } from './delivery'
+export { createPasswordResetCode } from './password-reset-code.js'
+export type { PasswordResetCodeOptions } from './password-reset-code.js'
+export type { DeliveryErrorHandler, DeliveryKind } from './delivery.js'
 export {
   HUMAN_VERIFICATION_HEADER,
   hcaptchaVerifier,
   hibpBreachChecker,
   memoryHumanChallengeMemory,
   turnstileVerifier,
-} from './guards'
-export { verifyWebhook, WebhookVerificationError } from './webhooks'
-export type { SdkAuthWebhookEvent, VerifyWebhookOptions } from './webhooks'
+} from './guards.js'
+export { verifyWebhook, WebhookVerificationError } from './webhooks.js'
+export type { SdkAuthWebhookEvent, VerifyWebhookOptions } from './webhooks.js'
 export type {
   HibpOptions,
   HumanChallengeMemory,
@@ -374,7 +374,7 @@ export type {
   HumanVerifier,
   PasswordBreachChecker,
   PasswordBreachOptions,
-} from './guards'
+} from './guards.js'
 
 /**
  * Every `error` code the BFF answers with. Clients branch on these; the
@@ -541,13 +541,34 @@ export class InvalidInputError extends AuthenticationRejectedError {
   }
 }
 
+/** One to 3600 seconds; a value that is not a finite number counts as one. */
+function boundedRetryAfter(seconds: number): number {
+  return Number.isFinite(seconds) ? Math.max(1, Math.min(3_600, Math.ceil(seconds))) : 1
+}
+
 export class RateLimitedError extends Error {
   readonly retryAfterSeconds: number
 
   constructor(retryAfterSeconds = 1) {
     super('rate limited')
     this.name = 'RateLimitedError'
-    this.retryAfterSeconds = Math.max(1, Math.min(3_600, Math.ceil(retryAfterSeconds)))
+    this.retryAfterSeconds = boundedRetryAfter(retryAfterSeconds)
+  }
+}
+
+/**
+ * The backend is busy, not broken: its password-hashing queue or connection
+ * pool is full (`POOL_EXHAUSTED`). The BFF answers `503
+ * temporarily_unavailable` with `Retry-After`, as the Rust server does; any
+ * other infrastructure error stays a 503 without it.
+ */
+export class ServiceBusyError extends Error {
+  readonly retryAfterSeconds: number
+
+  constructor(retryAfterSeconds = 1) {
+    super('service busy')
+    this.name = 'ServiceBusyError'
+    this.retryAfterSeconds = boundedRetryAfter(retryAfterSeconds)
   }
 }
 
@@ -577,6 +598,22 @@ export interface AuthBffObservation {
   outcome: 'success' | 'rejected' | 'rate_limited' | 'unavailable'
   status: number
   durationMs: number
+  /**
+   * Lists the guards that could not check this request (both, when both failed): the human verifier or the
+   * breached-password source was down, timed out, or its code failed to load.
+   * Present whatever its `onUnavailable` policy then decided, so a request that
+   * passed unchecked is visible.
+   */
+  guardUnavailable?: ReadonlyArray<'human_verification' | 'breach_check'>
+}
+
+/** Requests on which a guard could not run; read once by `emitObservation`. */
+const GUARD_UNAVAILABLE = new WeakMap<Request, Array<'human_verification' | 'breach_check'>>()
+
+function markGuardUnavailable(request: Request, guard: 'human_verification' | 'breach_check'): void {
+  const marked = GUARD_UNAVAILABLE.get(request)
+  if (marked === undefined) GUARD_UNAVAILABLE.set(request, [guard])
+  else if (!marked.includes(guard)) marked.push(guard)
 }
 
 export interface StoredOAuthTransaction {
@@ -816,6 +853,20 @@ function validateAuthFlowBinding(value: StoredAuthFlowBinding): void {
 }
 
 /**
+ * Brand of the `Memory*Store` instances, checked by the production guard
+ * (`allowInMemoryStoresInProduction`). Unlike `instanceof`, it also holds for
+ * a store built by a second copy of this package: `Symbol.for` is global.
+ */
+const IN_MEMORY_STORE = Symbol.for('@sdk-auth/bff.in-memory-store')
+
+/** Checks a `Memory*Store` capacity and brands the store. */
+function memoryCapacity(store: object, capacity: number): number {
+  if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('invalid capacity')
+  Object.defineProperty(store, IN_MEMORY_STORE, { value: true })
+  return capacity
+}
+
+/**
  * Single-process development store. Production deployments should provide a
  * shared store with atomic get-and-delete semantics and encrypted persistence.
  */
@@ -825,8 +876,7 @@ export class MemoryOAuthTransactionStore implements OAuthTransactionStore {
   readonly #locks = new Map<string, Promise<void>>()
 
   constructor(capacity = 2_048) {
-    if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('invalid capacity')
-    this.#capacity = capacity
+    this.#capacity = memoryCapacity(this, capacity)
   }
 
   async put(state: string, value: StoredOAuthTransaction): Promise<void> {
@@ -918,8 +968,7 @@ export class MemoryBrowserSessionStore implements BrowserSessionStore {
   readonly #locks = new Map<string, Promise<void>>()
 
   constructor(capacity = 10_000) {
-    if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('invalid capacity')
-    this.#capacity = capacity
+    this.#capacity = memoryCapacity(this, capacity)
   }
 
   async put(id: string, value: StoredBrowserSession): Promise<void> {
@@ -977,8 +1026,7 @@ export class MemoryPendingFlowStore implements PendingFlowStore {
   readonly #locks = new Map<string, Promise<void>>()
 
   constructor(capacity = 2_048) {
-    if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('invalid capacity')
-    this.#capacity = capacity
+    this.#capacity = memoryCapacity(this, capacity)
   }
 
   async put(id: string, value: StoredPendingFlow): Promise<void> {
@@ -1068,8 +1116,7 @@ export class MemoryTrustedDeviceStore implements TrustedDeviceStore {
   readonly #locks = new Map<string, Promise<void>>()
 
   constructor(capacity = 10_000) {
-    if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('invalid capacity')
-    this.#capacity = capacity
+    this.#capacity = memoryCapacity(this, capacity)
   }
 
   async put(id: string, value: StoredTrustedDevice): Promise<void> {
@@ -1163,6 +1210,34 @@ export interface AuthBffConfig {
   genericResponseFloorMs?: number
   /** Permits plain HTTP only on a loopback host and changes cookie names. */
   allowInsecureLoopback?: boolean
+  /**
+   * `Strict-Transport-Security` on every response. Sent only when
+   * `publicOrigin` is `https:` and its host is not `localhost`, a
+   * `*.localhost` name (a trailing dot counts the same), `127.0.0.1` or
+   * `[::1]`, whatever this says. Default: `max-age=31536000` (one year),
+   * without `includeSubDomains`. `maxAgeSeconds` is an integer from 0 to
+   * 63072000 (two years); `false` or 0 turns the header off.
+   * `includeSubDomains` pins every subdomain to HTTPS too: set it only when
+   * all of them serve HTTPS. `preload` is never sent.
+   */
+  hsts?: false | { maxAgeSeconds?: number; includeSubDomains?: boolean }
+  /**
+   * The `Memory*Store` classes keep state in one process and lose it on
+   * restart, so the BFF refuses them in production: when `NODE_ENV` is
+   * `production` (case and spaces ignored), or when `publicOrigin` is HTTPS on
+   * a host other than loopback, `localhost.` or a `*.localhost` name and
+   * `NODE_ENV` is anything but `development` or `test` (unset, `prod`,
+   * `staging`, or no `process` at all). Set this only for a deliberate single-process
+   * deployment. The default
+   * `humanVerification.memory` is per-process too but is not refused: it only
+   * decides when to ask for the check, and losing it loses no session.
+   * The check reads a brand on the store, which a host wrapper around a memory
+   * store loses; copy it with
+   * `Object.defineProperty(wrapper, Symbol.for('@sdk-auth/bff.in-memory-store'), { value: true })`.
+   * A public https origin with `NODE_ENV` `development` or `test` is not
+   * refused, but logs a warning once.
+   */
+  allowInMemoryStoresInProduction?: boolean
   /** Receives bounded metadata only; Request, body, cookies and tokens are never passed. */
   observe?: (event: Readonly<AuthBffObservation>) => void | Promise<void>
   /**
@@ -1227,6 +1302,8 @@ interface ResolvedConfig {
     trustedDevice: string
   }
   secureCookies: boolean
+  /** `Strict-Transport-Security` value; empty when not sent. */
+  hsts: string
   observe?: (event: Readonly<AuthBffObservation>) => void | Promise<void>
   guards: ResolvedGuards
 }
@@ -1251,9 +1328,10 @@ export function createAuthBffRuntime(config: AuthBffConfig): AuthBffRuntime {
       let response: Response
       try {
         response = await guardedRequest(resolved, request)
-      } catch {
-        response = problem(503, 'temporarily_unavailable')
+      } catch (error) {
+        response = unavailable(error)
       }
+      if (resolved.hsts) response.headers.set('strict-transport-security', resolved.hsts)
       emitObservation(resolved, request, response, startedAt)
       return response
     },
@@ -1281,9 +1359,12 @@ async function guardedRequest(config: ResolvedConfig, request: Request): Promise
     new URL(config.origin).hostname,
   )
   if (gate === 'required') return json(403, { error: 'human_verification_required', action })
-  if (gate === 'unavailable') return problem(503, 'temporarily_unavailable')
+  if (gate === 'unavailable' || gate === 'open') markGuardUnavailable(request, 'human_verification')
+  if (gate === 'unavailable') return unavailable()
   const response = await handleRequest(config, request)
-  if (response.status === 429) await rememberRateLimited(config.guards, networkKey)
+  if (response.status === 429 && !(await rememberRateLimited(config.guards, networkKey))) {
+    markGuardUnavailable(request, 'human_verification')
+  }
   return response
 }
 
@@ -1320,11 +1401,12 @@ async function humanNetworkKey(config: ResolvedConfig, request: Request): Promis
 }
 
 /** 400 `password_compromised` for a breached password, 503 when the source is down and the policy rejects. */
-async function breachResponse(config: ResolvedConfig, password: string): Promise<Response | null> {
+async function breachResponse(config: ResolvedConfig, request: Request, password: string): Promise<Response | null> {
   const outcome = await passwordBreachCheck(config.guards, password)
   if (outcome === 'breached') return problem(400, 'password_compromised')
-  if (outcome === 'unavailable') return problem(503, 'temporarily_unavailable')
-  return null
+  if (outcome === 'ok') return null
+  markGuardUnavailable(request, 'breach_check')
+  return outcome === 'unavailable' ? unavailable() : null
 }
 
 async function handleRequest(config: ResolvedConfig, request: Request): Promise<Response> {
@@ -1629,7 +1711,7 @@ async function registerAccount(config: ResolvedConfig, request: Request): Promis
   if (email.length < 3 || email.length > 320 || password.length < 1 || password.length > 4_096) {
     return problem(400, 'invalid_request')
   }
-  const breached = await breachResponse(config, password)
+  const breached = await breachResponse(config, request, password)
   if (breached !== null) return breached
   const startedAt = performance.now()
   try {
@@ -1645,7 +1727,7 @@ async function registerAccount(config: ResolvedConfig, request: Request): Promis
     // public response as a newly accepted account. Infrastructure failures
     // remain 503 so the browser can offer a generic retry path.
     if (!(error instanceof AuthenticationRejectedError)) {
-      return floored(config, startedAt, problem(503, 'temporarily_unavailable'))
+      return floored(config, startedAt, unavailable(error))
     }
   }
   // Constant success: do not reveal whether the email was already registered.
@@ -1668,7 +1750,7 @@ async function requestEmailVerification(
   } catch (error) {
     if (error instanceof RateLimitedError) return floored(config, startedAt, rateLimited(error))
     if (!(error instanceof AuthenticationRejectedError)) {
-      return floored(config, startedAt, problem(503, 'temporarily_unavailable'))
+      return floored(config, startedAt, unavailable(error))
     }
   }
   // Account absence, already-verified state and accepted resend are identical.
@@ -1688,7 +1770,7 @@ async function verifyEmailAddress(config: ResolvedConfig, request: Request): Pro
     if (error instanceof RateLimitedError) return rateLimited(error)
     return error instanceof AuthenticationRejectedError
       ? problem(400, 'verification_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
   return json(204, undefined)
 }
@@ -1727,7 +1809,7 @@ async function passwordLogin(config: ResolvedConfig, request: Request): Promise<
     if (error instanceof RateLimitedError) return rateLimited(error)
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
   if (outcome.kind === 'authenticated') {
     return installBrowserSession(config, request, outcome.session, rememberMe, json(204, undefined))
@@ -1746,7 +1828,7 @@ async function passwordLogin(config: ResolvedConfig, request: Request): Promise<
       expiresAt,
     })
   } catch {
-    return problem(503, 'temporarily_unavailable')
+    return unavailable()
   }
   const dropTrustedDevice = presentedTrustedDevice === null
     ? false
@@ -1916,7 +1998,7 @@ async function requestEmailOtp(config: ResolvedConfig, request: Request): Promis
   } catch (error) {
     if (error instanceof RateLimitedError) return floored(config, startedAt, rateLimited(error))
     if (!(error instanceof AuthenticationRejectedError)) {
-      return floored(config, startedAt, problem(503, 'temporarily_unavailable'))
+      return floored(config, startedAt, unavailable(error))
     }
   }
   return floored(config, startedAt, json(204, undefined))
@@ -1952,7 +2034,7 @@ async function completeEmailOtp(config: ResolvedConfig, request: Request): Promi
     if (error instanceof RateLimitedError) return rateLimited(error)
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
   return installBrowserSession(config, request, session, rememberMe, json(204, undefined))
 }
@@ -1970,7 +2052,7 @@ async function requestPasswordReset(config: ResolvedConfig, request: Request): P
   } catch (error) {
     if (error instanceof RateLimitedError) return floored(config, startedAt, rateLimited(error))
     if (!(error instanceof AuthenticationRejectedError)) {
-      return floored(config, startedAt, problem(503, 'temporarily_unavailable'))
+      return floored(config, startedAt, unavailable(error))
     }
   }
   return floored(config, startedAt, json(204, undefined))
@@ -2007,13 +2089,13 @@ async function completePasswordResetCode(config: ResolvedConfig, request: Reques
   const selector = readCookie(request, config.cookieNames.resetCode)
   if (selector === null || !TOKEN_PATTERN.test(selector) || !/^\d{8}$/u.test(code) ||
       password.length < 1 || password.length > 4096) return problem(400, 'invalid_request')
-  const breached = await breachResponse(config, password)
+  const breached = await breachResponse(config, request, password)
   if (breached !== null) return breached
   try {
     if (!(await config.passwordResetCode.complete(selector, code, password))) return problem(400, 'reset_failed')
   } catch (error) {
     if (error instanceof RateLimitedError) return rateLimited(error)
-    return error instanceof AuthenticationRejectedError ? problem(400, 'reset_failed') : problem(503, 'temporarily_unavailable')
+    return error instanceof AuthenticationRejectedError ? problem(400, 'reset_failed') : unavailable(error)
   }
   const response = json(204, undefined)
   clearCookie(config, response, config.cookieNames.resetCode, true, 'Strict')
@@ -2033,7 +2115,7 @@ async function completePasswordReset(config: ResolvedConfig, request: Request): 
   if (!TOKEN_PATTERN.test(token) || newPassword.length < 1 || newPassword.length > 4_096) {
     return problem(400, 'invalid_request')
   }
-  const breached = await breachResponse(config, newPassword)
+  const breached = await breachResponse(config, request, newPassword)
   if (breached !== null) return breached
   try {
     await config.passwordReset.complete({ token, newPassword })
@@ -2044,7 +2126,7 @@ async function completePasswordReset(config: ResolvedConfig, request: Request): 
     if (error instanceof InvalidInputError) return problem(400, 'invalid_request')
     return error instanceof AuthenticationRejectedError
       ? problem(400, 'reset_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
   const response = json(204, undefined)
   await dropLocalAccessAfterCredentialReset(config, request, response)
@@ -2095,7 +2177,7 @@ async function completeSecondFactor(config: ResolvedConfig, request: Request): P
       if (error instanceof RateLimitedError) return rateLimited(error)
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
-        : problem(503, 'temporarily_unavailable')
+        : unavailable(error)
     }
     await config.pendingFlows.delete(pendingId)
     const response = await installBrowserSession(
@@ -2253,7 +2335,7 @@ async function completeEmailChange(
     if (error instanceof RateLimitedError) return rateLimited(error)
     return error instanceof AuthenticationRejectedError
       ? problem(400, 'email_change_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
   // Every session of the account ended; this browser may hold one of them.
   const response = json(204, undefined)
@@ -2295,7 +2377,7 @@ async function restoreAccount(config: ResolvedConfig, request: Request): Promise
     if (error instanceof RateLimitedError) return rateLimited(error)
     return error instanceof AuthenticationRejectedError
       ? problem(400, 'restore_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
   return json(204, undefined)
 }
@@ -2312,7 +2394,7 @@ async function setInitialPassword(config: ResolvedConfig, request: Request): Pro
   const proof = parseFederatedLinkProof(body.proof)
   if (newPassword.length < 1 || newPassword.length > 4_096 || proof === null) return problem(400, 'invalid_request')
   return withManagementSession(config, request, async (session) => {
-    const breached = await breachResponse(config, newPassword)
+    const breached = await breachResponse(config, request, newPassword)
     if (breached !== null) return breached
     try {
       await management.setPassword!(session, { newPassword, proof })
@@ -2367,7 +2449,7 @@ async function changePassword(config: ResolvedConfig, request: Request): Promise
   const input: PasswordChangeInput = { currentPassword: body.currentPassword, newPassword: body.newPassword,
     ...(method === null ? {} : { method, proof: body.proof as string }) }
   const response = await withManagementSession(config, request, async (session, sessionId) => {
-    const breached = await breachResponse(config, input.newPassword)
+    const breached = await breachResponse(config, request, input.newPassword)
     if (breached !== null) return breached
     await management.changePassword!(session, input)
     const stored = await config.sessions.get(sessionId)
@@ -2442,7 +2524,7 @@ async function confirmTotpEnrollment(
     const response = json(200, { recoveryCodes: activation.recoveryCodes })
     if (activation.trustedDevice !== undefined) {
       if (!(await installTrustedDeviceGrant(config, request, activation.trustedDevice, response))) {
-        return problem(503, 'temporarily_unavailable')
+        return unavailable()
       }
     }
     return response
@@ -2714,7 +2796,7 @@ async function withManagementSession(
       if (error instanceof InvalidInputError) return problem(400, 'invalid_request')
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
-        : problem(503, 'temporarily_unavailable')
+        : unavailable(error)
     }
   })
 }
@@ -3147,7 +3229,7 @@ async function completeFederatedLink(config: ResolvedConfig, request: Request): 
       if (error instanceof RateLimitedError) return rateLimited(error)
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
-        : problem(503, 'temporarily_unavailable')
+        : unavailable(error)
     }
     if (resolved === null) return clearSession(config, problem(401, 'authentication_required'))
     const proof = parseFederatedLinkProof(body)
@@ -3162,7 +3244,7 @@ async function completeFederatedLink(config: ResolvedConfig, request: Request): 
       if (error instanceof RateLimitedError) return rateLimited(error)
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
-        : problem(503, 'temporarily_unavailable')
+        : unavailable(error)
     }
     await config.pendingFlows.delete(pendingId)
     return clearFederatedLink(config, request, json(204, undefined))
@@ -3457,7 +3539,7 @@ async function submitAuthFlowPassword(config: ResolvedConfig, request: Request):
     if (error instanceof RateLimitedError) return rateLimited(error)
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
 }
 
@@ -3526,7 +3608,7 @@ async function submitAuthFlowSecondFactor(config: ResolvedConfig, request: Reque
     if (error instanceof RateLimitedError) return rateLimited(error)
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
 }
 
@@ -3583,7 +3665,7 @@ async function passkeyLoginStart(config: ResolvedConfig, request: Request): Prom
     } catch (error) {
       if (error instanceof RateLimitedError) return rateLimited(error)
       if (!(error instanceof AuthenticationRejectedError)) {
-        return problem(503, 'temporarily_unavailable')
+        return unavailable(error)
       }
       decoy = true
       started = {
@@ -3621,7 +3703,7 @@ async function passkeyLoginStart(config: ResolvedConfig, request: Request): Prom
     if (error instanceof RateLimitedError) return rateLimited(error)
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
-      : problem(503, 'temporarily_unavailable')
+      : unavailable(error)
   }
 }
 
@@ -3671,7 +3753,7 @@ async function passkeyLoginComplete(config: ResolvedConfig, request: Request): P
       if (error instanceof RateLimitedError) return rateLimited(error)
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
-        : problem(503, 'temporarily_unavailable')
+        : unavailable(error)
     }
     await config.pendingFlows.delete(pendingId)
     const response = await installBrowserSession(
@@ -3703,7 +3785,7 @@ async function currentSession(config: ResolvedConfig, request: Request): Promise
     if (error instanceof SealedRecordUnreadableError) {
       return clearSession(config, json(200, { authenticated: false }))
     }
-    return problem(503, 'temporarily_unavailable')
+    return unavailable(error)
   }
   if (resolved === null) {
     return clearSession(config, json(200, { authenticated: false }))
@@ -3899,7 +3981,7 @@ async function installBrowserSession(
     } catch {
       // The invalid session is never installed even if cleanup is unavailable.
     }
-    return problem(503, 'temporarily_unavailable')
+    return unavailable()
   }
   try {
     await config.sessions.put(id, {
@@ -3912,7 +3994,7 @@ async function installBrowserSession(
     } catch {
       // The original storage error is returned; secrets are never exposed.
     }
-    return problem(503, 'temporarily_unavailable')
+    return unavailable()
   }
   if (previousId !== null && previousId !== id && TOKEN_PATTERN.test(previousId)) {
     try {
@@ -3931,7 +4013,7 @@ async function installBrowserSession(
     if (config.trustedDevices === undefined) {
       await config.sessions.delete(id).catch(() => {})
       await config.backend.revoke(storedBackend).catch(() => {})
-      return problem(503, 'temporarily_unavailable')
+      return unavailable()
     }
     const trustedExpiresAt = Date.parse(trustedDevice.expiresAt)
     const previousTrustedId = readCookie(request, config.cookieNames.trustedDevice)
@@ -3946,7 +4028,7 @@ async function installBrowserSession(
     } catch {
       await config.sessions.delete(id).catch(() => {})
       await config.backend.revoke(storedBackend).catch(() => {})
-      return problem(503, 'temporarily_unavailable')
+      return unavailable()
     }
     response.headers.append(
       'set-cookie',
@@ -3985,7 +4067,7 @@ async function installFlowBrowserSession(
     Date.parse(backend.sessionExpiresAt),
   )
   if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-    return problem(503, 'temporarily_unavailable')
+    return unavailable()
   }
   const previousId = readCookie(request, config.cookieNames.session)
   const storedExpiresAt = await config.sessions.runExclusive(id, async () => {
@@ -4522,13 +4604,25 @@ async function requestDevice(
  *
  * HMAC-SHA256 of the address under a host secret of at least 32 bytes,
  * base64url. The backend and its stores only ever see this value, so a
- * database or Redis dump does not reveal client addresses. Normalize the
- * address first (for example, collapse an IPv6 client to its /64) if
- * neighbours should share a budget.
+ * database or Redis dump does not reveal client addresses.
+ *
+ * Like the Rust server, an IPv6 address counts by its /64 network
+ * (`2001:db8:1:2::/64`), because one subscriber usually holds a whole /64
+ * and could otherwise rotate past the lock; an IPv4-mapped IPv6 address
+ * counts as its IPv4 address. `groupIpv6By64: false` hashes the address as
+ * given. Anything that is not an IPv6 address is hashed unchanged. IPv6
+ * with a port needs brackets (`[2001:db8::1]:443`); an unbracketed port that
+ * makes the address invalid throws `invalid network address`.
  */
-export async function networkHash(address: string, key: Uint8Array): Promise<string> {
+export async function networkHash(
+  address: string,
+  key: Uint8Array,
+  options: { groupIpv6By64?: boolean } = {},
+): Promise<string> {
   if (key.byteLength < 32) throw new Error('networkHash key must be at least 32 bytes')
   if (address.length < 1 || address.length > 256) throw new Error('invalid network address')
+  // Loaded on first use: hosts without a `device` hook never pay for it.
+  if (options.groupIpv6By64 !== false) address = (await import('./network.js')).ipv6Network(address)
   const material = new Uint8Array(key.byteLength)
   material.set(key)
   const imported = await crypto.subtle.importKey(
@@ -4787,6 +4881,43 @@ function resolveConfig(config: AuthBffConfig): ResolvedConfig {
   if (!isSecure && !(config.allowInsecureLoopback === true && publicUrl.protocol === 'http:' && loopback)) {
     throw new Error('publicOrigin must use HTTPS')
   }
+  // A public HTTPS host: not loopback, `localhost.` or a `*.localhost` name (RFC 6761).
+  const publicHttps = isSecure && !loopback && !/(?:^|\.)localhost\.?$/u.test(publicUrl.hostname)
+  // Containers often leave NODE_ENV unset, and edge runtimes have no `process`:
+  // there a public HTTPS origin counts as production. Only an explicit
+  // `development` or `test` (case and surrounding spaces ignored) turns that
+  // off, so `Production`, `prod` or `staging` cannot disable the guard.
+  let nodeEnv: string | undefined
+  try {
+    // Reading the environment can throw (Deno without --allow-env): then it is unset.
+    nodeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NODE_ENV
+      ?.trim()
+      .toLowerCase()
+  } catch {
+    nodeEnv = undefined
+  }
+  const inMemory =
+    config.allowInMemoryStoresInProduction !== true &&
+    [config.transactions, config.sessions, config.pendingFlows, config.trustedDevices].some(
+      (store) => (store as Record<symbol, unknown> | undefined)?.[IN_MEMORY_STORE] === true,
+    )
+  const developmentEnv = nodeEnv === 'development' || nodeEnv === 'test'
+  if (inMemory && (nodeEnv === 'production' || (publicHttps && !developmentEnv))) {
+    throw new Error(
+      'in-memory stores in production need allowInMemoryStoresInProduction (NODE_ENV=production, or any value other than development or test with a public https origin)',
+    )
+  }
+  if (inMemory && publicHttps && developmentEnv) {
+    // `next dev`, a forgotten `ENV NODE_ENV=development` or a copied .env must not go unseen.
+    console.warn(
+      `@sdk-auth/bff: in-memory stores on the public origin ${publicUrl.origin} with NODE_ENV=${nodeEnv}; ` +
+        'they lose sessions on restart and across replicas. Set allowInMemoryStoresInProduction to acknowledge a single process.',
+    )
+  }
+  const hstsMaxAge = config.hsts === false ? 0 : config.hsts?.maxAgeSeconds ?? 31_536_000
+  if (!Number.isSafeInteger(hstsMaxAge) || hstsMaxAge < 0 || hstsMaxAge > 63_072_000) {
+    throw new Error('invalid HSTS max-age')
+  }
   const origin = publicUrl.origin
   const passkeyRpId = config.passkeyRpId?.trim() || publicUrl.hostname
   if (
@@ -4861,6 +4992,11 @@ function resolveConfig(config: AuthBffConfig): ResolvedConfig {
       trustedDevice: `${securePrefix}trusted`,
     },
     secureCookies: isSecure,
+    // A browser keeps HSTS for the whole host: never pin it on loopback, nor
+    // on `localhost.` or a `*.localhost` name (RFC 6761), like the Rust server.
+    hsts: publicHttps && hstsMaxAge > 0
+      ? `max-age=${hstsMaxAge}${config.hsts && config.hsts.includeSubDomains === true ? '; includeSubDomains' : ''}`
+      : '',
     guards: resolveGuards(config.humanVerification, config.passwordBreach),
     ...(config.observe === undefined ? {} : { observe: config.observe }),
   }
@@ -4879,7 +5015,9 @@ function emitObservation(
   } catch {
     // The bounded fallback contains no attacker-controlled request data.
   }
+  const guardUnavailable = GUARD_UNAVAILABLE.get(request)
   const event: Readonly<AuthBffObservation> = Object.freeze({
+    ...(guardUnavailable === undefined ? {} : { guardUnavailable: Object.freeze([...guardUnavailable]) }),
     operation: `${request.method} ${pathname}`,
     outcome:
       response.status === 429
@@ -4935,7 +5073,10 @@ function securityHeaders(): Headers {
   return new Headers({
     'cache-control': 'no-store, max-age=0',
     'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    'cross-origin-opener-policy': 'same-origin',
     'cross-origin-resource-policy': 'same-origin',
+    // Passkey features keep their default allowlist.
+    'permissions-policy': 'camera=(), geolocation=(), microphone=(), payment=(), usb=()',
     pragma: 'no-cache',
     'referrer-policy': 'no-referrer',
     vary: 'Origin, Sec-Fetch-Site',
@@ -4958,6 +5099,13 @@ function problem(status: number, code: BffErrorCode): Response {
 function rateLimited(error: RateLimitedError): Response {
   const response = problem(429, 'rate_limited')
   response.headers.set('retry-after', String(error.retryAfterSeconds))
+  return response
+}
+
+/** `503 temporarily_unavailable`; with `Retry-After` when `error` is a {@link ServiceBusyError}. */
+function unavailable(error?: unknown): Response {
+  const response = problem(503, 'temporarily_unavailable')
+  if (error instanceof ServiceBusyError) response.headers.set('retry-after', String(error.retryAfterSeconds))
   return response
 }
 

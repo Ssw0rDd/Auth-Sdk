@@ -1,7 +1,7 @@
-import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
-import type { UnlinkProof } from './auth-identities'
-import { LocaleController, formatDate, msg } from './i18n'
+import type { UnlinkProof } from './auth-identities.js'
+import { LocaleController, formatDate, msg } from './i18n.js'
 
 /** One passkey as the BFF exposes it. The credential itself never leaves the authenticator. */
 export interface PasskeyView {
@@ -221,7 +221,7 @@ export class SdkAuthPasskeys extends LitElement {
     </form>`
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     const full = this.passkeys.length >= this.maxPasskeys
     return html`
       <section class="passkeys" aria-busy=${String(this.busy)} aria-labelledby="passkeys-heading">

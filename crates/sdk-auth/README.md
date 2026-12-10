@@ -52,18 +52,18 @@ use sdk_auth::prelude::*;
 use sdk_auth::{keys, storage};
 
 #[tokio::main]
-async fn main() -> Result<(), AuthError> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth = AuthKit::builder()
         .vault_key(keys::vault_key_from_env()?) // SDK_AUTH_VAULT_KEY_B64
-        .store(storage::postgres(SecretString::new(std::env::var("DATABASE_URL").unwrap_or_default())).await?)
+        .store(storage::postgres(SecretString::new(std::env::var("DATABASE_URL")?)).await?)
         .google(
-            std::env::var("GOOGLE_CLIENT_ID").unwrap_or_default(),
-            SecretString::new(std::env::var("GOOGLE_CLIENT_SECRET").unwrap_or_default()),
+            std::env::var("GOOGLE_CLIENT_ID")?,
+            SecretString::new(std::env::var("GOOGLE_CLIENT_SECRET")?),
             "https://app.example.com/auth/oauth/google/callback",
         )
         .github(
-            std::env::var("GITHUB_CLIENT_ID").unwrap_or_default(),
-            SecretString::new(std::env::var("GITHUB_CLIENT_SECRET").unwrap_or_default()),
+            std::env::var("GITHUB_CLIENT_ID")?,
+            SecretString::new(std::env::var("GITHUB_CLIENT_SECRET")?),
             "https://app.example.com/auth/oauth/github/callback",
             "my-app",
         )

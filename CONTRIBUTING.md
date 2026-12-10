@@ -16,7 +16,7 @@ as part of the contribution, not optional polish.
 git clone https://github.com/Ssw0rDd/Auth-Sdk.git
 cd Auth-Sdk
 cp .env.example .env
-npm install
+npm ci --ignore-scripts    # exact versions from package-lock.json, as in CI
 ```
 
 Never commit `.env`, vault/BFF keys, OAuth secrets, real tokens, or production
@@ -37,6 +37,40 @@ npm run pentest && npm audit --audit-level=high
 ```
 
 Detail: [docs/QUALITY_GATES.md](docs/QUALITY_GATES.md).
+
+Notes for a fresh clone:
+
+- `npm run bundle:budget` reads the built files, so run `npm run build`
+  first. Without it the script stops with "packages/browser/dist/index.js
+  is missing".
+- `npm test` covers the BFF, browser and UI packages. The native bindings
+  have their own tests: build them (`npm run node:build` and
+  `npm run oauth-node:build`, about 8 minutes in release mode on Windows;
+  the linker line "Criando biblioteca ..." is not an error), then run
+  `npm test --workspace @sdk-auth/node` and
+  `npm test --workspace @sdk-auth/oauth-node`.
+
+## Conformance (both targets)
+
+The black-box suite in `security/conformance` runs against the TypeScript BFF
+(over the native binding) and the Rust `sdk-auth-server` binary. Build both
+first, then run it:
+
+```bash
+cargo build --locked -p sdk-auth-server
+npm run build:ci --workspace @sdk-auth/node   # or: npm run node:build
+npm run build                                 # the TypeScript packages
+npm run conformance:check
+npm run conformance
+```
+
+The Rust target looks for `target/debug/sdk-auth-server`. If you build with
+`CARGO_TARGET_DIR` set, point the suite at the binary:
+
+```bash
+SDK_AUTH_CONFORMANCE_SERVER_BIN=/path/to/debug/sdk-auth-server \
+  npm run conformance
+```
 
 ## Coding expectations
 

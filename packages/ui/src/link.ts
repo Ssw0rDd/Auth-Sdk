@@ -1,9 +1,9 @@
-export { SdkAuthLink, type LinkProof, type LinkSubmitDetail } from './auth-link'
+export { SdkAuthLink, type LinkProof, type LinkSubmitDetail } from './auth-link.js'
 export {
   connectAuthLink,
   type ConnectAuthLinkOptions,
   type TokenBlindLinkClient,
-} from './connect-link'
+} from './connect-link.js'
 export {
   LocaleController,
   errorMessage,
@@ -13,4 +13,4 @@ export {
   type SdkAuthLocale,
   type SdkAuthMessageKey,
   type SdkAuthMessages,
-} from './i18n'
+} from './i18n.js'

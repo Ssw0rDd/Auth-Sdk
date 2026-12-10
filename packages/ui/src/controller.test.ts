@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BrowserAuthClient } from '../../browser/src/index'
+import type { BrowserAuthClient } from '../../browser/src/index.js'
 
-import { SdkAuthLogin } from './auth-login'
-import { SdkAuthChallenge } from './auth-challenge'
-import { connectAuthChallenge, connectAuthLogin } from './controller'
-import type { TokenBlindAuthClient, TokenBlindChallengeClient } from './controller'
+import { SdkAuthLogin } from './auth-login.js'
+import { SdkAuthChallenge } from './auth-challenge.js'
+import { connectAuthChallenge, connectAuthLogin } from './controller.js'
+import type { TokenBlindAuthClient, TokenBlindChallengeClient } from './controller.js'
 
 const browserClientIsUiCompatible: BrowserAuthClient extends
   TokenBlindAuthClient & TokenBlindChallengeClient ? true : false = true

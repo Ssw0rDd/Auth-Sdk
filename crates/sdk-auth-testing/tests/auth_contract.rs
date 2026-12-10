@@ -2299,6 +2299,119 @@ async fn sqlite_rejects_sessions_issued_before_the_restore_floor() -> Result<(),
     restore_floor(Arc::new(SqliteAuthStore::in_memory()?)).await
 }
 
+fn password_login(realm_id: RealmId, trusted_device_token: Option<&str>) -> LoginRequest {
+    LoginRequest {
+        realm_id,
+        email: "user@example.com".to_owned(),
+        password: SecretString::new("correct horse battery staple"),
+        remember_me: false,
+        trusted_device_token: trusted_device_token.map(SecretString::new),
+        device: DeviceContext::default(),
+    }
+}
+
+/// A trusted-device grant issued before the session floor no longer skips
+/// the second factor, and the floor revokes it for good.
+pub async fn trusted_device_floor<S>(store: Arc<S>) -> Result<(), AuthError>
+where
+    S: AuthStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 10, 17, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let service = service_with_clock(store.clone(), clock.clone())?;
+    let realm_id = RealmId::new();
+    let initial = register_verify_login(&service, realm_id).await?;
+    let access = initial.tokens.access_token.expose_secret().to_owned();
+    let enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id,
+            access_token: SecretString::new(access.as_str()),
+            password: SecretString::new("correct horse battery staple"),
+            issuer: "SDK Auth Contract".to_owned(),
+        })
+        .await?;
+    let secret = enrollment.base32_secret.expose_secret().to_owned();
+    service
+        .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+            realm_id,
+            access_token: SecretString::new(access.as_str()),
+            enrollment_id: enrollment.id,
+            code: SecretString::new(test_totp(&secret, clock.now().timestamp())?),
+            trust_current_device: false,
+        })
+        .await?;
+    clock.advance(Duration::seconds(30))?;
+    let challenge = second_factor(service.login(password_login(realm_id, None)).await?)?;
+    let granted = service
+        .complete_login(CompleteLoginRequest {
+            realm_id,
+            challenge_token: SecretString::new(challenge.token.expose_secret()),
+            proof: SecondFactorProof::Totp(SecretString::new(test_totp(
+                &secret,
+                clock.now().timestamp(),
+            )?)),
+            trust_device: true,
+        })
+        .await?;
+    let token = granted
+        .trusted_device_grant
+        .ok_or_else(AuthError::storage_unavailable)?
+        .token
+        .expose_secret()
+        .to_owned();
+    // Before any floor the grant skips the second factor, and rotates.
+    let skipped = authenticated(
+        service
+            .login(password_login(realm_id, Some(&token)))
+            .await?,
+    )?;
+    let token = skipped
+        .trusted_device_grant
+        .ok_or_else(AuthError::storage_unavailable)?
+        .token
+        .expose_secret()
+        .to_owned();
+
+    // After a restore, the floor lands after the grant was issued.
+    clock.advance(Duration::minutes(2))?;
+    let restored = AuthService::builder()
+        .store(store)
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(vault()?)
+        .clock(clock.clone())
+        .config(AuthConfig {
+            session_issued_after: Some(clock.now() - Duration::minutes(1)),
+            ..AuthConfig::default()
+        })
+        .build()?;
+    second_factor(
+        restored
+            .login(password_login(realm_id, Some(&token)))
+            .await?,
+    )?;
+    // Revoked, not only refused: without the floor it is still not trusted.
+    second_factor(
+        service
+            .login(password_login(realm_id, Some(&token)))
+            .await?,
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_trusted_devices_issued_before_the_floor_need_mfa() -> Result<(), AuthError> {
+    trusted_device_floor(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_trusted_devices_issued_before_the_floor_need_mfa() -> Result<(), AuthError> {
+    trusted_device_floor(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
 #[tokio::test]
 async fn memory_adapter_satisfies_auth_contract() -> Result<(), AuthError> {
     exercise_contract(service(Arc::new(MemoryAuthStore::new()))?).await

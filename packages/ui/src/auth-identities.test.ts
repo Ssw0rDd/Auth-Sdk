@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { SdkAuthIdentities } from './auth-identities'
-import { connectAuthIdentities } from './controller'
+import { SdkAuthIdentities } from './auth-identities.js'
+import { connectAuthIdentities } from './controller.js'
 
 afterEach(() => document.body.replaceChildren())
 

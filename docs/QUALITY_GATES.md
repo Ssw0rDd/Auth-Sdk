@@ -68,7 +68,10 @@ Os pacotes nativos têm um gate de distribuição próprio, o workflow
   carregamento passando pelo loader e a checagem de versão ligada;
 - todo export declarado no `index.d.ts` presente no binário;
 - smoke tests contra os mesmos binários;
-- `cargo package --workspace`, checksums e SBOMs CycloneDX.
+- `cargo package --workspace`, checksums e SBOMs CycloneDX;
+- pacotes TypeScript montados por build explícito e empacotados com
+  `npm pack --ignore-scripts`; o `verify-ts-package` recusa um tarball sem
+  algum arquivo que o `package.json` declara.
 
 Os adapters distribuídos possuem contratos executados com PostgreSQL 16, 17 e
 18 e Redis 7 e 8. Teste sem URL configurada compila e pula; somente o job
@@ -378,6 +381,202 @@ com `pg_stat_statements` (4 × 20, banco já migrado, checagens de FK incluídas
   uma a cada três falha depois de gravar (só elas são desfeitas), e uma escrita
   que entra em panic (é recusada, e o escritor segue atendendo).
 
+### Fase 1 do plano v4 (0.9): endurecimento — 2026-12-08
+
+Cada controle da 0.9 e os testes que o provam. O risco que cada um cobre está
+em `THREAT_MODEL.md`, na atualização de mesma data.
+
+- **Fila de hash limitada, com `POOL_EXHAUSTED` virando `503` e
+  `Retry-After: 1`:**
+  - `sdk-auth-crypto/src/offload.rs`:
+    `a_full_queue_fails_fast_with_a_retryable_error` e
+    `hashing_bounds_match_the_documented_ranges`;
+  - `sdk-auth/tests/kit.rs`:
+    - `unknown_accounts_wait_in_the_same_bounded_queue`;
+    - `busy_hashing_never_counts_as_a_failed_attempt`;
+    - `busy_hashing_never_counts_against_a_current_password_check`;
+    - `builder_refuses_limits_out_of_range`;
+
+    Os dois testes de fila ocupada cobrem login (conta conhecida e inexistente),
+    cadastro e a checagem da senha atual (`verify_current_password`, via
+    `change_password`): seis recusas com `POOL_EXHAUSTED`, mais que o orçamento
+    de 5, não contam tentativa, e a senha certa ainda passa. Sem a liberação
+    da tentativa nesse caminho, a sexta recusa vira `RATE_LIMITED`.
+  - `sdk-auth/src/env.rs`:
+    `hashing_limits_are_bounded_and_never_echo_the_value` e
+    `hashing_limits_need_the_tokio_feature`;
+  - `sdk-auth-node/src/lib.rs`:
+    `hashing_options_are_bounded_and_never_echo_the_value`;
+  - `sdk-auth-axum`:
+    - `api.rs`: `only_a_full_pool_asks_for_a_retry`;
+    - `browser/mod.rs`: `a_full_pool_is_busy_not_down`;
+    - `tests/browser_routes.rs`:
+      `a_full_hashing_queue_answers_503_with_retry_after`;
+  - BFF: `index.test.ts` ("busy backend") e `node.test.ts` ("busy native
+    backend": `POOL_EXHAUSTED` vira `ServiceBusyError`, também nas chamadas de
+    fluxo).
+- **JWKS com última chave boa e prazo:** `sdk-auth-oauth/src/oidc.rs`:
+  - `a_rotated_signing_key_is_fetched_once_and_accepted`;
+  - `unknown_kids_refetch_at_most_every_five_minutes`;
+  - `a_provider_outage_keeps_the_last_good_keys`;
+  - `last_good_keys_serve_at_most_a_day_after_expiring`;
+  - `keys_are_refreshed_when_their_max_age_ends`;
+  - `cache_lifetime_follows_max_age_within_bounds`;
+  - `the_token_header_names_its_key`.
+- **Logout com access token vencido:**
+  `sdk-auth-testing/tests/session_contract.rs`
+  (`exercise_logout_with_expired_access`), em memória, no SQLite e no SQLite
+  com pool de leitura. O PostgreSQL roda o mesmo caso em
+  `sdk-auth-postgres/tests/full_contract.rs` (`logout_with_expired_access`).
+- **Piso de sessão:**
+  - parse: `sdk-auth/src/env.rs` e `sdk-auth-node/src/lib.rs`
+    (`session_floor_is_rfc3339_and_not_far_ahead`);
+  - sessões: `sdk-auth/tests/kit.rs`
+    (`session_floor_refuses_sessions_created_before_it`) e
+    `sdk-auth-testing/tests/auth_contract.rs`
+    (`memory_` e `sqlite_rejects_sessions_issued_before_the_restore_floor`);
+  - dispositivos confiáveis: `auth_contract.rs` (`memory_` e
+    `sqlite_trusted_devices_issued_before_the_floor_need_mfa`, exercício
+    `trusted_device_floor`). Depois do pedido de MFA no serviço com piso, um
+    login no serviço sem piso, com o mesmo token, ainda pede MFA. Isso só
+    acontece se a concessão foi revogada, e não apenas recusada.
+- **HSTS, COOP e Permissions-Policy nos três alvos:**
+  - `security/conformance` (`expectSecure`): COOP, Permissions-Policy e o
+    HSTS padrão byte a byte, no BFF TS e no servidor Rust;
+  - `sdk-auth-axum/src/browser/mod.rs`:
+    - `hsts_is_on_for_a_public_https_origin_only`;
+    - `hsts_is_tunable_within_two_years`;
+    - `hsts_is_off_for_every_localhost_name`;
+  - `sdk-auth-server/tests/server.rs`
+    (`serves_health_browser_routes_and_an_empty_admin_listener`: COOP e
+    Permissions-Policy em toda resposta, HSTS só na origem pública `https`);
+  - BFF:
+    - `index.test.ts` ("security headers", "HSTS on localhost names");
+    - `adapters.test.ts`: as respostas do próprio adaptador (`413`, `400`,
+      `500`) também levam os cabeçalhos.
+- **Chave do hash de rede obrigatória:** `sdk-auth-server/src/config.rs`
+  (`only_a_development_origin_may_omit_the_network_key`). O teste também
+  recusa a dispensa com origem `https`, com `*.localhost` e sem o
+  sinalizador.
+- **Guardas de produção do BFF:**
+  - `index.test.ts`, "in-memory stores in production":
+    - recusa em produção sem opt-in;
+    - pega subclasse e cópia de outra instalação pela marca;
+    - `NODE_ENV=production` recusa até com origem localhost;
+    - `NODE_ENV` ausente, `prod`, `staging` ou outro valor conta como
+      produção numa origem pública `https`, inclusive num nome parecido com
+      local (`localhost.evil.com`, `127.0.0.1.nip.io`), e não numa origem
+      local; `Production`, `PRODUCTION` e ` production ` valem como
+      `production`;
+    - `NODE_ENV` `development` ou `test` aceita, mesmo com origem pública;
+    - runtime sem `process` (borda) conta como `NODE_ENV` ausente;
+    - `NODE_ENV` ilegível (`process.env` que lança) conta como ausente;
+    - `development` ou `test` numa origem pública `https` com store em
+      memória dá um `console.warn` só, que cita
+      `allowInMemoryStoresInProduction`, e nenhum com o opt-in nem em
+      `*.localhost`;
+  - `index.test.ts`, "hardening from the T48 review":
+    - IPv6 com porta sem colchetes lança `invalid network address`, e as formas
+      com porta e colchetes seguem valendo;
+    - resposta do HIBP sem corpo, vazia ou com HTML é queda: `isBreached`
+      rejeita, e com `onUnavailable: 'reject'` o cadastro dá 503 com
+      `guardUnavailable: ['breach_check']`;
+    - memória do gate humano que falha ao gravar depois de um 429 dá
+      `guardUnavailable: ['human_verification']`;
+    - `verifyWebhook` com `toleranceSeconds` `NaN`, `-1`, `3601` ou `1.5`, ou
+      com `now` que devolve `NaN`, lança `TypeError`;
+    - `Retry-After` não finito vira 1 em `RateLimitedError` e `ServiceBusyError`;
+  - `stores.test.ts`, "Redis transport":
+    - exige `rediss://` fora do loopback;
+    - nunca ecoa a URL;
+    - só confere cliente que expõe a URL;
+  - Redis no Rust: `sdk-auth-redis/src/lib.rs`
+    (`plaintext_is_restricted_to_explicit_loopback_development`, agora com
+    `[::1]`);
+  - `index.test.ts`, "a guard that cannot run":
+    - "reports a breach source outage on the observe event, whatever the
+      policy decides";
+    - "treats breach and human-check code that fails to load exactly like an
+      outage, never a silent pass";
+- **Loader do binding nativo:** `crates/sdk-auth-node/test/loader.cjs` roda
+  sobre cópias fora do repositório, para `@sdk-auth/node` e
+  `@sdk-auth/oauth-node`:
+  - binário ausente: `SDK_AUTH_NATIVE_BINDING_MISSING`;
+  - binário que não carrega: `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`;
+  - qualquer outro erro passa intacto.
+- **Relógios diferentes entre nós (`MAX_CLOCK_SKEW`, 2 s):**
+  - `sdk-auth-core/src/flow.rs`:
+    - `a_node_within_the_skew_tolerance_keeps_the_later_time` (inclui o
+      limite exato de 2 s);
+    - `a_node_further_behind_fails_retryably_and_changes_nothing`;
+    - `revision_status_and_expiry_are_judged_before_the_skew`;
+    - `a_clamp_near_expiry_stays_before_it`,
+      `cancel_on_a_node_behind_keeps_the_later_time` e
+      `chained_clamps_never_move_the_time_back` (o snapshot passa no
+      `restore`);
+    - `the_clock_behind_warning_goes_out_once_an_interval`;
+  - `sdk-auth-testing/tests/flow_clock_skew_contract.rs`: dois
+    `AuthService` no mesmo store, com `ManualClock` diferentes. Cobre
+    senha, recibo de retentativa, cancelamento, segundo fator (o código
+    recusado a 10 s de atraso continua valendo no outro nó) e expiração. Roda
+    na memória e no SQLite; o PostgreSQL roda em `full_contract.rs`
+    (`flow_clock_skew`);
+  - `sdk-auth-testing/tests/flow_clock_skew_log.rs`: 100 recusas dão uma
+    linha de aviso, só com os campos permitidos, e nenhum id, e-mail, senha
+    ou chave de retentativa no log;
+  - `session_contract.rs` (`exercise_refresh_last_seen_under_skew`,
+    `exercise_access_touch_under_skew`,
+    `exercise_refresh_reuse_grace_under_skew`), nos três stores;
+  - `sdk-auth-postgres/src/clock_probe.rs`: a conta do desvio; a sonda que
+    falha ou expira dá uma linha DEBUG sem nada da URL; contra o servidor de
+    teste, com o relógio deslocado em ±1,5 s, um aviso só com números;
+  - `sdk-auth-axum/src/browser/mod.rs`
+    (`a_flow_clock_behind_is_unavailable_not_rejected`) e o BFF:
+    `index.test.ts` e `node.test.ts` ("clock behind": `503`, Flow intacto,
+    erro nativo repassado sem virar rejeição).
+- **PostgreSQL, Redis e loaders nativos:**
+  - `sdk-auth-postgres/src/config.rs`:
+    `plaintext_requires_every_host_override_to_be_loopback`,
+    `plaintext_judges_pghostaddr_as_sqlx_reads_it`,
+    `plaintext_options_dial_the_judged_address`,
+    `sqlx_dials_the_query_overrides` e
+    `pghostaddr_changed_during_the_parse_is_refused`;
+  - `sdk-auth-migrate`: `plaintext_target_follows_the_adapter_loopback_rule`;
+  - `sdk-auth-postgres/src/url_query.rs`:
+    `nothing_pasted_into_the_query_is_repeated`,
+    `an_unknown_key_is_reported_by_position_only`,
+    `unsupported_keys_are_refused_by_name`,
+    `sqlx_logs_the_value_of_a_key_it_does_not_read` e
+    `sqlx_reads_every_accepted_key`;
+  - `sdk-auth-postgres/src/pgpass.rs`:
+    `a_pgpass_line_sqlx_would_log_refuses_the_configuration` e
+    `a_log_only_application_keeps_tracing_events_after_connect_options`;
+  - `sdk-auth-redis/src/lib.rs` e `sdk-auth-axum/src/redis_store.rs`:
+    `url_fragments_are_refused`, `the_transport_comes_from_the_validated_url`
+    e `only_the_protocol_query_parameter_is_accepted`;
+  - `crates/sdk-auth-node/test/no-platform-requires.cjs`,
+    `loader-specifiers.cjs` e `exports.cjs`, e o `exports.cjs` do
+    `@sdk-auth/oauth-node`.
+
+TypeScript: BFF com 170 testes em 5 arquivos, todos passando; `tsc` limpo;
+pentest com 15; `conformance:check` limpo. O chunk principal do BFF fica em
+20,24 de 20,50 kB gzip.
+
+```bash
+cargo test -p sdk-auth-crypto -p sdk-auth -p sdk-auth-oauth -p sdk-auth-axum -p sdk-auth-server -p sdk-auth-redis
+cargo test -p sdk-auth-testing --test auth_contract --test session_contract
+cargo test -p sdk-auth-core -p sdk-auth-postgres --lib
+cargo test -p sdk-auth-testing --test flow_clock_skew_contract --test flow_clock_skew_log
+cargo test -p sdk-auth-migrate
+cargo test -p sdk-auth-axum --features redis
+npm test --workspace @sdk-auth/node
+npm test --workspace @sdk-auth/oauth-node
+SDK_AUTH_REQUIRE_SERVICES=1 cargo test -p sdk-auth-postgres --test full_contract  # com SDK_AUTH_TEST_POSTGRES_URL (CONFIGURATION.md)
+node crates/sdk-auth-node/test/loader.cjs
+npx vitest run   # em packages/bff
+npm run conformance
+```
+
 ### Fase 1.2 do plano v3: senha e MFA no servidor Rust — 2026-12-08
 
 **`security/conformance`:** 74 casos, 37 por alvo. Dois novos por alvo:
@@ -452,8 +651,11 @@ npm run conformance
 docker buildx build --platform linux/amd64,linux/arm64 .
 ```
 
-No CI, os jobs `conformance` e `server-image` rodam isso. O segundo só
-constrói a imagem, sem push, e sobe a amd64 até o health check passar.
+No CI, os jobs `conformance` e `server-image` rodam isso. O segundo constrói
+a imagem sem push, com o binário montado por `cargo auditable`, e sobe a amd64
+até o health check passar. Depois o Trivy varre a imagem (vulnerabilidades e
+segredos) e falha em HIGH ou CRITICAL com correção disponível, e o Syft gera
+SBOMs CycloneDX e SPDX dela. As duas ferramentas têm versão e SHA-256 fixos.
 
 ### Fase 1.2 do plano v3: `sdk-auth-server` — 2026-12-07
 

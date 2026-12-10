@@ -42,7 +42,7 @@ Rejections are JSON (`{"error": code}`) with the security headers below:
 | token expired, revoked or unknown | `401`, `WWW-Authenticate: Bearer error="invalid_token"` |
 | permission missing | `403 request_rejected` |
 | rate limited | `429 rate_limited` with `Retry-After` |
-| store or database unavailable | `503 temporarily_unavailable` |
+| store or database unavailable | `503 temporarily_unavailable`; adds `Retry-After: 1` when the hashing queue or the connection pool is full (`POOL_EXHAUSTED`) |
 
 ## Browser routes
 

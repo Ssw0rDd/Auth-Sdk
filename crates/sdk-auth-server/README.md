@@ -41,7 +41,23 @@ but their lines come commented out with what they need.
 ```sh
 # From the repository root; no registry image is published yet.
 docker buildx build --platform linux/amd64,linux/arm64 -t sdk-auth-server .
+
+# Only this machine's architecture, loaded into the local image store so that
+# `docker run sdk-auth-server` finds it:
+docker buildx build --load -t sdk-auth-server .
 ```
+
+A multi-platform build cannot be loaded into the classic Docker image store:
+it needs the containerd image store (the default in recent Docker Desktop), or
+a registry (`--push`). Without either, use the single-platform command. On a
+small builder, add `--build-arg BUILD_JOBS=2` to limit parallel compiler jobs.
+
+A container that connects to PostgreSQL or Redis outside its own network
+namespace (for example `host.docker.internal`, or another host) must use TLS:
+the server refuses plaintext off loopback and reports only
+`DEPENDENCY_UNAVAILABLE`. The compose example avoids this by sharing one
+network namespace; see
+[Database and Redis at startup](../../docs/TROUBLESHOOTING.md#database-and-redis-at-startup).
 
 The image runs the server and nothing else:
 
@@ -83,8 +99,12 @@ or `off`): loopback addresses only, refused otherwise. It answers `404` until
 the admin API lands.
 
 Every response carries `Cache-Control: no-store`, a `default-src 'none'` CSP,
-`X-Frame-Options: DENY`, `nosniff`, `no-referrer` and same-origin CORP.
-Errors are `{"error": code}`. A request runs at most 30 s.
+`X-Frame-Options: DENY`, `nosniff`, `no-referrer`, same-origin CORP and COOP,
+and a `Permissions-Policy` that turns off camera, geolocation, microphone,
+payment and USB (passkeys keep their default). The browser routes also send
+`Strict-Transport-Security: max-age=31536000` when the public origin is
+`https` and not loopback. Errors are `{"error": code}`. A request runs at
+most 30 s.
 
 Terminate TLS in front of the server (reverse proxy or load balancer) and
 forward only the public origin to it.
@@ -103,6 +123,7 @@ Any secret can come from a file instead: `NAME_FILE=/path`.
 | `SDK_AUTH_VAULT_KEY_B64` | core vault key |
 | `SDK_AUTH_BFF_KEY_B64` | seals browser sessions and pending challenges |
 | `SDK_AUTH_BFF_INDEX_KEY_B64` | turns cookie values into storage keys |
+| `SDK_AUTH_NETWORK_HASH_KEY_B64` | lets the password lock and the sign-up limit tell networks apart (below); only an `http` loopback origin (`localhost`, `127.0.0.1`, `[::1]`) may omit it |
 | `SDK_AUTH_POSTGRES_URL` or `SDK_AUTH_SQLITE_PATH` | the store (`SDK_AUTH_STORE=memory` only to try it out) |
 
 **Recommended**
@@ -110,7 +131,6 @@ Any secret can come from a file instead: `NAME_FILE=/path`.
 | Variable | Meaning |
 |---|---|
 | `SDK_AUTH_REDIS_URL` + `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | shared rate limits and browser state: required for more than one replica |
-| `SDK_AUTH_NETWORK_HASH_KEY_B64` | lets the password lock tell networks apart (below) |
 | `SDK_AUTH_TRUSTED_PROXY_HOPS` | number of proxies in front that append to `X-Forwarded-For` |
 | `SDK_AUTH_DELIVERY_WEBHOOK_URL` + `SDK_AUTH_DELIVERY_WEBHOOK_SECRET` | turns on sign-up, email verification and password reset |
 
@@ -118,7 +138,9 @@ Any secret can come from a file instead: `NAME_FILE=/path`.
 authenticator apps show, default the origin's host), `SDK_AUTH_BFF_KEY_ID`,
 `SDK_AUTH_RETIRED_BFF_KEY_B64` and `SDK_AUTH_RETIRED_BFF_KEY_ID` (rotation),
 `SDK_AUTH_LOG` (`error`, `warn`, `info`, `debug`, `off`), `SDK_AUTH_LOG_JSON`,
-and `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` (an `http://localhost`
+`SDK_AUTH_HSTS_MAX_AGE_SECONDS` (default one year, at most two, `0` turns
+it off), `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS`, and
+`SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` (an `http://localhost`
 origin, development only).
 
 Without `SDK_AUTH_REDIS_URL`, browser state lives in the process (bounded to

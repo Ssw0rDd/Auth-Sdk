@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { SdkAuthAccount } from './auth-account'
-import { connectAuthAccount, type TokenBlindAccountClient } from './controller'
+import { SdkAuthAccount } from './auth-account.js'
+import { connectAuthAccount, type TokenBlindAccountClient } from './controller.js'
 
 afterEach(() => document.body.replaceChildren())
 
