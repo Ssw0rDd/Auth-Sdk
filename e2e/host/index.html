@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SDK-Auth e2e host</title>
+    <link rel="stylesheet" href="/theme.css" />
+    <style>
+      body { margin: 0; padding: 2rem 1rem; font-family: sans-serif; }
+      nav { margin-bottom: 1rem; }
+      nav a, .link { color: #ffb4b0; }
+    </style>
+  </head>
+  <body class="ska-forge">
+    <main>
+      <section id="login-view" hidden>
+        <sdk-auth-login>
+          <a slot="register" href="#/register">Create an account</a>
+        </sdk-auth-login>
+      </section>
+      <section id="register-view" hidden>
+        <sdk-auth-register>
+          <a slot="sign-in" href="#/login">Back to sign in</a>
+        </sdk-auth-register>
+      </section>
+      <section id="session-view" hidden aria-labelledby="session-heading">
+        <h1 id="session-heading">Signed in</h1>
+        <p>Session for <output id="session-email"></output></p>
+        <button id="logout" type="button">Sign out</button>
+      </section>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

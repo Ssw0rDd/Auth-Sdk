@@ -1,0 +1,16 @@
+{
+  "name": "@sdk-auth/tool-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Browser end-to-end tests (Playwright + axe) for the SDK-Auth UI and BFF; kept out of the root workspaces so its tree stays out of the root install and audit.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.2",
+    "esbuild": "0.28.2"
+  }
+}
