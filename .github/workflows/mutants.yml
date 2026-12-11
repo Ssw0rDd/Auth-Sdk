@@ -30,7 +30,7 @@ jobs:
           - name: crypto
             package: sdk-auth-crypto
             test-package: ""
-            functions: "validate_key_id|parse_api_key|needs_rehash|from_versioned_parts|constant_time_eq|from_parts|AeadAlgorithm::parse|XChaCha20Vault>::open|Blake3EmailOtpEngine>::generate"
+            functions: "validate_key_id|parse_api_key|needs_rehash|Argon2PasswordEngine>::verify|from_versioned_parts|constant_time_eq|from_parts|AeadAlgorithm::parse|XChaCha20Vault>::open|Blake3EmailOtpEngine>::generate"
           - name: core
             package: sdk-auth-core
             test-package: sdk-auth-testing

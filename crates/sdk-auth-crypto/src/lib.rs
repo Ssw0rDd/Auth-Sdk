@@ -777,11 +777,14 @@ impl PasswordEngine for Argon2PasswordEngine {
         if beyond("m", STORED_MAX_MEMORY_KIB)
             || beyond("t", STORED_MAX_ITERATIONS)
             || beyond("p", STORED_MAX_PARALLELISM)
+            || Params::try_from(&parsed).is_err()
         {
-            // A tampered or corrupt record: answer as for a wrong password, on the
-            // same time path as an unknown account (a verify against the dummy).
+            // A tampered or corrupt record (a cost beyond the ceiling, or one Argon2
+            // itself refuses: t or p of zero, m below 8p, a number past u32): answer
+            // as for a wrong password, on the same time path as an unknown account
+            // (a verify against the dummy).
             tracing::warn!(
-                "a stored password hash declares an Argon2 cost beyond the verification ceiling; treated as a wrong password"
+                "a stored password hash declares an Argon2 cost Argon2 will not run; treated as a wrong password"
             );
             if !std::ptr::eq(encoded, self.dummy_hash.as_str()) {
                 let _verified = self.verify(password, &self.dummy_hash)?;
@@ -1123,19 +1126,35 @@ mod tests {
             ("m=19456", "m=4194305"),
             ("p=1", "p=65"),
             ("p=1", "p=536870912"),
+            // What Argon2 itself will not run: zero passes or lanes, memory
+            // below 8 per lane, a number past u32.
+            ("t=2", "t=0"),
+            ("p=1", "p=0"),
+            ("m=19456", "m=7"),
+            ("m=19456", "m=99999999999"),
         ] {
             let tampered = encoded.replacen(from, to, 1);
             assert_ne!(tampered, encoded, "{to}");
             assert!(!engine.verify(&password, &tampered)?, "{to}");
         }
-        // The ceilings themselves still verify: only t=64 is cheap enough to run.
-        let at_ceiling = Argon2PasswordEngine::new(Argon2Settings {
-            memory_kib: 7_168,
-            iterations: 10,
-            parallelism: 1,
-        })?;
-        let ten_passes = at_ceiling.hash(&password)?;
-        assert!(engine.verify(&password, &ten_passes)?);
+        // The ceilings themselves still verify (`>` and not `>=`): t=64 and p=64
+        // are cheap enough to run at the table's smallest memory. Memory at the
+        // ceiling (4 GiB) is not, so its edge is not run here.
+        for (memory_kib, iterations, parallelism) in [(7_168, 64, 1), (7_168, 5, 64)] {
+            let params = Params::new(memory_kib, iterations, parallelism, None)
+                .map_err(|_| AuthError::crypto_failure())?;
+            let hash = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password(
+                    password.expose_secret().as_bytes(),
+                    &SaltString::generate(&mut OsRng),
+                )
+                .map_err(|_| AuthError::crypto_failure())?
+                .to_string();
+            assert!(
+                engine.verify(&password, &hash)?,
+                "m={memory_kib} t={iterations} p={parallelism}"
+            );
+        }
         Ok(())
     }
 

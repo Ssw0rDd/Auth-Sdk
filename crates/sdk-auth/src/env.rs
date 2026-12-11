@@ -142,6 +142,18 @@ pub fn flag_var(env: &dyn EnvSource, name: &str) -> Result<bool, AuthError> {
     flag(env, name)
 }
 
+/// A whole number written as one to ten ASCII digits: no sign, no space, no
+/// `_`, as the TypeScript host reads the same variables. `parse` alone takes
+/// `+7168` and `00000019456`. `None` when `text` is anything else or the
+/// number does not fit `T`.
+#[must_use]
+pub fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
+    if text.is_empty() || text.len() > 10 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 fn flag(env: &dyn EnvSource, name: &str) -> Result<bool, AuthError> {
     match plain(env, name).as_deref() {
         None | Some("0" | "false") => Ok(false),
@@ -385,9 +397,8 @@ fn postgres_config(env: &dyn EnvSource) -> Result<sdk_auth_postgres::PostgresCon
         sdk_auth_postgres::PostgresConfig::new(sdk_auth_types::SecretString::new(url.as_str()));
     config.allow_insecure_localhost = flag(env, POSTGRES_INSECURE_LOCALHOST_ENV)?;
     if let Some(size) = plain(env, POSTGRES_MAX_CONNECTIONS_ENV) {
-        config.pool.max_connections = size
-            .parse()
-            .map_err(|_| misconfigured("SDK_AUTH_POSTGRES_MAX_CONNECTIONS must be a number"))?;
+        config.pool.max_connections = digits(&size)
+            .ok_or_else(|| misconfigured("SDK_AUTH_POSTGRES_MAX_CONNECTIONS must be a number"))?;
     }
     Ok(config)
 }
@@ -522,9 +533,8 @@ fn with_password_policy(
     env: &dyn EnvSource,
 ) -> Result<AuthKitBuilder, AuthError> {
     if let Some(value) = plain(env, PASSWORD_MIN_LENGTH_ENV) {
-        let chars = value
-            .parse::<usize>()
-            .map_err(|_| misconfigured("SDK_AUTH_PASSWORD_MIN_LENGTH must be 8 to 64"))?;
+        let chars = digits::<usize>(&value)
+            .ok_or_else(|| misconfigured("SDK_AUTH_PASSWORD_MIN_LENGTH must be 8 to 64"))?;
         builder = builder.password_min_length(chars);
     }
     if let Some(words) = plain(env, PASSWORD_CONTEXT_WORDS_ENV) {
@@ -566,17 +576,13 @@ fn with_breach_check(
         None => HibpBreachChecker::new()?,
     };
     if let Some(value) = plain(env, BREACH_CHECK_TIMEOUT_MS_ENV) {
-        let millis = value
-            .parse::<u64>()
-            .ok()
+        let millis = digits::<u64>(&value)
             .filter(|millis| BREACH_CHECK_TIMEOUT_MS.contains(millis))
             .ok_or_else(|| misconfigured("SDK_AUTH_BREACH_CHECK_TIMEOUT_MS must be 500 to 5000"))?;
         checker = checker.timeout(std::time::Duration::from_millis(millis))?;
     }
     if let Some(value) = plain(env, BREACH_CHECK_MIN_COUNT_ENV) {
-        let count = value
-            .parse::<u32>()
-            .ok()
+        let count = digits::<u32>(&value)
             .filter(|count| BREACH_CHECK_MIN_COUNT.contains(count))
             .ok_or_else(|| misconfigured("SDK_AUTH_BREACH_CHECK_MIN_COUNT must be 1 to 1000"))?;
         checker = checker.min_count(count)?;
@@ -636,8 +642,8 @@ pub fn argon2_settings(
         ));
     };
     let number = |text: &str| {
-        text.parse::<u32>()
-            .map_err(|_| misconfigured("the Argon2 cost variables must be whole numbers"))
+        digits::<u32>(text)
+            .ok_or_else(|| misconfigured("the Argon2 cost variables must be whole numbers"))
     };
     let settings = sdk_auth_crypto::Argon2Settings {
         memory_kib: number(&memory)?,
@@ -654,18 +660,14 @@ fn with_hashing(
     env: &dyn EnvSource,
 ) -> Result<AuthKitBuilder, AuthError> {
     if let Some(value) = plain(env, MAX_CONCURRENT_HASHES_ENV) {
-        let limit = value
-            .parse::<usize>()
-            .ok()
+        let limit = digits::<usize>(&value)
             .filter(|limit| sdk_auth_crypto::CONCURRENT_HASHES.contains(limit))
             .and_then(std::num::NonZeroUsize::new)
             .ok_or_else(|| misconfigured("SDK_AUTH_MAX_CONCURRENT_HASHES must be 1 to 256"))?;
         builder = builder.max_concurrent_hashes(limit);
     }
     if let Some(value) = plain(env, HASH_QUEUE_TIMEOUT_MS_ENV) {
-        let millis = value
-            .parse::<u64>()
-            .ok()
+        let millis = digits::<u64>(&value)
             .filter(|millis| sdk_auth_crypto::HASH_QUEUE_TIMEOUT_MS.contains(millis))
             .ok_or_else(|| misconfigured("SDK_AUTH_HASH_QUEUE_TIMEOUT_MS must be 100 to 30000"))?;
         builder = builder.hash_queue_timeout(std::time::Duration::from_millis(millis));
@@ -720,6 +722,29 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn digits_takes_one_to_ten_ascii_digits_and_nothing_else() {
+        assert_eq!(digits::<u32>("19456"), Some(19_456));
+        assert_eq!(digits::<u32>("0"), Some(0));
+        assert_eq!(digits::<u64>("4294967296"), Some(4_294_967_296));
+        for refused in [
+            "",
+            "+7168",
+            "-1",
+            " 7168",
+            "7168 ",
+            "7_168",
+            "7.5",
+            "0x10",
+            "٣",
+            "00000019456",
+        ] {
+            assert_eq!(digits::<u64>(refused), None, "{refused:?}");
+        }
+        // Ten digits that do not fit the type.
+        assert_eq!(digits::<u32>("4294967296"), None);
     }
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";

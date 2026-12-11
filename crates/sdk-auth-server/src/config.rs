@@ -7,7 +7,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use sdk_auth::env::{
-    EnvSource, REDIS_INSECURE_LOCALHOST_ENV, REDIS_URL_ENV, flag_var, plain_var, secret_var,
+    EnvSource, REDIS_INSECURE_LOCALHOST_ENV, REDIS_URL_ENV, digits, flag_var, plain_var, secret_var,
 };
 use sdk_auth::keys::{secret_from_base64, vault_key_from_base64};
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
@@ -271,9 +271,7 @@ fn development_origin(origin: &str, realm_id: RealmId) -> bool {
 fn hsts_max_age(env: &dyn EnvSource) -> Result<u32, AuthError> {
     match plain_var(env, HSTS_MAX_AGE_ENV) {
         None => Ok(DEFAULT_HSTS_MAX_AGE_SECONDS),
-        Some(value) => value
-            .parse::<u32>()
-            .ok()
+        Some(value) => digits::<u32>(&value)
             .filter(|seconds| *seconds <= MAX_HSTS_MAX_AGE_SECONDS)
             .ok_or_else(|| {
                 misconfigured(
@@ -328,9 +326,7 @@ fn bff_keys(env: &dyn EnvSource) -> Result<BffKeys, AuthError> {
 fn network(env: &dyn EnvSource) -> Result<Option<NetworkConfig>, AuthError> {
     let proxy_hops = match plain_var(env, TRUSTED_PROXY_HOPS_ENV) {
         None => 0,
-        Some(value) => value
-            .parse::<u8>()
-            .ok()
+        Some(value) => digits::<u8>(&value)
             .filter(|hops| *hops <= MAX_PROXY_HOPS)
             .ok_or_else(|| misconfigured("SDK_AUTH_TRUSTED_PROXY_HOPS must be 0 to 8"))?,
     };

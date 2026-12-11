@@ -318,9 +318,15 @@ each one below has upgrade steps in
   only after the current password, or the proof, has been checked, so a wrong
   guess no longer costs a lookup.
 - A stored Argon2 hash that declares t above 64, memory above 4 GiB or p above
-  64 is treated as a wrong password (with a warning, on the timing path of an
-  unknown account) instead of being run: a row written straight into the
-  database can no longer pin a CPU or ask the allocator for terabytes.
+  64, or a cost Argon2 itself will not run (t or p of zero, memory below 8 per
+  lane, a number past 32 bits), is treated as a wrong password (with a warning,
+  on the timing path of an unknown account) instead of being run: a row written
+  straight into the database can no longer pin a CPU, ask the allocator for
+  terabytes or answer with an error that tells it from a wrong password.
+- The integer variables the Rust code reads (`sdk_auth::env::digits`) accept
+  one to ten ASCII digits and nothing else, as the TypeScript host already did:
+  `+7168`, `00000019456`, spaces and `_` are `MISCONFIGURED` instead of being
+  read by `parse`.
 - Reset by link: `PasswordResetBackend.checkPassword` takes only
   `{ newPassword }`. Before, a valid and an unknown token answered
   differently (and one of them made a breach lookup), which told an attacker

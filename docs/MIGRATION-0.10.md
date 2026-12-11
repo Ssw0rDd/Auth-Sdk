@@ -260,26 +260,32 @@ Tetos: 1 GiB (1048576 KiB), 10 passadas e de 1 a 8 lanes (p).
   uma ou duas impedem a partida) e `argon2: { memoryKib, iterations, parallelism }`
   no `NodeAuthService`. O servidor registra um aviso na partida quando a
   configuração é uma das linhas 4 e 5.
+- **Números das variáveis:** as variáveis inteiras lidas pelo Rust aceitam só
+  de 1 a 10 dígitos ASCII. `+7168`, `00000019456` (11 dígitos), espaços e `_`
+  passam a ser recusados, como já eram no host TypeScript.
 - **Valor em bytes no lugar de KiB** (por exemplo, 19456000): agora é recusado
   pelo teto de memória, em vez de pedir 18 GiB ao alocador.
 - **Aviso de memória na partida:** o servidor registra um aviso quando a memória
   por hash vezes `SDK_AUTH_MAX_CONCURRENT_HASHES` (ou um por CPU, no mínimo dois)
-  passa de 8 GiB, com o pico estimado. É só aviso: nada é recusado. O binding
-  Node não avisa, então calcule `memoryKib * maxConcurrentHashes` ao escolher.
+  passa de 8 GiB, com o pico estimado. É só aviso: nada é recusado. Ele sai só
+  no servidor: o `AuthKitBuilder::from_env`, usado sem o servidor, e o binding
+  Node não avisam, então calcule `memoryKib * maxConcurrentHashes` ao escolher.
 - **Hash gravado com custo absurdo:** ao verificar, um hash que declara t acima
-  de 64, memória acima de 4 GiB ou p acima de 64 deixa de ser executado: conta
+  de 64, memória acima de 4 GiB, p acima de 64 ou um custo que o próprio Argon2
+  não executa (t ou p igual a zero, memória abaixo de 8 por lane, número maior
+  que 32 bits) deixa de ser executado: conta
   como senha errada, no mesmo caminho de tempo de uma conta desconhecida, e o
   log registra um aviso sem dados pessoais. Os tetos são folgados de propósito,
   porque instalações antigas podem ter hashes com t acima de 10, e esses
   continuam verificando.
 - **Janela de enumeração por tempo depois de trocar de linha:** as contas que
   ainda não refizeram o hash verificam com os parâmetros antigos, e o hash falso
-  das contas desconhecidas usa os novos. A diferença de tempo (de 8% a 30%,
-  conforme o produto memória × passadas das duas linhas) serve de oráculo para
-  enumerar contas até o próximo login de cada uma. Prefira uma linha de custo
-  parecido (19456 × 2 e 12288 × 3 ficam próximas) ou troque fora do horário de
-  pico. Um piso de tempo nas falhas do login, previsto para a 0.11, fecha essa
-  janela.
+  das contas desconhecidas usa os novos. A diferença de tempo vai de 6% a 95%
+  (de 1,6 a 26 ms) e não segue o produto memória × passadas; só as linhas de 3
+  a 5 passadas ficam a menos de 2 ms entre si. Mesmo assim, poucas tentativas
+  por e-mail bastam para usá-la como oráculo e enumerar contas até o próximo
+  login de cada uma. O piso de tempo nas falhas do login, previsto para a 0.11,
+  fecha essa janela.
 
 ## Limite por rede na conclusão do reset de senha
 
