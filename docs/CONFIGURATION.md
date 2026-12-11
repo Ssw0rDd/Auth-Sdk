@@ -44,8 +44,9 @@ and policies. Each secret (`*_URL`, `*_B64`) can come from a file instead: set
 `NAME_FILE` to its path (Docker and Kubernetes secrets). Setting both `NAME` and
 `NAME_FILE` is an error, as is setting the Redis URL without its privacy key.
 The file must be a regular file of at most 64 KiB (a link to one, as a
-Kubernetes secret mount uses, is followed); a directory, a FIFO, a device or a
-larger file stops startup with `MISCONFIGURED` before anything is read.
+Kubernetes secret mount uses, is followed); a directory, a FIFO, a device, a
+Windows named pipe or a larger file stops startup with `MISCONFIGURED` before
+anything is read.
 
 PostgreSQL TLS uses **verify-full** by default. Plaintext is only for explicit
 loopback scenarios. Migrate **before** app replicas open the store.

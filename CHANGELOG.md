@@ -322,9 +322,10 @@ each one below has upgrade steps in
 - Rust `NAME_FILE` secrets (`sdk_auth::env::secret_var`, so `from_env` and
   `sdk-auth-server`): the file is opened once, without blocking on Unix, and
   judged through that handle after links are followed. A directory, a FIFO or
-  a device is `MISCONFIGURED` without a read, and so is a file over 64 KiB.
+  a device (on Windows, any handle that is not a disk file, a named pipe
+  among them) is `MISCONFIGURED` without a read, and so is a file over 64 KiB.
   Before, the whole file was read first: a wrong path to a large file filled
-  memory, and `/dev/zero` or a FIFO hung startup.
+  memory, and `/dev/zero`, a FIFO or a named pipe hung startup.
 
 ### Fixed
 

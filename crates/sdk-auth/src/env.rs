@@ -207,6 +207,12 @@ fn read_secret_file(path: &str) -> Result<Zeroizing<String>, AuthError> {
         }
         Err(_) => return Err(unreadable()),
     };
+    // A named pipe or a device opens like a file and its metadata says file,
+    // but a read can wait forever: only a disk file is read.
+    #[cfg(windows)]
+    if !winapi_util::file::typ(&file).is_ok_and(|kind| kind.is_disk()) {
+        return Err(not_regular());
+    }
     let metadata = file.metadata().map_err(|_| unreadable())?;
     if !metadata.is_file() {
         return Err(not_regular());
@@ -964,6 +970,47 @@ mod tests {
         let _removed = std::fs::remove_file(&link);
         let _removed = std::fs::remove_file(&target);
         assert_eq!(read?.as_deref().map(String::as_str), Some(KEY));
+        Ok(())
+    }
+
+    /// A named pipe opens like a file and reports itself as one, and a read
+    /// from a server that never writes would hang startup: the handle's type
+    /// refuses it at once.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_named_pipe_is_not_a_regular_file() -> Result<(), AuthError> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let separator = char::from(92_u8);
+        let name = format!(
+            "{separator}{separator}.{separator}pipe{separator}sdk-auth-env-pipe-{}",
+            uuid_like()
+        );
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .map_err(|_| misconfigured("test harness failed"))?;
+        // Takes the client and never writes.
+        let serve = tokio::spawn(async move {
+            let _connected = server.connect().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(server);
+        });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = name.clone();
+        std::thread::spawn(move || {
+            let _sent = sender.send(vault_key_file_refusal(&path));
+        });
+        let outcome = tokio::task::spawn_blocking(move || {
+            receiver.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .map_err(|_| misconfigured("test harness failed"))?;
+        serve.abort();
+        assert_eq!(
+            outcome.ok().flatten(),
+            Some("an SDK-Auth secret file is not a regular file")
+        );
         Ok(())
     }
 

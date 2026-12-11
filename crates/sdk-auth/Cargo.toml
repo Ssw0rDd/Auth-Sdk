@@ -105,10 +105,16 @@ url = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
 
+# On Windows, asks the open handle for its type (`GetFileType`), so a named
+# pipe or a device given as a `_FILE` secret is refused rather than read.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 async-trait.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+# `net` for the named pipe a Windows test points a `_FILE` secret at.
+tokio = { workspace = true, features = ["net"] }
 url.workspace = true
 
 [[example]]
