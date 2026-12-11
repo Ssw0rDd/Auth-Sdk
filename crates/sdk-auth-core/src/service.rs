@@ -1,7 +1,7 @@
 //! Authentication and MFA use-case orchestration.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_crypto::{
@@ -34,7 +34,7 @@ use crate::{
     SecondFactorProof, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
     ports::{
         AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuthFlowMutation, AuthStore,
-        BreachCheckCounts, BreachCheckMode, BreachUnavailable, Clock, CompleteEmailChange,
+        BREACH_LOOKUPS_IN_FLIGHT, BreachCheckCounts, BreachCheckMode, Clock, CompleteEmailChange,
         CompleteEmailOtp, CompleteMfaLogin, CreateSession, CreateTrustedDevice, CreateUser,
         DeleteAccount, DisableAccount, EmailChangeChallenge, EmailChangeKind, EmailChangeOutcome,
         EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore, EnableAccount,
@@ -83,9 +83,21 @@ struct BreachGuard {
     /// Set by the first unavailable answer, cleared by the next good one: one
     /// warning per outage, not one per request.
     down: AtomicBool,
+    /// Lookups running now, at most [`BREACH_LOOKUPS_IN_FLIGHT`].
+    in_flight: AtomicUsize,
     clean: AtomicU64,
     breached: AtomicU64,
     unavailable: AtomicU64,
+    busy: AtomicU64,
+}
+
+/// One running lookup; leaves its place when dropped.
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl BreachGuard {
@@ -94,16 +106,38 @@ impl BreachGuard {
             checker,
             mode,
             down: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
             clean: AtomicU64::new(0),
             breached: AtomicU64::new(0),
             unavailable: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
         }
+    }
+
+    /// A place among the running lookups, or `None` when all are taken.
+    fn enter(&self) -> Option<InFlight<'_>> {
+        self.in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                (running < BREACH_LOOKUPS_IN_FLIGHT).then_some(running + 1)
+            })
+            .ok()
+            .map(|_| InFlight(&self.in_flight))
     }
 
     /// Looks the password up. A breached password is
     /// `password_rejected:compromised`; an outage is accepted in `api` and
-    /// refused with the retryable `DEPENDENCY_UNAVAILABLE` in `strict`.
+    /// refused with the retryable `DEPENDENCY_UNAVAILABLE` in `strict`. With
+    /// every lookup place taken the source is not asked: `api` accepts the
+    /// password as during an outage, and `strict` refuses the request as
+    /// busy. Either way it is counted apart, and it is no outage: no warning.
     async fn check(&self, password: &SecretString) -> Result<(), AuthError> {
+        let Some(_running) = self.enter() else {
+            self.busy.fetch_add(1, Ordering::Relaxed);
+            return match self.mode {
+                BreachCheckMode::Api => Ok(()),
+                BreachCheckMode::Strict => Err(AuthError::breach_check_busy()),
+            };
+        };
         let digest = password_sha1(password);
         match self.checker.check(&digest).await {
             Ok(breached) => {
@@ -120,12 +154,13 @@ impl BreachGuard {
                     Ok(())
                 }
             }
-            Err(BreachUnavailable) => {
+            Err(reason) => {
                 self.unavailable.fetch_add(1, Ordering::Relaxed);
                 if !self.down.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
                         stage = "set",
                         mode = self.mode.as_str(),
+                        reason = reason.as_str(),
                         "the password breach source is unavailable"
                     );
                 }
@@ -142,6 +177,7 @@ impl BreachGuard {
             clean: self.clean.load(Ordering::Relaxed),
             breached: self.breached.load(Ordering::Relaxed),
             unavailable: self.unavailable.load(Ordering::Relaxed),
+            busy: self.busy.load(Ordering::Relaxed),
         }
     }
 }
@@ -307,11 +343,11 @@ impl AuthService {
         }
         // Still before any account lookup: a breached password gets the same
         // answer whether the address is taken or not. A source that could not
-        // answer checked nothing, so the attempt is released, as for a busy
-        // hash.
+        // answer, or a lookup refused as busy, checked nothing, so the attempt
+        // is released, as for a busy hash.
         let breach = self.check_breach(&request.password).await;
         if let Err(error) = &breach
-            && error.is_breach_check_unavailable()
+            && (error.is_breach_check_unavailable() || error.code() == ErrorCode::PoolExhausted)
             && let Err(release) = self.release_keys(request.realm_id, &keys, now).await
         {
             tracing::warn!(code = ?release.code(), "attempt release failed after a breach outage");

@@ -1,5 +1,6 @@
 //! The Pwned Passwords client against a loopback stand-in: what leaves the
-//! process, which answers count, the cache, and the address guard.
+//! process, which answers count, why an answer is refused, the one client
+//! behind every lookup, and the address guard.
 #![cfg(feature = "breach-check")]
 
 use std::sync::{Arc, Mutex};
@@ -121,20 +122,51 @@ async fn padding_and_counts_below_the_minimum_are_not_a_breach() -> Result<(), A
     Ok(())
 }
 
+/// Two lookups share one client: with a source that keeps the connection
+/// open, the second goes over the first one's connection. A client per
+/// lookup could never do that.
 #[tokio::test]
-async fn a_validated_answer_is_reused_for_its_prefix() -> Result<(), AuthError> {
-    let body = format!("{CANARY_SUFFIX}:3\r\n");
-    let (port, seen) = stub(Arc::new(move || ok(&body))).await?;
+async fn every_lookup_goes_through_one_client() -> Result<(), AuthError> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| failure())?;
+    let port = listener.local_addr().map_err(|_| failure())?.port();
+    let connections = Arc::new(Mutex::new(0_usize));
+    let counted = Arc::clone(&connections);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            if let Ok(mut count) = counted.lock() {
+                *count += 1;
+            }
+            tokio::spawn(async move {
+                let body = format!("{CANARY_SUFFIX}:3\r\n");
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut head = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => head.extend_from_slice(chunk.get(..read).unwrap_or_default()),
+                    }
+                    // One answer per request head; the connection stays open.
+                    while let Some(end) = head.windows(4).position(|window| window == b"\r\n\r\n") {
+                        head.drain(..end + 4);
+                        if socket.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
     let checker = checker(port)?;
     assert_eq!(checker.check(&digest(CANARY_SHA1)?).await, Ok(true));
-    // Same prefix, another suffix: answered from the cache.
-    let sibling = format!("208B2{}", "0".repeat(35));
-    assert_eq!(checker.check(&digest(&sibling)?).await, Ok(false));
-    assert_eq!(heads(&seen).len(), 1);
-    // Another prefix is fetched.
     let other = format!("FFFFF{CANARY_SUFFIX}");
     assert_eq!(checker.check(&digest(&other)?).await, Ok(true));
-    assert_eq!(heads(&seen).len(), 2);
+    assert_eq!(connections.lock().map(|count| *count).ok(), Some(1));
     Ok(())
 }
 
@@ -154,24 +186,24 @@ async fn an_answer_out_of_shape_is_an_outage() -> Result<(), AuthError> {
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .to_vec()
     });
-    for (name, answer) in [
-        ("302", redirect),
-        ("10 MB", huge),
-        ("html", html),
-        ("empty", empty),
-        ("503", server_error),
+    for (name, answer, reason) in [
+        ("302", redirect, BreachUnavailable::Status),
+        ("10 MB", huge, BreachUnavailable::Shape),
+        ("html", html, BreachUnavailable::Shape),
+        ("empty", empty, BreachUnavailable::Shape),
+        ("503", server_error, BreachUnavailable::Status),
     ] {
         let (port, seen) = stub(answer).await?;
         let checker = checker(port)?;
         assert_eq!(
             checker.check(&digest(CANARY_SHA1)?).await,
-            Err(BreachUnavailable),
+            Err(reason),
             "{name}"
         );
-        // A refused answer is not cached: the next lookup asks again.
+        // Every lookup asks the source again.
         assert_eq!(
             checker.check(&digest(CANARY_SHA1)?).await,
-            Err(BreachUnavailable),
+            Err(reason),
             "{name}"
         );
         assert_eq!(heads(&seen).len(), 2, "{name}");
@@ -195,23 +227,33 @@ async fn a_silent_source_times_out() -> Result<(), AuthError> {
     let started = Instant::now();
     assert_eq!(
         checker.check(&digest(CANARY_SHA1)?).await,
-        Err(BreachUnavailable)
+        Err(BreachUnavailable::Timeout)
     );
     assert!(started.elapsed() < Duration::from_secs(3));
     Ok(())
 }
 
 #[tokio::test]
-async fn loopback_needs_the_flag_even_behind_a_name() -> Result<(), AuthError> {
+async fn loopback_needs_the_flag_and_a_url_that_names_it() -> Result<(), AuthError> {
     let body = format!("{CANARY_SUFFIX}:3\r\n");
     let (port, seen) = stub(Arc::new(move || ok(&body))).await?;
-    // An https name is accepted when configured, but it resolves to
-    // loopback, so the lookup is refused before any connection.
-    let checker = HibpBreachChecker::with_url(&format!("https://localhost:{port}/range/"), false)?;
-    assert_eq!(
-        checker.check(&digest(CANARY_SHA1)?).await,
-        Err(BreachUnavailable)
-    );
-    assert!(heads(&seen).is_empty());
+    // A name for this host is refused when configured without the flag,
+    // rather than failing at every lookup.
+    for url in [
+        format!("https://localhost:{port}/range/"),
+        format!("http://localhost:{port}/range/"),
+    ] {
+        assert_eq!(
+            HibpBreachChecker::with_url(&url, false)
+                .err()
+                .map(|error| error.code()),
+            Some(ErrorCode::Misconfigured),
+            "{url}"
+        );
+    }
+    // With the flag, the name reaches the stand-in.
+    let checker = HibpBreachChecker::with_url(&format!("http://localhost:{port}/range/"), true)?;
+    assert_eq!(checker.check(&digest(CANARY_SHA1)?).await, Ok(true));
+    assert_eq!(heads(&seen).len(), 1);
     Ok(())
 }

@@ -10,29 +10,32 @@
 //! The answer is held to a strict shape: status exactly `200`, at most
 //! 256 KiB read as it streams, and every non-empty line a 35-digit uppercase
 //! hex suffix, `:` and a count of 1 to 10 digits. Anything else, a redirect,
-//! a timeout or an empty answer is [`BreachUnavailable`], and the core's
-//! [`BreachCheckMode`](sdk_auth_core::BreachCheckMode) decides what that
-//! does. Padding entries (count 0) are ignored.
+//! a timeout or an empty answer is [`BreachUnavailable`], with the reason,
+//! and the core's [`BreachCheckMode`](sdk_auth_core::BreachCheckMode)
+//! decides what that does. Padding entries (count 0) are ignored.
 //!
 //! The source may be an operator's mirror (`SDK_AUTH_BREACH_CHECK_URL`), so
-//! private addresses are allowed, but every lookup resolves the host again,
-//! refuses link-local (cloud metadata), unspecified, multicast and reserved
-//! addresses, and pins the connection to the address it checked. Loopback
-//! needs [`HibpBreachChecker::with_url`]'s `allow_insecure_localhost`.
-//! Redirects are never followed and environment proxies are ignored.
+//! private addresses are allowed. One client serves every lookup, and its
+//! resolver checks every address the name resolves to: link-local (cloud
+//! metadata), unspecified, multicast, reserved and tunnelled addresses are
+//! refused, and the connection gets only the addresses it checked.
+//! Loopback needs [`HibpBreachChecker::with_url`]'s
+//! `allow_insecure_localhost` and a URL that names it. Redirects are never
+//! followed and environment proxies are ignored.
 //!
-//! The last 64 validated answers are kept for five minutes, by prefix. No
-//! full hash and no verdict is ever stored.
+//! Nothing is kept between lookups: every lookup asks the source, so the
+//! time one takes says nothing about the ones before it.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{StatusCode, Url};
-use sdk_auth_core::{BreachUnavailable, PasswordBreachChecker};
+use sdk_auth_core::{BREACH_LOOKUPS_IN_FLIGHT, BreachUnavailable, PasswordBreachChecker};
 use sdk_auth_error::{AuthError, ErrorCode};
 use zeroize::Zeroizing;
 
@@ -51,30 +54,19 @@ pub const BREACH_CHECK_MIN_COUNT: RangeInclusive<u32> = 1..=1000;
 
 /// Most bytes read from one answer. A padded answer is about 30 KiB.
 const MAX_BODY_BYTES: usize = 256 * 1024;
-/// Validated answers kept, one per prefix.
-const CACHE_PREFIXES: usize = 64;
-/// How long a validated answer is reused.
-const CACHE_TTL: Duration = Duration::from_secs(300);
 
 const PREFIX_DIGITS: usize = 5;
 const SUFFIX_DIGITS: usize = 35;
 
 /// One validated answer: the suffixes with a count above zero.
-type Range = Arc<HashMap<[u8; SUFFIX_DIGITS], u64>>;
-
-struct Cached {
-    fetched_at: Instant,
-    used_at: Instant,
-    range: Range,
-}
+type Range = HashMap<[u8; SUFFIX_DIGITS], u64>;
 
 /// [`PasswordBreachChecker`] over the HIBP range API or a mirror of it.
 pub struct HibpBreachChecker {
     base: Url,
-    allow_loopback: bool,
+    client: reqwest::Client,
     timeout: Duration,
     min_count: u64,
-    cache: Mutex<HashMap<[u8; PREFIX_DIGITS], Cached>>,
 }
 
 impl std::fmt::Debug for HibpBreachChecker {
@@ -120,9 +112,20 @@ impl HibpBreachChecker {
             )
         };
         let base = Url::parse(url).map_err(|_| refused())?;
+        // Loopback is reachable only with the flag and only when the URL
+        // names it: `localhost` or a loopback address, never another name
+        // that happens to resolve there.
+        let names_loopback = match base.host() {
+            Some(url::Host::Domain(domain)) => is_localhost(domain),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        let allow_loopback = allow_insecure_localhost && names_loopback;
         let secure = base.scheme() == "https";
-        let insecure_loopback = allow_insecure_localhost && base.scheme() == "http";
+        let insecure_loopback = allow_loopback && base.scheme() == "http";
         if !(secure || insecure_loopback)
+            || (names_loopback && !allow_loopback)
             || !base.username().is_empty()
             || base.password().is_some()
             || base.query().is_some()
@@ -132,32 +135,38 @@ impl HibpBreachChecker {
             return Err(refused());
         }
         match base.host() {
-            Some(url::Host::Ipv4(ip)) if !allowed(IpAddr::V4(ip), allow_insecure_localhost) => {
+            Some(url::Host::Ipv4(ip)) if !allowed(IpAddr::V4(ip), allow_loopback) => {
                 return Err(refused());
             }
-            Some(url::Host::Ipv6(ip)) if !allowed(IpAddr::V6(ip), allow_insecure_localhost) => {
-                return Err(refused());
-            }
-            Some(url::Host::Domain(domain))
-                if insecure_loopback && !domain.eq_ignore_ascii_case("localhost") =>
-            {
-                return Err(refused());
-            }
-            Some(url::Host::Ipv4(ip)) if insecure_loopback && !ip.is_loopback() => {
-                return Err(refused());
-            }
-            Some(url::Host::Ipv6(ip)) if insecure_loopback && !ip.is_loopback() => {
+            Some(url::Host::Ipv6(ip)) if !allowed(IpAddr::V6(ip), allow_loopback) => {
                 return Err(refused());
             }
             None => return Err(refused()),
             Some(_) => {}
         }
+        Self::build(base, allow_loopback)
+    }
+
+    /// The one client every lookup goes through. Its resolver is the only
+    /// way a name becomes an address; an address in the URL was checked
+    /// above.
+    fn build(base: Url, allow_loopback: bool) -> Result<Self, AuthError> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .https_only(base.scheme() == "https")
+            .user_agent(concat!("sdk-auth/", env!("CARGO_PKG_VERSION")))
+            .dns_resolver(Arc::new(GuardedResolver {
+                allow_loopback,
+                lookups: Arc::new(tokio::sync::Semaphore::new(BREACH_LOOKUPS_IN_FLIGHT)),
+            }))
+            .build()
+            .map_err(|_| misconfigured("the breach source client could not be built"))?;
         Ok(Self {
             base,
-            allow_loopback: allow_insecure_localhost,
+            client,
             timeout: DEFAULT_BREACH_CHECK_TIMEOUT,
             min_count: 1,
-            cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -194,73 +203,30 @@ impl HibpBreachChecker {
         Ok(self)
     }
 
-    fn cached(&self, prefix: &[u8; PREFIX_DIGITS], now: Instant) -> Option<Range> {
-        let mut cache = self.cache.lock().ok()?;
-        let entry = cache.get_mut(prefix)?;
-        if now.duration_since(entry.fetched_at) >= CACHE_TTL {
-            cache.remove(prefix);
-            return None;
-        }
-        entry.used_at = now;
-        Some(Arc::clone(&entry.range))
-    }
-
-    fn remember(&self, prefix: [u8; PREFIX_DIGITS], range: &Range, now: Instant) {
-        let Ok(mut cache) = self.cache.lock() else {
-            return;
-        };
-        cache.retain(|_, entry| now.duration_since(entry.fetched_at) < CACHE_TTL);
-        if cache.len() >= CACHE_PREFIXES
-            && !cache.contains_key(&prefix)
-            && let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.used_at)
-                .map(|(key, _)| *key)
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(
-            prefix,
-            Cached {
-                fetched_at: now,
-                used_at: now,
-                range: Arc::clone(range),
-            },
-        );
-    }
-
     /// One `GET` for `prefix`, validated.
     async fn fetch(&self, prefix: &str) -> Result<Range, BreachUnavailable> {
-        let url = self.base.join(prefix).map_err(|_| BreachUnavailable)?;
-        let address = resolve(&url, self.allow_loopback).await?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(self.timeout)
-            .connect_timeout(self.timeout)
-            .https_only(url.scheme() == "https")
-            .user_agent(concat!("sdk-auth/", env!("CARGO_PKG_VERSION")));
-        if let Some(domain) = url.domain() {
-            builder = builder.resolve(domain, address);
-        }
-        let client = builder.build().map_err(|_| BreachUnavailable)?;
-        let mut response = client
+        let url = self
+            .base
+            .join(prefix)
+            .map_err(|_| BreachUnavailable::Shape)?;
+        let mut response = self
+            .client
             .get(url)
             .header("Add-Padding", "true")
             .send()
             .await
-            .map_err(|_| BreachUnavailable)?;
+            .map_err(|error| reason(&error))?;
         if response.status() != StatusCode::OK {
-            return Err(BreachUnavailable);
+            return Err(BreachUnavailable::Status);
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| BreachUnavailable)? {
+        while let Some(chunk) = response.chunk().await.map_err(|error| reason(&error))? {
             if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-                return Err(BreachUnavailable);
+                return Err(BreachUnavailable::Shape);
             }
             body.extend_from_slice(&chunk);
         }
-        parse_range(&body).map(Arc::new)
+        parse_range(&body)
     }
 }
 
@@ -268,22 +234,14 @@ impl HibpBreachChecker {
 impl PasswordBreachChecker for HibpBreachChecker {
     async fn check(&self, sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
         let hex = upper_hex(sha1);
-        let mut prefix = [0_u8; PREFIX_DIGITS];
-        let mut suffix = [0_u8; SUFFIX_DIGITS];
-        prefix.copy_from_slice(hex.get(..PREFIX_DIGITS).ok_or(BreachUnavailable)?);
-        suffix.copy_from_slice(hex.get(PREFIX_DIGITS..).ok_or(BreachUnavailable)?);
-        let suffix = Zeroizing::new(suffix);
-        let range = match self.cached(&prefix, Instant::now()) {
-            Some(range) => range,
-            None => {
-                let text = std::str::from_utf8(&prefix).map_err(|_| BreachUnavailable)?;
-                let range = tokio::time::timeout(self.timeout, self.fetch(text))
-                    .await
-                    .map_err(|_| BreachUnavailable)??;
-                self.remember(prefix, &range, Instant::now());
-                range
-            }
-        };
+        let prefix = std::str::from_utf8(hex.get(..PREFIX_DIGITS).ok_or(BreachUnavailable::Shape)?)
+            .map_err(|_| BreachUnavailable::Shape)?;
+        // Filled in place: no copy of the suffix is left behind.
+        let mut suffix = Zeroizing::new([0_u8; SUFFIX_DIGITS]);
+        suffix.copy_from_slice(hex.get(PREFIX_DIGITS..).ok_or(BreachUnavailable::Shape)?);
+        let range = tokio::time::timeout(self.timeout, self.fetch(prefix))
+            .await
+            .map_err(|_| BreachUnavailable::Timeout)??;
         Ok(range
             .get(&*suffix)
             .is_some_and(|count| *count >= self.min_count))
@@ -310,7 +268,7 @@ fn upper_hex(digest: &[u8; 20]) -> Zeroizing<[u8; 40]> {
 /// The suffixes and counts of one answer. Each non-empty line, without a
 /// trailing CR, must be 35 uppercase hex digits, `:` and 1 to 10 decimal
 /// digits; an answer without lines is refused too.
-fn parse_range(body: &[u8]) -> Result<HashMap<[u8; SUFFIX_DIGITS], u64>, BreachUnavailable> {
+fn parse_range(body: &[u8]) -> Result<Range, BreachUnavailable> {
     let mut range = HashMap::new();
     let mut lines = 0_usize;
     for line in body.split(|byte| *byte == b'\n') {
@@ -321,8 +279,8 @@ fn parse_range(body: &[u8]) -> Result<HashMap<[u8; SUFFIX_DIGITS], u64>, BreachU
         lines += 1;
         let (suffix, rest) = line
             .split_at_checked(SUFFIX_DIGITS)
-            .ok_or(BreachUnavailable)?;
-        let digits = rest.strip_prefix(b":").ok_or(BreachUnavailable)?;
+            .ok_or(BreachUnavailable::Shape)?;
+        let digits = rest.strip_prefix(b":").ok_or(BreachUnavailable::Shape)?;
         if !suffix
             .iter()
             .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(byte))
@@ -330,7 +288,7 @@ fn parse_range(body: &[u8]) -> Result<HashMap<[u8; SUFFIX_DIGITS], u64>, BreachU
             || digits.len() > 10
             || !digits.iter().all(u8::is_ascii_digit)
         {
-            return Err(BreachUnavailable);
+            return Err(BreachUnavailable::Shape);
         }
         let count = digits
             .iter()
@@ -342,32 +300,94 @@ fn parse_range(body: &[u8]) -> Result<HashMap<[u8; SUFFIX_DIGITS], u64>, BreachU
         }
     }
     if lines == 0 {
-        return Err(BreachUnavailable);
+        return Err(BreachUnavailable::Shape);
     }
     Ok(range)
 }
 
-/// Resolves the source's host and returns the address to pin. Every address
-/// the name resolves to must be allowed, or the lookup is refused.
-async fn resolve(url: &Url, allow_loopback: bool) -> Result<SocketAddr, BreachUnavailable> {
-    let port = url.port_or_known_default().ok_or(BreachUnavailable)?;
-    let addresses: Vec<SocketAddr> = match url.host() {
-        Some(url::Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
-        Some(url::Host::Ipv6(ip)) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
-        Some(url::Host::Domain(domain)) => tokio::net::lookup_host((domain, port))
-            .await
-            .map_err(|_| BreachUnavailable)?
-            .take(32)
-            .collect(),
-        None => return Err(BreachUnavailable),
-    };
-    if addresses
-        .iter()
-        .any(|address| !allowed(address.ip(), allow_loopback))
-    {
-        return Err(BreachUnavailable);
+/// `localhost`, with or without the final dot, and the names under it
+/// (RFC 6761): names that always mean this host.
+fn is_localhost(domain: &str) -> bool {
+    let name = domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// Why the resolver refused a name, carried through the client's error.
+#[derive(Debug)]
+struct Refusal(BreachUnavailable);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0.as_str())
     }
-    addresses.first().copied().ok_or(BreachUnavailable)
+}
+
+impl std::error::Error for Refusal {}
+
+/// The client's only resolver. Every address the name resolves to (up to
+/// 32) must be allowed, or the name is refused. The connection gets exactly
+/// the addresses this resolution checked, so no later answer can swap in
+/// another; with more than one (`localhost` as `::1` and `127.0.0.1`), it
+/// tries them in order.
+struct GuardedResolver {
+    allow_loopback: bool,
+    /// System lookups still running. A lookup its caller gave up on keeps
+    /// its thread until the system resolver returns, so the thread holds the
+    /// place: a resolver that hangs fills these, and the next lookups fail
+    /// at once as `dns` instead of piling threads on the blocking pool that
+    /// also runs Argon2.
+    lookups: Arc<tokio::sync::Semaphore>,
+}
+
+impl Resolve for GuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allow_loopback = self.allow_loopback;
+        let place = Arc::clone(&self.lookups).try_acquire_owned();
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let place = place.map_err(|_| Refusal(BreachUnavailable::Dns))?;
+            let addresses: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
+                let _place = place;
+                std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
+                    .map(|found| found.take(32).collect())
+            })
+            .await
+            .map_err(|_| Refusal(BreachUnavailable::Dns))?
+            .map_err(|_| Refusal(BreachUnavailable::Dns))?;
+            if addresses
+                .iter()
+                .any(|address| !allowed(address.ip(), allow_loopback))
+            {
+                return Err(Refusal(BreachUnavailable::AddressRefused).into());
+            }
+            if addresses.is_empty() {
+                return Err(Refusal(BreachUnavailable::Dns).into());
+            }
+            let pinned: Addrs = Box::new(addresses.into_iter());
+            Ok(pinned)
+        })
+    }
+}
+
+/// The reason behind a client error: the resolver's refusal when it is in
+/// the chain, else a timeout or a connection that failed. Never the error
+/// itself, which may name the host.
+fn reason(error: &reqwest::Error) -> BreachUnavailable {
+    let mut cause = std::error::Error::source(error);
+    while let Some(current) = cause {
+        if let Some(Refusal(reason)) = current.downcast_ref::<Refusal>() {
+            return *reason;
+        }
+        cause = current.source();
+    }
+    if error.is_timeout() {
+        BreachUnavailable::Timeout
+    } else {
+        BreachUnavailable::Connect
+    }
 }
 
 /// Cloud metadata services outside the link-local ranges: AWS over IPv6
@@ -399,9 +419,15 @@ fn allowed_v4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
     if ip.is_loopback() {
         return allow_loopback;
     }
-    // 0.0.0.0/8, link-local, 224.0.0.0/4 multicast and 240.0.0.0/4 reserved
-    // with the broadcast address.
-    !(first == 0 || ip.is_link_local() || first >= 224 || ip == METADATA_V4)
+    // 0.0.0.0/8, link-local, 192.0.0.0/24 (IETF protocol assignments, with
+    // a metadata address at 192.0.0.192), 224.0.0.0/4 multicast and
+    // 240.0.0.0/4 reserved with the broadcast address.
+    let [_, second, third, _] = ip.octets();
+    !(first == 0
+        || ip.is_link_local()
+        || (first, second, third) == (192, 0, 0)
+        || first >= 224
+        || ip == METADATA_V4)
 }
 
 fn allowed_v6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
@@ -417,12 +443,23 @@ fn allowed_v6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
         Ipv4Addr::new(a, b, c, d)
     };
     match ip.segments() {
-        // NAT64 (64:ff9b::/32) and 6to4 (2002::/16) reach the IPv4 address
-        // they carry, so that address must be allowed as well.
-        [0x0064, 0xff9b, .., high, low] => allowed_v4(embedded(high, low), false),
-        [0x2002, high, low, ..] => allowed_v4(embedded(high, low), false),
-        // Unspecified, multicast (ff00::/8) and link-local (fe80::/10).
-        [first, ..] => !(ip.is_unspecified() || ip.is_multicast() || first & 0xffc0 == 0xfe80),
+        // NAT64 (64:ff9b::/32), 6to4 (2002::/16) and SIIT (::ffff:0:0/96)
+        // reach the IPv4 address they carry, so that address must be allowed
+        // as well.
+        [0x0064, 0xff9b, .., high, low]
+        | [0x2002, high, low, ..]
+        | [0, 0, 0, 0, 0xffff, 0, high, low] => allowed_v4(embedded(high, low), false),
+        // IPv4-compatible (::/96, deprecated), `::` among them; discard-only
+        // (100::/64); Teredo (2001::/32), which tunnels to an IPv4 address it
+        // hides; and AWS's IPv6 metadata block (fd00:ec2::/32), not only its
+        // one address.
+        [0, 0, 0, 0, 0, 0, _, _]
+        | [0x0100, 0, 0, 0, ..]
+        | [0x2001, 0, ..]
+        | [0xfd00, 0x0ec2, ..] => false,
+        // Multicast (ff00::/8), link-local (fe80::/10) and the deprecated
+        // site-local (fec0::/10).
+        [first, ..] => !(ip.is_multicast() || matches!(first & 0xffc0, 0xfe80 | 0xfec0)),
     }
 }
 
@@ -471,7 +508,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse_range(refused.as_bytes()),
-                Err(BreachUnavailable),
+                Err(BreachUnavailable::Shape),
                 "{refused:?}"
             );
         }
@@ -509,6 +546,11 @@ mod tests {
             "https://224.0.0.1/range/",
             "https://127.0.0.1/range/",
             "https://[::1]/range/",
+            // A name for this host needs the flag too, at build time rather
+            // than at every lookup.
+            "https://localhost/range/",
+            "https://LOCALHOST./range/",
+            "https://api.localhost/range/",
             "ftp://mirror.internal.example/range/",
             "not a url",
         ] {
@@ -530,17 +572,22 @@ mod tests {
         for loopback in [
             "http://127.0.0.1:8080/range/",
             "http://localhost:8080/range/",
+            "http://localhost.:8080/range/",
             "http://[::1]:8080/range/",
             "https://127.0.0.1/range/",
+            "https://localhost/range/",
         ] {
             assert!(
                 HibpBreachChecker::with_url(loopback, true).is_ok(),
                 "{loopback}"
             );
         }
+        // The flag frees loopback only for a URL that names it.
         for refused in [
             "http://10.0.0.7/range/",
             "http://mirror.internal.example/range/",
+            "https://[::ffff:127.0.0.1]/range/",
+            "https://[::7f00:1]/range/",
         ] {
             assert!(
                 HibpBreachChecker::with_url(refused, true).is_err(),
@@ -582,8 +629,40 @@ mod tests {
             IpAddr::V6(Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254)),
             v4(100, 100, 100, 200),
             IpAddr::V6(Ipv4Addr::new(100, 100, 100, 200).to_ipv6_mapped()),
+            // The whole fd00:ec2::/32 block (EKS Pod Identity among them).
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x23)),
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0123)),
+            // IPv4-compatible (::/96), SIIT (::ffff:0:0/96) with a refused
+            // IPv4 address, Teredo and site-local.
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe)),
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x7f00, 1)),
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x0a00, 1)),
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0xa9fe, 0xa9fe)),
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0x7f00, 1)),
+            IpAddr::V6(Ipv6Addr::new(
+                0x2001, 0, 0x4136, 0xe378, 0x8000, 0x63bf, 0x3fff, 0xfdd2,
+            )),
+            IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0xfeff, 0, 0, 0, 0, 0, 0, 1)),
+            // Discard-only, and the IETF block with Oracle's metadata.
+            IpAddr::V6(Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 1)),
+            v4(192, 0, 0, 192),
         ] {
             assert!(!allowed(forbidden, true), "{forbidden}");
+        }
+        for mirror in [
+            // SIIT to a private IPv4 address, and global IPv6 next to
+            // Teredo.
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0x0a00, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec3, 0, 0, 0, 0, 0, 1)),
+            // Next to the refused blocks, and shared address space (a mirror
+            // on an overlay network).
+            IpAddr::V6(Ipv6Addr::new(0x0100, 0, 0, 1, 0, 0, 0, 1)),
+            v4(192, 0, 1, 1),
+            v4(100, 64, 0, 1),
+        ] {
+            assert!(allowed(mirror, false), "{mirror}");
         }
         for loopback in [v4(127, 0, 0, 1), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
             assert!(!allowed(loopback, false), "{loopback}");
@@ -615,49 +694,56 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn the_cache_keeps_64_prefixes_for_five_minutes() -> Result<(), AuthError> {
-        let checker = HibpBreachChecker::new()?;
-        let start = Instant::now();
-        let range: Range = Arc::new(HashMap::new());
-        let prefix = |index: usize| {
-            let mut prefix = *b"00000";
-            let digits = format!("{index:05X}");
-            prefix.copy_from_slice(digits.as_bytes());
-            prefix
+    /// A name the resolver refuses never gets a connection, and the reason
+    /// comes back through the client's error.
+    #[tokio::test]
+    async fn the_resolver_refuses_a_name_for_a_refused_address() -> Result<(), AuthError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| misconfigured("no listener"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| misconfigured("no listener"))?
+            .port();
+        let base = Url::parse(&format!("http://localhost:{port}/range/"))
+            .map_err(|_| misconfigured("bad url"))?;
+        let checker = HibpBreachChecker::build(base, false)?;
+        let digest = Zeroizing::new([0x20_u8; 20]);
+        assert_eq!(
+            checker.check(&digest).await,
+            Err(BreachUnavailable::AddressRefused)
+        );
+        let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "a refused name was connected to");
+        Ok(())
+    }
+
+    /// With every lookup place held by a thread still waiting on the system
+    /// resolver, the next name fails at once instead of adding a thread.
+    #[tokio::test]
+    async fn a_resolver_with_every_place_taken_fails_at_once() -> Result<(), AuthError> {
+        let resolver = GuardedResolver {
+            allow_loopback: true,
+            lookups: Arc::new(tokio::sync::Semaphore::new(0)),
         };
-        for (index, millis) in (0..CACHE_PREFIXES).zip(0_u64..) {
-            checker.remember(prefix(index), &range, start + Duration::from_millis(millis));
-        }
-        // The first prefix is used again, so the second is the oldest.
-        assert!(
-            checker
-                .cached(&prefix(0), start + Duration::from_secs(1))
-                .is_some()
-        );
-        checker.remember(
-            prefix(CACHE_PREFIXES),
-            &range,
-            start + Duration::from_secs(2),
-        );
-        assert!(
-            checker
-                .cached(&prefix(1), start + Duration::from_secs(3))
-                .is_none()
-        );
-        assert!(
-            checker
-                .cached(&prefix(0), start + Duration::from_secs(3))
-                .is_some()
-        );
-        assert!(
-            checker
-                .cached(&prefix(CACHE_PREFIXES), start + Duration::from_secs(3))
-                .is_some()
-        );
-        // Five minutes after it was fetched, an answer is fetched again, even
-        // one in use.
-        assert!(checker.cached(&prefix(0), start + CACHE_TTL).is_none());
+        let name: Name = "localhost".parse().map_err(|_| misconfigured("bad name"))?;
+        let refused = resolver.resolve(name).await.err();
+        assert!(matches!(
+            refused
+                .as_deref()
+                .and_then(|error| error.downcast_ref::<Refusal>()),
+            Some(Refusal(BreachUnavailable::Dns))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_name_that_does_not_resolve_is_a_dns_outage() -> Result<(), AuthError> {
+        let base = Url::parse("https://breach-source.invalid/range/")
+            .map_err(|_| misconfigured("bad url"))?;
+        let checker = HibpBreachChecker::build(base, false)?.timeout(Duration::from_secs(5))?;
+        let digest = Zeroizing::new([0x20_u8; 20]);
+        assert_eq!(checker.check(&digest).await, Err(BreachUnavailable::Dns));
         Ok(())
     }
 }

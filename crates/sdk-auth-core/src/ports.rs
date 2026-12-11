@@ -1654,10 +1654,39 @@ pub trait ChallengeStore: Send + Sync {
     ) -> Result<Option<UserId>, AuthError>;
 }
 
-/// A breach source that could not answer: unreachable, too slow, or an
-/// answer that failed validation.
+/// Why a breach source gave no answer. The SDK logs the reason with the
+/// outage warning; it names no host, URL or underlying error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BreachUnavailable;
+#[non_exhaustive]
+pub enum BreachUnavailable {
+    /// The source's name did not resolve.
+    Dns,
+    /// The name resolved to an address the SDK refuses to reach.
+    AddressRefused,
+    /// No connection, or one that broke before the answer ended.
+    Connect,
+    /// An answer whose status was not `200`.
+    Status,
+    /// An answer out of shape: too large, empty or with a malformed line.
+    Shape,
+    /// No answer within the lookup's time.
+    Timeout,
+}
+
+impl BreachUnavailable {
+    /// `dns`, `address_refused`, `connect`, `status`, `shape` or `timeout`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::AddressRefused => "address_refused",
+            Self::Connect => "connect",
+            Self::Status => "status",
+            Self::Shape => "shape",
+            Self::Timeout => "timeout",
+        }
+    }
+}
 
 /// Looks a new password up in a corpus of breached passwords.
 ///
@@ -1699,6 +1728,14 @@ impl BreachCheckMode {
     }
 }
 
+/// Breach lookups one process runs at once. Past it the source is not asked:
+/// [`BreachCheckMode::Api`] accepts the password as during an outage, and
+/// [`BreachCheckMode::Strict`] refuses the request as busy (`POOL_EXHAUSTED`,
+/// retryable). A shared ceiling that refused in `api` would let one network
+/// stop every sign-up; accepting only lets the caller pick a breached
+/// password for its own account.
+pub const BREACH_LOOKUPS_IN_FLIGHT: usize = 32;
+
 /// Breach lookups since the service was built, by outcome.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BreachCheckCounts {
@@ -1708,6 +1745,8 @@ pub struct BreachCheckCounts {
     pub breached: u64,
     /// The source could not answer.
     pub unavailable: u64,
+    /// Not looked up: [`BREACH_LOOKUPS_IN_FLIGHT`] were already running.
+    pub busy: u64,
 }
 
 /// Authentication attempt throttling operations.

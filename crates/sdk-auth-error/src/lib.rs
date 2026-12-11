@@ -281,6 +281,19 @@ impl AuthError {
         )
     }
 
+    /// Creates the refusal, in `strict` mode, of a request that needed a
+    /// breach lookup while the process already ran as many as it allows:
+    /// `POOL_EXHAUSTED`, retryable, answered as busy like a full hashing
+    /// queue.
+    #[must_use]
+    pub const fn breach_check_busy() -> Self {
+        Self::new(
+            ErrorCode::PoolExhausted,
+            "too many password breach lookups are in flight",
+            true,
+        )
+    }
+
     /// Whether this error was made by [`Self::breach_check_unavailable`].
     #[must_use]
     pub fn is_breach_check_unavailable(&self) -> bool {

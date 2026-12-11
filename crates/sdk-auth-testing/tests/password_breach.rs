@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use sdk_auth_core::{
-    AuthConfig, AuthService, AuthenticatorManagementProof, BlockingExecutor, BlockingFuture,
-    BlockingJob, BreachCheckCounts, BreachCheckMode, BreachUnavailable, ChangePasswordRequest,
-    LoginOutcome, LoginRequest, PasswordBreachChecker, RegisterRequest, ResetPasswordRequest,
-    SetPasswordRequest,
+    AuthConfig, AuthService, AuthenticatorManagementProof, BREACH_LOOKUPS_IN_FLIGHT,
+    BlockingExecutor, BlockingFuture, BlockingJob, BreachCheckCounts, BreachCheckMode,
+    BreachUnavailable, ChangePasswordRequest, LoginOutcome, LoginRequest, PasswordBreachChecker,
+    RegisterRequest, ResetPasswordRequest, SetPasswordRequest,
 };
 use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
 use sdk_auth_error::{AuthError, ErrorCode, PasswordRejectedReason};
@@ -55,7 +55,7 @@ impl PasswordBreachChecker for Source {
     async fn check(&self, sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.down.load(Ordering::SeqCst) {
-            return Err(BreachUnavailable);
+            return Err(BreachUnavailable::Connect);
         }
         Ok(**sha1 == self.breached)
     }
@@ -223,6 +223,7 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
             clean: 2,
             breached: 6,
             unavailable: 0,
+            busy: 0,
         })
     );
     Ok(())
@@ -283,6 +284,7 @@ async fn an_outage_follows_the_mode_with_one_warning_per_outage() -> Result<(), 
             clean: 0,
             breached: 0,
             unavailable: 100,
+            busy: 0,
         })
     );
     assert_eq!(sink.outages(), 1);
@@ -300,6 +302,8 @@ async fn an_outage_follows_the_mode_with_one_warning_per_outage() -> Result<(), 
         .map(|logged| String::from_utf8_lossy(&logged).into_owned())
         .unwrap_or_default();
     assert!(!logged.contains(STRONG), "the password leaked");
+    // The warning names the reason, from a closed list.
+    assert!(logged.contains(r#"reason="connect""#), "{logged}");
 
     // Strict refuses with the retryable outage, before hashing.
     let strict = service(
@@ -347,5 +351,110 @@ async fn without_a_source_nothing_is_looked_up() -> Result<(), AuthError> {
     service
         .register(register(RealmId::new(), EMAIL, BREACHED))
         .await?;
+    Ok(())
+}
+
+/// Holds every lookup until released, and counts the ones under way.
+struct Gate {
+    entered: AtomicUsize,
+    open: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl PasswordBreachChecker for Gate {
+    async fn check(&self, _sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let _held = self.open.acquire().await;
+        Ok(false)
+    }
+}
+
+/// Past `BREACH_LOOKUPS_IN_FLIGHT` lookups at once the source is not asked:
+/// `api` accepts the new password as during an outage, `strict` refuses it
+/// as busy without spending the sign-up budget, and both count it apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_set_of_lookups_follows_the_mode() -> Result<(), AuthError> {
+    for mode in [BreachCheckMode::Api, BreachCheckMode::Strict] {
+        let gate = Arc::new(Gate {
+            entered: AtomicUsize::new(0),
+            open: tokio::sync::Semaphore::new(0),
+        });
+        let service = Arc::new(
+            AuthService::builder()
+                .store(Arc::new(MemoryAuthStore::new()))
+                .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+                .token_generator(Arc::new(OsTokenGenerator))
+                .secret_vault(Arc::new(XChaCha20Vault::new(
+                    "breach",
+                    vec![VaultKey::new("breach", SecretBytes::new(vec![0x42; 32]))?],
+                )?))
+                .password_breach_checker(Arc::clone(&gate) as _, mode)
+                .config(AuthConfig::default())
+                .build()?,
+        );
+        let realm = RealmId::new();
+        let mut held = Vec::new();
+        for index in 0..BREACH_LOOKUPS_IN_FLIGHT {
+            let service = Arc::clone(&service);
+            held.push(tokio::spawn(async move {
+                let email = format!("held{index}@example.com");
+                service.register(register(realm, &email, STRONG)).await
+            }));
+        }
+        let started = std::time::Instant::now();
+        while gate.entered.load(Ordering::SeqCst) < BREACH_LOOKUPS_IN_FLIGHT {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let busy = match mode {
+            BreachCheckMode::Api => {
+                service.register(register(realm, EMAIL, STRONG)).await?;
+                1
+            }
+            BreachCheckMode::Strict => {
+                let error = service
+                    .register(register(realm, EMAIL, STRONG))
+                    .await
+                    .err()
+                    .ok_or_else(AuthError::invalid_input)?;
+                assert_eq!(error, AuthError::breach_check_busy());
+                assert!(error.retryable());
+                assert!(!error.is_breach_check_unavailable());
+                // Busy checked nothing, so it does not use up the sign-up
+                // budget.
+                for _ in 0..20 {
+                    let error = service
+                        .register(register(realm, EMAIL, STRONG))
+                        .await
+                        .err()
+                        .ok_or_else(AuthError::invalid_input)?;
+                    assert_eq!(error.code(), ErrorCode::PoolExhausted, "{error:?}");
+                }
+                21
+            }
+        };
+        assert_eq!(
+            gate.entered.load(Ordering::SeqCst),
+            BREACH_LOOKUPS_IN_FLIGHT,
+            "a busy request reached the source"
+        );
+        gate.open.add_permits(BREACH_LOOKUPS_IN_FLIGHT);
+        for task in held {
+            task.await.map_err(|_| AuthError::invalid_input())??;
+        }
+        let counts = service
+            .breach_check_counts()
+            .ok_or_else(AuthError::invalid_input)?;
+        assert_eq!((counts.busy, counts.unavailable), (busy, 0), "{mode:?}");
+        // The places are free again: the next lookup reaches the source.
+        gate.open.add_permits(1);
+        service
+            .register(register(realm, "after@example.com", STRONG))
+            .await?;
+        assert_eq!(
+            gate.entered.load(Ordering::SeqCst),
+            BREACH_LOOKUPS_IN_FLIGHT + 1
+        );
+    }
     Ok(())
 }

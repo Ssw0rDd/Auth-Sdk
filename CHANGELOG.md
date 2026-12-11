@@ -177,18 +177,30 @@ each one below has upgrade steps in
   - A breached password is `password_rejected:compromised`. An outage accepts
     the password in `Api` and is `AuthError::breach_check_unavailable()`
     (retryable `DEPENDENCY_UNAVAILABLE`) in `Strict`. It logs one warning per
-    outage, and a sign-up refused by it does not spend the sign-up budget.
-    `breach_check_counts()` on `AuthService` and `RecoveryService` counts the
-    lookups by outcome.
+    outage, with a closed `reason` (`dns`, `address_refused`, `connect`,
+    `status`, `shape` or `timeout`, carried by `BreachUnavailable`) and never
+    the host, URL or underlying error; a sign-up refused by an outage does not
+    spend the sign-up budget. At most `BREACH_LOOKUPS_IN_FLIGHT` (32) lookups
+    run at once. Past that the source is not asked: `Api` accepts the
+    password as during an outage, and `Strict` refuses the request as busy
+    (`AuthError::breach_check_busy()`, retryable `POOL_EXHAUSTED`, like a full
+    hashing queue) without spending the sign-up budget. A ceiling that refused
+    in `Api` would let one network stop every sign-up. `breach_check_counts()`
+    on `AuthService` and `RecoveryService` counts the lookups by outcome, with
+    `busy` apart from `unavailable`.
   - Feature `breach-check` of `sdk-auth` (default, and on in
     `sdk-auth-server`): `sdk_auth::breach::HibpBreachChecker` for the range
     API or a mirror, with `Add-Padding`, status exactly 200, at most 256 KiB,
     every line checked, padding ignored, a minimum count, one attempt within
-    the timeout, and the last 64 answers kept for five minutes by prefix. The
-    host is resolved and pinned on every lookup; link-local addresses, the
-    cloud metadata addresses `fd00:ec2::254`, `fd20:ce::254` and
-    `100.100.100.200`, unspecified and multicast addresses are refused,
-    loopback only when allowed, and redirects and proxies are not followed.
+    the timeout, and nothing kept between lookups. One client serves every
+    lookup, and its resolver checks every address a name resolves to and
+    connects only to those. Refused: link-local addresses, AWS's
+    `fd00:ec2::/32`, `fd20:ce::254`, `100.100.100.200`, `192.0.0.0/24`,
+    unspecified, multicast, site-local, discard-only, IPv4-compatible and
+    Teredo addresses, and NAT64, 6to4 and SIIT addresses that carry a refused
+    IPv4 address. Loopback needs the flag and a URL that names it
+    (`localhost` or a loopback address); a URL that names it without the flag
+    is `MISCONFIGURED` at build. Redirects and proxies are not followed.
     The kit logs one INFO line at startup with the mode and the source's host.
   - The variables `SDK_AUTH_BREACH_CHECK` (`api`, `strict`, `off`),
     `SDK_AUTH_BREACH_CHECK_URL`,
@@ -196,7 +208,8 @@ each one below has upgrade steps in
     `SDK_AUTH_BREACH_CHECK_TIMEOUT_MS` (500 to 5000, default 1500) and
     `SDK_AUTH_BREACH_CHECK_MIN_COUNT` (1 to 1000, default 1).
   - `sdk-auth-axum`: `503 temporarily_unavailable` with `Retry-After: 5` in
-    `strict` mode when the source does not answer, and
+    `strict` mode when the source does not answer, the busy `503` with
+    `Retry-After: 1` in `strict` mode when every lookup place is taken, and
     `/capabilities.passwordBreachCheck` says whether the kit has a source.
 - `@sdk-auth/browser`: `BrowserAuthError.reason` and the exported
   `PasswordRejectedReason`, filled only from the closed set.
