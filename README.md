@@ -83,7 +83,7 @@ Details: [Architecture](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODE
 
 - **Node.js 22 or later.** `.nvmrc` pins 22 (`nvm use`), and CI runs 24. npm 11.16.0 comes from `packageManager` in `package.json`.
 - **Rust via rustup.** `rust-toolchain.toml` pins 1.97.1, and rustup installs it on the first `cargo` command. The MSRV is 1.94.
-- **OpenSSL: not needed for the steps below.** Only passkeys (WebAuthn) and the default `@sdk-auth/node` build need it. They take OpenSSL 3 development files, or Perl and a C compiler for the vendored build. On Windows, see [Troubleshooting](docs/TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows).
+- **OpenSSL: not needed for the Rust steps below, but needed for the Node backend.** The default `@sdk-auth/node` build (the one your own login page's backend uses) and passkeys link OpenSSL 3. Give them its development files, or build with `--no-default-features` for a backend without passkeys, or compile OpenSSL in with Perl and a C compiler (`--features vendored-openssl`). On Windows, see [Troubleshooting](docs/TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows).
 
 ```bash
 git clone https://github.com/Ssw0rDd/Auth-Sdk.git

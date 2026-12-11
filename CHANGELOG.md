@@ -79,6 +79,11 @@ each one below has upgrade steps in
 
 ### Added
 
+- `examples/headless-login` runs on its own with `npm install` and `npm run dev`
+  (Vite on port 5173, `/auth` proxied to the backend), and
+  `scripts/smoke/clone-to-login.sh` times a fresh clone to a first sign-in the way
+  the guide does it, without OpenSSL (`--no-default-features`), and fails past 15
+  minutes.
 - `SDK_AUTH_ARGON2_MEMORY_KIB`, `SDK_AUTH_ARGON2_ITERATIONS` and
   `SDK_AUTH_ARGON2_PARALLELISM` (all three or none) set the Argon2id cost of new
   hashes for the server and `AuthKitBuilder::from_env`, and `NodeAuthService`

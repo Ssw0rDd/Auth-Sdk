@@ -22,7 +22,7 @@ holds a token: the session is an `HttpOnly` cookie that only the backend reads.
 
 The shortest backend is a Node one, from the same `SDK_AUTH_*` variables that
 `sdk-auth-server` reads (`createSdkAuthFromEnv`, from `@sdk-auth/bff/env`; it
-needs `@sdk-auth/node` installed):
+needs `@sdk-auth/node` installed, see "Before the packages are published" below):
 
 ```js
 import { createServer } from 'node:http'
@@ -41,6 +41,19 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
 A development `.env` for it needs `SDK_AUTH_SQLITE_PATH`, `SDK_AUTH_VAULT_KEY_B64`,
 `SDK_AUTH_REALM_ID`, `SDK_AUTH_PUBLIC_ORIGIN` and the insecure-localhost flag
 below (see [Configuration](../CONFIGURATION.md) for how to generate the keys).
+Generate the keys and load the file with `node --env-file` (Node 22 or later):
+
+```bash
+cat > .env <<EOF
+SDK_AUTH_SQLITE_PATH=./auth.db
+SDK_AUTH_VAULT_KEY_B64=$(openssl rand -base64 32)
+SDK_AUTH_REALM_ID=$(node -e "console.log(crypto.randomUUID())")
+SDK_AUTH_PUBLIC_ORIGIN=http://localhost:5173
+SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1
+EOF
+node --env-file=.env server.mjs
+```
+
 Without `deliverVerification` and `deliverReset`, sign-up and reset answer
 `404`. See the [`@sdk-auth/bff` README](../../packages/bff/README.md#from-the-environment).
 
@@ -54,6 +67,39 @@ example `request.headers.get('x-real-ip')` where the platform sets it). Without
 it the lock covers the whole account, which stays safe but lets one attacker
 lock out the owner. The [README](../../packages/bff/README.md#the-client-address)
 has an example for each.
+
+Through the BFF, starting a passkey sign-in looks the same for an account that
+does not exist and one without a passkey: it answers with a decoy challenge and
+waits at least 75 ms. If you call the native binding directly instead,
+`begin_login` for passkeys answers `invalid_credentials` for those two cases,
+so a caller can tell them apart. Hide it the same way (a decoy and a response
+floor), or keep that call behind the BFF.
+
+**Before the packages are published.**
+
+Nothing is on npm yet. Build the packages in a clone and install them from
+tarballs into your app (the long form is in
+[Getting started](../GETTING_STARTED.md#a-minimal-node-app-development)):
+
+```bash
+# in the clone
+npm ci --ignore-scripts
+npm run build --workspace @sdk-auth/node   # the native binding: about 5 minutes the first time
+npm run build
+mkdir -p tarballs
+for p in packages/bff packages/browser crates/sdk-auth-node; do
+  (cd "$p" && npm pack --pack-destination ../../tarballs)
+done
+# in your app
+npm install ../path/to/tarballs/*.tgz
+```
+
+The native binding links **OpenSSL 3** (passkeys need it), so its development
+files must be installed; on Windows, see
+[building with OpenSSL](../TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows).
+For a backend without passkeys, build it with
+`npm run build --workspace @sdk-auth/node -- --no-default-features`: no OpenSSL
+and no Perl, and the page works the same.
 
 In development, serve the page and proxy `/auth` to the backend from one
 origin. With Vite:

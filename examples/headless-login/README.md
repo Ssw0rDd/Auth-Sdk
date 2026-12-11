@@ -16,11 +16,24 @@ code, unchanged.
 | `src/auth-fetch.ts` | the same calls over plain `fetch`, no dependency |
 | `src/reset-code.ts` | reset by an eight-digit code (needs `auth-fetch.ts`) |
 
-Bundle `src/main.ts` into `main.js` next to `index.html` with any bundler, for
-example `npx esbuild src/main.ts --bundle --format=esm --outfile=main.js`, and
-serve the page on the same origin as the backend's `/auth` routes. For the
+Run it with Vite, which serves the page on <http://localhost:5173> and sends
+`/auth` to a backend on `127.0.0.1:8080` (see `vite.config.mjs`), so both share
+one origin:
+
+```bash
+cd examples/headless-login
+npm install          # Vite only; this folder is outside the repository's workspaces
+npm run dev
+```
+
+Start the backend with `SDK_AUTH_PUBLIC_ORIGIN=http://localhost:5173` and
+`SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1`; the guide has the whole
+`.env`. The page imports `@sdk-auth/browser`: inside this repository it comes from
+the workspace (run `npm ci --ignore-scripts` and `npm run build` at the root); in
+your own project, install it from a tarball until it is published. For the
 fetch-only version, change `src/auth.ts` to re-export `./auth-fetch.js` and
-drop the `@sdk-auth/browser` dependency.
+drop the `@sdk-auth/browser` dependency. With another bundler, point it at
+`src/main.ts`.
 
 The end-to-end suite under `e2e/` builds this page against the repository's
 packages and drives it in Chromium against both backends, with both flavors.

@@ -1,5 +1,5 @@
 // Bundles the host page against the workspace's built packages (their dist).
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
@@ -47,5 +47,7 @@ for (const flavor of ['headless', 'headless-fetch']) {
         : [],
     logLevel: 'warning',
   })
-  copyFileSync(join(example, 'index.html'), join(out, flavor, 'index.html'))
+  // The page loads ./src/main.ts (for Vite); the bundle above is its main.js.
+  const page = readFileSync(join(example, 'index.html'), 'utf8').replace('./src/main.ts', './main.js')
+  writeFileSync(join(out, flavor, 'index.html'), page)
 }

@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# From a clean clone to a first login, the way a new developer does it
+# (docs/guides/your-own-login-page.md), timing every step.
+#
+#   scripts/smoke/clone-to-login.sh [workdir]
+#
+# It clones this repository into <workdir>/repo, builds the packages and the
+# native binding, packs them, installs the tarballs into a fresh app, starts
+# the guide's Node backend and the example page under Vite, then signs up,
+# verifies, signs in, reads the session and signs out through the page's own
+# origin. Nothing is published and nothing is installed outside <workdir>.
+#
+# Environment:
+#   SOURCE        repository to clone (default: the one this script is in)
+#   NATIVE_ARGS   arguments after `--` for the native build
+#                 (default: --no-default-features, so no OpenSSL is needed;
+#                 pass an empty string to build with passkeys)
+#   MAX_SECONDS   fail when the whole run takes longer (default: 900; a cold
+#                 native build alone can take 8 minutes)
+#   KEEP          set to 1 to keep <workdir> (default: removed when it was
+#                 created by this script)
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE="${SOURCE:-$(cd "$here/../.." && pwd)}"
+NATIVE_ARGS="${NATIVE_ARGS---no-default-features}"
+MAX_SECONDS="${MAX_SECONDS:-900}"
+created=0
+if [ $# -ge 1 ]; then
+  work="$1"
+  mkdir -p "$work"
+else
+  work="$(mktemp -d)"
+  created=1
+fi
+work="$(cd "$work" && pwd)"
+pids=()
+steps=()
+started=$SECONDS
+
+cleanup() {
+  for pid in "${pids[@]:-}"; do
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  done
+  if [ "$created" = 1 ] && [ "${KEEP:-0}" != 1 ]; then rm -rf "$work"; fi
+}
+trap cleanup EXIT
+
+step() {
+  local name="$1"
+  shift
+  local from=$SECONDS slug="$(printf "%s" "$name" | tr " /" "--")"
+  echo "== $name"
+  if ! "$@" >"$work/log-${slug}.txt" 2>&1; then
+    echo "FAILED: $name (log: $work/log-${slug}.txt)" >&2
+    tail -n 25 "$work/log-${slug}.txt" >&2
+    exit 1
+  fi
+  steps+=("$name|$((SECONDS - from))")
+}
+
+step "clone" git clone --quiet --no-hardlinks "$SOURCE" "$work/repo"
+cd "$work/repo"
+step "npm ci" npm ci --ignore-scripts
+step "native build" npm run build --workspace @sdk-auth/node -- $NATIVE_ARGS
+step "package build" npm run build
+mkdir -p "$work/tarballs"
+for package in packages/bff packages/browser crates/sdk-auth-node; do
+  step "pack $package" bash -c "cd '$package' && npm pack --pack-destination '$work/tarballs'"
+done
+
+mkdir -p "$work/app"
+cd "$work/app"
+cat >package.json <<'JSON'
+{ "name": "clone-to-login-app", "private": true, "type": "module" }
+JSON
+step "app install" npm install "$work"/tarballs/*.tgz
+cat >server.mjs <<'JS'
+import { createServer } from 'node:http'
+import { createSdkAuthFromEnv } from '@sdk-auth/bff/env'
+
+const auth = await createSdkAuthFromEnv(process.env, {
+  migrate: true,
+  deliverVerification: async ({ email, token }) => { console.log(`verify ${email} #token=${token}`) },
+  deliverReset: async ({ email, token }) => { console.log(`reset ${email} #token=${token}`) },
+})
+const handle = auth.nodeHandler()
+createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res) : void res.writeHead(404).end())).listen(8080, '127.0.0.1')
+console.log('listening')
+JS
+cat >.env <<ENV
+SDK_AUTH_SQLITE_PATH=./auth.db
+SDK_AUTH_VAULT_KEY_B64=$(node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))")
+SDK_AUTH_REALM_ID=$(node -e "console.log(require('node:crypto').randomUUID())")
+SDK_AUTH_PUBLIC_ORIGIN=http://localhost:5173
+SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1
+ENV
+
+# The example, as a developer copies it, with its own Vite.
+cp -r "$work/repo/examples/headless-login" "$work/app/page"
+cd "$work/app/page"
+step "page install" npm install
+
+cd "$work/app"
+node --env-file=.env server.mjs >"$work/backend.log" 2>&1 &
+pids+=("$!")
+cd "$work/app/page"
+node node_modules/vite/bin/vite.js >"$work/vite.log" 2>&1 &
+pids+=("$!")
+
+wait_for() {
+  local url="$1" tries=0
+  until curl -fsS -o /dev/null "$url" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 120 ]; then
+      echo "FAILED: $url did not answer" >&2
+      tail -n 20 "$work/backend.log" "$work/vite.log" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+}
+from=$SECONDS
+wait_for "http://127.0.0.1:8080/auth/csrf"
+wait_for "http://localhost:5173/"
+steps+=("start backend and page|$((SECONDS - from))")
+
+step "first login" node "$here/clone-to-login-drive.mjs" "http://localhost:5173" "$work/backend.log"
+
+total=$((SECONDS - started))
+echo
+printf '%-40s %s\n' "step" "seconds"
+for entry in "${steps[@]}"; do printf '%-40s %s\n' "${entry%|*}" "${entry#*|}"; done
+printf '%-40s %s\n' "TOTAL" "$total"
+if [ "$total" -gt "$MAX_SECONDS" ]; then
+  echo "FAILED: $total s is over the $MAX_SECONDS s limit" >&2
+  exit 1
+fi
