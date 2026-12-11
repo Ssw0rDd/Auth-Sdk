@@ -84,6 +84,11 @@ each one below has upgrade steps in
 
 ### Added
 
+- `examples/server/compose.dev.yaml` runs the server for a page on
+  `http://localhost:5173`: it accepts that origin, sends the delivery webhook
+  to `mail-catcher.mjs` in the same pod (which checks the Standard Webhooks
+  signature and prints the link token), and tags its own image. The server
+  README says where the database can be, and what Git Bash on Windows breaks.
 - `examples/headless-login` runs on its own with `npm install` and `npm run dev`
   (Vite on port 5173, `/auth` proxied to the backend), and
   `scripts/smoke/clone-to-login.sh` times a fresh clone to a first sign-in the way

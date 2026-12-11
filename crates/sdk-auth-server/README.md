@@ -59,6 +59,34 @@ the server refuses plaintext off loopback and reports only
 network namespace; see
 [Database and Redis at startup](../../docs/TROUBLESHOOTING.md#database-and-redis-at-startup).
 
+**Where the database is.** Pick the row that matches your machine:
+
+| Setup | Reaches the database | Reaches the server from your browser |
+|---|---|---|
+| The compose example ([`examples/server`](../../examples/server/README.md)): PostgreSQL and Redis in the same pod | yes, over the pod's own loopback | yes, on the published `127.0.0.1` port |
+| A database with TLS (a managed service, or your own certificate), any container | yes, with certificate checks | yes, on a published port |
+| The binary on the host (`cargo install`, or `cargo build --release`) and PostgreSQL on `127.0.0.1` | yes, with `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST=1` | yes |
+
+On Docker Desktop (Windows, macOS) one more setup does not work: a container
+with a published port and a PostgreSQL on the host. `host.docker.internal` is
+not loopback, so the server refuses plaintext and answers only
+`authentication dependency is unavailable (DEPENDENCY_UNAVAILABLE)`. With
+`--network host` the container does reach `127.0.0.1` on the host (`migrations
+applied`, `healthy`), but your browser cannot reach the server's port. Use one of
+the three rows above.
+
+**Windows with Git Bash.** The shell rewrites any argument that starts with a
+`/`: `docker run ... keygen --out /var/lib/sdk-auth/keys` writes the keys to
+`C:/Program Files/Git/var/lib/sdk-auth/keys` inside the container, and `serve` stops
+with `an SDK-Auth secret file cannot be read (MISCONFIGURED)`. Set
+`MSYS_NO_PATHCONV=1` for the command (or use PowerShell). The `*_FILE` lines that
+a Windows binary prints use backslashes (`C:\keys\...`), which `. ./sdk-auth.env`
+eats: change them to `/` first.
+
+The compose example builds and tags `sdk-auth-server:example`, so each
+`docker compose build` replaces that tag; `compose.dev.yaml` uses
+`sdk-auth-server:example-dev` instead.
+
 The image runs the server and nothing else:
 
 - **Base:** distroless (glibc and CA roots; no shell, no package manager).
@@ -82,6 +110,10 @@ and Redis under Docker Compose.
 
 Exit codes: `0` success, `1` failure (the message names the variable at fault,
 never its value), `2` usage error.
+
+The first `migrate` on an empty database logs `relation "sdk_migrations" already
+exists, skipping`. It is a PostgreSQL notice from `CREATE TABLE IF NOT EXISTS`,
+not an error; `migrations applied` follows.
 
 ## What it serves
 
