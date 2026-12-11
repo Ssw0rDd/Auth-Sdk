@@ -1,5 +1,5 @@
 import { dispatchDelivery, type DeliveryErrorHandler } from './delivery.js'
-import type { PendingFlowStore } from './index.js'
+import type { DeviceMetadata, PendingFlowStore } from './index.js'
 
 const SELECTOR = /^[A-Za-z0-9_-]{32,512}$/u
 const CODE = /^\d{8}$/u
@@ -23,7 +23,8 @@ export interface PasswordResetCodeOptions {
   issue(email: string): Promise<{ email: string; token: string; expiresAt: string } | null>
   /** Runs in the background; the request answers before it finishes. */
   deliver(payload: { email: string; code: string; expiresAt: string }): Promise<void>
-  complete(token: string, password: string): Promise<void>
+  /** `device` carries the network the backend's per-network reset limit needs; pass it on to the reset. */
+  complete(token: string, password: string, device?: DeviceMetadata): Promise<void>
   /**
    * The realm's password rules, with no token or account state. When set, the
    * BFF runs it on every completion before the selector or code is looked at,
@@ -102,7 +103,7 @@ export function createPasswordResetCode(options: PasswordResetCodeOptions) {
         )
       }
     },
-    async complete(selector: string, code: string, password: string): Promise<boolean> {
+    async complete(selector: string, code: string, password: string, device?: DeviceMetadata): Promise<boolean> {
       if (!SELECTOR.test(selector) || !CODE.test(code) || password.length < 1 || password.length > 4096) return false
       return options.store.runExclusive(selector, async () => {
         const record = await options.store.get(selector)
@@ -118,7 +119,7 @@ export function createPasswordResetCode(options: PasswordResetCodeOptions) {
           }
           return false
         }
-        await options.complete(token, password)
+        await options.complete(token, password, device)
         await options.store.delete(selector)
         return true
       })

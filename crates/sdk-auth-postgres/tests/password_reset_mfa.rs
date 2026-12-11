@@ -95,6 +95,7 @@ async fn postgres_reset_locks_user_before_token_and_revalidates() -> Result<(), 
                 realm_id: realm,
                 reset_token: SecretString::new(dispatch.token.expose_secret()),
                 new_password: SecretString::new("a strong concurrent recovery password"),
+                device: Default::default(),
             })
             .await
     });
@@ -270,6 +271,7 @@ async fn exercise_mfa_interleaving(completion_first: bool) -> Result<(), AuthErr
                 realm_id: realm,
                 reset_token: SecretString::new(dispatch.token.expose_secret()),
                 new_password: SecretString::new("a new secure password after serialized recovery"),
+                device: Default::default(),
             })
             .await
     };

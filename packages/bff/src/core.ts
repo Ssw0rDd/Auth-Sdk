@@ -361,7 +361,8 @@ export interface RegistrationBackend {
 export interface PasswordResetBackend {
   /** Always generic; delivery occurs only through the trusted host. */
   request(request: { email: string }): Promise<void>
-  complete(request: { token: string; newPassword: string }): Promise<void>
+  /** `device` feeds the backend's per-network reset limit; pass it through. */
+  complete(request: { token: string; newPassword: string; device?: DeviceMetadata }): Promise<void>
   /**
    * Token-independent rules only (length, pattern, common passwords, host
    * words): it takes no token and reads no token or account state, so its
@@ -373,7 +374,8 @@ export interface PasswordResetBackend {
 
 export interface PasswordResetCodeBackend {
   request(selector: string, email: string): Promise<void>
-  complete(selector: string, code: string, password: string): Promise<boolean>
+  /** `device` feeds the backend's per-network reset limit; pass it through. */
+  complete(selector: string, code: string, password: string, device?: DeviceMetadata): Promise<boolean>
   /**
    * Token-independent rules only, like `PasswordResetBackend.checkPassword`.
    * Runs on every completion, before any store read, so its answer never
@@ -1728,6 +1730,8 @@ export async function dropLocalAccessAfterCredentialReset(
   request: Request,
   response: Response,
 ): Promise<void> {
+  // A session cookie, even an expired one, shows this browser held a session the core just ended:
+  // clearing then errs to the safe side. With no cookie nothing of this browser ended, so no header.
   const sessionId = readCookie(request, config.cookieNames.session)
   if (sessionId !== null && TOKEN_PATTERN.test(sessionId)) {
     try {

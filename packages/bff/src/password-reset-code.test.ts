@@ -29,6 +29,16 @@ describe('password reset code', () => {
     expect(f.complete).toHaveBeenCalledOnce()
   })
 
+  it('hands the device to the reset, and nothing when the request had none', async () => {
+    const f = fixture()
+    const device = { networkHash: 'n'.repeat(24) }
+    await f.service.request(selector, 'user@example.test')
+    expect(await f.service.complete(selector, f.code(), 'new-password', device)).toBe(true)
+    await f.service.request(selector, 'user@example.test')
+    expect(await f.service.complete(selector, f.code(), 'new-password')).toBe(true)
+    expect(f.complete.mock.calls).toEqual([['secret-token', 'new-password', device], ['secret-token', 'new-password', undefined]])
+  })
+
   it('limits guesses and rejects a code after five failed attempts', async () => {
     const f = fixture()
     await f.service.request(selector, 'user@example.test')

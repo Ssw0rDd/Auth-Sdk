@@ -378,7 +378,7 @@ describe('password reset code endpoints', () => {
     const result = await handle(post('/auth/password/reset/code/complete', { code: '12345678', newPassword: 'password' },
       issued.token, `${issued.cookie}; __Host-ska-reset-code=${selector}`))
     expect(result.status).toBe(204)
-    expect(reset.complete).toHaveBeenCalledWith(selector, '12345678', 'password')
+    expect(reset.complete).toHaveBeenCalledWith(selector, '12345678', 'password', undefined)
     expect(result.headers.get('set-cookie')).toContain('__Host-ska-reset-code=;')
     reset.request.mockRejectedValueOnce(new Error('delivery failed'))
     const failedDelivery = await handle(post('/auth/password/reset/code/request', { email: 'user@example.com' },

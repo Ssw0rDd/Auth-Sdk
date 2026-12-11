@@ -12,6 +12,10 @@ each one below has upgrade steps in
 
 ### Breaking
 
+- `ResetPasswordRequest` (Rust) has a new `device: DeviceContext` field; set it
+  to `DeviceContext::default()` to keep the old behaviour, which has no
+  per-network limit. `NodeAuthService.resetPassword` takes an optional fourth
+  argument, `device`.
 - `@sdk-auth/bff`: `observe`'s `operation` is the route model, not the raw
   path: `POST /auth/password`, and `GET /auth/oauth/{provider}/callback` for any
   provider name. A path or method the BFF does not serve is `unmatched`, so the
@@ -296,6 +300,18 @@ each one below has upgrade steps in
 
 ### Security
 
+- Completing a password reset by link spends a per-network budget before the
+  breach source and the hash are asked, whatever the token: 30 per hour from
+  one network (the `signup_network_attempts` policy, its own `reset:net:` key),
+  then `RATE_LIMITED` with no lookup and no hash. Before, any well-formed token,
+  even an unknown one, cost a breach lookup and an Argon2 run, so one address
+  could fill the hashing slots and turn every login into a 503. A breach source
+  that cannot answer, or a busy hash, gives the attempt back. The limit needs
+  the network fingerprint: pass it in `ResetPasswordRequest::device` (the
+  browser routes and the server already do; in Node, `resetPassword`'s new
+  `device` argument). Changing and setting a password now ask the breach source
+  only after the current password, or the proof, has been checked, so a wrong
+  guess no longer costs a lookup.
 - A stored Argon2 hash that declares t above 64, memory above 4 GiB or p above
   64 is treated as a wrong password (with a warning, on the timing path of an
   unknown account) instead of being run: a row written straight into the

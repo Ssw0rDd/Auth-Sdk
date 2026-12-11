@@ -169,7 +169,8 @@ async function typescript(mailbox: Mailbox, options: StartOptions): Promise<Targ
           : { email: challenge.recipientEmail, token: challenge.token, expiresAt: challenge.expiresAt }
       },
       deliver: async ({ email, code }) => mailbox.deliver({ type: 'password_reset_code', recipient: email, token: code }),
-      complete: (token, newPassword) => resetBackend.complete({ token, newPassword }),
+      complete: (token, newPassword, device) =>
+        resetBackend.complete({ token, newPassword, ...(device === undefined ? {} : { device }) }),
       // The native policy pre-check, through the same adapter a host uses.
       checkPassword: (request) => resetBackend.checkPassword!(request),
       now: () => Date.now() + skew,

@@ -2671,18 +2671,22 @@ impl NodeAuthService {
     }
 
     /// Replaces a password and revokes sessions and trusted-device grants.
+    ///
+    /// `device.networkHash` feeds the per-network reset limit.
     #[napi]
     pub async fn reset_password(
         &self,
         realm_id: String,
         reset_token: String,
         new_password: String,
+        device: Option<NodeDeviceContext>,
     ) -> Result<()> {
         self.auth()
             .reset_password(ResetPasswordRequest {
                 realm_id: parse_realm(&realm_id)?,
                 reset_token: SecretString::new(reset_token),
                 new_password: SecretString::new(new_password),
+                device: device.map_or_else(DeviceContext::default, node_device),
             })
             .await
             .map_err(node_error)

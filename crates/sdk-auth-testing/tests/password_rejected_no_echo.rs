@@ -123,6 +123,7 @@ async fn a_refusal_names_the_reason_and_nothing_it_matched() -> Result<(), AuthE
             realm_id: realm,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new(in_context),
+            device: Default::default(),
         })
         .await
         .err()

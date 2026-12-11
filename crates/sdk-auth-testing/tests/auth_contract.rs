@@ -331,6 +331,7 @@ pub async fn exercise_password_reset_retires_email_otp(
             realm_id,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new("new correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     let retired = service
@@ -424,6 +425,7 @@ pub async fn exercise_session_revocation_race(store: Arc<dyn AuthStore>) -> Resu
                         realm_id,
                         reset_token: SecretString::new(reset.token.expose_secret()),
                         new_password: SecretString::new("new correct horse battery staple"),
+                        device: Default::default(),
                     }),
                     service.revoke_all_sessions(realm_id, &everywhere),
                     service.refresh(refresh(&second)),
@@ -636,6 +638,7 @@ pub async fn exercise_password_reset_races_email_otp(
                 realm_id,
                 reset_token: SecretString::new(reset_token),
                 new_password: SecretString::new("new correct horse battery staple"),
+                device: Default::default(),
             }),
         )
     })
@@ -1102,6 +1105,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
             realm_id,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new("new correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     let post_reset_challenge = second_factor(
@@ -1497,6 +1501,7 @@ pub async fn exercise_reset_closes_pending_mfa(
         realm_id,
         reset_token: SecretString::new(token),
         new_password: SecretString::new(new),
+        device: Default::default(),
     };
     // Rejected tokens must not erase a valid pending challenge or enrollment.
     for request in [
@@ -1782,6 +1787,7 @@ pub async fn exercise_password_rejected_order(store: Arc<dyn AuthStore>) -> Resu
         realm_id: realm,
         reset_token: SecretString::new(token),
         new_password: SecretString::new(password),
+        device: Default::default(),
     };
     for token in [live, "unknown-reset"] {
         assert_eq!(
@@ -1917,7 +1923,8 @@ async fn exercise_password_change(store: Arc<dyn AuthStore>) -> Result<(), AuthE
             .reset_password(ResetPasswordRequest {
                 realm_id: realm,
                 reset_token: SecretString::new(reset.token.expose_secret()),
-                new_password: SecretString::new(old)
+                new_password: SecretString::new(old),
+                device: Default::default(),
             })
             .await
             .is_err()
@@ -2185,6 +2192,7 @@ pub async fn exercise_reissue_keeps_stored_recipient(
                 realm_id,
                 reset_token: SecretString::new(retired_reset),
                 new_password: SecretString::new("another sufficiently long passphrase"),
+                device: Default::default(),
             })
             .await
             .err()
@@ -2196,6 +2204,7 @@ pub async fn exercise_reissue_keeps_stored_recipient(
             realm_id,
             reset_token: SecretString::new(replacement_reset.token.expose_secret()),
             new_password: SecretString::new("another sufficiently long passphrase"),
+            device: Default::default(),
         })
         .await?;
     Ok(())
@@ -2685,6 +2694,7 @@ async fn password_reset_revokes_sessions_and_is_single_use() -> Result<(), AuthE
             realm_id,
             reset_token: SecretString::new(reset_token.clone()),
             new_password: SecretString::new("a different secure passphrase"),
+            device: Default::default(),
         })
         .await?;
     let old_session = service
@@ -2699,6 +2709,7 @@ async fn password_reset_revokes_sessions_and_is_single_use() -> Result<(), AuthE
             realm_id,
             reset_token: SecretString::new(reset_token),
             new_password: SecretString::new("another different passphrase"),
+            device: Default::default(),
         })
         .await;
     assert_eq!(
@@ -2775,6 +2786,7 @@ async fn legacy_import_preserves_uuid_but_requires_verification_and_password_res
             realm_id,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     let authenticated = authenticated(

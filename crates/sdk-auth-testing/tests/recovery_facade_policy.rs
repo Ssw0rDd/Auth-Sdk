@@ -81,6 +81,7 @@ async fn reset_password_through_the_facade_refuses_a_short_password_and_keeps_th
             realm_id: realm,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new("Xk3-9Tq#mZw"),
+            device: Default::default(),
         })
         .await
         .err()
@@ -95,6 +96,7 @@ async fn reset_password_through_the_facade_refuses_a_short_password_and_keeps_th
             realm_id: realm,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new("Quartz-Harbor-Violet-1284"),
+            device: Default::default(),
         })
         .await
 }

@@ -988,7 +988,7 @@ export interface NodePasswordResetServiceLike {
     realmId: string,
     email: string,
   ): Promise<{ recipientEmail: string; token: string; expiresAt: string } | null>
-  resetPassword(realmId: string, resetToken: string, newPassword: string): Promise<void>
+  resetPassword(realmId: string, resetToken: string, newPassword: string, device?: DeviceMetadata): Promise<void>
   /** The native policy pre-check; a reset passes `null`, its account is known only from the token. */
   checkPassword?(realmId: string, email: string | null, password: string): Promise<void>
 }
@@ -1028,7 +1028,7 @@ export function createNodePasswordResetBackend(
     },
     async complete(request) {
       await translateNativeError(() =>
-        options.service.resetPassword(options.realmId, request.token, request.newPassword),
+        options.service.resetPassword(options.realmId, request.token, request.newPassword, request.device),
       )
     },
   }

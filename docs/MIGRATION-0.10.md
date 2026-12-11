@@ -280,3 +280,22 @@ Tetos: 1 GiB (1048576 KiB), 10 passadas e de 1 a 8 lanes (p).
   parecido (19456 × 2 e 12288 × 3 ficam próximas) ou troque fora do horário de
   pico. Um piso de tempo nas falhas do login, previsto para a 0.11, fecha essa
   janela.
+
+## Limite por rede na conclusão do reset de senha
+
+`ResetPasswordRequest` (Rust) ganhou o campo `device: DeviceContext`, e
+`NodeAuthService.resetPassword` aceita `device` como quarto argumento
+(opcional). A conclusão do reset passou a gastar `reset:net:{rede}` (30 por
+hora, a política `signup_network_attempts`) antes de consultar a fonte de
+vazamentos e de gerar o hash, seja qual for o token.
+
+- **Quem usa as rotas do navegador, o servidor ou o BFF:** nada a fazer; eles já
+  enviam a impressão digital da rede.
+- **Quem chama `reset_password` direto em Rust:** preencha `device` (use
+  `DeviceContext::default()` para manter o comportamento antigo, que fica sem o
+  limite por rede). Passe a impressão digital da rede, calculada com chave
+  própria, para ter o limite.
+- **Troca e definição de senha:** a fonte de vazamentos passou a ser consultada
+  depois da prova (senha atual e segundo fator, ou a prova de autenticador).
+  Um palpite errado da senha atual não gera mais consulta. Uma senha vazada
+  continua recusada com `compromised` quando a prova está certa.

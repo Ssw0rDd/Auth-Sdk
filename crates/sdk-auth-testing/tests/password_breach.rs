@@ -166,7 +166,8 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
     let access = signed_in.tokens.access_token.expose_secret().to_owned();
     let hashed = hashes.count();
 
-    // Change: before the current password is verified, which hashes.
+    // Change: after the current password is proven (so a wrong guess asks
+    // the source nothing) and before the new hash.
     let change = service
         .change_password(ChangePasswordRequest {
             realm_id: realm,
@@ -177,7 +178,13 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
         })
         .await;
     assert_eq!(reason(change), Some(PasswordRejectedReason::Compromised));
-    // Set: before the proof is verified.
+    // The one run through the queue is the proof of the current password.
+    let verified = hashes.count();
+    assert_eq!(verified, hashed + 1);
+    let hashed = verified;
+    // Set: after the proof. An account with a password cannot set one, so
+    // the proof is refused first and the source is not asked at all.
+    let looked_up = source.calls();
     let set = service
         .set_password(SetPasswordRequest {
             realm_id: realm,
@@ -188,7 +195,8 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
             },
         })
         .await;
-    assert_eq!(reason(set), Some(PasswordRejectedReason::Compromised));
+    assert_eq!(reason(set), None);
+    assert_eq!(source.calls(), looked_up);
     assert_eq!(hashes.count(), hashed);
 
     // Reset: a live and an unknown token get the same refusal, and the live
@@ -201,6 +209,7 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
         realm_id: realm,
         reset_token: SecretString::new(token),
         new_password: SecretString::new(password),
+        device: DeviceContext::default(),
     };
     for token in [reset.token.expose_secret(), "unknown-reset"] {
         assert_eq!(
@@ -221,7 +230,7 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
         service.breach_check_counts(),
         Some(BreachCheckCounts {
             clean: 2,
-            breached: 6,
+            breached: 5,
             unavailable: 0,
             busy: 0,
         })

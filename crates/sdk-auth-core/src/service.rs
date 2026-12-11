@@ -2688,9 +2688,10 @@ impl AuthService {
             .validate_access(request.realm_id, &request.access_token)
             .await?;
         self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
-        self.check_breach(&request.new_password).await?;
         self.verify_authenticator_management(&validated, &request.proof, &self.config)
             .await?;
+        // After the proof: a caller who cannot prove anything gets no lookup.
+        self.check_breach(&request.new_password).await?;
         let now = self.clock.now();
         let set = self
             .store
@@ -2884,7 +2885,8 @@ impl AuthService {
             .validate_access(request.realm_id, &request.access_token)
             .await?;
         self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
-        self.check_breach(&request.new_password).await?;
+        // The source is asked only after the current password and the second
+        // factor are proven: `reauth:{user}` limits the wrong guesses first.
         let expected = self
             .verify_current_password(&validated, &request.current_password)
             .await?;
@@ -2901,6 +2903,7 @@ impl AuthService {
             (false, Some(_)) => return Err(AuthError::invalid_input()),
             (false, None) => {}
         }
+        self.check_breach(&request.new_password).await?;
         let now = self.clock.now();
         let changed = self
             .store
@@ -2935,10 +2938,33 @@ impl AuthService {
     /// usable. The breach source runs for any token, so a breached password
     /// gets the same answer with a live and an unknown one. Routes that check
     /// a reset code before calling here rely on the same order.
+    ///
+    /// A network that sends a fingerprint spends `reset:net:{network}` of
+    /// `AuthConfig::signup_network_attempts` for every call, whatever the
+    /// token, before the breach source and the hash are asked; without a
+    /// fingerprint there is no per-network limit.
     #[tracing::instrument(name = "sdk_auth.reset_password", skip_all)]
     pub async fn reset_password(&self, request: ResetPasswordRequest) -> Result<(), AuthError> {
         self.check_new_password(None, &request.new_password)?;
+        let device = self.validate_external_device(request.device)?;
         let now = self.clock.now();
+        let network = device
+            .network_hash
+            .as_deref()
+            .map(|network| format!("reset:net:{network}"));
+        let keys: Vec<AttemptKey<'_>> = network
+            .iter()
+            .map(|subject| AttemptKey {
+                subject,
+                policy: self.config.signup_network_attempts,
+            })
+            .collect();
+        if !keys.is_empty() {
+            let decision = self.record_keys(request.realm_id, &keys, now).await?;
+            if matches!(decision, AttemptDecision::BlockedUntil(_)) {
+                return Err(rate_limited());
+            }
+        }
         let digest = digest_token_text(&request.reset_token);
         let owner = self
             .store
@@ -2951,8 +2977,20 @@ impl AuthService {
                 self.check_new_password(Some(stored.user.email.as_str()), &request.new_password)?;
             }
         }
-        self.check_breach(&request.new_password).await?;
-        let hash = self.hash_password(&request.new_password).await?;
+        // A source that could not answer, or a lookup refused as busy, checked
+        // nothing, so the attempt is released, as for sign-up.
+        let breach = self.check_breach(&request.new_password).await;
+        if let Err(error) = &breach
+            && (error.is_breach_check_unavailable() || error.code() == ErrorCode::PoolExhausted)
+            && let Err(release) = self.release_keys(request.realm_id, &keys, now).await
+        {
+            tracing::warn!(code = ?release.code(), "attempt release failed after a breach outage");
+        }
+        breach?;
+        let hashed = self.hash_password(&request.new_password).await;
+        let hash = self
+            .unless_hashing_busy(request.realm_id, &keys, now, hashed)
+            .await?;
         let outcome = self
             .store
             .reset_password(

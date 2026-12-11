@@ -202,7 +202,8 @@ export async function completePasswordResetCode(config: ResolvedConfig, request:
   const breached = await breachResponse(config, request, password)
   if (breached !== null) return breached
   try {
-    if (!(await config.passwordResetCode.complete(selector, code, password))) return problem(400, 'reset_failed')
+    const device = await requestDevice(config, request)
+    if (!(await config.passwordResetCode.complete(selector, code, password, device))) return problem(400, 'reset_failed')
   } catch (error) {
     if (error instanceof RateLimitedError) return rateLimited(error)
     // The core checks the password before consuming the token: the record keeps
@@ -234,7 +235,8 @@ export async function completePasswordReset(config: ResolvedConfig, request: Req
       : () => config.passwordReset!.checkPassword!({ newPassword }))
   if (breached !== null) return breached
   try {
-    await config.passwordReset.complete({ token, newPassword })
+    const device = await requestDevice(config, request)
+    await config.passwordReset.complete({ token, newPassword, ...(device === undefined ? {} : { device }) })
   } catch (error) {
     if (error instanceof RateLimitedError) return rateLimited(error)
     // The core checks the new password before consuming the token, so a

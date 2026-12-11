@@ -786,6 +786,21 @@ describe('Node adapters', () => {
   })
 })
 
+describe('password reset by link', () => {
+  it('hands the device to the native reset, so its per-network limit has a network', async () => {
+    const resetPassword = vi.fn(async (..._args: unknown[]) => {})
+    const reset = createNodePasswordResetBackend({
+      realmId: 'realm-1',
+      service: { requestPasswordResetDelivery: vi.fn(), resetPassword },
+      deliverReset: async () => {},
+    })
+    const device = { networkHash: 'n'.repeat(24), userAgent: 'agent' }
+    await reset.complete({ token: 'a'.repeat(43), newPassword: 'a-long-new-password', device })
+    await reset.complete({ token: 'a'.repeat(43), newPassword: 'a-long-new-password' })
+    expect(resetPassword.mock.calls.map((call) => call[3])).toEqual([device, undefined])
+  })
+})
+
 describe('background delivery', () => {
   it('answers before a slow delivery finishes and reports failures without rejecting', async () => {
     let release = () => {}

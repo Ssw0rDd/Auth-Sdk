@@ -238,8 +238,12 @@ export declare class NodeAuthService {
    * whole policy again.
    */
   checkPassword(realmId: string, email: string | undefined | null, password: string): Promise<void>
-  /** Replaces a password and revokes sessions and trusted-device grants. */
-  resetPassword(realmId: string, resetToken: string, newPassword: string): Promise<void>
+  /**
+   * Replaces a password and revokes sessions and trusted-device grants.
+   *
+   * `device.networkHash` feeds the per-network reset limit.
+   */
+  resetPassword(realmId: string, resetToken: string, newPassword: string, device?: NodeDeviceContext | undefined | null): Promise<void>
   /** Performs one-time IAM bootstrap with fresh password and MFA proof. */
   bootstrapIam(admin: NodeIamAdminProof): Promise<void>
   /**

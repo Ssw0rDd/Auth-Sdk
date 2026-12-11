@@ -227,6 +227,7 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
         realm_id: state.config.realm_id,
         reset_token: SecretString::new(token),
         new_password: SecretString::new(new_password),
+        device: state.device(&parts),
     };
     if let Err(error) = state.kit.recovery().reset_password(request).await {
         return match failure(&error) {
