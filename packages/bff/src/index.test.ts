@@ -3665,22 +3665,26 @@ describe('abuse guards', () => {
       expect((await signUp({})).signals).toBeUndefined()
     })
 
-    it('tells a full lookup queue (busy) from a source that is down (unavailable)', async () => {
+    it('tells a full process (busy) from a source that is down (unavailable)', async () => {
       let open: () => void = () => {}
       const blocked = new Promise<void>((resolve) => { open = resolve })
       const events: AuthBffObservation[] = []
       const handle = minimalBff({
         registration: registration(),
         passwordBreach: { checker: { isBreached: async () => { await blocked; return false } }, onUnavailable: 'reject' },
-        device: async () => ({ networkHash: 'n'.padEnd(24, 'x') }),
+        device: async (request) => ({ networkHash: (request.headers.get('x-net') ?? 'n').padEnd(24, 'x') }),
         observe: (event) => { events.push(event) },
       })
       const issued = await csrf(handle)
-      const attempt = () => handle(post('/auth/register', { email: 'a@example.com', password: 'password123' }, issued.token, issued.cookie))
-      const held = Array.from({ length: 4 }, attempt)
+      const attempt = (net: string) => handle(post('/auth/register', { email: 'a@example.com', password: 'password123' }, issued.token, issued.cookie, { 'x-net': net }))
+      // 32 places taken, four per network: the next network finds none.
+      const held = Array.from({ length: 32 }, (_, index) => attempt(`net-${Math.floor(index / 4)}`))
       await new Promise((resolve) => setTimeout(resolve, 20))
-      expect((await attempt()).status).toBe(503)
+      expect((await attempt('net-9')).status).toBe(503)
       expect(events.at(-1)?.signals).toEqual([{ name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'busy' }])
+      // A fifth from a network that already holds four is that network's limit, not "busy".
+      expect((await attempt('net-0')).status).toBe(429)
+      expect(events.at(-1)?.signals).toBeUndefined()
       open()
       await Promise.all(held)
     })
@@ -4751,8 +4755,9 @@ describe('what the breach source is shown', () => {
   }
   async function setup(isBreached: (password: string) => Promise<boolean>, extra: object = {}) {
     let lookups = 0
+    const accounts = registration()
     const handle = minimalBff({
-      registration: registration(),
+      registration: accounts,
       passwordBreach: { checker: { isBreached: async (password) => (lookups += 1, isBreached(password)) }, ...extra },
       device: async (request) => networkOf(request),
       genericResponseFloorMs: 0,
@@ -4760,7 +4765,7 @@ describe('what the breach source is shown', () => {
     const issued = await csrf(handle)
     const signUp = (net?: string) => handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
       issued.token, issued.cookie, net === undefined ? {} : { 'x-net': net }))
-    return { signUp, lookups: () => lookups }
+    return { signUp, lookups: () => lookups, registered: () => accounts.register.mock.calls.length }
   }
   const held = () => {
     let open: () => void = () => {}
@@ -4791,17 +4796,17 @@ describe('what the breach source is shown', () => {
     expect((await signUp('net-b')).status).toBe(204)
   })
 
-  it('reserves the lookup before it starts: a burst from one network makes at most four', async () => {
+  it('reserves the lookup before it starts: eight at once from one network are four refusals and four 429s, none registered', async () => {
     const { gate, open } = held()
-    const { signUp, lookups } = await setup(async () => { await gate; return true })
-    const burst = Array.from({ length: 12 }, () => signUp('net-a'))
+    const { signUp, lookups, registered } = await setup(async () => { await gate; return true })
+    const burst = Array.from({ length: 8 }, () => signUp('net-a'))
     await settle()
     expect(lookups()).toBe(4)
     open()
     const statuses = (await Promise.all(burst)).map((response) => response.status).sort()
-    // Four were looked up and refused; the rest found no place and went on unchecked (allow).
-    expect(statuses.filter((status) => status === 400)).toHaveLength(4)
-    expect(lookups()).toBe(4)
+    // The excess of one's own network is a limit under `allow` too, not a pass.
+    expect(statuses).toEqual([400, 400, 400, 400, 429, 429, 429, 429])
+    expect([lookups(), registered()]).toEqual([4, 0])
   })
 
   it('opens again an hour later, and keeps no memory of what it was told before', async () => {
@@ -4843,8 +4848,8 @@ describe('what the breach source is shown', () => {
     const first = Array.from({ length: 4 }, () => signUp('net-a'))
     await settle()
     expect(lookups()).toBe(4)
-    const busy = await signUp('net-a')
-    expect([busy.status, busy.headers.get('retry-after')]).toEqual([503, '5'])
+    const over = await signUp('net-a')
+    expect([over.status, over.headers.get('retry-after')]).toEqual([429, '1'])
     expect(lookups()).toBe(4)
     const other = signUp('net-b')
     await settle()
@@ -4876,6 +4881,27 @@ describe('what the breach source is shown', () => {
     await Promise.all(crowd)
   })
 
+  it('keeps the order by age when an expired entry comes back, so a blocked network is not evicted first', async () => {
+    const { resolveGuards } = await import('./guards.js')
+    const budget = resolveGuards(undefined, { checker: { isBreached: async () => true } }).breach!.budget
+    const refuse = (network: string) => { budget.enter(network).done(true) }
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      refuse('net-a')
+      vi.setSystemTime(Date.now() + 1_800_000)
+      for (let index = 0; index < 9_990; index += 1) refuse(`other-${index}`)
+      vi.setSystemTime(Date.now() + 1_800_001)
+      // net-a has expired and returns; it spends its five refusals and is blocked.
+      for (let attempt = 0; attempt < 5; attempt += 1) refuse('net-a')
+      expect(budget.enter('net-a').wait).toBeGreaterThan(0)
+      // Fresh networks fill the map and then evict the oldest ones, which are not net-a.
+      for (let index = 0; index < 12; index += 1) refuse(`new-${index}`)
+      expect(budget.enter('net-a').wait).toBeGreaterThan(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('counts a checker that never answers as down after 5 seconds, and frees its place', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     try {
@@ -4884,7 +4910,7 @@ describe('what the breach source is shown', () => {
       const hanging = Array.from({ length: 4 }, () => signUp('net-a'))
       await vi.advanceTimersByTimeAsync(10)
       expect(lookups()).toBe(4)
-      expect((await signUp('net-a')).status).toBe(503)
+      expect((await signUp('net-a')).status).toBe(429)
       await vi.advanceTimersByTimeAsync(5_000)
       expect((await Promise.all(hanging)).map((response) => response.status)).toEqual([503, 503, 503, 503])
       stuck = false

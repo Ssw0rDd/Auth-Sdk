@@ -71,8 +71,9 @@ each one below has upgrade steps in
   counts toward 20 per network and hour, reserved before it starts (in memory,
   per process); after that, `429 rate_limited` with `Retry-After` and no lookup.
   At most 4 lookups per network and 32 in all run at once, so one network cannot
-  hold every place; a lookup with no place follows `onUnavailable` (`allow` goes
-  on unchecked, `reject` answers `503` with `Retry-After: 5`) and the `busy`
+  hold every place; a fifth at once from one network is `429` under any policy,
+  and when the 32 are taken the lookup follows `onUnavailable` (`allow` goes on
+  unchecked, `reject` answers `503` with `Retry-After: 5`) and the `busy`
   signal. A checker that does not answer in 5 seconds counts as down and frees
   its place. A request whose network is unknown has no hourly limit. Nothing is
   cached, so no answer depends on an earlier lookup.

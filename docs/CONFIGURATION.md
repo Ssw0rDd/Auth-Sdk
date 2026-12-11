@@ -209,10 +209,13 @@ before the lookup starts so a burst cannot pass the limit. With either budget
 spent the BFF answers `429 rate_limited` with `Retry-After` before it asks the
 source, so a password that is not breached cannot keep asking the source after
 the native budget says 429. At most 4 lookups per network and 32 per process run
-at once, so one network cannot take every place (networks that cannot be told
-apart share one entry, so only the 32 apply to them). A lookup with no place follows
-`onUnavailable` like a source that is down: `allow` goes on unchecked (and the
-`busy` signal says so), `reject` answers `503` with `Retry-After: 5`. A checker
+at once, so one network cannot take every place. A fifth at once from one
+network is that network's own excess: `429 rate_limited` with `Retry-After: 1`,
+under any policy, and not a lookup that goes unchecked. Networks that cannot be
+told apart share one entry, so only the 32 apply to them. When the 32 are taken
+the lookup follows `onUnavailable` like a source that is down: `allow` goes on
+unchecked (and the `busy` signal says so), `reject` answers `503` with
+`Retry-After: 5`. A checker
 that does not answer in 5 seconds counts as down and frees its place. The limits
 live in memory, per process and per replica, and nothing is cached: an answer
 that came faster for a password someone else tried would be a timing oracle. The

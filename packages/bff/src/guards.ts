@@ -172,14 +172,16 @@ export function hibpBreachChecker(options: HibpOptions = {}): PasswordBreachChec
  * What one process lets the breach source see, so the BFF is no open proxy to
  * it. Per network and hour: 20 lookups (any result, counted when they start)
  * and 5 refusals as breached. In flight: 4 per network and 32 in all, so one
- * network cannot hold every place. Networks that cannot be told apart share one
- * entry with no hourly limit and no limit of 4: only the 32 apply to them. Nothing is cached: a cache would answer
- * faster for a password someone else tried.
+ * network cannot hold every place. A fifth at once from one network is its own
+ * excess: it waits (`wait` 1, a 429), whatever the policy. `busy` means only that
+ * the 32 are taken. Networks that cannot be told apart share one entry with no
+ * hourly limit and no limit of 4: only the 32 apply to them. Nothing is cached: a
+ * cache would answer faster for a password someone else tried.
  */
 export interface BreachBudget {
   /**
    * Asks for a lookup. `wait` is the seconds until this network may look up
-   * again (0 when it may); `busy` means no place is free. Otherwise call `done`
+   * again (0 when it may); `busy` means the process has no place free. Otherwise call `done`
    * once the lookup ends, with whether the password was refused as breached.
    * An unknown network has no hourly limit, only the places in flight.
    */
@@ -195,7 +197,8 @@ function breachBudget(): BreachBudget {
       const now = Date.now()
       const key = network ?? ''
       let net = nets.get(key)
-      if (net !== undefined && net.until <= now) net = undefined
+      // An expired entry leaves the map first: renewed in place it would keep its old place in the order.
+      if (net !== undefined && net.until <= now) { nets.delete(key); net = undefined }
       if (net === undefined) {
         // Bounded: the oldest entry makes room.
         if (nets.size >= 10_000) nets.delete(nets.keys().next().value as string)
@@ -205,7 +208,10 @@ function breachBudget(): BreachBudget {
       if (key !== '' && (net.refusals >= 5 || net.lookups >= 20)) {
         return { wait: Math.ceil((net.until - now) / 1000), busy: false, done: none }
       }
-      if ((key !== '' && net.flying >= 4) || flying >= 32) return { wait: 0, busy: true, done: none }
+      // More than four at once from one network is that network's own excess: a limit, whatever the policy.
+      if (key !== '' && net.flying >= 4) return { wait: 1, busy: false, done: none }
+      // The process is full: the policy for a source that is down decides.
+      if (flying >= 32) return { wait: 0, busy: true, done: none }
       const taken = net
       taken.flying += 1
       taken.lookups += 1
