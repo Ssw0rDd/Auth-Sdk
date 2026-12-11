@@ -45,9 +45,17 @@ function deliver(email, token, type = 'email_verification') {
 const cleanups = []
 let authHandler
 
+// A test may say which network it comes from with `x-e2e-client`; without it, the TCP peer.
+// This host stands in for the outermost proxy, so the header is honoured here and nowhere else.
+const testClient = (req) => {
+  const given = req.headers['x-e2e-client']
+  return typeof given === 'string' && given !== '' ? given : req.socket.remoteAddress
+}
+const networkKey = randomBytes(32)
+
 if (target === 'ts') {
   const bff = (name) => import(pathToFileURL(join(root, 'packages/bff/dist', name)).href)
-  const [{ MemoryBrowserSessionStore, MemoryOAuthTransactionStore, MemoryPendingFlowStore, createAuthBff }, node, adapters] =
+  const [{ MemoryBrowserSessionStore, MemoryOAuthTransactionStore, MemoryPendingFlowStore, createAuthBff, networkHash }, node, adapters] =
     await Promise.all([bff('index.js'), bff('node.js'), bff('adapters.js')])
   const binding = resolve(root, process.env.SDK_AUTH_E2E_NODE_BINDING ?? 'crates/sdk-auth-node/index.js')
   const native = createRequire(import.meta.url)(binding)
@@ -77,11 +85,15 @@ if (target === 'ts') {
       deliverVerification: async ({ email, token }) => deliver(email, token),
     }),
     passwordReset: resetBackend,
+    // The network of each request, as a production BFF reports it.
+    device: async (request) => ({
+      networkHash: await networkHash(request.headers.get(adapters.CLIENT_ADDRESS_HEADER) ?? 'unknown', networkKey),
+    }),
     transactions: new MemoryOAuthTransactionStore(),
     sessions: new MemoryBrowserSessionStore(),
     pendingFlows: new MemoryPendingFlowStore(),
   })
-  authHandler = adapters.toNodeHandler(auth, { publicOrigin: origin })
+  authHandler = adapters.toNodeHandler(auth, { publicOrigin: origin, clientAddress: testClient })
   cleanups.push(() => service.close?.())
 } else {
   const binary = process.env.SDK_AUTH_E2E_SERVER_BIN
@@ -135,6 +147,8 @@ if (target === 'ts') {
     SDK_AUTH_BFF_KEY_B64: key(),
     SDK_AUTH_BFF_INDEX_KEY_B64: key(),
     SDK_AUTH_NETWORK_HASH_KEY_B64: key(),
+    // This host is the one proxy in front: it writes X-Forwarded-For (below).
+    SDK_AUTH_TRUSTED_PROXY_HOPS: '1',
     SDK_AUTH_LISTEN_ADDR: '127.0.0.1:0',
     SDK_AUTH_ADMIN_ADDR: 'off',
     SDK_AUTH_DELIVERY_WEBHOOK_URL: webhook,
@@ -175,11 +189,19 @@ if (target === 'ts') {
   const [upstreamHost, upstreamPort] = listen.split(':')
   child.removeAllListeners('exit')
   cleanups.push(() => child.kill())
-  // A plain reverse proxy: every header, the browser's Origin and cookies
-  // included, reaches the server untouched; only Host names the upstream.
+  // A reverse proxy: every header, the browser's Origin and cookies included,
+  // reaches the server untouched; Host names the upstream and X-Forwarded-For
+  // carries the client's address.
   authHandler = (req, res) => {
     const upstream = httpRequest(
-      { host: upstreamHost, port: Number(upstreamPort), method: req.method, path: req.url, headers: { ...req.headers, host: listen } },
+      {
+        host: upstreamHost,
+        port: Number(upstreamPort),
+        method: req.method,
+        path: req.url,
+        // Like a proxy that is trusted: what the client wrote in X-Forwarded-For is replaced.
+        headers: { ...req.headers, host: listen, 'x-forwarded-for': testClient(req) },
+      },
       (reply) => {
         res.writeHead(reply.statusCode ?? 502, reply.headers)
         reply.pipe(res)

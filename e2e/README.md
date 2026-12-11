@@ -32,3 +32,9 @@ https project calls `openssl` for its certificate), and use `sdk-auth-server.exe
 `host/server.mjs` serves the page and `/auth/*`, and a development-only
 `/__mail/take?email=` that hands the test the verification token a real app
 would mail. Nothing here is a deployment example.
+
+The host also stands in for the proxy in front of a real deployment: a test says
+which network a request comes from with the `x-e2e-client` header (`reset-budget`
+uses it for the per-network limit). Only this host honours it, and on the `rust`
+target it writes `X-Forwarded-For` itself, replacing what the client sent. The
+backends never see the header as a trusted input.
