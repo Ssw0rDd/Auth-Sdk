@@ -1,7 +1,8 @@
 //! Authentication and MFA use-case orchestration.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_crypto::{
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::flow::{FlowOperation, warn_if_clock_behind};
+use crate::ports::BREACH_LOOKUPS_PER_HOLDER;
 use crate::{
     AccessTokenRecord, AccessValidation, AuthConfig, Authentication, BeginTotpEnrollmentRequest,
     BeginTotpReplacementRequest, BlockingExecutor, ChallengeDispatch, ChallengeKind,
@@ -85,18 +87,47 @@ struct BreachGuard {
     down: AtomicBool,
     /// Lookups running now, at most [`BREACH_LOOKUPS_IN_FLIGHT`].
     in_flight: AtomicUsize,
+    /// Lookups running now per holder, at most [`BREACH_LOOKUPS_PER_HOLDER`]
+    /// each. A holder leaves the map with its last lookup, so the map never
+    /// has more than [`BREACH_LOOKUPS_IN_FLIGHT`] entries.
+    holders: Mutex<HashMap<String, usize>>,
+    /// Set by the first lookup refused because every place is taken, cleared
+    /// by the next that finds one: one warning per saturation, not one per
+    /// request.
+    saturated: AtomicBool,
     clean: AtomicU64,
     breached: AtomicU64,
     unavailable: AtomicU64,
     busy: AtomicU64,
 }
 
-/// One running lookup; leaves its place when dropped.
-struct InFlight<'a>(&'a AtomicUsize);
+/// Why a lookup got no place.
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    /// Its holder already runs [`BREACH_LOOKUPS_PER_HOLDER`] lookups.
+    Holder,
+    /// [`BREACH_LOOKUPS_IN_FLIGHT`] lookups are running.
+    Full,
+}
+
+/// One running lookup; leaves its place, and its holder's, when dropped.
+struct InFlight<'a> {
+    guard: &'a BreachGuard,
+    holder: Option<String>,
+}
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if let Some(holder) = self.holder.take() {
+            let mut holders = self.guard.holders();
+            if let Some(running) = holders.get_mut(&holder) {
+                *running = running.saturating_sub(1);
+                if *running == 0 {
+                    holders.remove(&holder);
+                }
+            }
+        }
+        self.guard.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -107,6 +138,8 @@ impl BreachGuard {
             mode,
             down: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
+            holders: Mutex::new(HashMap::new()),
+            saturated: AtomicBool::new(false),
             clean: AtomicU64::new(0),
             breached: AtomicU64::new(0),
             unavailable: AtomicU64::new(0),
@@ -114,30 +147,65 @@ impl BreachGuard {
         }
     }
 
-    /// A place among the running lookups, or `None` when all are taken.
-    fn enter(&self) -> Option<InFlight<'_>> {
+    fn holders(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.holders.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place among the running lookups, and one of `holder`'s when there
+    /// is a holder. The holder's own limit is checked first, so a holder
+    /// past it is told so even when every place is taken.
+    fn enter(&self, holder: Option<&str>) -> Result<InFlight<'_>, Refused> {
+        let mut holders = self.holders();
+        if let Some(holder) = holder
+            && holders
+                .get(holder)
+                .is_some_and(|running| *running >= BREACH_LOOKUPS_PER_HOLDER)
+        {
+            return Err(Refused::Holder);
+        }
         self.in_flight
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
                 (running < BREACH_LOOKUPS_IN_FLIGHT).then_some(running + 1)
             })
-            .ok()
-            .map(|_| InFlight(&self.in_flight))
+            .map_err(|_| Refused::Full)?;
+        if let Some(holder) = holder {
+            *holders.entry(holder.to_owned()).or_insert(0) += 1;
+        }
+        Ok(InFlight {
+            guard: self,
+            holder: holder.map(str::to_owned),
+        })
     }
 
     /// Looks the password up. A breached password is
     /// `password_rejected:compromised`; an outage is accepted in `api` and
-    /// refused with the retryable `DEPENDENCY_UNAVAILABLE` in `strict`. With
-    /// every lookup place taken the source is not asked: `api` accepts the
-    /// password as during an outage, and `strict` refuses the request as
-    /// busy. Either way it is counted apart, and it is no outage: no warning.
-    async fn check(&self, password: &SecretString) -> Result<(), AuthError> {
-        let Some(_running) = self.enter() else {
-            self.busy.fetch_add(1, Ordering::Relaxed);
-            return match self.mode {
-                BreachCheckMode::Api => Ok(()),
-                BreachCheckMode::Strict => Err(AuthError::breach_check_busy()),
-            };
+    /// refused with the retryable `DEPENDENCY_UNAVAILABLE` in `strict`.
+    /// `holder` (a network or an account) runs at most
+    /// [`BREACH_LOOKUPS_PER_HOLDER`] lookups at once; past that its request
+    /// is `RATE_LIMITED` in either mode and the source is not asked. With
+    /// every lookup place taken the source is not asked either: `api` accepts
+    /// the password as during an outage, and `strict` refuses the request as
+    /// busy. That is counted apart from an outage, with one warning per
+    /// saturation.
+    async fn check(&self, password: &SecretString, holder: Option<&str>) -> Result<(), AuthError> {
+        let _running = match self.enter(holder) {
+            Ok(running) => running,
+            Err(Refused::Holder) => return Err(rate_limited()),
+            Err(Refused::Full) => {
+                self.busy.fetch_add(1, Ordering::Relaxed);
+                if !self.saturated.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        mode = self.mode.as_str(),
+                        "every password breach lookup place is taken"
+                    );
+                }
+                return match self.mode {
+                    BreachCheckMode::Api => Ok(()),
+                    BreachCheckMode::Strict => Err(AuthError::breach_check_busy()),
+                };
+            }
         };
+        self.saturated.store(false, Ordering::Relaxed);
         let digest = password_sha1(password);
         match self.checker.check(&digest).await {
             Ok(breached) => {
@@ -295,10 +363,16 @@ impl AuthService {
 
     /// Looks a new password up in the breach source, when there is one. Runs
     /// after every local rule and before the hashing queue, so a breached
-    /// password never takes a hashing slot.
-    async fn check_breach(&self, password: &SecretString) -> Result<(), AuthError> {
+    /// password never takes a hashing slot. `holder` is the network
+    /// (`net:{fingerprint}`) or the account (`user:{id}`) asking; see
+    /// [`BREACH_LOOKUPS_PER_HOLDER`].
+    async fn check_breach(
+        &self,
+        password: &SecretString,
+        holder: Option<&str>,
+    ) -> Result<(), AuthError> {
         match &self.breach {
-            Some(guard) => guard.check(password).await,
+            Some(guard) => guard.check(password, holder).await,
             None => Ok(()),
         }
     }
@@ -344,8 +418,15 @@ impl AuthService {
         // Still before any account lookup: a breached password gets the same
         // answer whether the address is taken or not. A source that could not
         // answer, or a lookup refused as busy, checked nothing, so the attempt
-        // is released, as for a busy hash.
-        let breach = self.check_breach(&request.password).await;
+        // is released, as for a busy hash. A network past its own lookups is
+        // rate limited and keeps the attempt.
+        let holder = device
+            .network_hash
+            .as_deref()
+            .map(|network| format!("net:{network}"));
+        let breach = self
+            .check_breach(&request.password, holder.as_deref())
+            .await;
         if let Err(error) = &breach
             && (error.is_breach_check_unavailable() || error.code() == ErrorCode::PoolExhausted)
             && let Err(release) = self.release_keys(request.realm_id, &keys, now).await
@@ -2691,7 +2772,9 @@ impl AuthService {
         self.verify_authenticator_management(&validated, &request.proof, &self.config)
             .await?;
         // After the proof: a caller who cannot prove anything gets no lookup.
-        self.check_breach(&request.new_password).await?;
+        let holder = format!("user:{}", validated.user.id);
+        self.check_breach(&request.new_password, Some(&holder))
+            .await?;
         let now = self.clock.now();
         let set = self
             .store
@@ -2903,7 +2986,9 @@ impl AuthService {
             (false, Some(_)) => return Err(AuthError::invalid_input()),
             (false, None) => {}
         }
-        self.check_breach(&request.new_password).await?;
+        let holder = format!("user:{}", validated.user.id);
+        self.check_breach(&request.new_password, Some(&holder))
+            .await?;
         let now = self.clock.now();
         let changed = self
             .store
@@ -2979,7 +3064,13 @@ impl AuthService {
         }
         // A source that could not answer, or a lookup refused as busy, checked
         // nothing, so the attempt is released, as for sign-up.
-        let breach = self.check_breach(&request.new_password).await;
+        let holder = device
+            .network_hash
+            .as_deref()
+            .map(|network| format!("net:{network}"));
+        let breach = self
+            .check_breach(&request.new_password, holder.as_deref())
+            .await;
         if let Err(error) = &breach
             && (error.is_breach_check_unavailable() || error.code() == ErrorCode::PoolExhausted)
             && let Err(release) = self.release_keys(request.realm_id, &keys, now).await
@@ -4274,4 +4365,61 @@ fn validate_optional_fingerprint(value: Option<&str>, max: usize) -> Result<(), 
 
 const fn uuid_nil() -> uuid::Uuid {
     uuid::Uuid::nil()
+}
+
+#[cfg(test)]
+mod breach_guard_tests {
+    use super::*;
+    use crate::ports::BreachUnavailable;
+
+    struct Clean;
+
+    #[async_trait::async_trait]
+    impl PasswordBreachChecker for Clean {
+        async fn check(&self, _sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
+            Ok(false)
+        }
+    }
+
+    /// A holder gets at most `BREACH_LOOKUPS_PER_HOLDER` places and all of
+    /// them together `BREACH_LOOKUPS_IN_FLIGHT`; a holder leaves the map with
+    /// its last lookup.
+    #[test]
+    fn holders_are_bounded_and_leave_with_their_last_lookup() {
+        let guard = BreachGuard::new(Arc::new(Clean), BreachCheckMode::Api);
+        let mut mine = Vec::new();
+        for _ in 0..BREACH_LOOKUPS_PER_HOLDER {
+            let entered = guard.enter(Some("net:a"));
+            assert!(entered.is_ok());
+            mine.extend(entered.ok());
+        }
+        assert_eq!(guard.enter(Some("net:a")).err(), Some(Refused::Holder));
+        let mut others = Vec::new();
+        for index in BREACH_LOOKUPS_PER_HOLDER..BREACH_LOOKUPS_IN_FLIGHT {
+            let entered = guard.enter(Some(&format!("net:{index}")));
+            assert!(entered.is_ok());
+            others.extend(entered.ok());
+        }
+        assert_eq!(guard.enter(Some("net:new")).err(), Some(Refused::Full));
+        assert_eq!(guard.enter(None).err(), Some(Refused::Full));
+        // Past its own limit a holder is told so, even with every place
+        // taken.
+        assert_eq!(guard.enter(Some("net:a")).err(), Some(Refused::Holder));
+        assert_eq!(
+            guard.holders().len(),
+            BREACH_LOOKUPS_IN_FLIGHT - BREACH_LOOKUPS_PER_HOLDER + 1
+        );
+
+        drop(others);
+        mine.pop();
+        assert!(guard.enter(Some("net:a")).is_ok());
+        assert!(guard.enter(None).is_ok());
+        assert_eq!(
+            guard.holders().get("net:a").copied(),
+            Some(BREACH_LOOKUPS_PER_HOLDER - 1)
+        );
+        drop(mine);
+        assert!(guard.holders().is_empty());
+        assert_eq!(guard.in_flight.load(Ordering::Acquire), 0);
+    }
 }

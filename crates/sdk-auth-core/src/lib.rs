@@ -58,6 +58,7 @@ pub use model::{
     SecondFactorProof, SetPasswordRequest, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
 };
 pub use ports::BREACH_LOOKUPS_IN_FLIGHT;
+pub use ports::BREACH_LOOKUPS_PER_HOLDER;
 pub use ports::{
     AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuditStore, AuthFlowMutation,
     AuthFlowStore, AuthStore, BreachCheckCounts, BreachCheckMode, BreachUnavailable,

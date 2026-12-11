@@ -443,6 +443,10 @@ fn allowed_v6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
         Ipv4Addr::new(a, b, c, d)
     };
     match ip.segments() {
+        // The local-use NAT64 prefix (64:ff9b:1::/48, RFC 8215): where it
+        // carries the IPv4 address depends on the operator's prefix length,
+        // so none of it is trusted.
+        [0x0064, 0xff9b, 0x0001, ..] => false,
         // NAT64 (64:ff9b::/32), 6to4 (2002::/16) and SIIT (::ffff:0:0/96)
         // reach the IPv4 address they carry, so that address must be allowed
         // as well.
@@ -647,6 +651,10 @@ mod tests {
             // Discard-only, and the IETF block with Oracle's metadata.
             IpAddr::V6(Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 1)),
             v4(192, 0, 0, 192),
+            // The local-use NAT64 prefix, whatever it carries: 10.0.0.1 at
+            // the end, and 169.254.169.254 where a /48 prefix puts it.
+            IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0x0a00, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 1, 0xa9fe, 0xa9, 0xfe00, 0, 0)),
         ] {
             assert!(!allowed(forbidden, true), "{forbidden}");
         }
@@ -657,8 +665,11 @@ mod tests {
             IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
             IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec3, 0, 0, 0, 0, 0, 1)),
             // Next to the refused blocks, and shared address space (a mirror
-            // on an overlay network).
+            // on an overlay network). The well-known NAT64 prefix still
+            // reaches a private IPv4 address.
             IpAddr::V6(Ipv6Addr::new(0x0100, 0, 0, 1, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0x0a00, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 2, 0, 0, 0, 0x0a00, 1)),
             v4(192, 0, 1, 1),
             v4(100, 64, 0, 1),
         ] {

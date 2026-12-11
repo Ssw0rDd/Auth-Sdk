@@ -1731,10 +1731,19 @@ impl BreachCheckMode {
 /// Breach lookups one process runs at once. Past it the source is not asked:
 /// [`BreachCheckMode::Api`] accepts the password as during an outage, and
 /// [`BreachCheckMode::Strict`] refuses the request as busy (`POOL_EXHAUSTED`,
-/// retryable). A shared ceiling that refused in `api` would let one network
-/// stop every sign-up; accepting only lets the caller pick a breached
-/// password for its own account.
+/// retryable). Either way the answer reaches everyone who asks while the
+/// places are taken, not only whoever took them: `api` lets their breached
+/// passwords through unchecked, and `strict` refuses them all. So no network
+/// or account may take more than [`BREACH_LOOKUPS_PER_HOLDER`] of them.
 pub const BREACH_LOOKUPS_IN_FLIGHT: usize = 32;
+
+/// Breach lookups one holder runs at once, out of
+/// [`BREACH_LOOKUPS_IN_FLIGHT`]. The holder is the request's network
+/// fingerprint on sign-up and reset, and the account on change and set. Past
+/// it that holder's request is `RATE_LIMITED`, in either mode, and the source
+/// is not asked. A sign-up or reset without a network fingerprint has only
+/// the shared ceiling.
+pub const BREACH_LOOKUPS_PER_HOLDER: usize = 4;
 
 /// Breach lookups since the service was built, by outcome.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1745,7 +1754,9 @@ pub struct BreachCheckCounts {
     pub breached: u64,
     /// The source could not answer.
     pub unavailable: u64,
-    /// Not looked up: [`BREACH_LOOKUPS_IN_FLIGHT`] were already running.
+    /// Not looked up: [`BREACH_LOOKUPS_IN_FLIGHT`] were already running. A
+    /// holder past [`BREACH_LOOKUPS_PER_HOLDER`] is rate limited instead, and
+    /// not counted here.
     pub busy: u64,
 }
 

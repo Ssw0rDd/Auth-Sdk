@@ -167,7 +167,7 @@ up.
 | Variable | Purpose |
 |----------|---------|
 | `SDK_AUTH_BREACH_CHECK` | `api` (default), `strict` or `off`. When the source does not answer in time, or answers anything but a valid range, `api` accepts the password and `strict` refuses it with `503 {"error":"temporarily_unavailable"}` and `Retry-After: 5`. `off` makes no request, and `/capabilities` answers `"passwordBreachCheck": false`. |
-| `SDK_AUTH_BREACH_CHECK_URL` | The range API, default `https://api.pwnedpasswords.com/range/`, or an operator's mirror that serves `GET <url><PREFIX>` the same way. `https`, without user, query or fragment, ending in `/`. A private address is allowed. Never allowed: link-local addresses (`169.254.169.254` among them), the cloud metadata addresses in `fd00:ec2::/32`, `fd20:ce::254`, `100.100.100.200` and `192.0.0.0/24`, unspecified, multicast, site-local, discard-only, IPv4-compatible and Teredo addresses, and NAT64, 6to4 and SIIT addresses that carry a refused IPv4 address. Every address the host resolves to is checked, and the connection goes only to those; redirects and proxy variables are ignored. |
+| `SDK_AUTH_BREACH_CHECK_URL` | The range API, default `https://api.pwnedpasswords.com/range/`, or an operator's mirror that serves `GET <url><PREFIX>` the same way. `https`, without user, query or fragment, ending in `/`. A private address is allowed. Never allowed: link-local addresses (`169.254.169.254` among them), the cloud metadata addresses in `fd00:ec2::/32`, `fd20:ce::254`, `100.100.100.200` and `192.0.0.0/24`, unspecified, multicast, site-local, discard-only, IPv4-compatible and Teredo addresses, the local-use NAT64 prefix `64:ff9b:1::/48`, and NAT64, 6to4 and SIIT addresses that carry a refused IPv4 address. Every address the host resolves to is checked, and the connection goes only to those; redirects and proxy variables are ignored. |
 | `SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST` | `1` allows an `http` source and loopback, and only when the URL names a loopback host (`localhost` or a loopback address): a mirror on the same machine or a test stand-in. Without it, a URL that names one stops startup. |
 | `SDK_AUTH_BREACH_CHECK_TIMEOUT_MS` | One lookup, name resolution included: 500 to 5000, default 1500. One attempt, no retry. |
 | `SDK_AUTH_BREACH_CHECK_MIN_COUNT` | Fewest times the source must report a password for it to count as breached: 1 to 1000, default 1. |
@@ -188,7 +188,13 @@ At most 32 lookups run at once. Past that the source is not asked: `api`
 accepts the password, as during an outage, and `strict` answers the busy
 `503 {"error":"temporarily_unavailable"}` with `Retry-After: 1`, as when the
 hashing queue is full. Saturation is counted as `busy`, apart from
-`unavailable`, and logs no warning: it is not an outage.
+`unavailable`, and logs one warning, `every password breach lookup place is
+taken`, with the mode, until a lookup finds a place again. So that one client
+cannot cause it, a holder runs at most 4 of the 32: the request's network on
+sign-up and reset by link, the account on change and set. Its fifth at once
+is `429 rate_limited` in either mode, without a lookup and not counted as
+`busy`; in `api` its password is never accepted unchecked. A sign-up or reset
+without a network fingerprint has only the 32.
 `RecoveryService::breach_check_counts()` returns the lookups by outcome
 (clean, breached, unavailable, busy) since startup. Nothing is kept between
 lookups, so the time one takes says nothing about earlier ones; no password,

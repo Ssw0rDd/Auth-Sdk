@@ -194,10 +194,15 @@ each one below has upgrade steps in
     run at once. Past that the source is not asked: `Api` accepts the
     password as during an outage, and `Strict` refuses the request as busy
     (`AuthError::breach_check_busy()`, retryable `POOL_EXHAUSTED`, like a full
-    hashing queue) without spending the sign-up budget. A ceiling that refused
-    in `Api` would let one network stop every sign-up. `breach_check_counts()`
-    on `AuthService` and `RecoveryService` counts the lookups by outcome, with
-    `busy` apart from `unavailable`.
+    hashing queue) without spending the sign-up budget, with one warning per
+    saturation. One holder takes at most `BREACH_LOOKUPS_PER_HOLDER` (4) of
+    the 32: the request's network on sign-up and reset, the account on change
+    and set. Past that its request is `RATE_LIMITED` in either mode, without
+    a lookup, so one client can neither let its own breached password through
+    in `Api` nor refuse everyone else in `Strict`. A request with no network
+    fingerprint has only the 32. `breach_check_counts()` on `AuthService` and
+    `RecoveryService` counts the lookups by outcome, with `busy` apart from
+    `unavailable`.
   - Feature `breach-check` of `sdk-auth` (default, and on in
     `sdk-auth-server`): `sdk_auth::breach::HibpBreachChecker` for the range
     API or a mirror, with `Add-Padding`, status exactly 200, at most 256 KiB,
@@ -207,8 +212,9 @@ each one below has upgrade steps in
     connects only to those. Refused: link-local addresses, AWS's
     `fd00:ec2::/32`, `fd20:ce::254`, `100.100.100.200`, `192.0.0.0/24`,
     unspecified, multicast, site-local, discard-only, IPv4-compatible and
-    Teredo addresses, and NAT64, 6to4 and SIIT addresses that carry a refused
-    IPv4 address. Loopback needs the flag and a URL that names it
+    Teredo addresses, the local-use NAT64 prefix `64:ff9b:1::/48`, and NAT64,
+    6to4 and SIIT addresses that carry a refused IPv4 address. Loopback needs
+    the flag and a URL that names it
     (`localhost` or a loopback address); a URL that names it without the flag
     is `MISCONFIGURED` at build. Redirects and proxies are not followed.
     The kit logs one INFO line at startup with the mode and the source's host.

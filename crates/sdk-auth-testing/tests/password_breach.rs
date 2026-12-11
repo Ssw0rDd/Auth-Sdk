@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use sdk_auth_core::{
     AuthConfig, AuthService, AuthenticatorManagementProof, BREACH_LOOKUPS_IN_FLIGHT,
-    BlockingExecutor, BlockingFuture, BlockingJob, BreachCheckCounts, BreachCheckMode,
-    BreachUnavailable, ChangePasswordRequest, LoginOutcome, LoginRequest, PasswordBreachChecker,
-    RegisterRequest, ResetPasswordRequest, SetPasswordRequest,
+    BREACH_LOOKUPS_PER_HOLDER, BlockingExecutor, BlockingFuture, BlockingJob, BreachCheckCounts,
+    BreachCheckMode, BreachUnavailable, ChangePasswordRequest, LoginOutcome, LoginRequest,
+    PasswordBreachChecker, RegisterRequest, ResetPasswordRequest, SetPasswordRequest,
 };
 use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
 use sdk_auth_error::{AuthError, ErrorCode, PasswordRejectedReason};
@@ -26,6 +26,7 @@ const BREACHED: &str = "Breached-Canary-2026!";
 const STRONG: &str = "Unlisted harbor lantern 58";
 const EMAIL: &str = "pat.reis@example.com";
 const OUTAGE: &str = "the password breach source is unavailable";
+const SATURATED: &str = "every password breach lookup place is taken";
 
 /// Reports `BREACHED`, or nothing while `down`; counts its calls.
 struct Source {
@@ -257,8 +258,12 @@ impl io::Write for Sink {
 
 impl Sink {
     fn outages(&self) -> usize {
+        self.count(OUTAGE)
+    }
+
+    fn count(&self, text: &str) -> usize {
         self.0.lock().map_or(0, |logged| {
-            String::from_utf8_lossy(&logged).matches(OUTAGE).count()
+            String::from_utf8_lossy(&logged).matches(text).count()
         })
     }
 }
@@ -363,31 +368,90 @@ async fn without_a_source_nothing_is_looked_up() -> Result<(), AuthError> {
     Ok(())
 }
 
-/// Holds every lookup until released, and counts the ones under way.
+/// Holds every lookup until released, counts the ones under way, and
+/// reports `BREACHED`.
 struct Gate {
+    breached: [u8; 20],
     entered: AtomicUsize,
     open: tokio::sync::Semaphore,
 }
 
+impl Gate {
+    fn closed() -> Arc<Self> {
+        let mut breached = [0_u8; 20];
+        breached.copy_from_slice(&sha1::Sha1::digest(BREACHED.as_bytes()));
+        Arc::new(Self {
+            breached,
+            entered: AtomicUsize::new(0),
+            open: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    fn entered(&self) -> usize {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `count` lookups reached the source, 10 s at most.
+    async fn until_entered(&self, count: usize) {
+        let started = std::time::Instant::now();
+        while self.entered() < count {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+}
+
 #[async_trait]
 impl PasswordBreachChecker for Gate {
-    async fn check(&self, _sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
+    async fn check(&self, sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
         self.entered.fetch_add(1, Ordering::SeqCst);
         let _held = self.open.acquire().await;
-        Ok(false)
+        Ok(**sha1 == self.breached)
+    }
+}
+
+fn gated(gate: &Arc<Gate>, mode: BreachCheckMode) -> Result<Arc<AuthService>, AuthError> {
+    Ok(Arc::new(
+        AuthService::builder()
+            .store(Arc::new(MemoryAuthStore::new()))
+            .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+            .token_generator(Arc::new(OsTokenGenerator))
+            .secret_vault(Arc::new(XChaCha20Vault::new(
+                "breach",
+                vec![VaultKey::new("breach", SecretBytes::new(vec![0x42; 32]))?],
+            )?))
+            .password_breach_checker(Arc::clone(gate) as _, mode)
+            .config(AuthConfig::default())
+            .build()?,
+    ))
+}
+
+fn from(network: &str) -> DeviceContext {
+    DeviceContext {
+        network_hash: Some(format!("network-{network}")),
+        ..DeviceContext::default()
     }
 }
 
 /// Past `BREACH_LOOKUPS_IN_FLIGHT` lookups at once the source is not asked:
 /// `api` accepts the new password as during an outage, `strict` refuses it
-/// as busy without spending the sign-up budget, and both count it apart.
+/// as busy without spending the sign-up budget, and both count it apart,
+/// with one warning per saturation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_set_of_lookups_follows_the_mode() -> Result<(), AuthError> {
-    for mode in [BreachCheckMode::Api, BreachCheckMode::Strict] {
-        let gate = Arc::new(Gate {
-            entered: AtomicUsize::new(0),
-            open: tokio::sync::Semaphore::new(0),
-        });
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let _logging = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .without_time()
+        .finish()
+        .set_default();
+    for (round, mode) in [BreachCheckMode::Api, BreachCheckMode::Strict]
+        .into_iter()
+        .enumerate()
+    {
+        let gate = Gate::closed();
         let service = Arc::new(
             AuthService::builder()
                 .store(Arc::new(MemoryAuthStore::new()))
@@ -447,6 +511,7 @@ async fn a_full_set_of_lookups_follows_the_mode() -> Result<(), AuthError> {
             BREACH_LOOKUPS_IN_FLIGHT,
             "a busy request reached the source"
         );
+        assert_eq!(sink.count(SATURATED), round + 1, "{mode:?}");
         gate.open.add_permits(BREACH_LOOKUPS_IN_FLIGHT);
         for task in held {
             task.await.map_err(|_| AuthError::invalid_input())??;
@@ -464,6 +529,134 @@ async fn a_full_set_of_lookups_follows_the_mode() -> Result<(), AuthError> {
             gate.entered.load(Ordering::SeqCst),
             BREACH_LOOKUPS_IN_FLIGHT + 1
         );
+    }
+    Ok(())
+}
+
+/// One network runs at most `BREACH_LOOKUPS_PER_HOLDER` lookups at once:
+/// five sign-ups at once from it give four lookups and one `RATE_LIMITED`,
+/// in either mode, and none is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_network_runs_four_lookups_at_most() -> Result<(), AuthError> {
+    for mode in [BreachCheckMode::Api, BreachCheckMode::Strict] {
+        let gate = Gate::closed();
+        let service = gated(&gate, mode)?;
+        let realm = RealmId::new();
+        let mut held = Vec::new();
+        for index in 0..=BREACH_LOOKUPS_PER_HOLDER {
+            let service = Arc::clone(&service);
+            held.push(tokio::spawn(async move {
+                let mut request = register(realm, &format!("held{index}@example.com"), BREACHED);
+                request.device = from("a");
+                service.register(request).await.map(|_| ())
+            }));
+        }
+        gate.until_entered(BREACH_LOOKUPS_PER_HOLDER).await;
+        let started = std::time::Instant::now();
+        while !held.iter().any(tokio::task::JoinHandle::is_finished) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.entered(), BREACH_LOOKUPS_PER_HOLDER, "{mode:?}");
+        gate.open.add_permits(BREACH_LOOKUPS_IN_FLIGHT);
+        let mut limited = 0;
+        let mut compromised = 0;
+        for task in held {
+            let error = task
+                .await
+                .map_err(|_| AuthError::invalid_input())?
+                .err()
+                .ok_or_else(AuthError::invalid_input)?;
+            if error.code() == ErrorCode::RateLimited {
+                limited += 1;
+            } else {
+                assert_eq!(
+                    error.password_rejected_reason(),
+                    Some(PasswordRejectedReason::Compromised)
+                );
+                compromised += 1;
+            }
+        }
+        assert_eq!(
+            (compromised, limited),
+            (BREACH_LOOKUPS_PER_HOLDER, 1),
+            "{mode:?}"
+        );
+        assert_eq!(gate.entered(), BREACH_LOOKUPS_PER_HOLDER);
+        let counts = service
+            .breach_check_counts()
+            .ok_or_else(AuthError::invalid_input)?;
+        assert_eq!(counts.busy, 0, "a network's own excess is not busy");
+    }
+    Ok(())
+}
+
+/// Resets with made-up tokens hold four places for their network at most:
+/// the fifth reset and a sign-up from that network are `RATE_LIMITED`
+/// without a lookup, and never accepted unchecked, while another network
+/// still reaches the source. Once the lookups end, the network has its
+/// places again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resets_cannot_take_the_places_of_other_networks() -> Result<(), AuthError> {
+    let reset = |realm_id: RealmId, index: usize, network: &str| ResetPasswordRequest {
+        realm_id,
+        reset_token: SecretString::new(format!("made-up-reset-token-{index:0>24}")),
+        new_password: SecretString::new(STRONG),
+        device: from(network),
+    };
+    for mode in [BreachCheckMode::Api, BreachCheckMode::Strict] {
+        let gate = Gate::closed();
+        let service = gated(&gate, mode)?;
+        let realm = RealmId::new();
+        let mut held = Vec::new();
+        for index in 0..BREACH_LOOKUPS_PER_HOLDER {
+            let service = Arc::clone(&service);
+            let request = reset(realm, index, "a");
+            held.push(tokio::spawn(async move {
+                service.reset_password(request).await
+            }));
+        }
+        gate.until_entered(BREACH_LOOKUPS_PER_HOLDER).await;
+
+        let fifth = service.reset_password(reset(realm, 99, "a")).await;
+        assert_eq!(
+            fifth.err().map(|error| error.code()),
+            Some(ErrorCode::RateLimited)
+        );
+        let mut own = register(realm, EMAIL, BREACHED);
+        own.device = from("a");
+        let own = service.register(own).await;
+        assert_eq!(
+            own.err().map(|error| error.code()),
+            Some(ErrorCode::RateLimited)
+        );
+        assert_eq!(gate.entered(), BREACH_LOOKUPS_PER_HOLDER, "{mode:?}");
+
+        let other = tokio::spawn({
+            let service = Arc::clone(&service);
+            let mut request = register(realm, "other@example.com", BREACHED);
+            request.device = from("b");
+            async move { service.register(request).await.map(|_| ()) }
+        });
+        gate.until_entered(BREACH_LOOKUPS_PER_HOLDER + 1).await;
+        gate.open.add_permits(BREACH_LOOKUPS_IN_FLIGHT);
+        let other = other.await.map_err(|_| AuthError::invalid_input())?;
+        assert_eq!(
+            reason(other),
+            Some(PasswordRejectedReason::Compromised),
+            "{mode:?}"
+        );
+        for task in held {
+            let outcome = task.await.map_err(|_| AuthError::invalid_input())?;
+            assert_ne!(
+                outcome.err().map(|error| error.code()),
+                Some(ErrorCode::RateLimited)
+            );
+        }
+
+        // The lookups ended, so network `a` reaches the source again.
+        let _ = service.reset_password(reset(realm, 100, "a")).await;
+        assert_eq!(gate.entered(), BREACH_LOOKUPS_PER_HOLDER + 2, "{mode:?}");
     }
     Ok(())
 }
