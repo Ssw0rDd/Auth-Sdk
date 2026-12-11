@@ -20,6 +20,7 @@
 #   KEEP          set to 1 to keep <workdir> (default: removed when it was
 #                 created by this script)
 set -euo pipefail
+umask 077
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE="${SOURCE:-$(cd "$here/../.." && pwd)}"
@@ -27,7 +28,15 @@ NATIVE_ARGS="${NATIVE_ARGS---no-default-features}"
 MAX_SECONDS="${MAX_SECONDS:-900}"
 created=0
 if [ $# -ge 1 ]; then
+  if [ -z "$1" ]; then
+    echo "FAILED: the work directory is empty; give a path, or no argument for a temporary one" >&2
+    exit 1
+  fi
   work="$1"
+  if [ -e "$work" ] && [ -n "$(ls -A "$work" 2>/dev/null)" ]; then
+    echo "FAILED: $work is not empty; give a new or empty directory" >&2
+    exit 1
+  fi
   mkdir -p "$work"
 else
   work="$(mktemp -d)"
@@ -39,12 +48,27 @@ steps=()
 started=$SECONDS
 
 cleanup() {
+  local status=$?
   for pid in "${pids[@]:-}"; do
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    [ -n "$pid" ] || continue
+    kill "$pid" 2>/dev/null || true
+    # On Windows a process keeps its working directory and open files: wait before removing them.
+    wait "$pid" 2>/dev/null || true
   done
-  if [ "$created" = 1 ] && [ "${KEEP:-0}" != 1 ]; then rm -rf "$work"; fi
+  if [ "$created" = 1 ] && [ "${KEEP:-0}" != 1 ]; then
+    rm -rf "$work" || echo "warning: could not remove $work" >&2
+  fi
+  exit "$status"
 }
 trap cleanup EXIT
+
+# Fail early: the backend and the page need these two ports.
+for port in 8080 5173; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    echo "FAILED: port $port is already in use; stop what listens on it and run again" >&2
+    exit 1
+  fi
+done
 
 step() {
   local name="$1"
@@ -65,8 +89,9 @@ step "npm ci" npm ci --ignore-scripts
 step "native build" npm run build --workspace @sdk-auth/node -- $NATIVE_ARGS
 step "package build" npm run build
 mkdir -p "$work/tarballs"
+pack() { (cd "$1" && npm pack --pack-destination "$work/tarballs"); }
 for package in packages/bff packages/browser crates/sdk-auth-node; do
-  step "pack $package" bash -c "cd '$package' && npm pack --pack-destination '$work/tarballs'"
+  step "pack $package" pack "$package"
 done
 
 mkdir -p "$work/app"
@@ -110,7 +135,14 @@ pids+=("$!")
 
 wait_for() {
   local url="$1" tries=0
-  until curl -fsS -o /dev/null "$url" 2>/dev/null; do
+  until curl -fsS --max-time 2 -o /dev/null "$url" 2>/dev/null; do
+    for pid in "${pids[@]}"; do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        echo "FAILED: the backend or the page exited before $url answered" >&2
+        tail -n 20 "$work/backend.log" "$work/vite.log" >&2
+        exit 1
+      fi
+    done
     tries=$((tries + 1))
     if [ "$tries" -gt 120 ]; then
       echo "FAILED: $url did not answer" >&2
