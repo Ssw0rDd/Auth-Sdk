@@ -414,6 +414,9 @@ each one below has upgrade steps in
 
 ### Fixed
 
+- `scripts/release/build-native.mjs` and `strip-platform-requires.mjs` did nothing, and
+  exited 0, when started through a symlink or a Windows junction: the "is this the
+  entry script" guard compared paths as written. It now compares real paths.
 - `sdk-auth-server keygen` prints the `*_FILE` lines with `/` on Windows, so
   `. ./sdk-auth.env` in a POSIX shell reads them as they are. A `*_FILE` secret
   that cannot be read names the variable (`SDK_AUTH_..._FILE: an SDK-Auth secret
