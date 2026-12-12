@@ -26,6 +26,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE="${SOURCE:-$(cd "$here/../.." && pwd)}"
 NATIVE_ARGS="${NATIVE_ARGS---no-default-features}"
 MAX_SECONDS="${MAX_SECONDS:-900}"
+case $MAX_SECONDS in ''|*[!0-9]*) echo "FAILED: MAX_SECONDS must be a number of seconds" >&2; exit 1 ;; esac
 created=0
 if [ $# -ge 1 ]; then
   if [ -z "$1" ]; then
