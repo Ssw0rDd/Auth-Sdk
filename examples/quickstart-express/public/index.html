@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sign in</title>
+<script type="importmap">{ "imports": { "@sdk-auth/browser": "/vendor/index.js" } }</script>
+<form id="form">
+  <input name="email" type="email" placeholder="Email" autocomplete="username" required>
+  <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+  <button value="signUp">Sign up</button>
+  <button value="signIn">Sign in</button>
+  <button value="signOut" formnovalidate>Sign out</button>
+</form>
+<p id="note" role="status"></p>
+<script type="module">
+  import { BrowserAuthClient, isBrowserAuthError } from '@sdk-auth/browser'
+  const auth = new BrowserAuthClient()
+  const say = (text) => (note.textContent = text)
+  const refresh = async () => {
+    const { authenticated, user } = await auth.session()
+    say(authenticated ? `Signed in as ${user.email}` : 'Signed out')
+  }
+  const run = async (action, { email, password }) => {
+    if (action === 'signUp') { await auth.register({ email, password }); return say('Open the verify link in the server log') }
+    if (action === 'signIn') await auth.password({ email, password })
+    if (action === 'signOut') await auth.logout()
+    await refresh()
+  }
+  form.addEventListener('submit', (event) => {
+    event.preventDefault()
+    run(event.submitter.value, Object.fromEntries(new FormData(form)))
+      .catch((error) => say(isBrowserAuthError(error) ? error.code : 'error'))
+  })
+  const token = new URLSearchParams(location.hash.slice(1)).get('verify')
+  history.replaceState(null, '', '/') // a token does not stay in the address bar
+  if (token === null) refresh()
+  else auth.verifyEmail({ token }).then(() => say('Email verified: sign in'), () => say('Link expired'))
+</script>

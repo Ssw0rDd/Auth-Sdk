@@ -97,6 +97,12 @@ each one below has upgrade steps in
 
 ### Added
 
+- Quickstarts of about 55 lines each for Express, Hono and Next.js (App Router):
+  `examples/quickstart-express`, `-hono` and `-next`. Each signs up, verifies the
+  email (the link is printed, as a real app would mail it), signs in and signs out
+  with `@sdk-auth/browser` and `createSdkAuthFromEnv`, with no bundler or UI
+  library. `npm run test:quickstart` in `e2e/` packs the three packages, installs
+  each example from the tarballs in a temp folder and drives it in Chromium.
 - `@sdk-auth/bff/env`: `createSdkAuthFromEnv` warns once at start, through the new
   `onWarn` option (default `console.warn`), when `SDK_AUTH_NETWORK_HASH_KEY_B64` is
   not set (only a loopback `http` origin may omit it): the per-network limits are off

@@ -1,0 +1,19 @@
+{
+  "name": "quickstart-next",
+  "private": true,
+  "type": "module",
+  "description": "A sign-up, sign-in and sign-out page on Next.js (App Router) in three files.",
+  "scripts": {
+    "dev": "next dev -p 4402"
+  },
+  "dependencies": {
+    "next": "16.5.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.3",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "quickstart-hono",
+  "private": true,
+  "type": "module",
+  "description": "A sign-up, sign-in and sign-out page on Hono in three files.",
+  "scripts": {
+    "start": "node --env-file=.env server.mjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "hono": "5.0.1"
+  }
+}

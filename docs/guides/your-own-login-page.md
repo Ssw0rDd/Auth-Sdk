@@ -15,6 +15,13 @@ functions and the same error shape (`code`, `reason`, `status`, `retryAfter`);
 copy one of them to `auth.ts` and `page.ts` does not care which. The runnable
 version is [`examples/headless-login`](../../examples/headless-login/).
 
+If you only want a first sign-in running, start from a quickstart of about 55
+lines, with an end-to-end test each:
+[Express](../../examples/quickstart-express/),
+[Hono](../../examples/quickstart-hono/) and
+[Next.js](../../examples/quickstart-next/) (App Router). They sign up, verify the
+email, sign in and sign out with `@sdk-auth/browser` and no bundler or UI library.
+
 What you need first: a backend serving the browser contract under `/auth` on
 the **same origin** as the page, that is `sdk-auth-server`, `sdk-auth-axum` or
 the Node BFF (see [Getting started](../GETTING_STARTED.md)). The browser never

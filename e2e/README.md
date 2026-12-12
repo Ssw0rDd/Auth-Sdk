@@ -29,6 +29,15 @@ https project calls `openssl` for its certificate), and use `sdk-auth-server.exe
 `SDK_AUTH_E2E_NODE_BINDING` points at another `index.js` of the binding (default
 `crates/sdk-auth-node/index.js`).
 
+`npm run test:quickstart` (`quickstart.config.ts`) runs the three quickstarts of
+`examples/quickstart-*`: for each, the spec packs `@sdk-auth/bff`,
+`@sdk-auth/browser` and `@sdk-auth/node`, copies the example to a temp folder,
+installs the tarballs and its own dependencies there (as a user does before the
+packages are published), starts it and drives the page. The binding must be built
+(`npm run build --workspace @sdk-auth/node`). `QUICKSTARTS=express,hono` narrows the
+run; the Next.js install is about 400 MB, so allow minutes. When the server does not
+answer, the error carries its output.
+
 `host/server.mjs` serves the page and `/auth/*`, and a development-only
 `/__mail/take?email=` that hands the test the verification token a real app
 would mail. Nothing here is a deployment example.
