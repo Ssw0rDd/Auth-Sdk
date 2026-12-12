@@ -134,6 +134,9 @@ unless the table says otherwise. Failures are `{"error": "<code>"}`, and
 | Session | `GET /session` | `200 {authenticated: false}` or `{authenticated: true, user: {userId, email, assuranceLevel, expiresAt}}` | none: signed out is a `200` |
 | Sign out | `POST /logout` | `204` | `request_rejected` |
 
+With `SDK_AUTH_SESSION_PRESET=aal2` or `aal3`, a remember-me box changes
+nothing: the session ends with the browser. Leave it out of the page.
+
 A backend that does not offer a feature answers `404` for its routes, and
 `GET /auth/capabilities` says which exist (`registration`, `passwordReset`,
 `passkeys`, `emailOtp`): build the buttons from it. Sign-up and reset also

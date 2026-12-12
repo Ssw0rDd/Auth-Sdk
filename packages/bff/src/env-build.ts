@@ -249,6 +249,14 @@ function clearSiteData(env: Env): Array<'storage' | 'cookies' | 'cache'> | false
   return [...new Set(kinds)]
 }
 
+/** `aal1` (the default), `aal2`, `aal3` or `custom`; the limits per preset are the native service's. */
+function sessionPreset(env: Env): string | undefined {
+  const value = plain(env, 'SDK_AUTH_SESSION_PRESET')
+  return value === undefined || ['aal1', 'aal2', 'aal3', 'custom'].includes(value)
+    ? value
+    : fail('SDK_AUTH_SESSION_PRESET', 'must be aal1, aal2, aal3 or custom')
+}
+
 function sessionFloor(env: Env): string | undefined {
   const name = 'SDK_AUTH_SESSION_ISSUED_AFTER'
   const value = plain(env, name)
@@ -292,10 +300,19 @@ function native<T>(operation: () => T | Promise<T>): Promise<T> {
       const prefix = typeof message === 'string' ? /^([A-Z][A-Z_]*):/u.exec(message)?.[1] : undefined
       const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined
       throw new MisconfiguredError(
-        typeof message === 'string' && /argon2/iu.test(message) ? 'SDK_AUTH_ARGON2_*' : 'SDK_AUTH_*',
+        typeof message === 'string' ? variableNamed(message) : 'SDK_AUTH_*',
         `the native service refused its configuration (${prefix ?? (typeof code === 'string' ? code : 'error')})`,
       )
     })
+}
+
+/** The variable a native refusal is about: it names one of them, or an option that has one. Never a value. */
+function variableNamed(message: string): string {
+  const variable = /\bSDK_AUTH_[A-Z0-9_]+\b/u.exec(message)?.[0]
+  if (variable !== undefined) return variable
+  if (/argon2/iu.test(message)) return 'SDK_AUTH_ARGON2_*'
+  if (/sessionPreset/u.test(message)) return 'SDK_AUTH_SESSION_PRESET'
+  return 'SDK_AUTH_*'
 }
 
 /** What the environment decides; `options.bff` may not say it again. */
@@ -432,6 +449,12 @@ export async function buildSdkAuthFromEnv(
     activeKeyId: vaultKeyId,
     vaultKeys,
     sessionIssuedAfter: sessionFloor(env),
+    sessionPreset: sessionPreset(env),
+    accessTtlSeconds: integer(env, 'SDK_AUTH_SESSION_ACCESS_TTL_SECONDS', 1, 31_536_000),
+    sessionTtlSeconds: integer(env, 'SDK_AUTH_SESSION_TTL_SECONDS', 1, 31_536_000),
+    rememberMeTtlSeconds: integer(env, 'SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS', 1, 31_536_000),
+    idleTimeoutSeconds: integer(env, 'SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS', 0, 31_536_000),
+    touchIntervalSeconds: integer(env, 'SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS', 1, 900),
     maxConcurrentHashes: integer(env, 'SDK_AUTH_MAX_CONCURRENT_HASHES', 1, 256),
     hashQueueTimeoutMs: integer(env, 'SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', 100, 30_000),
     passwordMinLength: integer(env, 'SDK_AUTH_PASSWORD_MIN_LENGTH', 8, 64),

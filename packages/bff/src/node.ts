@@ -419,6 +419,8 @@ export interface NodeAuthenticationLike {
   refreshToken: string
   accessExpiresAt: string
   sessionExpiresAt: string
+  /** `false` when the session preset turns remember-me off. */
+  persistent?: boolean
   trustedDeviceId?: string
   trustedDeviceToken?: string
   trustedDeviceExpiresAt?: string
@@ -676,6 +678,7 @@ function nativeSession(authentication: NodeAuthenticationLike): BackendSession {
     refreshToken: authentication.refreshToken,
     expiresAt: authentication.accessExpiresAt,
     sessionExpiresAt: authentication.sessionExpiresAt,
+    ...(authentication.persistent === false ? { persistent: false } : {}),
     ...(authentication.trustedDeviceId === undefined
       ? {}
       : {

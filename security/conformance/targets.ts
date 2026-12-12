@@ -112,6 +112,8 @@ export interface StartOptions {
    * at a loopback port nothing listens on, with a refusing (not a fail-open) policy.
    */
   breachOutage?: true
+  /** The session preset (`SDK_AUTH_SESSION_PRESET`, `sessionPreset`); the default is aal1. */
+  sessionPreset?: 'aal2'
 }
 
 /** A loopback URL of the range API shape on a port nothing listens on. */
@@ -137,6 +139,7 @@ async function typescript(mailbox: Mailbox, options: StartOptions): Promise<Targ
     activeKeyId: 'conformance',
     vaultKeys: [{ keyId: 'conformance', material: randomBytes(32) }],
     passwordContextWords: HOST_CONTEXT_WORDS,
+    ...(options.sessionPreset === undefined ? {} : { sessionPreset: options.sessionPreset }),
   })
   let breachLookups = 0
   let skew = 0
@@ -271,6 +274,7 @@ async function rust(mailbox: Mailbox, options: StartOptions): Promise<Target> {
     SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_LOG: 'info',
     SDK_AUTH_LOG_JSON: '1',
+    ...(options.sessionPreset === undefined ? {} : { SDK_AUTH_SESSION_PRESET: options.sessionPreset }),
   })
   const child = spawn(binary, ['serve'], { env, stdio: ['ignore', 'ignore', 'pipe'] })
   const listen = await new Promise<string>((done, fail) => {

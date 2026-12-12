@@ -239,6 +239,12 @@ export declare class NodeAuthService {
    */
   checkPassword(realmId: string, email: string | undefined | null, password: string): Promise<void>
   /**
+   * Whether a login can ask to be remembered: `false` for the `aal2` and
+   * `aal3` session presets, which take the request and ignore it. A host
+   * that sets a persistent cookie must leave it a session cookie then.
+   */
+  rememberMeAvailable(): boolean
+  /**
    * Replaces a password and revokes sessions and trusted-device grants.
    *
    * `device.networkHash` feeds the per-network reset limit.
@@ -431,6 +437,12 @@ export interface NodeAuthentication {
   trustedDeviceToken?: string
   /** Absolute trusted-device expiration. */
   trustedDeviceExpiresAt?: string
+  /**
+   * `false` when the session preset (`aal2`, `aal3`) ignores remember-me:
+   * the host must then set a session cookie, with no `Max-Age`. Absent
+   * counts as `true`.
+   */
+  persistent?: boolean
 }
 
 /** Fresh proof for passkey registration or revocation. */
@@ -569,6 +581,28 @@ export interface NodeAuthOptions {
    * either. Pass the TOTP issuer when there is no other.
    */
   appName?: string
+  /**
+   * Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+   * `aal2` and `aal3` end a session sooner and ignore remember-me, as NIST
+   * SP 800-63B-4 asks. Out-of-range times fail at construction.
+   */
+  sessionPreset?: string
+  /** Access token lifetime in seconds (default 600). */
+  accessTtlSeconds?: number
+  /** Session lifetime without remember-me, in seconds (default 604800). */
+  sessionTtlSeconds?: number
+  /**
+   * Session lifetime with remember-me, in seconds (default 2592000);
+   * `aal2` and `aal3` accept none.
+   */
+  rememberMeTtlSeconds?: number
+  /**
+   * Seconds without use after which a session ends (default 259200, 72 h);
+   * `0` turns it off, which only `custom` accepts.
+   */
+  idleTimeoutSeconds?: number
+  /** Seconds between two writes of a session's last use (default 60). */
+  touchIntervalSeconds?: number
   /**
    * Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
    * 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
@@ -897,6 +931,28 @@ export interface NodePostgresAuthOptions {
    * either. Pass the TOTP issuer when there is no other.
    */
   appName?: string
+  /**
+   * Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+   * `aal2` and `aal3` end a session sooner and ignore remember-me, as NIST
+   * SP 800-63B-4 asks. Out-of-range times fail at construction.
+   */
+  sessionPreset?: string
+  /** Access token lifetime in seconds (default 600). */
+  accessTtlSeconds?: number
+  /** Session lifetime without remember-me, in seconds (default 604800). */
+  sessionTtlSeconds?: number
+  /**
+   * Session lifetime with remember-me, in seconds (default 2592000);
+   * `aal2` and `aal3` accept none.
+   */
+  rememberMeTtlSeconds?: number
+  /**
+   * Seconds without use after which a session ends (default 259200, 72 h);
+   * `0` turns it off, which only `custom` accepts.
+   */
+  idleTimeoutSeconds?: number
+  /** Seconds between two writes of a session's last use (default 60). */
+  touchIntervalSeconds?: number
   /**
    * Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
    * 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.

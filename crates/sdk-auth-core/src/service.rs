@@ -3743,6 +3743,13 @@ impl AuthService {
         Ok(())
     }
 
+    /// Whether a login can ask to be remembered: false for the `aal2` and
+    /// `aal3` presets, which take the request and ignore it.
+    #[must_use]
+    pub fn remember_me_available(&self) -> bool {
+        self.config.session_preset.allows_remember_me()
+    }
+
     fn prepare_session(
         &self,
         user: &User,
@@ -3754,12 +3761,7 @@ impl AuthService {
     ) -> Result<PreparedSession, AuthError> {
         let access_token = self.token_generator.generate()?;
         let refresh_token = self.token_generator.generate()?;
-        let session_expires_at = now
-            + if remember_me {
-                self.config.remember_me_ttl
-            } else {
-                self.config.session_ttl
-            };
+        let session_expires_at = now + self.config.session_lifetime(remember_me);
         let session = Session {
             realm_id: user.realm_id,
             id: SessionId::new(),

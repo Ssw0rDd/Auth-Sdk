@@ -18,7 +18,9 @@ mod sdk;
 mod service;
 mod webauthn;
 
-pub use config::{AuthConfig, EmailOtpMode, LoginAttemptPolicy};
+pub use config::{
+    AuthConfig, EmailOtpMode, LoginAttemptPolicy, SessionOverrides, SessionPreset, SessionTimes,
+};
 pub use export::{
     AccountDataExport, EXPORT_AUDIT_LIMIT, ExportedAccount, ExportedAuditRecord, ExportedDevice,
     ExportedIdentity, ExportedPasskey, ExportedSession,

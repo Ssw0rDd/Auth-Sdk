@@ -305,3 +305,50 @@ vazamentos e de gerar o hash, seja qual for o token.
   depois da prova (senha atual e segundo fator, ou a prova de autenticador).
   Um palpite errado da senha atual não gera mais consulta. Uma senha vazada
   continua recusada com `compromised` quando a prova está certa.
+
+## Presets de sessão e ociosidade de 72 horas
+
+Os tempos de sessão passaram a ser julgados por um nível (`SessionPreset`,
+`SDK_AUTH_SESSION_PRESET`): `aal1` (o padrão), `aal2`, `aal3` ou `custom`. A
+ociosidade, que estava desligada, agora é de 72 horas no padrão.
+
+| Preset | Access | Sessão | Remember-me | Ociosidade |
+|---|---|---|---|---|
+| `aal1` (padrão) | 10 min | 7 d | 30 d | 72 h |
+| `aal2` | 10 min | 12 h | não há | 30 min |
+| `aal3` | 5 min | 8 h | não há | 15 min |
+| `custom` | livre | livre | livre | livre, ou desligada |
+
+As faixas aceitas de cada variável estão em `docs/CONFIGURATION.md`. Os tetos de
+`aal2` e `aal3` são os do NIST SP 800-63B-4; a ociosidade de 72 h do `aal1` é uma
+decisão de risco (o ASVS 5.0 7.1.1 pede a justificativa) e segue a referência de
+mercado de 3 dias de ociosidade e 30 de prazo absoluto.
+
+- **O preset ajusta os tempos, mas não torna a sessão AAL2 ou AAL3.** Para isso o
+  MFA precisa ser obrigatório para a conta, e isso é política do app.
+- **Sessões paradas por mais de 72 h terminam**, inclusive as que já existem:
+  o `last_seen_at` já era gravado. Elas caem no primeiro uso depois da
+  atualização, e o refresh devolve o mesmo erro de sessão expirada.
+- **Access, sessão e remember-me não mudam** no `aal1`.
+- **App móvel que só renova a sessão uma vez por semana:** suba a ociosidade
+  (até 7 dias no `aal1`) ou use `custom`.
+- **Manter o comportamento da 0.9:** `SDK_AUTH_SESSION_PRESET=custom` e
+  `SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS=0`. O servidor registra um aviso na
+  partida, porque o ASVS 5.0 7.3.1 (ociosidade) não é atendido.
+- **Host Rust com `AuthConfig` própria:** o campo novo `session_preset` quebra o
+  literal de struct (use `..AuthConfig::default()`), e quem montava
+  `session_idle_timeout: None` com o padrão passa a receber `Misconfigured`: declare
+  `session_preset: SessionPreset::Custom`. Os limites do preset valem em
+  `validate()` (por exemplo, `access_token_ttl` acima de 3600 s no `aal1`). Para
+  partir de um nível, use `AuthConfig::default().with_session_preset(...)` e depois
+  ajuste, ou `with_session(preset, SessionOverrides { .. })`, que já confere as
+  faixas.
+- **Remember-me no `aal2` e no `aal3`:** o pedido com `rememberMe: true` é aceito e
+  ignorado (o mesmo prazo, e o cookie sem `Max-Age`), porque o NIST pede que um
+  navegador lembrado não substitua a autenticação. No login nativo do Node, o
+  resultado traz `persistent: false`; quem monta a página deve tirar a caixa de remember-me.
+- **Node:** `sessionPreset`, `accessTtlSeconds`, `sessionTtlSeconds`,
+  `rememberMeTtlSeconds`, `idleTimeoutSeconds` e `touchIntervalSeconds`
+  nas opções de `NodeAuthService` e `connectPostgres`; `rememberMeAvailable()` diz se
+  o login pode ser lembrado. Fora da faixa, o construtor lança `MISCONFIGURED` com o
+  nome da opção.

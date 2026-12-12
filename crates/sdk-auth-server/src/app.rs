@@ -298,6 +298,20 @@ fn warn_about_argon2(env: &dyn EnvSource) -> Result<(), AuthError> {
     Ok(())
 }
 
+/// Warns when the session idle timeout is off (the `custom` preset with
+/// `SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS=0`, which is the 0.9 behaviour);
+/// refuses nothing.
+fn warn_about_sessions(env: &dyn EnvSource) -> Result<(), AuthError> {
+    if sdk_auth::env::session_settings(env)?
+        .is_some_and(|config| config.session_idle_timeout.is_none())
+    {
+        tracing::warn!(
+            "the session idle timeout is off (SDK_AUTH_SESSION_PRESET=custom with SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS=0); ASVS 5.0 requirement 7.3.1 is not met"
+        );
+    }
+    Ok(())
+}
+
 /// The peak memory in whole GiB when hashing at full concurrency, if it is over
 /// the 8 GiB a host is usually sized for.
 fn peak_hashing_memory_gib(memory_kib: u32, slots: u64) -> Option<u64> {
@@ -316,6 +330,7 @@ pub async fn start(
     let browser_config = browser_config(&config)?;
     let mut kit = AuthKitBuilder::from_env_source(env).await?;
     warn_about_argon2(env)?;
+    warn_about_sessions(env)?;
     // The service name a password must not be: the TOTP issuer, unless the
     // operator named the app.
     if sdk_auth::env::plain_var(env, sdk_auth::env::APP_NAME_ENV).is_none() {

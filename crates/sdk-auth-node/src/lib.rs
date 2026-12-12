@@ -186,6 +186,22 @@ pub struct NodeAuthOptions {
     /// Name users see for the service, which a new password must not be
     /// either. Pass the TOTP issuer when there is no other.
     pub app_name: Option<String>,
+    /// Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+    /// `aal2` and `aal3` end a session sooner and ignore remember-me, as NIST
+    /// SP 800-63B-4 asks. Out-of-range times fail at construction.
+    pub session_preset: Option<String>,
+    /// Access token lifetime in seconds (default 600).
+    pub access_ttl_seconds: Option<u32>,
+    /// Session lifetime without remember-me, in seconds (default 604800).
+    pub session_ttl_seconds: Option<u32>,
+    /// Session lifetime with remember-me, in seconds (default 2592000);
+    /// `aal2` and `aal3` accept none.
+    pub remember_me_ttl_seconds: Option<u32>,
+    /// Seconds without use after which a session ends (default 259200, 72 h);
+    /// `0` turns it off, which only `custom` accepts.
+    pub idle_timeout_seconds: Option<u32>,
+    /// Seconds between two writes of a session's last use (default 60).
+    pub touch_interval_seconds: Option<u32>,
     /// Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
     /// 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
     pub argon2: Option<NodeArgon2Options>,
@@ -223,6 +239,22 @@ pub struct NodePostgresAuthOptions {
     /// Name users see for the service, which a new password must not be
     /// either. Pass the TOTP issuer when there is no other.
     pub app_name: Option<String>,
+    /// Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+    /// `aal2` and `aal3` end a session sooner and ignore remember-me, as NIST
+    /// SP 800-63B-4 asks. Out-of-range times fail at construction.
+    pub session_preset: Option<String>,
+    /// Access token lifetime in seconds (default 600).
+    pub access_ttl_seconds: Option<u32>,
+    /// Session lifetime without remember-me, in seconds (default 604800).
+    pub session_ttl_seconds: Option<u32>,
+    /// Session lifetime with remember-me, in seconds (default 2592000);
+    /// `aal2` and `aal3` accept none.
+    pub remember_me_ttl_seconds: Option<u32>,
+    /// Seconds without use after which a session ends (default 259200, 72 h);
+    /// `0` turns it off, which only `custom` accepts.
+    pub idle_timeout_seconds: Option<u32>,
+    /// Seconds between two writes of a session's last use (default 60).
+    pub touch_interval_seconds: Option<u32>,
     /// Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
     /// 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
     pub argon2: Option<NodeArgon2Options>,
@@ -625,6 +657,10 @@ pub struct NodeAuthentication {
     pub trusted_device_token: Option<String>,
     /// Absolute trusted-device expiration.
     pub trusted_device_expires_at: Option<String>,
+    /// `false` when the session preset (`aal2`, `aal3`) ignores remember-me:
+    /// the host must then set a session cookie, with no `Max-Age`. Absent
+    /// counts as `true`.
+    pub persistent: Option<bool>,
 }
 
 /// Allowlisted public session metadata resolved from an access token.
@@ -1121,6 +1157,16 @@ impl NodeAuthService {
                     options.app_name,
                 )?,
                 password_engine: argon2_engine(options.argon2)?,
+                auth_config: session_config(
+                    options.session_preset,
+                    [
+                        options.access_ttl_seconds,
+                        options.session_ttl_seconds,
+                        options.remember_me_ttl_seconds,
+                        options.idle_timeout_seconds,
+                        options.touch_interval_seconds,
+                    ],
+                )?,
             },
         )
     }
@@ -1143,6 +1189,16 @@ impl NodeAuthService {
             options.app_name,
         )?;
         let password_engine = argon2_engine(options.argon2)?;
+        let auth_config = session_config(
+            options.session_preset,
+            [
+                options.access_ttl_seconds,
+                options.session_ttl_seconds,
+                options.remember_me_ttl_seconds,
+                options.idle_timeout_seconds,
+                options.touch_interval_seconds,
+            ],
+        )?;
         let mut postgres_config = PostgresConfig::new(SecretString::new(options.database_url));
         postgres_config.allow_insecure_localhost =
             options.allow_insecure_localhost.unwrap_or(false);
@@ -1185,6 +1241,7 @@ impl NodeAuthService {
                     hashing,
                     password_policy,
                     password_engine,
+                    auth_config,
                 },
             )
         })
@@ -1517,7 +1574,7 @@ impl NodeAuthService {
             })
             .await
             .map_err(node_error)?;
-        login_result(result)
+        login_result(result, self.auth().remember_me_available())
     }
 
     /// Verifies a password and commits the grant or MFA challenge with one Flow revision.
@@ -1551,7 +1608,7 @@ impl NodeAuthService {
             )
             .await
             .map_err(node_error)?;
-        login_result(result)
+        login_result(result, self.auth().remember_me_available())
     }
 
     /// Commits a Flow-bound password attempt once and replays the same result for
@@ -1583,7 +1640,7 @@ impl NodeAuthService {
             )
             .await
             .map_err(node_error)?;
-        login_result(result)
+        login_result(result, self.auth().remember_me_available())
     }
 
     /// Resolves claims produced by a trusted OAuth/OIDC adapter.
@@ -2670,6 +2727,14 @@ impl NodeAuthService {
             .map_err(node_error)
     }
 
+    /// Whether a login can ask to be remembered: `false` for the `aal2` and
+    /// `aal3` session presets, which take the request and ignore it. A host
+    /// that sets a persistent cookie must leave it a session cookie then.
+    #[napi]
+    pub fn remember_me_available(&self) -> bool {
+        self.auth().remember_me_available()
+    }
+
     /// Replaces a password and revokes sessions and trusted-device grants.
     ///
     /// `device.networkHash` feeds the per-network reset limit.
@@ -3141,6 +3206,31 @@ struct NodeServiceInputs {
     hashing: sdk_auth_crypto::TokioBlockingExecutor,
     password_policy: PasswordPolicy,
     password_engine: Argon2PasswordEngine,
+    /// The session lifetimes, on top of the default configuration.
+    auth_config: AuthConfig,
+}
+
+/// The default configuration with the session preset and times of the options,
+/// checked against the preset's limits by the core (the message names the
+/// option, never the value). `times` is access, session, remember-me, idle
+/// (`0` is off) and touch, in seconds.
+fn session_config(preset: Option<String>, times: [Option<u32>; 5]) -> Result<AuthConfig> {
+    let preset = match preset.as_deref() {
+        None => sdk_auth_core::SessionPreset::Aal1,
+        Some(text) => sdk_auth_core::SessionPreset::parse(text)
+            .ok_or_else(|| misconfigured("sessionPreset must be aal1, aal2, aal3 or custom"))?,
+    };
+    let seconds = |value: Option<u32>| value.map(|value| Duration::seconds(i64::from(value)));
+    let overrides = sdk_auth_core::SessionOverrides {
+        access_token_ttl: seconds(times[0]),
+        session_ttl: seconds(times[1]),
+        remember_me_ttl: seconds(times[2]),
+        idle_timeout: times[3].map(|idle| (idle > 0).then(|| Duration::seconds(i64::from(idle)))),
+        touch_interval: seconds(times[4]),
+    };
+    AuthConfig::default()
+        .with_session(preset, overrides)
+        .map_err(node_error)
 }
 
 /// The default password policy with the host's minimum, context words and
@@ -3186,6 +3276,7 @@ where
         hashing,
         password_policy,
         password_engine,
+        auth_config,
     } = inputs;
     let mut keys = Vec::with_capacity(vault_keys.len());
     for key in vault_keys {
@@ -3195,7 +3286,7 @@ where
     let mut auth_config = AuthConfig {
         session_issued_after,
         password_policy,
-        ..AuthConfig::default()
+        ..auth_config
     };
     let email_otp_engine = email_otp
         .map(|options| {
@@ -3266,12 +3357,15 @@ fn node_device(value: NodeDeviceContext) -> DeviceContext {
     }
 }
 
-fn login_result(result: LoginOutcome) -> Result<NodeLoginOutcome> {
+fn login_result(result: LoginOutcome, remember_me_available: bool) -> Result<NodeLoginOutcome> {
     #[allow(unreachable_patterns)]
     match result {
         LoginOutcome::Authenticated(authentication) => Ok(NodeLoginOutcome {
             kind: "authenticated".to_owned(),
-            authentication: Some(authentication_result(*authentication)),
+            authentication: Some(NodeAuthentication {
+                persistent: (!remember_me_available).then_some(false),
+                ..authentication_result(*authentication)
+            }),
             challenge_token: None,
             methods: Vec::new(),
             challenge_expires_at: None,
@@ -3536,6 +3630,7 @@ fn authentication_result(result: sdk_auth_core::Authentication) -> NodeAuthentic
         trusted_device_id,
         trusted_device_token,
         trusted_device_expires_at,
+        persistent: None,
     }
 }
 

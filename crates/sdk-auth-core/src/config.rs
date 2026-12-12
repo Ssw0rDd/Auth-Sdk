@@ -67,9 +67,127 @@ pub enum EmailOtpMode {
     SignInOrSignUp,
 }
 
+/// The session lifetimes a deployment is judged against: one of the NIST 800-63B
+/// assurance levels, or free values inside the global limits.
+///
+/// A preset sets the times only; it does not make a session AAL2 or AAL3 (that
+/// needs a second factor the account must have, which is a policy of the host).
+/// The caps of `Aal2` and `Aal3` are the NIST ones: 24 h and 1 h at AAL2, 12 h
+/// and 15 min at AAL3 (SP 800-63B-4 sections 2.2.3 and 2.3.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionPreset {
+    /// The default: 7 days (30 with remember-me), idle 72 h; up to 30 days
+    /// of session and 7 days idle.
+    #[default]
+    Aal1,
+    /// 12 h, idle 30 min, no remember-me; at most 24 h and 1 h.
+    Aal2,
+    /// 8 h, access token 5 min, idle 15 min, no remember-me; at most 12 h and 15 min.
+    Aal3,
+    /// Free times inside the global limits; idle may be off (the 0.9 behaviour).
+    Custom,
+}
+
+/// The times of one [`SessionPreset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTimes {
+    /// Access token lifetime.
+    pub access_token_ttl: Duration,
+    /// Absolute lifetime without remember-me.
+    pub session_ttl: Duration,
+    /// Absolute lifetime with remember-me (the session's, when the preset has none).
+    pub remember_me_ttl: Duration,
+    /// Idle timeout.
+    pub idle_timeout: Duration,
+    /// Time between two writes of `last_seen_at`.
+    pub touch_interval: Duration,
+}
+
+impl SessionPreset {
+    /// `aal1`, `aal2`, `aal3` or `custom`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aal1 => "aal1",
+            Self::Aal2 => "aal2",
+            Self::Aal3 => "aal3",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Reads the name [`Self::as_str`] gives.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "aal1" => Some(Self::Aal1),
+            "aal2" => Some(Self::Aal2),
+            "aal3" => Some(Self::Aal3),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    /// The times the preset starts from. `Custom` starts from `Aal1`'s.
+    #[must_use]
+    pub fn defaults(self) -> SessionTimes {
+        match self {
+            Self::Aal1 | Self::Custom => SessionTimes {
+                access_token_ttl: Duration::minutes(10),
+                session_ttl: Duration::days(7),
+                remember_me_ttl: Duration::days(30),
+                idle_timeout: Duration::hours(72),
+                touch_interval: Duration::seconds(60),
+            },
+            Self::Aal2 => SessionTimes {
+                access_token_ttl: Duration::minutes(10),
+                session_ttl: Duration::hours(12),
+                remember_me_ttl: Duration::hours(12),
+                idle_timeout: Duration::minutes(30),
+                touch_interval: Duration::seconds(60),
+            },
+            Self::Aal3 => SessionTimes {
+                access_token_ttl: Duration::minutes(5),
+                session_ttl: Duration::hours(8),
+                remember_me_ttl: Duration::hours(8),
+                idle_timeout: Duration::minutes(15),
+                touch_interval: Duration::seconds(60),
+            },
+        }
+    }
+
+    /// Whether a login can ask to be remembered: `Aal2` and `Aal3` take the
+    /// request and ignore it (NIST SP 800-63B-4 section 5.1: a remembered
+    /// browser does not replace authentication).
+    #[must_use]
+    pub const fn allows_remember_me(self) -> bool {
+        matches!(self, Self::Aal1 | Self::Custom)
+    }
+}
+
+/// What a host sets on top of a [`SessionPreset`]; `None` keeps the preset's
+/// time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionOverrides {
+    /// Access token lifetime.
+    pub access_token_ttl: Option<Duration>,
+    /// Lifetime without remember-me. With `Aal2` or `Aal3` the remember-me
+    /// lifetime follows it.
+    pub session_ttl: Option<Duration>,
+    /// Lifetime with remember-me; not accepted by `Aal2` or `Aal3`.
+    pub remember_me_ttl: Option<Duration>,
+    /// Idle timeout; `Some(None)` turns it off, which only `Custom` accepts.
+    pub idle_timeout: Option<Option<Duration>>,
+    /// Time between two writes of `last_seen_at`.
+    pub touch_interval: Option<Duration>,
+}
+
 /// Security-sensitive behavior and lifetimes for [`crate::AuthService`].
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
+    /// Which assurance level the five session times below are judged against
+    /// (default [`SessionPreset::Aal1`]). Changing it does not change the
+    /// times: start from [`Self::with_session_preset`], then adjust.
+    pub session_preset: SessionPreset,
     /// Access token lifetime.
     pub access_token_ttl: Duration,
     /// Absolute lifetime for a normal session.
@@ -149,9 +267,10 @@ pub struct AuthConfig {
     /// set it to the restore time so sessions that the dump still marks active
     /// are not accepted again.
     pub session_issued_after: Option<DateTime<Utc>>,
-    /// Ends a session nobody used for this long. `None` keeps a session until
-    /// `session_ttl`. Use is recorded at most once per
-    /// `session_touch_interval`, so the timeout must be at least twice that.
+    /// Ends a session nobody used for this long (default 72 h). `None` keeps a
+    /// session until `session_ttl` and needs [`SessionPreset::Custom`]. Use is
+    /// recorded at most once per `session_touch_interval`, so the timeout must
+    /// be at least twice that.
     pub session_idle_timeout: Option<Duration>,
     /// Minimum time between two writes of a session's `last_seen_at`. A burst
     /// of requests writes once instead of once per request.
@@ -174,10 +293,12 @@ pub struct AuthConfig {
 
 impl Default for AuthConfig {
     fn default() -> Self {
+        let times = SessionPreset::Aal1.defaults();
         Self {
-            access_token_ttl: Duration::minutes(10),
-            session_ttl: Duration::days(7),
-            remember_me_ttl: Duration::days(30),
+            session_preset: SessionPreset::Aal1,
+            access_token_ttl: times.access_token_ttl,
+            session_ttl: times.session_ttl,
+            remember_me_ttl: times.remember_me_ttl,
             email_verification_ttl: Duration::hours(24),
             password_reset_ttl: Duration::minutes(30),
             email_otp_mode: EmailOtpMode::Disabled,
@@ -229,8 +350,8 @@ impl Default for AuthConfig {
             max_webauthn_json_bytes: 64 * 1024,
             max_webauthn_state_bytes: 64 * 1024,
             session_issued_after: None,
-            session_idle_timeout: None,
-            session_touch_interval: Duration::seconds(60),
+            session_idle_timeout: Some(times.idle_timeout),
+            session_touch_interval: times.touch_interval,
             refresh_reuse_grace: None,
             account_deletion_grace: Duration::days(14),
             email_change_ttl: Duration::hours(1),
@@ -240,8 +361,145 @@ impl Default for AuthConfig {
 }
 
 impl AuthConfig {
+    /// Sets `preset` and its default times (access, session, remember-me, idle,
+    /// touch).
+    #[must_use]
+    pub fn with_session_preset(mut self, preset: SessionPreset) -> Self {
+        let times = preset.defaults();
+        self.session_preset = preset;
+        self.access_token_ttl = times.access_token_ttl;
+        self.session_ttl = times.session_ttl;
+        self.remember_me_ttl = times.remember_me_ttl;
+        self.session_idle_timeout = Some(times.idle_timeout);
+        self.session_touch_interval = times.touch_interval;
+        self
+    }
+
+    /// Sets `preset`, its default times and then `overrides`, and checks the
+    /// limits of the preset (see [`Self::validate`]), so a host that only sets
+    /// these times learns of a bad one before it builds a service.
+    ///
+    /// # Errors
+    ///
+    /// `Misconfigured`, naming the `SDK_AUTH_SESSION_*` variable at fault and
+    /// never its value: a remember-me time with `Aal2` or `Aal3`, or a time
+    /// outside the preset's range.
+    pub fn with_session(
+        self,
+        preset: SessionPreset,
+        overrides: SessionOverrides,
+    ) -> Result<Self, AuthError> {
+        if overrides.remember_me_ttl.is_some() && !preset.allows_remember_me() {
+            return Err(AuthError::new(
+                ErrorCode::Misconfigured,
+                "SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS is not accepted by the aal2 and aal3 presets",
+                false,
+            ));
+        }
+        let mut config = self.with_session_preset(preset);
+        if let Some(access) = overrides.access_token_ttl {
+            config.access_token_ttl = access;
+        }
+        if let Some(session) = overrides.session_ttl {
+            config.session_ttl = session;
+            if !preset.allows_remember_me() {
+                config.remember_me_ttl = session;
+            }
+        }
+        if let Some(remember) = overrides.remember_me_ttl {
+            config.remember_me_ttl = remember;
+        }
+        if let Some(idle) = overrides.idle_timeout {
+            config.session_idle_timeout = idle;
+        }
+        if let Some(touch) = overrides.touch_interval {
+            config.session_touch_interval = touch;
+        }
+        if let Some(message) = config.session_times_error() {
+            return Err(AuthError::new(ErrorCode::Misconfigured, message, false));
+        }
+        Ok(config)
+    }
+
+    /// The lifetime of a session: the remember-me one only when asked and the
+    /// preset allows it.
+    #[must_use]
+    pub fn session_lifetime(&self, remember_me: bool) -> Duration {
+        if remember_me && self.session_preset.allows_remember_me() {
+            self.remember_me_ttl
+        } else {
+            self.session_ttl
+        }
+    }
+
+    /// Names the session variable whose value breaks the limits of the preset,
+    /// or `None`. Never the value.
+    fn session_times_error(&self) -> Option<&'static str> {
+        let seconds = Duration::num_seconds;
+        let (access, session, remember, touch) = (
+            seconds(&self.access_token_ttl),
+            seconds(&self.session_ttl),
+            seconds(&self.remember_me_ttl),
+            seconds(&self.session_touch_interval),
+        );
+        let idle = self.session_idle_timeout.as_ref().map(seconds);
+        let within = |value: i64, low: i64, high: i64| (low..=high).contains(&value);
+        if !within(touch, 1, 900) {
+            return Some("SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS must be 1 to 900");
+        }
+        let (access_range, session_range, idle_range) = match self.session_preset {
+            SessionPreset::Aal1 => ((60, 3_600), (900, 2_592_000), Some((900, 604_800))),
+            SessionPreset::Aal2 => ((60, 900), (900, 86_400), Some((300, 3_600))),
+            SessionPreset::Aal3 => ((60, 300), (900, 43_200), Some((120, 900))),
+            SessionPreset::Custom => ((1, session), (1, remember), None),
+        };
+        if !within(access, access_range.0, access_range.1) {
+            return Some("SDK_AUTH_SESSION_ACCESS_TTL_SECONDS is outside the range of the preset");
+        }
+        if !within(session, session_range.0, session_range.1) {
+            return Some("SDK_AUTH_SESSION_TTL_SECONDS is outside the range of the preset");
+        }
+        let remember_ok = if self.session_preset.allows_remember_me() {
+            let cap = if self.session_preset == SessionPreset::Aal1 {
+                2_592_000
+            } else {
+                31_536_000
+            };
+            within(remember, session, cap)
+        } else {
+            remember == session
+        };
+        if !remember_ok {
+            return Some(
+                "SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS is outside the range of the preset (aal2 and aal3 take none)",
+            );
+        }
+        match (idle, idle_range) {
+            (None, Some(_)) => {
+                return Some(
+                    "SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS 0 (off) needs the custom preset",
+                );
+            }
+            (Some(idle), Some((low, high))) if !within(idle, low, high) => {
+                return Some(
+                    "SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS is outside the range of the preset",
+                );
+            }
+            (Some(idle), _) if idle < touch * 2 || idle > remember => {
+                return Some(
+                    "SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS must be at least twice the touch interval and at most the remember-me lifetime",
+                );
+            }
+            _ => {}
+        }
+        None
+    }
+
     /// Rejects unsafe or nonsensical configuration.
     pub fn validate(&self) -> Result<(), AuthError> {
+        if let Some(message) = self.session_times_error() {
+            return Err(AuthError::new(ErrorCode::Misconfigured, message, false));
+        }
         let positive = [
             self.access_token_ttl,
             self.session_ttl,
@@ -268,11 +526,6 @@ impl AuthConfig {
             ]
             .iter()
             .all(LoginAttemptPolicy::is_valid);
-        let touch_is_bounded = self.session_touch_interval > Duration::zero()
-            && self.session_touch_interval <= Duration::minutes(15);
-        let idle_is_bounded = self.session_idle_timeout.is_none_or(|idle| {
-            idle >= self.session_touch_interval * 2 && idle <= self.remember_me_ttl
-        });
         let grace_is_bounded = self
             .refresh_reuse_grace
             .is_none_or(|grace| grace > Duration::zero() && grace <= Duration::minutes(1));
@@ -281,8 +534,6 @@ impl AuthConfig {
             && self.remember_me_ttl <= Duration::days(365);
         if !positive
             || !lifetimes_are_ordered
-            || !touch_is_bounded
-            || !idle_is_bounded
             || !grace_is_bounded
             || self.account_deletion_grace < Duration::zero()
             || self.account_deletion_grace > Duration::days(365)

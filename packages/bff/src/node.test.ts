@@ -1009,6 +1009,22 @@ describe('a breached password from the binding', () => {
   })
 })
 
+describe('a session without remember-me', () => {
+  it('carries persistent: false from the native login, and nothing when it is absent or true', async () => {
+    const session = async (extra: object) => {
+      const service = {
+        login: vi.fn(async () => ({ kind: 'authenticated', authentication: { ...authentication, ...extra } })),
+      } as unknown as Parameters<typeof createNodeAuthBackend>[0]['service']
+      const outcome = await createNodeAuthBackend({ realmId: 'realm-1', service })
+        .password({ email: 'owner@example.com', password: 'secret', rememberMe: true })
+      return outcome.kind === 'authenticated' ? outcome.session : null
+    }
+    expect(await session({ persistent: false })).toMatchObject({ persistent: false })
+    expect(await session({ persistent: true })).not.toHaveProperty('persistent')
+    expect(await session({})).not.toHaveProperty('persistent')
+  })
+})
+
 describe('busy native backend', () => {
   const flowId = '018fae96-497a-7b00-8000-000000000001'
   const fail = (message: string) => vi.fn(async () => {

@@ -407,10 +407,31 @@ Cada limite é um `LoginAttemptPolicy` (`max_failures`, `window`, `lockout`,
 
 | Campo | Padrão | Efeito |
 |---|---|---|
-| `session_idle_timeout` | `None` | Encerra a sessão sem uso por esse tempo. O access token é recusado e o refresh devolve `TokenExpired`. Deve ser ao menos 2 × `session_touch_interval` |
+| `session_preset` | `Aal1` | Nível contra o qual os cinco tempos abaixo são julgados (`SessionPreset`): `Aal1`, `Aal2`, `Aal3` ou `Custom`. No ambiente, `SDK_AUTH_SESSION_PRESET`. O preset ajusta os tempos, mas não torna a sessão AAL2: isso exige MFA obrigatório. Use `AuthConfig::with_session_preset` e depois ajuste; fora da faixa, `validate` falha com `Misconfigured` |
+| `access_token_ttl`, `session_ttl`, `remember_me_ttl` | 10 min, 7 d, 30 d | No ambiente, `SDK_AUTH_SESSION_ACCESS_TTL_SECONDS`, `SDK_AUTH_SESSION_TTL_SECONDS` e `SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS`. `Aal2` e `Aal3` não têm remember-me: o pedido é aceito e ignorado, a sessão vale o mesmo e o cookie fica sem `Max-Age` |
+| `session_idle_timeout` | 72 h | Encerra a sessão sem uso por esse tempo (`SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS`; `0` desliga e só vale com `Custom`). O access token é recusado e o refresh devolve `TokenExpired`. Deve ser ao menos 2 × `session_touch_interval` |
 | `session_touch_interval` | 60 s | Intervalo mínimo entre duas gravações de `last_seen_at`. Uma rajada de requisições grava uma vez |
 | `session_issued_after` | `None` | Piso de sessão: sessões criadas antes desse instante são recusadas na validação e no refresh, mesmo ativas no banco. No ambiente, `SDK_AUTH_SESSION_ISSUED_AFTER` (RFC 3339, no máximo 5 min no futuro). Depois de restaurar um backup, use o horário do restore |
 | `refresh_reuse_grace` | `None` | Janela (até 60 s) em que o cliente pode repetir um refresh cuja resposta se perdeu. Só vale se o token emitido no lugar nunca foi usado, e esse token é aposentado. Fora dela, o segundo uso é reuso e revoga a sessão |
+
+### Faixa de cada preset (segundos; padrão entre parênteses)
+
+Fora da faixa, a partida falha com `Misconfigured` e a mensagem cita a variável, não o valor. Os tetos de `aal2` e
+`aal3` são os do NIST SP 800-63B-4; a ociosidade de 72 h do `aal1` é uma decisão de risco documentada (o ASVS 5.0
+7.1.1 pede justificativa para cada desvio) e segue a referência de mercado de 3 dias.
+
+| Variável | `aal1` | `aal2` | `aal3` | `custom` |
+|---|---|---|---|---|
+| `SDK_AUTH_SESSION_ACCESS_TTL_SECONDS` | 60 a 3600 (600) | 60 a 900 (600) | 60 a 300 (300) | 1 até a sessão |
+| `SDK_AUTH_SESSION_TTL_SECONDS` | 900 a 2592000 (604800) | 900 a 86400 (43200) | 900 a 43200 (28800) | 1 até o remember-me |
+| `SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS` | sessão a 2592000 (2592000) | não aceita; vale a sessão | não aceita; vale a sessão | sessão a 31536000 |
+| `SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS` | 900 a 604800 (259200) | 300 a 3600 (1800) | 120 a 900 (900) | 0 (desliga) ou ao menos 2 × touch |
+| `SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS` | 1 a 900 (60) | igual | igual | igual |
+
+Para manter o comportamento da 0.9 (sem ociosidade): `SDK_AUTH_SESSION_PRESET=custom` e
+`SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS=0`. O servidor registra um aviso na partida, porque o ASVS 5.0 7.3.1 não é
+atendido. No Node, as mesmas opções são `sessionPreset`, `accessTtlSeconds`, `sessionTtlSeconds`,
+`rememberMeTtlSeconds`, `idleTimeoutSeconds` e `touchIntervalSeconds`.
 
 ### Ciclo de vida da conta
 

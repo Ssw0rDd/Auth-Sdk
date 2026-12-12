@@ -55,6 +55,11 @@ export interface BackendSession {
   expiresAt: string
   /** Absolute server-side session expiration used to bound persistent cookies. */
   sessionExpiresAt: string
+  /**
+   * `false` when the backend's session preset turns remember-me off: the cookie then carries no
+   * `Max-Age`, whatever the request asked. Absent counts as true.
+   */
+  persistent?: boolean
   /** One-time/rotated grant that must be moved into a dedicated encrypted store. */
   trustedDevice?: {
     id: string
@@ -2160,7 +2165,7 @@ export async function installBrowserSession(
 ): Promise<Response> {
   const previousId = readCookie(request, config.cookieNames.session)
   const id = randomToken()
-  const { trustedDevice, ...storedBackend } = backend
+  const { trustedDevice, persistent, ...storedBackend } = backend
   const expiresAt = Math.min(
     Date.now() + config.browserSessionTtlSeconds * 1_000,
     Date.parse(backend.sessionExpiresAt),
@@ -2233,7 +2238,7 @@ export async function installBrowserSession(
     'set-cookie',
     cookie(config, config.cookieNames.session, id, {
       httpOnly: true,
-      ...(rememberMe
+      ...(rememberMe && persistent !== false
         ? { maxAge: Math.max(1, Math.floor((expiresAt - Date.now()) / 1_000)) }
         : {}),
       sameSite: 'Lax',
@@ -2513,6 +2518,7 @@ export function validateBackendSession(session: BackendSession): void {
   ) {
     throw new Error('invalid backend session')
   }
+  if (session.persistent !== undefined && typeof session.persistent !== 'boolean') throw new Error('invalid backend session')
   if (session.trustedDevice !== undefined) {
     if (
       session.trustedDevice.id.length < 1 ||

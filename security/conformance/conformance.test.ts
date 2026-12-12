@@ -7,7 +7,7 @@
  */
 import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { CookieJar, send, type Headers, type Reply } from './http'
 import { Mailbox } from './mailbox'
@@ -834,5 +834,52 @@ describe.each(selectedTargets())('%s target with a strict policy and the breach 
     expect(reply.body).not.toContain(PASSWORD)
     // A second try meets the same refusal: no account was created behind it.
     expect((await attempt()).status).toBe(503)
+  })
+})
+
+// A session preset (spec 1 of the session design): aal2 and aal3 sessions end with the
+// browser, whatever the sign-in asks for, so remember-me cannot make the cookie persistent.
+describe.each(selectedTargets())('%s target with the aal2 session preset', (name) => {
+  const mailbox = new Mailbox()
+  let target: Target
+
+  beforeAll(async () => {
+    target = await start(name, mailbox, { sessionPreset: 'aal2' })
+  })
+  afterAll(async () => {
+    await target?.close()
+  })
+
+  it('answers a remember-me sign-in with a session cookie, without Max-Age or Expires', async () => {
+    vi.setConfig({ testTimeout: 60_000 })
+    const email = address()
+    const session = new CookieJar()
+    const csrf = await send(target.base, 'GET', `${target.path}/csrf`)
+    session.absorb(csrf)
+    const call = (path: string, body: unknown) =>
+      send(
+        target.base,
+        'POST',
+        `${target.path}${path}`,
+        [
+          ['Origin', ORIGIN],
+          ['Sec-Fetch-Site', 'same-origin'],
+          ['Cookie', session.header()],
+          ['X-CSRF-Token', csrf.json().csrfToken],
+          ['Content-Type', 'application/json'],
+        ],
+        JSON.stringify(body),
+      )
+    const register = await call('/register', { email, password: PASSWORD })
+    session.absorb(register)
+    expect(register.status).toBe(204)
+    const letter = await mailbox.take('email_verification', email)
+    expect((await call('/email/verify', { token: letter.token })).status).toBe(204)
+    const login = await call('/password', { email, password: PASSWORD, rememberMe: true })
+    expect(login.status).toBe(204)
+    const cookie = login.all('set-cookie').find((line) => line.startsWith('__Host-ska-session=')) ?? ''
+    expect(cookie).not.toBe('')
+    expect(cookie).not.toMatch(/Max-Age=/iu)
+    expect(cookie).not.toMatch(/Expires=/iu)
   })
 })

@@ -12,6 +12,19 @@ each one below has upgrade steps in
 
 ### Breaking
 
+- Sessions end after 72 hours without use by default. `AuthConfig::default()`
+  now sets `session_idle_timeout` to 72 h (it was off) and a new field,
+  `session_preset` (`Aal1`, `Aal2`, `Aal3` or `Custom`, default `Aal1`), judges
+  the five session times against the limits of a NIST SP 800-63B-4 level. Those
+  limits are enforced by `validate()`: access 60 to 3600 s, session 900 s to 30
+  days and idle 900 s to 7 days at `Aal1`, and tighter at `Aal2` (12 h, idle 30
+  min, no remember-me) and `Aal3` (8 h, access 5 min, idle 15 min, no
+  remember-me). A host that built an `AuthConfig` with `session_idle_timeout:
+  None` now needs `SessionPreset::Custom`, and a struct literal needs the new
+  field. Sessions idle for more than 72 h end on their first use after the
+  upgrade. To keep 0.9 behaviour: `SDK_AUTH_SESSION_PRESET=custom` with
+  `SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS=0` (the server logs that ASVS 5.0
+  7.3.1 is not met).
 - `ResetPasswordRequest` (Rust) has a new `device: DeviceContext` field; set it
   to `DeviceContext::default()` to keep the old behaviour, which has no
   per-network limit. `NodeAuthService.resetPassword` takes an optional fourth
@@ -84,6 +97,25 @@ each one below has upgrade steps in
 
 ### Added
 
+- `@sdk-auth/bff/env`: `createSdkAuthFromEnv` reads `SDK_AUTH_SESSION_PRESET`
+  (`aal1`, `aal2`, `aal3`, `custom`) and the five `SDK_AUTH_SESSION_*` times and
+  passes them to the native service, which judges them per preset; a refusal
+  names the variable, never the value. `@sdk-auth/bff`: a native login with
+  `persistent: false` (the `aal2` and `aal3` presets) sets a session cookie
+  with no `Max-Age`, even when the sign-in asked to be remembered; the flag is
+  not stored with the session. `BackendSession.persistent` is optional, so a
+  backend of your own is unchanged.
+- Session presets: `SDK_AUTH_SESSION_PRESET` (`aal1`, `aal2`, `aal3`, `custom`)
+  and five times, `SDK_AUTH_SESSION_ACCESS_TTL_SECONDS`, `_TTL_SECONDS`,
+  `_REMEMBER_ME_TTL_SECONDS`, `_IDLE_TIMEOUT_SECONDS` and
+  `_TOUCH_INTERVAL_SECONDS`; `AuthConfig::with_session` and
+  `with_session_preset`; the `sessionPreset` and `*Seconds` options of
+  `NodeAuthService`, and `NodeAuthService.rememberMeAvailable()`. A value
+  outside the preset's range fails at start, naming the variable and never the
+  value. At `aal2` and `aal3` a login that asks to be remembered is accepted and
+  ignored: the same lifetime and a session cookie (`persistent: false` in the
+  Node login result). A preset sets the times
+  only; it does not make a session AAL2, which needs a mandatory second factor.
 - `Clear-Site-Data` on a sign-out: `"storage"` by default, `cookies` and `cache`
   opt-in, `off` to disable. It is sent by `/logout`, `/logout/all`, revoking the
   current session, a completed password reset and the password change and

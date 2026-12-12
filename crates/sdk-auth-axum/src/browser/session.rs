@@ -442,7 +442,10 @@ pub(super) async fn install(
         &state.cookies.session,
         &id,
         true,
-        remember_me.then(|| seconds_until_floor(expires_at)),
+        // The `aal2` and `aal3` session presets ignore the request: the cookie
+        // then ends with the browser, as for a login that did not ask.
+        (remember_me && state.kit.sessions().remember_me_available())
+            .then(|| seconds_until_floor(expires_at)),
         SameSite::Lax,
     );
     response

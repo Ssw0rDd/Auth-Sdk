@@ -4743,6 +4743,38 @@ describe('Clear-Site-Data', () => {
   })
 })
 
+describe('a session preset without remember-me', () => {
+  const sessionCookie = async (persistent: boolean | undefined, rememberMe: boolean) => {
+    const backend = new FakeBackend()
+    backend.password.mockResolvedValueOnce({
+      kind: 'authenticated',
+      session: { ...backendSession(), ...(persistent === undefined ? {} : { persistent }) },
+    })
+    const handle = minimalBff({ backend })
+    const issued = await csrf(handle)
+    const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret', rememberMe }, issued.token, issued.cookie))
+    return (login.headers.get('set-cookie') ?? '').split(/,(?=\s*__Host-)/u).find((line) => line.startsWith('__Host-ska-session=')) ?? ''
+  }
+
+  it('S4: gives a cookie with no Max-Age when the backend says persistent is false, and keeps it otherwise', async () => {
+    expect(await sessionCookie(false, true)).not.toMatch(/Max-Age/u)
+    expect(await sessionCookie(true, true)).toMatch(/Max-Age=\d+/u)
+    expect(await sessionCookie(undefined, true)).toMatch(/Max-Age=\d+/u)
+    expect(await sessionCookie(undefined, false)).not.toMatch(/Max-Age/u)
+  })
+
+  it('does not store the flag with the session', async () => {
+    const backend = new FakeBackend()
+    backend.password.mockResolvedValueOnce({ kind: 'authenticated', session: { ...backendSession(), persistent: false } })
+    const sessions = new MemoryBrowserSessionStore()
+    const handle = minimalBff({ backend, sessions })
+    const issued = await csrf(handle)
+    const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+    const stored = await sessions.get(cookieValue(login, '__Host-ska-session'))
+    expect(stored?.backend).not.toHaveProperty('persistent')
+  })
+})
+
 describe('what the breach source is shown', () => {
   const registration = () => ({
     register: vi.fn(async () => {}),

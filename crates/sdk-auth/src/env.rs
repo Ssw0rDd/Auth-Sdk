@@ -60,6 +60,18 @@ pub const REDIS_INSECURE_LOCALHOST_ENV: &str = "SDK_AUTH_REDIS_ALLOW_INSECURE_LO
 pub const RETIRED_VAULT_KEY_ENV: &str = "SDK_AUTH_RETIRED_VAULT_KEY_B64";
 /// Identifier of the previous vault key.
 pub const RETIRED_VAULT_KEY_ID_ENV: &str = "SDK_AUTH_RETIRED_VAULT_KEY_ID";
+/// Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+pub const SESSION_PRESET_ENV: &str = "SDK_AUTH_SESSION_PRESET";
+/// Access token lifetime in seconds.
+pub const SESSION_ACCESS_TTL_ENV: &str = "SDK_AUTH_SESSION_ACCESS_TTL_SECONDS";
+/// Session lifetime without remember-me, in seconds.
+pub const SESSION_TTL_ENV: &str = "SDK_AUTH_SESSION_TTL_SECONDS";
+/// Session lifetime with remember-me, in seconds (not for `aal2` or `aal3`).
+pub const SESSION_REMEMBER_ME_TTL_ENV: &str = "SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS";
+/// Idle timeout in seconds; `0` turns it off (the `custom` preset only).
+pub const SESSION_IDLE_TIMEOUT_ENV: &str = "SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS";
+/// Seconds between two writes of a session's last use.
+pub const SESSION_TOUCH_INTERVAL_ENV: &str = "SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS";
 /// RFC 3339 instant; sessions created earlier are refused.
 pub const SESSION_ISSUED_AFTER_ENV: &str = "SDK_AUTH_SESSION_ISSUED_AFTER";
 /// How far ahead of now the session floor may be. A later floor would
@@ -334,6 +346,16 @@ impl AuthKitBuilder {
         if let Some(floor) = session_floor(env, chrono::Utc::now())? {
             builder = builder.session_issued_after(floor);
         }
+        if let Some(times) = session_settings(env)? {
+            builder = builder.configure(move |config| {
+                config.session_preset = times.session_preset;
+                config.access_token_ttl = times.access_token_ttl;
+                config.session_ttl = times.session_ttl;
+                config.remember_me_ttl = times.remember_me_ttl;
+                config.session_idle_timeout = times.session_idle_timeout;
+                config.session_touch_interval = times.session_touch_interval;
+            });
+        }
         if let Some(settings) = argon2_settings(env)? {
             builder = builder.argon2(settings);
         }
@@ -538,6 +560,75 @@ fn session_floor(
         ));
     }
     Ok(Some(floor))
+}
+
+/// The session lifetimes named by the six session variables
+/// (preset and five times), as an [`sdk_auth_core::AuthConfig`] whose other
+/// fields are the defaults. `None` when none of them is set, and the kit
+/// keeps its own. The limits of the preset are checked when the kit is built.
+///
+/// # Errors
+///
+/// `Misconfigured` for an unknown preset, a value that is not whole seconds, a
+/// remember-me time with `aal2` or `aal3`, or a time outside the preset's range
+/// ([`sdk_auth_core::AuthConfig::with_session`]); the message names the
+/// variable, never the value.
+pub fn session_settings(
+    env: &dyn EnvSource,
+) -> Result<Option<sdk_auth_core::AuthConfig>, AuthError> {
+    let preset_text = plain(env, SESSION_PRESET_ENV);
+    let names = [
+        SESSION_ACCESS_TTL_ENV,
+        SESSION_TTL_ENV,
+        SESSION_REMEMBER_ME_TTL_ENV,
+        SESSION_IDLE_TIMEOUT_ENV,
+        SESSION_TOUCH_INTERVAL_ENV,
+    ];
+    let values = names.map(|name| plain(env, name));
+    if preset_text.is_none() && values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let preset = match preset_text {
+        None => sdk_auth_core::SessionPreset::Aal1,
+        Some(text) => sdk_auth_core::SessionPreset::parse(&text).ok_or_else(|| {
+            misconfigured("SDK_AUTH_SESSION_PRESET must be aal1, aal2, aal3 or custom")
+        })?,
+    };
+    let seconds = |index: usize| -> Result<Option<chrono::Duration>, AuthError> {
+        values[index]
+            .as_deref()
+            .map(|text| {
+                digits::<u32>(text)
+                    .map(|value| chrono::Duration::seconds(i64::from(value)))
+                    .ok_or_else(|| match index {
+                        0 => misconfigured(
+                            "SDK_AUTH_SESSION_ACCESS_TTL_SECONDS must be whole seconds",
+                        ),
+                        1 => misconfigured("SDK_AUTH_SESSION_TTL_SECONDS must be whole seconds"),
+                        2 => misconfigured(
+                            "SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS must be whole seconds",
+                        ),
+                        3 => misconfigured(
+                            "SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS must be whole seconds",
+                        ),
+                        _ => misconfigured(
+                            "SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS must be whole seconds",
+                        ),
+                    })
+            })
+            .transpose()
+    };
+    let idle = seconds(3)?.map(|idle| (idle > chrono::Duration::zero()).then_some(idle));
+    let overrides = sdk_auth_core::SessionOverrides {
+        access_token_ttl: seconds(0)?,
+        session_ttl: seconds(1)?,
+        remember_me_ttl: seconds(2)?,
+        idle_timeout: idle,
+        touch_interval: seconds(4)?,
+    };
+    sdk_auth_core::AuthConfig::default()
+        .with_session(preset, overrides)
+        .map(Some)
 }
 
 /// The password minimum, the host's context words and the service name.
@@ -827,6 +918,159 @@ mod tests {
     }
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn the_session_variables_pick_a_preset_and_adjust_it() -> Result<(), AuthError> {
+        use sdk_auth_core::SessionPreset;
+        assert!(session_settings(&env(&[]))?.is_none());
+        let aal2 = session_settings(&env(&[(SESSION_PRESET_ENV, "aal2")]))?
+            .ok_or_else(|| misconfigured("none"))?;
+        assert_eq!(aal2.session_preset, SessionPreset::Aal2);
+        assert_eq!(aal2.session_ttl, chrono::Duration::hours(12));
+        assert_eq!(aal2.remember_me_ttl, aal2.session_ttl);
+        assert_eq!(
+            aal2.session_idle_timeout,
+            Some(chrono::Duration::minutes(30))
+        );
+        assert!(aal2.validate().is_ok());
+        // A session time without remember-me moves the remember-me one with it.
+        let shorter = session_settings(&env(&[
+            (SESSION_PRESET_ENV, "aal3"),
+            (SESSION_TTL_ENV, "3600"),
+        ]))?
+        .ok_or_else(|| misconfigured("none"))?;
+        assert_eq!(shorter.remember_me_ttl, chrono::Duration::hours(1));
+        assert!(shorter.validate().is_ok());
+        // `custom` with idle 0 is the 0.9 behaviour.
+        let custom = session_settings(&env(&[
+            (SESSION_PRESET_ENV, "custom"),
+            (SESSION_IDLE_TIMEOUT_ENV, "0"),
+        ]))?
+        .ok_or_else(|| misconfigured("none"))?;
+        assert_eq!(custom.session_idle_timeout, None);
+        assert!(custom.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_variable_out_of_range_names_itself_and_never_its_value() {
+        let refused = |pairs: &[(&str, &str)]| -> Option<String> {
+            let settings = match session_settings(&env(pairs)) {
+                Err(error) => return Some(error.to_string()),
+                Ok(settings) => settings,
+            };
+            settings?.validate().err().map(|error| error.to_string())
+        };
+        for (pairs, name) in [
+            (
+                vec![(SESSION_PRESET_ENV, "aal4")],
+                "SDK_AUTH_SESSION_PRESET",
+            ),
+            (
+                vec![
+                    (SESSION_PRESET_ENV, "aal2"),
+                    (SESSION_REMEMBER_ME_TTL_ENV, "86400"),
+                ],
+                "SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS",
+            ),
+            (
+                vec![(SESSION_PRESET_ENV, "aal2"), (SESSION_TTL_ENV, "86401")],
+                "SDK_AUTH_SESSION_TTL_SECONDS",
+            ),
+            (
+                vec![
+                    (SESSION_PRESET_ENV, "aal3"),
+                    (SESSION_IDLE_TIMEOUT_ENV, "901"),
+                ],
+                "SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS",
+            ),
+            (
+                vec![
+                    (SESSION_PRESET_ENV, "aal1"),
+                    (SESSION_IDLE_TIMEOUT_ENV, "0"),
+                ],
+                "SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS",
+            ),
+            (
+                vec![
+                    (SESSION_PRESET_ENV, "aal3"),
+                    (SESSION_ACCESS_TTL_ENV, "301"),
+                ],
+                "SDK_AUTH_SESSION_ACCESS_TTL_SECONDS",
+            ),
+            (
+                vec![(SESSION_TOUCH_INTERVAL_ENV, "901")],
+                "SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS",
+            ),
+            (
+                vec![(SESSION_TTL_ENV, "12x")],
+                "SDK_AUTH_SESSION_TTL_SECONDS",
+            ),
+        ] {
+            let message = refused(&pairs);
+            let message = message.unwrap_or_default();
+            assert!(message.contains(name), "{pairs:?}: {message}");
+            for (_, value) in &pairs {
+                if value.len() > 3 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    assert!(!message.contains(value), "{pairs:?}: {message}");
+                }
+            }
+        }
+        // The edges themselves pass.
+        assert!(
+            refused(&[
+                (SESSION_PRESET_ENV, "aal2"),
+                (SESSION_TTL_ENV, "86400"),
+                (SESSION_IDLE_TIMEOUT_ENV, "3600")
+            ])
+            .is_none()
+        );
+        assert!(
+            refused(&[
+                (SESSION_PRESET_ENV, "aal3"),
+                (SESSION_IDLE_TIMEOUT_ENV, "900"),
+                (SESSION_ACCESS_TTL_ENV, "300")
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn whole_numbers_are_ascii_digits_only() {
+        assert_eq!(digits::<u32>("19456"), Some(19_456));
+        assert_eq!(digits::<u32>("0000019456"), Some(19_456));
+        for text in [
+            "+7168",
+            "-1",
+            " 7168",
+            "7168 ",
+            "7_168",
+            "7e3",
+            "0x10",
+            "",
+            "00000019456",
+            "\u{662}",
+            "4294967296",
+        ] {
+            assert_eq!(digits::<u32>(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_signed_or_padded_argon2_number_is_refused() {
+        let with = |memory: &str| {
+            let source = env(&[
+                (ARGON2_MEMORY_KIB_ENV, memory),
+                (ARGON2_ITERATIONS_ENV, "2"),
+                (ARGON2_PARALLELISM_ENV, "1"),
+            ]);
+            argon2_settings(&source)
+        };
+        assert!(with("19456").is_ok());
+        for memory in ["+19456", "00000019456", "19_456"] {
+            assert!(with(memory).is_err(), "{memory}");
+        }
+    }
 
     #[test]
     fn argon2_cost_is_all_three_variables_or_none() -> Result<(), AuthError> {

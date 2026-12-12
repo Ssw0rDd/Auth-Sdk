@@ -127,6 +127,44 @@ describe('createSdkAuthFromEnv', () => {
     })
   })
 
+  describe('session preset', () => {
+    const times = {
+      SDK_AUTH_SESSION_ACCESS_TTL_SECONDS: '300',
+      SDK_AUTH_SESSION_TTL_SECONDS: '28800',
+      SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS: '900',
+      SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS: '60',
+    }
+
+    it('passes the preset and the times to the native service, and nothing when none is set', async () => {
+      const set = fakeNative()
+      await createSdkAuthFromEnv({ ...base, SDK_AUTH_SESSION_PRESET: 'aal3', ...times }, { native: set.native })
+      expect(set.calls[0]?.options).toMatchObject({
+        sessionPreset: 'aal3', accessTtlSeconds: 300, sessionTtlSeconds: 28_800, idleTimeoutSeconds: 900, touchIntervalSeconds: 60,
+      })
+      const none = fakeNative()
+      await createSdkAuthFromEnv(base, { native: none.native })
+      expect(none.calls[0]?.options.sessionPreset).toBeUndefined()
+      const idle = fakeNative()
+      await createSdkAuthFromEnv({ ...base, SDK_AUTH_SESSION_PRESET: 'custom', SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS: '0' }, { native: idle.native })
+      expect(idle.calls[0]?.options.idleTimeoutSeconds).toBe(0)
+    })
+
+    it.each([
+      ['SDK_AUTH_SESSION_PRESET', 'aal4'],
+      ['SDK_AUTH_SESSION_PRESET', 'AAL2'],
+      ['SDK_AUTH_SESSION_ACCESS_TTL_SECONDS', '0'],
+      ['SDK_AUTH_SESSION_TTL_SECONDS', '31536001'],
+      ['SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS', 'a day'],
+      ['SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS', '-1'],
+      ['SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS', '901'],
+    ])('refuses %s=%s, naming the variable and not echoing the value', async (name, value) => {
+      const error = await createSdkAuthFromEnv({ ...base, [name]: value }, { native: fakeNative().native }).catch((e: unknown) => e)
+      expect(error).toMatchObject({ name: 'MisconfiguredError', variable: name })
+      // The range in the message holds short digits, so only a longer value can show an echo.
+      if (value.length > 2) expect(String((error as Error).message)).not.toContain(value)
+    })
+  })
+
   describe('Argon2 cost', () => {
     const cost = { SDK_AUTH_ARGON2_MEMORY_KIB: '7168', SDK_AUTH_ARGON2_ITERATIONS: '5', SDK_AUTH_ARGON2_PARALLELISM: '2' }
 
@@ -151,6 +189,15 @@ describe('createSdkAuthFromEnv', () => {
       await expect(createSdkAuthFromEnv({ ...base, SDK_AUTH_ARGON2_MEMORY_KIB: '7168', SDK_AUTH_ARGON2_ITERATIONS: '1', SDK_AUTH_ARGON2_PARALLELISM: '1' }, { native }))
         .rejects.toMatchObject({ name: 'MisconfiguredError', variable: 'SDK_AUTH_ARGON2_*' })
     })
+  })
+
+  it.each([
+    ['MISCONFIGURED:sessionPreset must be aal1, aal2, aal3 or custom', 'SDK_AUTH_SESSION_PRESET'],
+    ['MISCONFIGURED:SDK_AUTH_SESSION_TTL_SECONDS is outside the range of the preset', 'SDK_AUTH_SESSION_TTL_SECONDS'],
+  ])('names the variable when the native service refuses with "%s"', async (message, variable) => {
+    const { native } = fakeNative({ fail: new Error(message) })
+    await expect(createSdkAuthFromEnv(base, { native }))
+      .rejects.toMatchObject({ name: 'MisconfiguredError', variable })
   })
 
   it('wipes the key bytes it handed over, and passes retired keys and the policy through', async () => {

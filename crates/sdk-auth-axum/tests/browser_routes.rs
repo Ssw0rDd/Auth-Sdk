@@ -131,7 +131,10 @@ async fn harness(options: Options) -> TestResult<Harness> {
         .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
-        .configure(|config| config.access_token_ttl = access_ttl)
+        .configure(|config| {
+            config.session_preset = sdk_auth::SessionPreset::Custom;
+            config.access_token_ttl = access_ttl;
+        })
         .build()
         .await?;
     let (sender, receiver) = mpsc::unbounded_channel();

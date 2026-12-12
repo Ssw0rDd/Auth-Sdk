@@ -63,6 +63,10 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
   BFF keys, and HSTS. The Argon2 cost is `_ARGON2_MEMORY_KIB`, `_ARGON2_ITERATIONS`
   and `_ARGON2_PARALLELISM`: all three or none, and a cost outside the OWASP
   table stops the start with `MISCONFIGURED` naming `SDK_AUTH_ARGON2_*`.
+  `SDK_AUTH_SESSION_PRESET` (`aal1`, `aal2`, `aal3` or `custom`) and the five
+  `SDK_AUTH_SESSION_*` times go to the native service, which checks them per
+  preset. With `aal2` or `aal3`, a remember-me box changes nothing: the session
+  ends with the browser. Leave it out of the page.
   `SDK_AUTH_CLEAR_SITE_DATA` is `storage` (the default), `cookies` and `cache`
   separated by commas, or `off`; `*` and anything else stops the start.
 - `SDK_AUTH_EMAIL_OTP_KEY_B64` turns on sign-in by email code and needs the

@@ -242,6 +242,14 @@ impl AuthenticatorService {
 }
 
 impl SessionService {
+    /// Whether a login can ask to be remembered: false for the `aal2` and
+    /// `aal3` session presets, which ignore the request. A browser host leaves
+    /// the cookie without `Max-Age` then.
+    #[must_use]
+    pub fn remember_me_available(&self) -> bool {
+        self.service.remember_me_available()
+    }
+
     /// Revokes the session associated with an access token.
     pub async fn logout(
         &self,
