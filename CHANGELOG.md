@@ -362,6 +362,11 @@ each one below has upgrade steps in
 
 ### Fixed
 
+- `sdk-auth-server keygen` prints the `*_FILE` lines with `/` on Windows, so
+  `. ./sdk-auth.env` in a POSIX shell reads them as they are. A `*_FILE` secret
+  that cannot be read names the variable (`SDK_AUTH_..._FILE: an SDK-Auth secret
+  file cannot be read`), never the path or the content. A second `migrate` that
+  has nothing to apply prints no `relation ... already exists, skipping` notice.
 - `@sdk-auth/bff` breach check, in line with the Rust server: the `503` of the
   `strict` policy carries `Retry-After: 5`; the HIBP answer is capped at 256 KiB
   (it was 2 MB) and read line by line without trimming; `createSdkAuthFromEnv`

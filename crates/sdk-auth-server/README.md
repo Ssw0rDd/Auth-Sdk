@@ -78,10 +78,11 @@ the three rows above.
 **Windows with Git Bash.** The shell rewrites any argument that starts with a
 `/`: `docker run ... keygen --out /var/lib/sdk-auth/keys` writes the keys to
 `C:/Program Files/Git/var/lib/sdk-auth/keys` inside the container, and `serve` stops
-with `an SDK-Auth secret file cannot be read (MISCONFIGURED)`. Set
-`MSYS_NO_PATHCONV=1` for the command (or use PowerShell). The `*_FILE` lines that
-a Windows binary prints use backslashes (`C:\keys\...`), which `. ./sdk-auth.env`
-eats: change them to `/` first.
+with `SDK_AUTH_..._FILE: an SDK-Auth secret file cannot be read (MISCONFIGURED)`. Set
+`MSYS_NO_PATHCONV=1` for the command (or use PowerShell). The error names the
+variable (`SDK_AUTH_..._FILE: an SDK-Auth secret file cannot be read`), never the
+path. The `*_FILE` lines a Windows binary prints use `/`, so `. ./sdk-auth.env`
+reads them as they are.
 
 The compose example builds and tags `sdk-auth-server:example`, so each
 `docker compose build` replaces that tag; `compose.dev.yaml` uses

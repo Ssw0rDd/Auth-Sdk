@@ -65,6 +65,13 @@ impl PostgresMigrator {
             .execute(&mut *transaction)
             .await
             .map_err(mapping::storage)?;
+        // `CREATE TABLE IF NOT EXISTS` answers a notice (`relation ... already
+        // exists, skipping`) on every run after the first: a second migrate
+        // that has nothing to apply should print nothing.
+        sqlx::raw_sql("SET LOCAL client_min_messages = warning")
+            .execute(&mut *transaction)
+            .await
+            .map_err(mapping::storage)?;
         sqlx::raw_sql(
             "CREATE TABLE IF NOT EXISTS sdk_migrations(version INTEGER PRIMARY KEY,checksum BYTEA NOT NULL CHECK(octet_length(checksum)=32),applied_at TIMESTAMPTZ NOT NULL)",
         )

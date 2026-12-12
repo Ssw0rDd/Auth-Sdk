@@ -180,15 +180,16 @@ pub fn secret_var(env: &dyn EnvSource, name: &str) -> Result<Option<Zeroizing<St
         .filter(|value| !value.trim().is_empty());
     let file = plain(env, &format!("{name}_FILE"));
     match (direct, file) {
-        (Some(_), Some(_)) => Err(misconfigured(
+        (Some(_), Some(_)) => Err(named(
+            name,
             "an SDK-Auth secret is set both directly and through _FILE",
         )),
         (Some(value), None) => Ok(Some(Zeroizing::new(value.trim().to_owned()))),
         (None, Some(path)) => {
-            let content = read_secret_file(&path)?;
+            let content = read_secret_file(name, &path)?;
             let trimmed = content.trim();
             if trimmed.is_empty() {
-                return Err(misconfigured("an SDK-Auth secret file is empty"));
+                return Err(named(name, "an SDK-Auth secret file is empty"));
             }
             Ok(Some(Zeroizing::new(trimmed.to_owned())))
         }
@@ -196,14 +197,24 @@ pub fn secret_var(env: &dyn EnvSource, name: &str) -> Result<Option<Zeroizing<St
     }
 }
 
+/// A refusal about the secret `name`, which says which variable it is:
+/// `<name>_FILE: <what>`. Never the path or the content. The text is built at
+/// run time and leaked, because the error keeps a `&'static str`; it happens
+/// when startup is refused, so a host that retries `from_env` in a loop loses a
+/// few bytes per failure.
+fn named(name: &str, what: &str) -> AuthError {
+    let message: &'static str = Box::leak(format!("{name}_FILE: {what}").into_boxed_str());
+    misconfigured(message)
+}
+
 /// The UTF-8 content of the secret file at `path`, measured and read through
 /// one handle.
-fn read_secret_file(path: &str) -> Result<Zeroizing<String>, AuthError> {
+fn read_secret_file(name: &str, path: &str) -> Result<Zeroizing<String>, AuthError> {
     use std::io::Read as _;
 
-    let unreadable = || misconfigured("an SDK-Auth secret file cannot be read");
-    let not_regular = || misconfigured("an SDK-Auth secret file is not a regular file");
-    let too_large = || misconfigured("an SDK-Auth secret file is larger than 64 KiB");
+    let unreadable = || named(name, "an SDK-Auth secret file cannot be read");
+    let not_regular = || named(name, "an SDK-Auth secret file is not a regular file");
+    let too_large = || named(name, "an SDK-Auth secret file is larger than 64 KiB");
 
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -926,33 +937,33 @@ mod tests {
         write(&content)?;
         assert_eq!(
             vault_key_file_refusal(&name),
-            Some("an SDK-Auth secret file is larger than 64 KiB")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is larger than 64 KiB")
         );
         write(&vec![b'A'; 1024 * 1024])?;
         assert_eq!(
             vault_key_file_refusal(&name),
-            Some("an SDK-Auth secret file is larger than 64 KiB")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is larger than 64 KiB")
         );
         write(b" \n\t")?;
         assert_eq!(
             vault_key_file_refusal(&name),
-            Some("an SDK-Auth secret file is empty")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is empty")
         );
         write(&[0xff, 0xfe, b'A'])?;
         assert_eq!(
             vault_key_file_refusal(&name),
-            Some("an SDK-Auth secret file cannot be read")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file cannot be read")
         );
         let _removed = std::fs::remove_file(&path);
 
         let directory = std::env::temp_dir();
         assert_eq!(
             vault_key_file_refusal(&directory.to_string_lossy()),
-            Some("an SDK-Auth secret file is not a regular file")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
         assert_eq!(
             vault_key_file_refusal("does/not/exist"),
-            Some("an SDK-Auth secret file cannot be read")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file cannot be read")
         );
         Ok(())
     }
@@ -964,7 +975,7 @@ mod tests {
         // `/dev/zero` never ends: refused without a read.
         assert_eq!(
             vault_key_file_refusal("/dev/zero"),
-            Some("an SDK-Auth secret file is not a regular file")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
 
         // A FIFO with no writer: a blocking open would hang startup.
@@ -983,7 +994,7 @@ mod tests {
         let _removed = std::fs::remove_file(&fifo);
         assert_eq!(
             outcome.ok().flatten(),
-            Some("an SDK-Auth secret file is not a regular file")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
 
         // A link to a regular file, as Kubernetes mounts a secret, is followed.
@@ -1006,11 +1017,7 @@ mod tests {
     async fn a_named_pipe_is_not_a_regular_file() -> Result<(), AuthError> {
         use tokio::net::windows::named_pipe::ServerOptions;
 
-        let separator = char::from(92_u8);
-        let name = format!(
-            "{separator}{separator}.{separator}pipe{separator}sdk-auth-env-pipe-{}",
-            uuid_like()
-        );
+        let name = format!(r"\\.\pipe\sdk-auth-env-pipe-{}", uuid_like());
         let server = ServerOptions::new()
             .first_pipe_instance(true)
             .create(&name)
@@ -1034,7 +1041,7 @@ mod tests {
         serve.abort();
         assert_eq!(
             outcome.ok().flatten(),
-            Some("an SDK-Auth secret file is not a regular file")
+            Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
         Ok(())
     }
