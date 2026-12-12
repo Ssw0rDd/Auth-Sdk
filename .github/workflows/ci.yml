@@ -393,6 +393,16 @@ jobs:
             echo placeholder > "secrets/${f}"
           done
           docker compose -f compose.yaml config -q
+      - name: Resolve the server example Compose files
+        shell: bash
+        env:
+          SDK_AUTH_PUBLIC_ORIGIN: http://localhost:5173
+          POSTGRES_PASSWORD: placeholder
+        run: |
+          set -euo pipefail
+          cd examples/server
+          docker compose -f compose.yaml config -q
+          docker compose -f compose.yaml -f compose.dev.yaml config -q
       - name: Install kubeconform (pinned, checksum verified)
         shell: bash
         run: |
