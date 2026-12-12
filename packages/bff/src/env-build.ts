@@ -236,6 +236,19 @@ function contextWords(env: Env): string[] | undefined {
   return words
 }
 
+/** `storage`, `cookies` and `cache` separated by commas, or `off`; as the Rust server reads it. */
+function clearSiteData(env: Env): Array<'storage' | 'cookies' | 'cache'> | false | undefined {
+  const name = 'SDK_AUTH_CLEAR_SITE_DATA'
+  const value = plain(env, name)
+  if (value === undefined) return undefined
+  if (value === 'off') return false
+  const kinds = value.split(',').map((item) => trimmed(item))
+  if (!kinds.every((kind): kind is 'storage' | 'cookies' | 'cache' => ['storage', 'cookies', 'cache'].includes(kind))) {
+    return fail(name, 'must be storage, cookies and cache separated by commas, or off')
+  }
+  return [...new Set(kinds)]
+}
+
 function sessionFloor(env: Env): string | undefined {
   const name = 'SDK_AUTH_SESSION_ISSUED_AFTER'
   const value = plain(env, name)
@@ -470,6 +483,7 @@ export async function buildSdkAuthFromEnv(
   const hstsMaxAge = integer(env, 'SDK_AUTH_HSTS_MAX_AGE_SECONDS', 0, 63_072_000)
   const hstsSubdomains = flag(env, 'SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS')
   const passwordBreach = breachCheck(env, options.bff?.passwordBreach)
+  const clearData = clearSiteData(env)
 
   let stores: Pick<AuthBffConfig, 'transactions' | 'sessions' | 'pendingFlows' | 'trustedDevices'>
   if (options.blobs === undefined) {
@@ -529,6 +543,7 @@ export async function buildSdkAuthFromEnv(
       device,
       ...(basePath === undefined ? {} : { basePath }),
       ...(passwordBreach === undefined ? {} : { passwordBreach }),
+      ...(clearData === undefined ? {} : { clearSiteData: clearData }),
       ...(options.deliverVerification === undefined
         ? {}
         : {

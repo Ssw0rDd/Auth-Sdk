@@ -75,6 +75,9 @@ pub const ARGON2_MEMORY_KIB_ENV: &str = "SDK_AUTH_ARGON2_MEMORY_KIB";
 pub const ARGON2_ITERATIONS_ENV: &str = "SDK_AUTH_ARGON2_ITERATIONS";
 /// Argon2id degree of parallelism.
 pub const ARGON2_PARALLELISM_ENV: &str = "SDK_AUTH_ARGON2_PARALLELISM";
+/// What `Clear-Site-Data` asks the browser to remove when a request ends its
+/// session: `storage`, `cookies` and `cache` separated by commas, or `off`.
+pub const CLEAR_SITE_DATA_ENV: &str = "SDK_AUTH_CLEAR_SITE_DATA";
 /// Fewest characters a new password may have, 8 to 64, default 12.
 pub const PASSWORD_MIN_LENGTH_ENV: &str = "SDK_AUTH_PASSWORD_MIN_LENGTH";
 /// Comma-separated words a new password must not be: at most 100, each of
@@ -624,6 +627,71 @@ fn with_breach_check(
         ));
     }
     Ok(builder)
+}
+
+/// A kind of site data the `Clear-Site-Data` header of a sign-out asks the
+/// browser to remove. The header is sent only on a request that ends this
+/// browser's session, never on a passive expiry or a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearSiteData {
+    /// `"storage"`: localStorage, sessionStorage, IndexedDB and service workers
+    /// of the origin. The default.
+    Storage,
+    /// `"cookies"`: every cookie of the whole registered domain, subdomains
+    /// included, so a sign-out on `app.example.com` also signs the user out of
+    /// `shop.example.com`. Opt-in.
+    Cookies,
+    /// `"cache"`: the HTTP cache. The specification calls it potentially
+    /// prohibitively expensive and browsers support it unevenly. Opt-in.
+    Cache,
+}
+
+impl ClearSiteData {
+    /// The quoted header token: `"storage"`, `"cookies"` or `"cache"`.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Storage => "\"storage\"",
+            Self::Cookies => "\"cookies\"",
+            Self::Cache => "\"cache\"",
+        }
+    }
+
+    /// Parses `storage`, `cookies` and `cache` separated by commas, or `off`
+    /// (an empty list). `*`, `executionContexts` and anything else is refused:
+    /// the specification warns against the wildcard, whose meaning may grow.
+    ///
+    /// # Errors
+    ///
+    /// `Misconfigured` for an unknown or empty entry.
+    pub fn parse_list(text: &str) -> Result<Vec<Self>, AuthError> {
+        if text.trim() == "off" {
+            return Ok(Vec::new());
+        }
+        text.split(',')
+            .map(|item| match item.trim() {
+                "storage" => Ok(Self::Storage),
+                "cookies" => Ok(Self::Cookies),
+                "cache" => Ok(Self::Cache),
+                _ => Err(misconfigured(
+                    "SDK_AUTH_CLEAR_SITE_DATA must be storage, cookies and cache separated by commas, or off",
+                )),
+            })
+            .collect()
+    }
+}
+
+/// The kinds of site data a sign-out clears: `[Storage]` when
+/// `SDK_AUTH_CLEAR_SITE_DATA` is unset, empty for `off`.
+///
+/// # Errors
+///
+/// `Misconfigured` for `*` or any value other than the three kinds and `off`.
+pub fn clear_site_data(env: &dyn EnvSource) -> Result<Vec<ClearSiteData>, AuthError> {
+    match plain_var(env, CLEAR_SITE_DATA_ENV) {
+        None => Ok(vec![ClearSiteData::Storage]),
+        Some(value) => ClearSiteData::parse_list(&value),
+    }
 }
 
 /// The Argon2id cost named by the three Argon2 variables: `None` when none of the three

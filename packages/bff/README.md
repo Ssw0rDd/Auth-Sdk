@@ -63,6 +63,8 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
   BFF keys, and HSTS. The Argon2 cost is `_ARGON2_MEMORY_KIB`, `_ARGON2_ITERATIONS`
   and `_ARGON2_PARALLELISM`: all three or none, and a cost outside the OWASP
   table stops the start with `MISCONFIGURED` naming `SDK_AUTH_ARGON2_*`.
+  `SDK_AUTH_CLEAR_SITE_DATA` is `storage` (the default), `cookies` and `cache`
+  separated by commas, or `off`; `*` and anything else stops the start.
 - `SDK_AUTH_EMAIL_OTP_KEY_B64` turns on sign-in by email code and needs the
   `deliverEmailOtp` option (and the other way round).
 - `SDK_AUTH_BREACH_CHECK` (`api` by default, `strict`, `off`),

@@ -249,7 +249,7 @@ pub(super) async fn forget(state: &State, handle: &str, response: &mut Response)
     if state.sessions.delete(handle).await.is_err() {
         tracing::debug!("browser session record left to expire after revocation");
     }
-    state.clear_session_cookie(response);
+    state.end_browser_session(response);
 }
 
 /// `POST /sessions/revoke` `{"id"}`: ends one session of the account; `404`

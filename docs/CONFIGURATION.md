@@ -255,6 +255,7 @@ prints the `*_FILE` lines, an alternative to `openssl rand`. The
 | `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://localhost` origin (development). |
 | `SDK_AUTH_HSTS_MAX_AGE_SECONDS` | 0 to 63072000 (two years), default one year. `max-age` of `Strict-Transport-Security`, sent only for an `https` public origin that is not loopback or `*.localhost`, and never with `preload`; `0` turns it off. |
 | `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS` | `1` adds `includeSubDomains`. Set it only when every subdomain serves HTTPS. |
+| `SDK_AUTH_CLEAR_SITE_DATA` | What `Clear-Site-Data` asks the browser to remove when a request ends its session: `storage` (default), `cookies` and `cache`, separated by commas, or `off`. Sent by `/logout`, `/logout/all`, revoking the current session and a completed reset or change; never on a passive expiry, a `401`, `403` or `429`. `cookies` clears every cookie of the whole registered domain, siblings included; `cache` is costly. `*` and anything else stops the start. |
 | `SDK_AUTH_TRUSTED_PROXY_HOPS` | `0`–`8`: proxies in front that append to `X-Forwarded-For`. The client address is that many entries from the right; `0` uses the TCP peer. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_URL` / `SDK_AUTH_DELIVERY_WEBHOOK_SECRET` | Signed (Standard Webhooks) receiver of verification and reset links. Without it, sign-up, verification and reset answer `404`. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://127.0.0.1` or `http://[::1]` receiver (local mail catcher). Development only. |

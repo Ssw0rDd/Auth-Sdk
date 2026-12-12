@@ -60,6 +60,7 @@ export const ENV_VARIABLES = {
   SDK_AUTH_TOTP_ISSUER: ['text', false],
   SDK_AUTH_HSTS_MAX_AGE_SECONDS: ['integer', false],
   SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS: ['flag', false],
+  SDK_AUTH_CLEAR_SITE_DATA: ['text', false],
 } as const satisfies Record<string, readonly [Format, boolean]>
 
 /** Variables of the schema that only `sdk-auth-server` reads; a shared `.env` may carry them. */

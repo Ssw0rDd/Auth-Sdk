@@ -355,7 +355,7 @@ pub(super) async fn logout(Extract(state): Extract<Shared>, headers: HeaderMap) 
         return unavailable();
     }
     let mut response = empty(StatusCode::NO_CONTENT);
-    state.clear_session_cookie(&mut response);
+    state.end_browser_session(&mut response);
     state.clear_cookie(
         &mut response,
         &state.cookies.auth_flow,

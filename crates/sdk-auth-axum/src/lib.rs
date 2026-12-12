@@ -21,7 +21,7 @@ mod sealed;
 pub mod store;
 
 pub use api::{ApiAuth, AuthUser};
-pub use browser::{BrowserConfig, DeviceHook};
+pub use browser::{BrowserConfig, ClearSiteData, DeviceHook};
 pub use delivery::{Delivery, DeliveryKind, OutboundMessage};
 #[cfg(feature = "redis")]
 pub use redis_store::{RedisBlobStore, RedisBlobStoreConfig};

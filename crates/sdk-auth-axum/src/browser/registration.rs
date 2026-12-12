@@ -246,7 +246,7 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
         if retire(&state, &id).await.is_err() {
             tracing::debug!("browser session record left to expire after reset");
         }
-        state.clear_session_cookie(&mut response);
+        state.end_browser_session(&mut response);
     }
     drop_ceremonies(&state, &parts.headers, &mut response).await;
     response

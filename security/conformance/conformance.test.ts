@@ -283,8 +283,14 @@ describe.each(selectedTargets())('%s target', (name) => {
     expect(current.json().authenticated).toBe(true)
     expect(current.json().user.email).toBe(email)
 
+    // Clear-Site-Data: only on the answer that ends this browser's session.
+    expect(current.header('clear-site-data')).toBeUndefined()
+    const forgedLogout = await post('/logout', [['Origin', 'https://evil.example'], ['Content-Type', 'application/json']], '{}')
+    expect(forgedLogout.status).toBe(403)
+    expect(forgedLogout.header('clear-site-data')).toBeUndefined()
     const logout = await mutate(session, '/logout', {})
     expect(logout.status).toBe(204)
+    expect(logout.header('clear-site-data')).toBe('"storage"')
     expect(session.jar.values.has('__Host-ska-session')).toBe(false)
     const after = await get('/session', [['Cookie', session.jar.header()]])
     expect(after.json().authenticated).toBe(false)
@@ -628,7 +634,9 @@ describe.each(selectedTargets())('%s target', (name) => {
       // Everywhere, this browser included.
       const fourth = await signedIn(email)
       const fifth = await signedIn(email)
-      expect((await mutate(fourth, '/logout/all', {})).status).toBe(204)
+      const everywhere = await mutate(fourth, '/logout/all', {})
+      expect(everywhere.status).toBe(204)
+      expect(everywhere.header('clear-site-data')).toBe('"storage"')
       expect(fourth.jar.values.has('__Host-ska-session')).toBe(false)
       expect(await signedOut(fifth)).toBe(true)
     })

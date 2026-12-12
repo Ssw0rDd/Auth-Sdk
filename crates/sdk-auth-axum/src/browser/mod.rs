@@ -53,7 +53,10 @@ pub struct BrowserConfig {
     delivery: Option<Arc<dyn Delivery>>,
     totp_issuer: String,
     hsts: Option<HeaderValue>,
+    clear_site_data: Option<HeaderValue>,
 }
+
+pub use sdk_auth::env::ClearSiteData;
 
 /// Longest `Strict-Transport-Security` max-age accepted: two years.
 pub const MAX_HSTS_MAX_AGE_SECONDS: u32 = 63_072_000;
@@ -110,6 +113,7 @@ impl BrowserConfig {
             hsts: hsts_allowed
                 .then(|| hsts_value(DEFAULT_HSTS_MAX_AGE_SECONDS, false))
                 .flatten(),
+            clear_site_data: clear_site_data_value(&[ClearSiteData::Storage]),
         })
     }
 
@@ -207,6 +211,19 @@ impl BrowserConfig {
         Ok(self)
     }
 
+    /// What `Clear-Site-Data` asks the browser to remove when a request ends this
+    /// browser's session (`/logout`, `/logout/all`, revoking the current
+    /// session, a password change or reset, MFA off). Default `[Storage]`; an
+    /// empty list turns the header off. Each kind is quoted, in the order given.
+    ///
+    /// With `Cookies`, the same response must not set a cookie: the browser
+    /// would clear it too. The routes here only ever send clearing cookies.
+    #[must_use]
+    pub fn clear_site_data(mut self, kinds: &[ClearSiteData]) -> Self {
+        self.clear_site_data = clear_site_data_value(kinds);
+        self
+    }
+
     /// The `Strict-Transport-Security` value the browser routes send, if any,
     /// for a host that serves other routes next to them.
     #[must_use]
@@ -220,6 +237,21 @@ impl BrowserConfig {
     pub fn totp_issuer_name(&self) -> &str {
         &self.totp_issuer
     }
+}
+
+/// `"storage", "cookies"`: the kinds quoted, repeated ones once, or `None`
+/// for an empty list.
+fn clear_site_data_value(kinds: &[ClearSiteData]) -> Option<HeaderValue> {
+    let mut seen: Vec<&str> = Vec::new();
+    for kind in kinds {
+        if !seen.contains(&kind.token()) {
+            seen.push(kind.token());
+        }
+    }
+    if seen.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&seen.join(", ")).ok()
 }
 
 /// `max-age=N[; includeSubDomains]`, or `None` for zero.

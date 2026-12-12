@@ -84,6 +84,14 @@ each one below has upgrade steps in
 
 ### Added
 
+- `Clear-Site-Data` on a sign-out: `"storage"` by default, `cookies` and `cache`
+  opt-in, `off` to disable. It is sent by `/logout`, `/logout/all`, revoking the
+  current session, a completed password reset and the password change and
+  MFA-off flows that end the session, and never on a passive expiry, a 401, a
+  403 or a 429. Set it with `BrowserConfig::clear_site_data` or
+  `SDK_AUTH_CLEAR_SITE_DATA` (storage, cookies and cache separated by commas, or
+  off); `*` and any other value is refused at start. `cookies` clears every
+  cookie of the whole registered domain, siblings included.
 - `examples/server/compose.dev.yaml` runs the server for a page on
   `http://localhost:5173`: it accepts that origin, sends the delivery webhook
   to `mail-catcher.mjs` in the same pod (which checks the Standard Webhooks
@@ -104,7 +112,8 @@ each one below has upgrade steps in
 - `@sdk-auth/bff/env`: `createSdkAuthFromEnv` reads `SDK_AUTH_ARGON2_MEMORY_KIB`,
   `_ITERATIONS` and `_PARALLELISM` (all three or none, integers) and passes them
   to the native service; a cost outside the OWASP table is a
-  `MisconfiguredError` for `SDK_AUTH_ARGON2_*`.
+  `MisconfiguredError` for `SDK_AUTH_ARGON2_*`. It also reads `SDK_AUTH_CLEAR_SITE_DATA` (`storage`, `cookies`, `cache`, or
+  `off`), as the Rust server does.
 - `@sdk-auth/bff`: the `observe` event gains `signals`, the attack counters the
   BFF decides itself (`sdk_auth_human_verification_total`,
   `sdk_auth_breach_check_total` with `busy` apart from `unavailable`, and

@@ -14,7 +14,7 @@ use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::webhook::{WebhookEndpoint, WebhookSecret};
 use sdk_auth::{AuthError, ErrorCode};
 use sdk_auth_axum::browser::{DEFAULT_HSTS_MAX_AGE_SECONDS, MAX_HSTS_MAX_AGE_SECONDS};
-use sdk_auth_axum::{BffKeys, BrowserConfig};
+use sdk_auth_axum::{BffKeys, BrowserConfig, ClearSiteData};
 
 /// Public listener address.
 pub const LISTEN_ADDR_ENV: &str = "SDK_AUTH_LISTEN_ADDR";
@@ -147,6 +147,9 @@ pub struct ServerConfig {
     pub hsts_max_age_seconds: u32,
     /// `includeSubDomains` on `Strict-Transport-Security`.
     pub hsts_include_subdomains: bool,
+    /// What `Clear-Site-Data` asks the browser to remove when it signs out
+    /// (empty: no header).
+    pub clear_site_data: Vec<ClearSiteData>,
     /// Mount point of the browser routes (`/auth` when `None`).
     pub base_path: Option<String>,
     /// TOTP issuer (the public origin's host when `None`).
@@ -174,6 +177,7 @@ impl fmt::Debug for ServerConfig {
             .field("allow_insecure_origin", &self.allow_insecure_origin)
             .field("hsts_max_age_seconds", &self.hsts_max_age_seconds)
             .field("hsts_include_subdomains", &self.hsts_include_subdomains)
+            .field("clear_site_data", &self.clear_site_data)
             .field("base_path", &self.base_path)
             .field("totp_issuer", &self.totp_issuer)
             .field("realm_id", &self.realm_id)
@@ -250,6 +254,7 @@ impl ServerConfig {
             allow_insecure_origin,
             hsts_max_age_seconds: hsts_max_age(env)?,
             hsts_include_subdomains: flag_var(env, HSTS_SUBDOMAINS_ENV)?,
+            clear_site_data: sdk_auth::env::clear_site_data(env)?,
             base_path: plain_var(env, BASE_PATH_ENV),
             totp_issuer: totp_issuer(env)?,
             realm_id,
@@ -487,6 +492,21 @@ mod tests {
     }
 
     #[test]
+    fn clear_site_data_defaults_to_storage_and_takes_a_list_or_off() -> Result<(), AuthError> {
+        use sdk_auth::env::CLEAR_SITE_DATA_ENV;
+        use sdk_auth_axum::ClearSiteData::{Cache, Cookies, Storage};
+        let kinds =
+            |extra: &[(&str, &str)]| ServerConfig::from_env(&env(extra)).map(|c| c.clear_site_data);
+        assert_eq!(kinds(&[])?, vec![Storage]);
+        assert_eq!(kinds(&[(CLEAR_SITE_DATA_ENV, "off")])?, vec![]);
+        assert_eq!(
+            kinds(&[(CLEAR_SITE_DATA_ENV, "storage, cookies,cache")])?,
+            vec![Storage, Cookies, Cache]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn malformed_values_are_refused() {
         let long_issuer = "x".repeat(81);
         for (name, value) in [
@@ -504,6 +524,12 @@ mod tests {
             (HSTS_MAX_AGE_ENV, "-1"),
             (HSTS_MAX_AGE_ENV, "1y"),
             (HSTS_SUBDOMAINS_ENV, "yes"),
+            (sdk_auth::env::CLEAR_SITE_DATA_ENV, "*"),
+            (sdk_auth::env::CLEAR_SITE_DATA_ENV, "\"storage\""),
+            (
+                sdk_auth::env::CLEAR_SITE_DATA_ENV,
+                "storage,executionContexts",
+            ),
         ] {
             assert!(
                 ServerConfig::from_env(&env(&[(name, value)])).is_err(),

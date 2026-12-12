@@ -97,6 +97,36 @@ describe('createSdkAuthFromEnv', () => {
     await auth.close()
   })
 
+  describe('Clear-Site-Data', () => {
+    const logoutHeader = async (value: string | undefined) => {
+      const auth = await createSdkAuthFromEnv({ ...base, ...(value === undefined ? {} : { SDK_AUTH_CLEAR_SITE_DATA: value }) }, { native: fakeNative().native })
+      const csrf = await auth.handler(new Request('http://localhost:3100/auth/csrf'))
+      const token = ((await csrf.json()) as { csrfToken: string }).csrfToken
+      const cookie = (csrf.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+      const response = await auth.handler(new Request('http://localhost:3100/auth/logout', {
+        method: 'POST',
+        headers: { origin: 'http://localhost:3100', 'content-type': 'application/json', 'x-csrf-token': token, cookie },
+        body: '{}',
+      }))
+      return response.headers.get('clear-site-data')
+    }
+
+    it.each([
+      [undefined, '"storage"'],
+      ['  storage ', '"storage"'],
+      ['cookies, cache', '"cookies", "cache"'],
+      ['storage,storage,cache', '"storage", "cache"'],
+      ['off', null],
+    ])('reads %j as %j', async (value, header) => {
+      expect(await logoutHeader(value)).toBe(header)
+    })
+
+    it.each(['*', 'Storage', 'storage,', 'off,storage', 'executionContexts', 'storage;cache'])('refuses %j', async (value) => {
+      await expect(createSdkAuthFromEnv({ ...base, SDK_AUTH_CLEAR_SITE_DATA: value }, { native: fakeNative().native }))
+        .rejects.toMatchObject({ name: 'MisconfiguredError', variable: 'SDK_AUTH_CLEAR_SITE_DATA' })
+    })
+  })
+
   describe('Argon2 cost', () => {
     const cost = { SDK_AUTH_ARGON2_MEMORY_KIB: '7168', SDK_AUTH_ARGON2_ITERATIONS: '5', SDK_AUTH_ARGON2_PARALLELISM: '2' }
 

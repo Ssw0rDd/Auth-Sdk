@@ -157,6 +157,7 @@ pub fn browser_config(config: &ServerConfig) -> Result<BrowserConfig, AuthError>
         browser = browser.totp_issuer(issuer)?;
     }
     browser = browser.hsts(config.hsts_max_age_seconds, config.hsts_include_subdomains)?;
+    browser = browser.clear_site_data(&config.clear_site_data);
     let network = match &config.network {
         Some(network) => Some(Arc::new(NetworkFingerprint::new(
             sdk_auth::types::SecretBytes::new(network.key.expose_secret().to_vec()),
