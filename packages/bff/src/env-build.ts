@@ -491,6 +491,9 @@ export async function buildSdkAuthFromEnv(
   if (networkKey === undefined && !(publicOrigin.loopbackHttp && publicOrigin.insecure)) {
     fail('SDK_AUTH_NETWORK_HASH_KEY_B64', 'is required: without it lockouts cannot tell networks apart')
   }
+  if (networkKey === undefined) {
+    (options.onWarn ?? console.warn)('sdk-auth: SDK_AUTH_NETWORK_HASH_KEY_B64 is not set, so the per-network limits are off and the lockout covers the whole account; set it before production')
+  }
 
   const bffKey = key(env, 'SDK_AUTH_BFF_KEY_B64')
   const bffKeyId = keyId(env, 'SDK_AUTH_BFF_KEY_ID', BFF_KEY_ID) ?? 'bff-v1'

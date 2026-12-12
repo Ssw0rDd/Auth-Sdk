@@ -165,6 +165,23 @@ describe('createSdkAuthFromEnv', () => {
     })
   })
 
+  describe('without the network key', () => {
+    it('warns once at start, naming the variable and saying the lockout covers the account', async () => {
+      const onWarn = vi.fn()
+      const auth = await createSdkAuthFromEnv(base, { native: fakeNative().native, onWarn })
+      await auth.close()
+      expect(onWarn).toHaveBeenCalledOnce()
+      expect(String(onWarn.mock.calls[0]?.[0])).toMatch(/SDK_AUTH_NETWORK_HASH_KEY_B64.*whole account/u)
+    })
+
+    it('stays quiet with the key', async () => {
+      const onWarn = vi.fn()
+      const auth = await createSdkAuthFromEnv({ ...base, SDK_AUTH_NETWORK_HASH_KEY_B64: KEYS.network }, { native: fakeNative().native, onWarn })
+      await auth.close()
+      expect(onWarn).not.toHaveBeenCalled()
+    })
+  })
+
   describe('Argon2 cost', () => {
     const cost = { SDK_AUTH_ARGON2_MEMORY_KIB: '7168', SDK_AUTH_ARGON2_ITERATIONS: '5', SDK_AUTH_ARGON2_PARALLELISM: '2' }
 

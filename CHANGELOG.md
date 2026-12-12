@@ -97,6 +97,11 @@ each one below has upgrade steps in
 
 ### Added
 
+- `@sdk-auth/bff/env`: `createSdkAuthFromEnv` warns once at start, through the new
+  `onWarn` option (default `console.warn`), when `SDK_AUTH_NETWORK_HASH_KEY_B64` is
+  not set (only a loopback `http` origin may omit it): the per-network limits are off
+  and the lockout covers the whole account. The `.env` of the "your own login page"
+  guide and of `scripts/smoke/clone-to-login.sh` now carry the key.
 - `@sdk-auth/bff/env`: `createSdkAuthFromEnv` reads `SDK_AUTH_SESSION_PRESET`
   (`aal1`, `aal2`, `aal3`, `custom`) and the five `SDK_AUTH_SESSION_*` times and
   passes them to the native service, which judges them per preset; a refusal

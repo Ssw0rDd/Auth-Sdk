@@ -39,7 +39,9 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
 ```
 
 A development `.env` for it needs `SDK_AUTH_SQLITE_PATH`, `SDK_AUTH_VAULT_KEY_B64`,
-`SDK_AUTH_REALM_ID`, `SDK_AUTH_PUBLIC_ORIGIN` and the insecure-localhost flag
+`SDK_AUTH_REALM_ID`, `SDK_AUTH_PUBLIC_ORIGIN`, the insecure-localhost flag and
+`SDK_AUTH_NETWORK_HASH_KEY_B64` (without it the per-network limits are off and
+the lockout covers the whole account)
 below (see [Configuration](../CONFIGURATION.md) for how to generate the keys).
 Generate the keys and load the file with `node --env-file` (Node 22 or later):
 
@@ -48,6 +50,7 @@ cat > .env <<EOF
 SDK_AUTH_SQLITE_PATH=./auth.db
 SDK_AUTH_VAULT_KEY_B64=$(openssl rand -base64 32)
 SDK_AUTH_REALM_ID=$(node -e "console.log(crypto.randomUUID())")
+SDK_AUTH_NETWORK_HASH_KEY_B64=$(openssl rand -base64 32)
 SDK_AUTH_PUBLIC_ORIGIN=http://localhost:5173
 SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1
 EOF

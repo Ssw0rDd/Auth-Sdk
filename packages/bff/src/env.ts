@@ -130,6 +130,12 @@ export interface SdkAuthFromEnvOptions {
   deliverEmailOtp?: (payload: { email: string; code: string; expiresAt: string }) => Promise<void>
   onDeliveryError?: (error: unknown) => void
   /**
+   * Receives a warning: once at start when `SDK_AUTH_NETWORK_HASH_KEY_B64` is not set (development only:
+   * the per-network limits are off and the lockout covers the whole account). Default: `console.warn`.
+   * The text holds no address, network or e-mail.
+   */
+  onWarn?: (message: string) => void
+  /**
    * The client address of a request that reached the Fetch `handler` directly
    * (Next.js, Hono, Bun, Deno, ...): the network fingerprint is built from it.
    * Return what your platform reports (a header only your proxy writes, never

@@ -118,6 +118,7 @@ cat >.env <<ENV
 SDK_AUTH_SQLITE_PATH=./auth.db
 SDK_AUTH_VAULT_KEY_B64=$(node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))")
 SDK_AUTH_REALM_ID=$(node -e "console.log(require('node:crypto').randomUUID())")
+SDK_AUTH_NETWORK_HASH_KEY_B64=$(node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))")
 SDK_AUTH_PUBLIC_ORIGIN=http://localhost:5173
 SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1
 ENV
