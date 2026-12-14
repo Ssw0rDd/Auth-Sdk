@@ -17,6 +17,7 @@ mod model;
 mod ports;
 mod sdk;
 mod service;
+mod signals;
 mod webauthn;
 
 pub use breach::{
@@ -88,6 +89,10 @@ pub use ports::{
 pub use sdk::{SdkAuth, SdkAuthBuilder, SdkStore};
 pub use sdk_auth_crypto::{BlockingExecutor, BlockingFuture, BlockingJob};
 pub use service::{AuthService, AuthServiceBuilder};
+pub use signals::{
+    AtomicSecurityCounters, LoginFailureMethod, LoginFailureReason, NoSecuritySignals,
+    RateLimitScope, SecondFactorKind, SecurityCounter, SecuritySignal, SecuritySignals,
+};
 pub use webauthn::{
     AuthenticatorManagementProof, BeginPasskeyLoginRequest, BeginPasskeyRegistrationRequest,
     CompletePasskeyAuthentication, CompletePasskeyRegistration, FinishPasskeyLoginRequest,

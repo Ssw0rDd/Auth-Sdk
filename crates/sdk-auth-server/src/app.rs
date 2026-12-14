@@ -2,8 +2,9 @@
 //!
 //! - **Public:** the browser routes under the base path, `GET /healthz`
 //!   (the process answers) and `GET /readyz` (the store and Redis answer).
-//! - **Administration:** loopback only; empty until the admin API lands, so
-//!   every request gets `404`.
+//! - **Administration:** loopback only; `GET /metrics` in the Prometheus text
+//!   format (attack-signal counters, closed labels), and `404` for the rest.
+//!   The public listener never serves it.
 //!
 //! Every response carries the security headers of `sdk_auth_axum::response`.
 //! Requests run at most 30 s. The access log has method, route template,
@@ -46,7 +47,7 @@ fn not_found() -> Response {
     problem(StatusCode::NOT_FOUND, "not_found")
 }
 
-fn get_only(route: MethodRouter<Arc<Readiness>>) -> MethodRouter<Arc<Readiness>> {
+fn get_only<S: Clone + Send + Sync + 'static>(route: MethodRouter<S>) -> MethodRouter<S> {
     route.fallback(|| async {
         let mut response = problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
         response.headers_mut().insert(
@@ -122,9 +123,25 @@ pub fn public_router(
     }
 }
 
-/// The administration router: nothing yet.
-pub fn admin_router() -> Router {
+/// What `GET /metrics` answers: the text of the counters at that moment.
+pub type MetricsSource = Arc<dyn Fn() -> String + Send + Sync>;
+
+async fn metrics(State(source): State<MetricsSource>) -> Response {
+    let mut response = Response::new(axum::body::Body::from(source()));
+    sdk_auth_axum::response::security_headers(response.headers_mut());
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    response
+}
+
+/// The administration router: `GET /metrics` from `source`, `404` for the
+/// rest. Serve it on a loopback listener only.
+pub fn admin_router(source: MetricsSource) -> Router {
     Router::new()
+        .route("/metrics", get_only(get(metrics)))
+        .with_state(source)
         .fallback(|| async { not_found() })
         .layer(middleware::from_fn(guard))
 }
@@ -396,10 +413,12 @@ pub async fn start(
         .into_future(),
     );
     if let Some(listener) = admin_listener {
+        let counted = Arc::clone(&kit);
+        let metrics_source: MetricsSource = Arc::new(move || counted.security_metrics());
         servers.spawn(
             axum::serve(
                 listener,
-                admin_router().into_make_service_with_connect_info::<SocketAddr>(),
+                admin_router(metrics_source).into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(signal(stopped))
             .into_future(),

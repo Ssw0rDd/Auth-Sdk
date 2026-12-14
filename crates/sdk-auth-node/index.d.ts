@@ -245,6 +245,14 @@ export declare class NodeAuthService {
    */
   rememberMeAvailable(): boolean
   /**
+   * The attack-signal counters of this service: reused refresh tokens and
+   * trusted-device tokens, failed sign-ins, wrong second factors, refusals
+   * by a limit, and the breach check's. A read of atomic counters: no
+   * callback and no cost on the sign-in path. Label values are closed words;
+   * none carries an address, an email or a session.
+   */
+  securityCounters(): Array<NodeSecurityCounter>
+  /**
    * Replaces a password and revokes sessions and trusted-device grants.
    *
    * `device.networkHash` feeds the per-network reset limit.
@@ -1075,6 +1083,16 @@ export interface NodeScheduledAccountDeletion {
   deleteAt: string
   /** Send this to the account address: it restores the account until `delete_at`. */
   restore: NodeAccountEmailDelivery
+}
+
+/** One attack-signal counter series. */
+export interface NodeSecurityCounter {
+  /** The metric name, ending in `_total`. */
+  name: string
+  /** The labels of the series, with closed values; empty for none. */
+  labels: Record<string, string>
+  /** Occurrences since the service was built. */
+  value: number
 }
 
 /** Public service-account metadata. */

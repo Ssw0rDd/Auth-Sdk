@@ -22,6 +22,10 @@ use zeroize::Zeroizing;
 
 use crate::breach::{BreachGuard, BreachMetrics, LoginBreachCheck, LoginBreachWorker, LoginStage};
 use crate::flow::{FlowOperation, warn_if_clock_behind};
+use crate::signals::{
+    LoginFailureMethod, LoginFailureReason, NoSecuritySignals, RateLimitScope, SecondFactorKind,
+    SecuritySignal, SecuritySignals, raise,
+};
 use crate::{
     AccessTokenRecord, AccessValidation, AuthConfig, Authentication, BeginTotpEnrollmentRequest,
     BeginTotpReplacementRequest, BlockingExecutor, ChallengeDispatch, ChallengeKind,
@@ -98,9 +102,57 @@ pub struct AuthService {
     config: AuthConfig,
     breach: Option<Arc<BreachGuard>>,
     login_breach: Option<Arc<LoginStage>>,
+    signals: Arc<dyn SecuritySignals>,
 }
 
 impl AuthService {
+    /// Counts and logs one attack signal; see [`SecuritySignals`].
+    pub(crate) fn raise(&self, signal: SecuritySignal) {
+        raise(&self.signals, signal);
+    }
+
+    /// Raises the signal a refused attempt stands for, and hands the result
+    /// back unchanged. `second_factor` is the scope of a rate limit.
+    pub(crate) fn note_refusal<T>(
+        &self,
+        result: Result<T, AuthError>,
+        method: Option<LoginFailureMethod>,
+        second_factor: bool,
+    ) -> Result<T, AuthError> {
+        if let Err(error) = &result {
+            let signal = match (error.code(), method) {
+                (ErrorCode::RateLimited, _) => Some(SecuritySignal::RateLimited {
+                    scope: if second_factor {
+                        RateLimitScope::SecondFactor
+                    } else {
+                        RateLimitScope::Account
+                    },
+                }),
+                (ErrorCode::InvalidCredentials, Some(method)) => {
+                    Some(SecuritySignal::LoginFailure {
+                        method,
+                        reason: LoginFailureReason::InvalidCredentials,
+                    })
+                }
+                (ErrorCode::AccountUnverified, Some(method)) => {
+                    Some(SecuritySignal::LoginFailure {
+                        method,
+                        reason: LoginFailureReason::Unverified,
+                    })
+                }
+                (ErrorCode::AccountDisabled, Some(method)) => Some(SecuritySignal::LoginFailure {
+                    method,
+                    reason: LoginFailureReason::Disabled,
+                }),
+                _ => None,
+            };
+            if let Some(signal) = signal {
+                self.raise(signal);
+            }
+        }
+        result
+    }
+
     /// Starts a builder that requires every security-sensitive dependency.
     #[must_use]
     pub fn builder() -> AuthServiceBuilder {
@@ -584,6 +636,14 @@ impl AuthService {
         &self,
         request: CompleteEmailOtpRequest,
     ) -> Result<Authentication, AuthError> {
+        let result = self.complete_email_otp_attempt(request).await;
+        self.note_refusal(result, Some(LoginFailureMethod::EmailOtp), false)
+    }
+
+    async fn complete_email_otp_attempt(
+        &self,
+        request: CompleteEmailOtpRequest,
+    ) -> Result<Authentication, AuthError> {
         self.require_email_otp()?;
         if request.code.expose_secret().len() != 8
             || !request
@@ -984,6 +1044,16 @@ impl AuthService {
         flow: Option<(AuthFlowId, u64)>,
         receipt: Option<PendingFlowReceipt>,
     ) -> Result<LoginOutcome, AuthError> {
+        let result = self.login_attempt(request, flow, receipt).await;
+        self.note_refusal(result, Some(LoginFailureMethod::Password), false)
+    }
+
+    async fn login_attempt(
+        &self,
+        request: LoginRequest,
+        flow: Option<(AuthFlowId, u64)>,
+        receipt: Option<PendingFlowReceipt>,
+    ) -> Result<LoginOutcome, AuthError> {
         let email = EmailAddress::parse(request.email)?;
         let device = validate_device(
             request.device,
@@ -1336,6 +1406,7 @@ impl AuthService {
             let PasswordLoginCommit::Trusted(outcome) = outcome else {
                 return Err(AuthError::storage_unavailable());
             };
+            let replayed = matches!(outcome, TrustedLoginOutcome::Reused);
             if let TrustedLoginOutcome::Authenticated {
                 session,
                 trusted_device,
@@ -1350,6 +1421,9 @@ impl AuthService {
                         token: replacement,
                     }),
                 })));
+            }
+            if replayed {
+                self.raise(SecuritySignal::TrustedDeviceReplay);
             }
         }
         let challenge_token = self.token_generator.generate()?;
@@ -1483,6 +1557,16 @@ impl AuthService {
         flow: Option<(AuthFlowId, u64)>,
         receipt: Option<PendingFlowReceipt>,
     ) -> Result<Authentication, AuthError> {
+        let result = self.complete_login_attempt(request, flow, receipt).await;
+        self.note_refusal(result, None, true)
+    }
+
+    async fn complete_login_attempt(
+        &self,
+        request: CompleteLoginRequest,
+        flow: Option<(AuthFlowId, u64)>,
+        receipt: Option<PendingFlowReceipt>,
+    ) -> Result<Authentication, AuthError> {
         if request.challenge_token.is_empty() {
             return Err(second_factor_invalid());
         }
@@ -1531,6 +1615,9 @@ impl AuthService {
                     factor.last_accepted_counter,
                 )?
                 else {
+                    self.raise(SecuritySignal::SecondFactorFailure {
+                        method: SecondFactorKind::Totp,
+                    });
                     self.record_mfa_failure(request.realm_id, challenge_digest, now)
                         .await?;
                     return Err(second_factor_invalid());
@@ -1686,6 +1773,13 @@ impl AuthService {
                 })
             }
             MfaCompletionOutcome::Invalid => {
+                self.raise(SecuritySignal::SecondFactorFailure {
+                    method: if recovery_used {
+                        SecondFactorKind::RecoveryCode
+                    } else {
+                        SecondFactorKind::Totp
+                    },
+                });
                 self.record_mfa_failure(request.realm_id, challenge_digest, now)
                     .await?;
                 Err(second_factor_invalid())
@@ -2075,6 +2169,7 @@ impl AuthService {
         let AccessValidation { session, user } = match rotation {
             RefreshRotation::Rotated(validation) => *validation,
             RefreshRotation::Reused => {
+                self.raise(SecuritySignal::RefreshTokenReuse);
                 return Err(AuthError::new(
                     ErrorCode::TokenReused,
                     "refresh token is invalid",
@@ -3857,9 +3952,19 @@ pub struct AuthServiceBuilder {
     config: Option<AuthConfig>,
     breach: Option<(Arc<dyn PasswordBreachChecker>, BreachCheckMode)>,
     login_breach: Option<LoginBreachCheck>,
+    signals: Option<Arc<dyn SecuritySignals>>,
 }
 
 impl AuthServiceBuilder {
+    /// Sends attack signals (reused tokens, failed sign-ins, wrong second
+    /// factors, refusals by a limit) to `signals`. Without it they are only
+    /// logged, on the target `sdk_auth::audit`.
+    #[must_use]
+    pub fn security_signals(mut self, signals: Arc<dyn SecuritySignals>) -> Self {
+        self.signals = Some(signals);
+        self
+    }
+
     /// Looks every new password up in `checker` after the local rules and
     /// before hashing: sign-up, set, change and reset. `mode` decides what an
     /// outage of the source does. Without it, no breach lookup is made.
@@ -3993,6 +4098,7 @@ impl AuthServiceBuilder {
             config,
             breach,
             login_breach,
+            signals: self.signals.unwrap_or_else(|| Arc::new(NoSecuritySignals)),
         })
     }
 }

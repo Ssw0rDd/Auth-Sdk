@@ -112,6 +112,21 @@ each one below has upgrade steps in
 
 ### Added
 
+- Rust: attack signals. The core raises one `SecuritySignal` per event (a
+  refused sign-in with its method and reason, a wrong second factor, a request
+  refused by a limit, a reused refresh token, a replayed trusted-device token)
+  and writes one line on the log target `sdk_auth::audit` with closed values
+  only: never an email, address, user agent, password, code, token or session
+  id. A wrong password and an unknown address are the same signal.
+  `AuthServiceBuilder::security_signals` takes any `SecuritySignals`
+  (`record` must be O(1) and never block); `AtomicSecurityCounters` is the
+  lock-free default of the kit: 9 series of its own, 17 with the password
+  breach check's counts that the metrics text and `securityCounters()` add.
+  `sdk-auth-server` serves them as Prometheus text on `GET /metrics` of the
+  administration listener (loopback; the public one answers 404);
+  `AuthKit::security_metrics()` returns the same text and the Node binding
+  `securityCounters()` the series. Scopes for sign-up and delivery limits and
+  the `account_locked` event are not in this release.
 - `@sdk-auth/bff/env`: when the breached-password check is on, the network key is
   set and a request reaches the handler with no client network (the Fetch `handler`
   without `fetchClientAddress`), `createSdkAuthFromEnv` warns once through `onWarn`

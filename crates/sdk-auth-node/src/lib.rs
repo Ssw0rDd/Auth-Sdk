@@ -4,6 +4,7 @@
 //! `sdk-auth-core`.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -1132,7 +1133,19 @@ pub async fn migrate_postgres(
 #[napi]
 pub struct NodeAuthService {
     inner: Arc<SdkAuth>,
+    counters: Arc<sdk_auth_core::AtomicSecurityCounters>,
     postgres_store: Option<Arc<PostgresAuthStore>>,
+}
+
+/// One attack-signal counter series.
+#[napi(object)]
+pub struct NodeSecurityCounter {
+    /// The metric name, ending in `_total`.
+    pub name: String,
+    /// The labels of the series, with closed values; empty for none.
+    pub labels: HashMap<String, String>,
+    /// Occurrences since the service was built.
+    pub value: f64,
 }
 
 impl NodeAuthService {
@@ -2759,6 +2772,29 @@ impl NodeAuthService {
             .map_err(node_error)
     }
 
+    /// The attack-signal counters of this service: reused refresh tokens and
+    /// trusted-device tokens, failed sign-ins, wrong second factors, refusals
+    /// by a limit, and the breach check's. A read of atomic counters: no
+    /// callback and no cost on the sign-in path. Label values are closed words;
+    /// none carries an address, an email or a session.
+    #[napi]
+    pub fn security_counters(&self) -> Vec<NodeSecurityCounter> {
+        self.counters
+            .snapshot_with(self.auth().breach_metrics())
+            .into_iter()
+            .map(|counter| NodeSecurityCounter {
+                name: counter.name.to_owned(),
+                labels: counter
+                    .labels
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+                #[allow(clippy::cast_precision_loss)]
+                value: counter.value as f64,
+            })
+            .collect()
+    }
+
     /// Whether a login can ask to be remembered: `false` for the `aal2` and
     /// `aal3` session presets, which take the request and ignore it. A host
     /// that sets a persistent cookie must leave it a session cookie then.
@@ -3398,9 +3434,14 @@ where
             "MISCONFIGURED:this binary was built without the webauthn feature",
         ));
     }
-    let service = builder.build().map_err(node_error)?;
+    let counters = Arc::new(sdk_auth_core::AtomicSecurityCounters::new());
+    let service = builder
+        .security_signals(Arc::clone(&counters) as _)
+        .build()
+        .map_err(node_error)?;
     Ok(NodeAuthService {
         inner: Arc::new(service),
+        counters,
         postgres_store,
     })
 }

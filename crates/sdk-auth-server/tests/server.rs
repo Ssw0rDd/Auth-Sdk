@@ -198,7 +198,7 @@ async fn serves_health_browser_routes_and_an_empty_admin_listener() -> Result<()
     assert_eq!(capabilities.status, 200);
     assert_eq!(capabilities.json()["registration"], false);
 
-    // The administration listener is loopback and answers nothing yet.
+    // The administration listener is loopback and serves only `/metrics`.
     let admin = server.admin.ok_or_else(|| broken("admin listener"))?;
     assert!(admin.ip().is_loopback());
     let empty = call(admin, "GET", "/", &[], "").await?;
@@ -272,6 +272,83 @@ async fn a_sign_in_goes_through_origin_csrf_and_the_core() -> Result<(), AuthErr
         serde_json::json!({"error": "authentication_failed"})
     );
     assert!(unknown.header("set-cookie").is_none());
+
+    let _ = stop.send(());
+    server.wait().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_counters_are_served_on_the_admin_listener_only() -> Result<(), AuthError> {
+    let (server, stop) = running(&[]).await?;
+    let public = server.public;
+    let admin = server.admin.ok_or_else(|| broken("admin listener"))?;
+
+    // Nothing has happened yet: every series is there, at zero.
+    let before = call(admin, "GET", "/metrics", &[], "").await?;
+    assert_eq!(before.status, 200);
+    assert_eq!(
+        before.header("content-type"),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert_secure(&before);
+    assert!(
+        before
+            .body
+            .contains("sdk_auth_login_failures_total{method=\"password\"} 0\n")
+    );
+
+    // One refused sign-in moves one series by one.
+    let csrf = call(public, "GET", "/auth/csrf", &[], "").await?;
+    let token = csrf.json()["csrfToken"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| broken("csrf token"))?;
+    let cookie = csrf
+        .header("set-cookie")
+        .and_then(|cookie| cookie.split(';').next())
+        .map(str::to_owned)
+        .ok_or_else(|| broken("csrf cookie"))?;
+    let refused = call(
+        public,
+        "POST",
+        "/auth/password",
+        &[
+            ("Origin", ORIGIN),
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", &token),
+            ("Content-Type", "application/json"),
+            ("User-Agent", "metrics-canary-agent"),
+        ],
+        r#"{"email":"canary.nobody@example.com","password":"canary horse battery staple"}"#,
+    )
+    .await?;
+    assert_eq!(refused.status, 401);
+    let after = call(admin, "GET", "/metrics", &[], "").await?;
+    assert!(
+        after
+            .body
+            .contains("sdk_auth_login_failures_total{method=\"password\"} 1\n"),
+        "{}",
+        after.body
+    );
+    let moved: Vec<&str> = after
+        .body
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.ends_with(" 0"))
+        .collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    // No label or value carries what the caller typed or sent.
+    for canary in ["canary", "nobody", "@", "metrics-canary-agent", "127.0.0.1"] {
+        assert!(!after.body.contains(canary), "{canary} in {}", after.body);
+    }
+
+    // Only the admin listener serves it, and only for GET.
+    let public_try = call(public, "GET", "/metrics", &[], "").await?;
+    assert_eq!(public_try.status, 404);
+    assert!(!public_try.body.contains("sdk_auth_"));
+    let wrong_method = call(admin, "POST", "/metrics", &[], "").await?;
+    assert_eq!(wrong_method.status, 405);
+    assert_eq!(wrong_method.header("allow"), Some("GET"));
 
     let _ = stop.send(());
     server.wait().await

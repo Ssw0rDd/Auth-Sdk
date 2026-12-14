@@ -353,6 +353,41 @@ required, `SDK_AUTH_BFF_KEY_ID` defaults to `bff-v1`, and records are sealed
 with XChaCha20-Poly1305. The server and the TypeScript BFF do not share
 stored browser state.
 
+### Attack signals and metrics
+
+Rust. Every event below moves one counter and writes one log line on the
+target `sdk_auth::audit`, with `outcome=failed` and closed values only: never
+an email, an address, a user agent, a password, a code, a token or a session
+id. A wrong password for a real account and any password for an address with
+no account are the same signal, the same line and the same answer.
+
+| Counter | Labels | Raised by |
+|---------|--------|-----------|
+| `sdk_auth_login_failures_total` | `method`: `password`, `email_otp`, `passkey` | a refused sign-in (log fields `kind=login_failed`, `method`, `reason`: `invalid_credentials`, `unverified`, `disabled`) |
+| `sdk_auth_second_factor_failures_total` | `method`: `totp`, `recovery_code` | a wrong second-factor proof (`kind=second_factor_failed`) |
+| `sdk_auth_rate_limited_total` | `scope`: `account` (sign-in and email-code attempts), `second_factor` | a request refused by a limit of the core (`kind=rate_limited`) |
+| `sdk_auth_refresh_token_reuse_total` | none | a used refresh token came back (`kind=refresh_token_reuse`) |
+| `sdk_auth_trusted_device_replay_total` | none | a used trusted-device token came back (`kind=trusted_device_replay`) |
+| `sdk_auth_password_compromised_total` | `stage`: `set`, `login` | a new password refused as breached; a sign-in password marked compromised |
+| `sdk_auth_breach_check_total` | `stage`: `set`, `login`; `outcome`: `clean`, `breached`, `unavailable` | the breach lookups |
+
+The set is fixed, 17 series: the labels are closed words, so nothing a user
+sent can become a label. Scopes for sign-up and delivery limits, the
+`account_locked` event and the human-verification counters arrive in later
+releases. Counters start at zero with the process and are per replica.
+
+- **`sdk-auth-server`:** `GET /metrics` on the administration listener
+  (`SDK_AUTH_ADMIN_ADDR`, loopback). The public listener answers `404`. Send
+  the `sdk_auth::audit` target to a log system of its own that the
+  application cannot alter.
+- **`AuthKit`:** `security_metrics()` returns the same text and
+  `security_counters()` the counters.
+- **Node:** `service.securityCounters()` returns `{ name, labels, value }`
+  for each series, a read of atomic counters.
+- **Your own sink:** `AuthServiceBuilder::security_signals` takes any
+  `SecuritySignals`. `record` runs on the request path: keep it O(1), without
+  locks or I/O.
+
 ## Password hashing (Rust, non-env)
 
 With the `tokio` feature (on in the default `AuthKit`), Argon2 runs on Tokio's

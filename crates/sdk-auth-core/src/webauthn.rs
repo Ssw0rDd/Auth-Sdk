@@ -836,6 +836,15 @@ impl PasskeyService {
         &self,
         request: FinishPasskeyLoginRequest,
     ) -> Result<Authentication, AuthError> {
+        let result = self.finish_login_attempt(request).await;
+        self.auth
+            .note_refusal(result, Some(crate::LoginFailureMethod::Passkey), false)
+    }
+
+    async fn finish_login_attempt(
+        &self,
+        request: FinishPasskeyLoginRequest,
+    ) -> Result<Authentication, AuthError> {
         validate_response_json(&request.response_json, self.config.max_webauthn_json_bytes)?;
         let digest = digest_token_text(&request.ceremony_token);
         let now = self.clock.now();

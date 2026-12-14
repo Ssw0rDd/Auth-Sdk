@@ -79,6 +79,7 @@ pub struct AuthKit {
     sdk: SdkAuth,
     methods: EnabledMethods,
     health: Vec<HealthProbe>,
+    counters: Arc<sdk_auth_core::AtomicSecurityCounters>,
     #[cfg(feature = "oauth")]
     providers: sdk_auth_oauth::ProviderRegistry,
     /// The login stage's lookups, stopped with the kit.
@@ -155,6 +156,21 @@ impl AuthKit {
             probe().await?;
         }
         Ok(())
+    }
+
+    /// The attack-signal counters of this kit: reused refresh tokens and
+    /// trusted-device tokens, failed sign-ins, wrong second factors and
+    /// refusals by a limit. See [`Self::security_metrics`].
+    #[must_use]
+    pub fn security_counters(&self) -> &Arc<sdk_auth_core::AtomicSecurityCounters> {
+        &self.counters
+    }
+
+    /// The signal counters and the breach check's, in the Prometheus text
+    /// format. Closed label values only: no address, email or session.
+    #[must_use]
+    pub fn security_metrics(&self) -> String {
+        self.counters.render(self.sdk.recovery().breach_metrics())
     }
 
     /// The composed capability façades.
@@ -1088,7 +1104,8 @@ impl AuthKitBuilder {
         #[cfg(feature = "oauth")]
         let providers = register_providers(self.providers).await?;
 
-        let sdk = builder.build()?;
+        let counters = Arc::new(sdk_auth_core::AtomicSecurityCounters::new());
+        let sdk = builder.security_signals(counters.clone()).build()?;
         #[cfg(any(feature = "tokio", feature = "breach-check"))]
         let breach_workers = login_breach.and_then(|(runtime, notify, _)| {
             let worker = sdk.authentication().login_breach_worker()?;
@@ -1110,6 +1127,7 @@ impl AuthKitBuilder {
         );
         Ok(AuthKit {
             sdk,
+            counters,
             health: self.health,
             methods: EnabledMethods {
                 primary,

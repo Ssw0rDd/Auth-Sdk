@@ -14,8 +14,8 @@ use crate::{
     BlockingExecutor, BreachCheckMode, Clock, EmailOtpStore, FederationConfig, FederationService,
     FederationStore, IamService, IamStore, IdentityService, LeasedEventStore, LoginBreachCheck,
     OutboxService, PasskeyService, PasskeyStore, PasswordBreachChecker, RateLimitStore,
-    RecoveryService, SessionService, SystemClock, UnitOfWorkCapabilities, UnitOfWorkStore,
-    WebAuthnEngine,
+    RecoveryService, SecuritySignals, SessionService, SystemClock, UnitOfWorkCapabilities,
+    UnitOfWorkStore, WebAuthnEngine,
 };
 
 /// Composite adapter implemented by production and test storage crates.
@@ -231,9 +231,18 @@ pub struct SdkAuthBuilder {
     webauthn_engine: Option<Arc<dyn WebAuthnEngine>>,
     breach: Option<(Arc<dyn PasswordBreachChecker>, BreachCheckMode)>,
     login_breach: Option<LoginBreachCheck>,
+    signals: Option<Arc<dyn SecuritySignals>>,
 }
 
 impl SdkAuthBuilder {
+    /// Sends attack signals to `signals`; see
+    /// [`AuthServiceBuilder::security_signals`](crate::AuthServiceBuilder::security_signals).
+    #[must_use]
+    pub fn security_signals(mut self, signals: Arc<dyn SecuritySignals>) -> Self {
+        self.signals = Some(signals);
+        self
+    }
+
     /// Supplies one adapter implementing both authentication and IAM ports.
     #[must_use]
     pub fn store<T>(mut self, store: Arc<T>) -> Self
@@ -473,6 +482,9 @@ impl SdkAuthBuilder {
                 check.audit_store(Arc::clone(&audit_store))
             };
             authentication_builder = authentication_builder.login_breach_check(check);
+        }
+        if let Some(signals) = self.signals {
+            authentication_builder = authentication_builder.security_signals(signals);
         }
         let legacy_authentication = Arc::new(authentication_builder.build()?);
         let federation = FederationService::with_clock(

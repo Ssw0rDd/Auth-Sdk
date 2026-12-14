@@ -128,8 +128,11 @@ not an error; `migrations applied` follows.
   so the endpoint cannot be used to load the database.
 
 **Administration listener** (`SDK_AUTH_ADMIN_ADDR`, default `127.0.0.1:8081`,
-or `off`): loopback addresses only, refused otherwise. It answers `404` until
-the admin API lands.
+or `off`): loopback addresses only, refused otherwise.
+
+- `GET /metrics`: the attack-signal counters in the Prometheus text format
+  (see [Attack signals](../../docs/CONFIGURATION.md#attack-signals-and-metrics)).
+  The public listener answers `404` for it. Every other path answers `404`.
 
 Every response carries `Cache-Control: no-store`, a `default-src 'none'` CSP,
 `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, same-origin CORP and COOP,
