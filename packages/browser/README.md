@@ -10,6 +10,8 @@ tokens to JavaScript.
 npm install @sdk-auth/browser
 ```
 
+The flow, passkey and account methods load a second file on first use: deploy the whole `dist` folder, and keep the previous build's files for a while after a deploy, so a page opened before it can still load them.
+
 ```ts
 import { BrowserAuthClient } from '@sdk-auth/browser'
 

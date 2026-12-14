@@ -111,21 +111,12 @@ export type PasswordRejectedReason =
   | 'context'
   | 'compromised'
 
-const PASSWORD_REASONS: ReadonlySet<string> = new Set<PasswordRejectedReason>([
-  'too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised',
-])
+const PASSWORD_REASONS: ReadonlySet<string> = new Set('too_short too_long pattern too_common context compromised'.split(' '))
 
 // Only what the BFF sends. The client's own codes (`aborted`, `network_error`,
 // `ceremony_cancelled`, ...) are never read from a response: a proxy, WAF or CDN
 // that answers `{"error":"aborted"}` must not pass for a cancel.
-const SERVER_ERROR_CODES: ReadonlySet<string> = new Set<BrowserAuthErrorCode>([
-  'account_pair_unavailable', 'authentication_failed', 'authentication_required', 'email_change_failed',
-  'flow_in_progress', 'flow_not_available', 'flow_step_conflict', 'human_verification_required',
-  'invalid_oauth_response', 'invalid_request', 'last_access_method', 'method_not_allowed',
-  'no_pending_challenge', 'no_pending_flow', 'no_pending_link', 'not_found', 'password_change_required',
-  'password_compromised', 'password_rejected', 'provider_unavailable', 'rate_limited', 'request_rejected', 'reset_failed', 'restore_failed',
-  'temporarily_unavailable', 'verification_failed',
-])
+const SERVER_ERROR_CODES: ReadonlySet<string> = new Set('account_pair_unavailable authentication_failed authentication_required email_change_failed flow_in_progress flow_not_available flow_step_conflict human_verification_required invalid_oauth_response invalid_request last_access_method method_not_allowed no_pending_challenge no_pending_flow no_pending_link not_found password_change_required password_compromised password_rejected provider_unavailable rate_limited request_rejected reset_failed restore_failed temporarily_unavailable verification_failed'.split(' '))
 
 /** Narrows an unknown failure to a {@link BrowserAuthError}, optionally of one code. */
 export function isBrowserAuthError(error: unknown, code?: BrowserAuthErrorCode): error is BrowserAuthError {
@@ -370,7 +361,6 @@ export class BrowserAuthError extends Error {
 
 export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,512}$/u
 export const PROVIDER_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/u
-const AUTH_FLOW_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu
 const MAX_RESPONSE_BYTES = 16_384
 
 /**
@@ -447,14 +437,9 @@ export class BrowserAuthClient {
     if (response.status !== 202) throw await responseError(response)
     const body = await responseJson(response)
     const methods = parseSecondFactorMethods(body?.methods)
-    const expiresAt = body?.expiresAt
-    if (
-      body?.status !== 'second_factor_required' ||
-      methods === null ||
-      typeof expiresAt !== 'string' ||
-      !Number.isFinite(Date.parse(expiresAt))
-    ) {
-      throw new BrowserAuthError(502, 'invalid_response')
+    const expiresAt = parseDate(body?.expiresAt)
+    if (body?.status !== 'second_factor_required' || methods === null) {
+      throw bad()
     }
     return { status: 'second_factor_required', methods, expiresAt }
   }
@@ -504,52 +489,19 @@ export class BrowserAuthClient {
   }
 
   async startFlow(intent: BrowserAuthFlowIntent, options?: BrowserRequestOptions): Promise<BrowserAuthFlow> {
-    if (!isBrowserAuthFlowIntent(intent)) throw new BrowserAuthError(0, 'invalid_request')
-    const response = await this.#mutation('/flow', { intent }, options)
-    if (response.status !== 201) throw await responseError(response)
-    return parseBrowserAuthFlow(await responseJson(response))
+    return (await loadAccount()).startFlow(this.#ctx, intent, options)
   }
 
   async flow(options?: BrowserRequestOptions): Promise<BrowserAuthFlow | null> {
-    const response = await this.#request('/flow', { method: 'GET' }, options)
-    if (response.status === 204) return null
-    if (response.status !== 200) throw await responseError(response)
-    return parseBrowserAuthFlow(await responseJson(response))
+    return (await loadAccount()).flow(this.#ctx, options)
   }
 
-  /** Uses the server-owned Flow binding. No Flow ID or retry key is sent by JavaScript. */
   async submitFlowPassword(credentials: PasswordCredentials, options?: BrowserRequestOptions): Promise<FlowPasswordProgress> {
-    const email = credentials.email.trim()
-    if (email.length < 3 || email.length > 320 ||
-        credentials.password.length < 1 || credentials.password.length > 4_096 ||
-        (credentials.rememberMe !== undefined && typeof credentials.rememberMe !== 'boolean')) {
-      throw new BrowserAuthError(0, 'invalid_request')
-    }
-    const response = await this.#mutation('/flow/password', {
-      email,
-      password: credentials.password,
-      ...(credentials.rememberMe === undefined ? {} : { rememberMe: credentials.rememberMe }),
-    }, options)
-    if (response.status === 204) return { status: 'authenticated' }
-    if (response.status !== 200) throw await responseError(response)
-    const flow = parseBrowserAuthFlow(await responseJson(response))
-    if (flow.status !== 'pending' || flow.currentStep?.kind !== 'verify_second_factor') {
-      throw new BrowserAuthError(502, 'invalid_response')
-    }
-    return { status: 'second_factor_required', flow }
+    return (await loadAccount()).submitFlowPassword(this.#ctx, credentials, options)
   }
 
-  /** Completes a Flow-bound challenge; trusted-device enrollment is not part of this retry contract. */
   async submitFlowSecondFactor(request: Pick<CompleteSecondFactorRequest, 'method' | 'proof'>, options?: BrowserRequestOptions): Promise<void> {
-    if (!isSecondFactorMethod(request.method) ||
-        request.proof.length < 1 || request.proof.length > 512) {
-      throw new BrowserAuthError(0, 'invalid_request')
-    }
-    const response = await this.#mutation('/flow/mfa', {
-      method: request.method,
-      proof: request.proof,
-    }, options)
-    await expectStatus(response, 204)
+    return (await loadAccount()).submitFlowSecondFactor(this.#ctx, request, options)
   }
 
   async cancelFlow(options?: BrowserRequestOptions): Promise<void> {
@@ -735,12 +687,12 @@ export class BrowserAuthClient {
     if (!response.ok) throw await responseError(response)
     const body = await responseJson(response)
     const value = body?.authorizationUrl
-    if (typeof value !== 'string') throw new BrowserAuthError(502, 'invalid_response')
+    if (typeof value !== 'string') throw bad()
     let authorizationUrl: URL
     try {
       authorizationUrl = new URL(value)
     } catch {
-      throw new BrowserAuthError(502, 'invalid_response')
+      throw bad()
     }
     if (
       authorizationUrl.protocol !== 'https:' ||
@@ -748,11 +700,11 @@ export class BrowserAuthClient {
       authorizationUrl.password ||
       authorizationUrl.hash
     ) {
-      throw new BrowserAuthError(502, 'invalid_response')
+      throw bad()
     }
     for (const forbidden of ['access_token', 'client_secret', 'code_verifier', 'refresh_token']) {
       if (authorizationUrl.searchParams.has(forbidden)) {
-        throw new BrowserAuthError(502, 'invalid_response')
+        throw bad()
       }
     }
     return authorizationUrl.href
@@ -764,23 +716,21 @@ export class BrowserAuthClient {
     const body = await responseJson(response)
     if (body?.authenticated === false) return { authenticated: false }
     const user = body?.authenticated === true && isRecord(body.user) ? body.user : null
-    if (user === null) throw new BrowserAuthError(502, 'invalid_response')
+    if (user === null) throw bad()
     const userId = user.userId
     const email = user.email
     const assuranceLevel = user.assuranceLevel
     const assurance = parseSessionAssurance(user.assurance)
-    const expiresAt = user.expiresAt
+    const expiresAt = parseDate(user.expiresAt)
     if (
       typeof userId !== 'string' ||
       userId.length < 1 ||
       userId.length > 255 ||
       (email !== null && (typeof email !== 'string' || email.length > 320)) ||
       (assuranceLevel !== 'aal1' && assuranceLevel !== 'aal2' && assuranceLevel !== 'aal3') ||
-      typeof expiresAt !== 'string' ||
-      !Number.isFinite(Date.parse(expiresAt)) ||
       (user.passwordChangeRequired !== undefined && user.passwordChangeRequired !== true)
     ) {
-      throw new BrowserAuthError(502, 'invalid_response')
+      throw bad()
     }
     return {
       authenticated: true,
@@ -876,7 +826,7 @@ export class BrowserAuthClient {
         if (!response.ok) throw await responseError(response)
         const body = await responseJson(response)
         if (typeof body?.csrfToken !== 'string' || !TOKEN_PATTERN.test(body.csrfToken)) {
-          throw new BrowserAuthError(502, 'invalid_response')
+          throw bad()
         }
         return body.csrfToken
       })
@@ -950,11 +900,11 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 
 function parseSessionAssurance(value: unknown): BrowserSessionAssurance | undefined {
   if (value === undefined) return undefined
-  if (!isRecord(value)) throw new BrowserAuthError(502, 'invalid_response')
+  if (!isRecord(value)) throw bad()
   const classification = value.classification
   const methods = value.methods
-  const authenticatedAt = value.authenticatedAt
-  const stepUpExpiresAt = value.stepUpExpiresAt
+  const authenticatedAt = parseDate(value.authenticatedAt)
+  const stepUpExpiresAt = value.stepUpExpiresAt === undefined ? undefined : parseDate(value.stepUpExpiresAt)
   if (
     (classification !== 'unclassified_email' &&
       classification !== 'single_factor' &&
@@ -973,12 +923,9 @@ function parseSessionAssurance(value: unknown): BrowserSessionAssurance | undefi
         method !== 'passkey' &&
         method !== 'federated',
     ) ||
-    typeof authenticatedAt !== 'string' ||
-    !Number.isFinite(Date.parse(authenticatedAt)) ||
-    (stepUpExpiresAt !== undefined &&
-      (typeof stepUpExpiresAt !== 'string' || !Number.isFinite(Date.parse(stepUpExpiresAt))))
+    false
   ) {
-    throw new BrowserAuthError(502, 'invalid_response')
+    throw bad()
   }
   return {
     classification,
@@ -986,128 +933,6 @@ function parseSessionAssurance(value: unknown): BrowserSessionAssurance | undefi
     authenticatedAt,
     ...(stepUpExpiresAt === undefined ? {} : { stepUpExpiresAt }),
   }
-}
-
-function isBrowserAuthFlowIntent(value: unknown): value is BrowserAuthFlowIntent {
-  return value === 'sign_in' || value === 'sign_up' || value === 'recover' ||
-    value === 'link_identity' || value === 'reauthenticate' || value === 'step_up'
-}
-
-function parseBrowserAuthFlow(value: unknown): BrowserAuthFlow {
-  if (
-    !isRecord(value) ||
-    typeof value.id !== 'string' ||
-    !AUTH_FLOW_ID_PATTERN.test(value.id) ||
-    typeof value.realmId !== 'string' ||
-    !/^[A-Za-z0-9_-]{1,128}$/u.test(value.realmId) ||
-    !isBrowserAuthFlowIntent(value.intent) ||
-    (value.status !== 'pending' && value.status !== 'completed' && value.status !== 'cancelled') ||
-    !Number.isSafeInteger(value.revision) ||
-    (value.revision as number) < 0 ||
-    (value.revision as number) > 16 ||
-    !Number.isSafeInteger(value.completedSteps) ||
-    (value.completedSteps as number) < 0 ||
-    (value.completedSteps as number) > 16 ||
-    !Array.isArray(value.remainingSteps) ||
-    value.remainingSteps.length > 16
-  ) throw new BrowserAuthError(502, 'invalid_response')
-
-  const remainingSteps = value.remainingSteps.map(parseBrowserAuthFlowStep)
-  if (new Set(remainingSteps.map((step) => step.kind)).size !== remainingSteps.length) {
-    throw new BrowserAuthError(502, 'invalid_response')
-  }
-  const currentStep = value.currentStep === undefined
-    ? undefined
-    : parseBrowserAuthFlowStep(value.currentStep)
-  const createdAt = parseDate(value.createdAt)
-  const updatedAt = parseDate(value.updatedAt)
-  const expiresAt = parseDate(value.expiresAt)
-  const createdTime = Date.parse(createdAt)
-  const updatedTime = Date.parse(updatedAt)
-  const expiresTime = Date.parse(expiresAt)
-  const revision = value.revision as number
-  const completedSteps = value.completedSteps as number
-  if (updatedTime < createdTime || updatedTime >= expiresTime) {
-    throw new BrowserAuthError(502, 'invalid_response')
-  }
-  if (value.status === 'pending') {
-    if (
-      currentStep === undefined ||
-      remainingSteps.length < 1 ||
-      completedSteps + remainingSteps.length > 16 ||
-      revision !== completedSteps ||
-      JSON.stringify(currentStep) !== JSON.stringify(remainingSteps[0])
-    ) throw new BrowserAuthError(502, 'invalid_response')
-  } else if (
-    currentStep !== undefined ||
-    remainingSteps.length !== 0 ||
-    (value.status === 'completed' && (completedSteps < 1 || revision !== completedSteps)) ||
-    (value.status === 'cancelled' && (completedSteps > 15 || revision !== completedSteps + 1))
-  ) throw new BrowserAuthError(502, 'invalid_response')
-
-  return {
-    id: value.id,
-    realmId: value.realmId,
-    intent: value.intent,
-    status: value.status,
-    revision,
-    completedSteps,
-    ...(currentStep === undefined ? {} : { currentStep }),
-    remainingSteps,
-    createdAt,
-    updatedAt,
-    expiresAt,
-  }
-}
-
-function parseBrowserAuthFlowStep(value: unknown): BrowserAuthFlowStep {
-  if (!isRecord(value)) throw new BrowserAuthError(502, 'invalid_response')
-  if (
-    value.kind === 'identify' ||
-    value.kind === 'verify_email' ||
-    value.kind === 'complete_profile' ||
-    value.kind === 'select_organization'
-  ) return { kind: value.kind }
-  if (value.kind === 'verify_primary') {
-    if (!Array.isArray(value.methods) || value.methods.length < 1 || value.methods.length > 8) {
-      throw new BrowserAuthError(502, 'invalid_response')
-    }
-    const methods = value.methods.map(parseBrowserPrimaryAuthMethod)
-    const keys = methods.map((method) =>
-      method.kind === 'federated' ? `${method.kind}:${method.providerId}` : method.kind,
-    )
-    if (new Set(keys).size !== keys.length) throw new BrowserAuthError(502, 'invalid_response')
-    return { kind: 'verify_primary', methods }
-  }
-  if (value.kind === 'verify_second_factor') {
-    const methods = parseSecondFactorMethods(value.methods)
-    if (methods === null) throw new BrowserAuthError(502, 'invalid_response')
-    return { kind: 'verify_second_factor', methods }
-  }
-  if (
-    value.kind === 'link_identity' &&
-    typeof value.providerId === 'string' &&
-    PROVIDER_PATTERN.test(value.providerId)
-  ) return { kind: 'link_identity', providerId: value.providerId }
-  if (
-    value.kind === 'accept_terms' &&
-    typeof value.policyVersion === 'string' &&
-    /^[A-Za-z0-9._-]{1,64}$/u.test(value.policyVersion)
-  ) return { kind: 'accept_terms', policyVersion: value.policyVersion }
-  throw new BrowserAuthError(502, 'invalid_response')
-}
-
-function parseBrowserPrimaryAuthMethod(value: unknown): BrowserPrimaryAuthMethod {
-  if (!isRecord(value)) throw new BrowserAuthError(502, 'invalid_response')
-  if (value.kind === 'password' || value.kind === 'email_otp' || value.kind === 'passkey') {
-    return { kind: value.kind }
-  }
-  if (
-    value.kind === 'federated' &&
-    typeof value.providerId === 'string' &&
-    PROVIDER_PATTERN.test(value.providerId)
-  ) return { kind: 'federated', providerId: value.providerId }
-  throw new BrowserAuthError(502, 'invalid_response')
 }
 
 function mutationInit(csrf: string, body: unknown): RequestInit {
@@ -1176,20 +1001,20 @@ export async function responseError(response: Response): Promise<BrowserAuthErro
 
 export async function responseJson(response: Response): Promise<Record<string, unknown> | null> {
   const type = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
-  if (type !== 'application/json') throw new BrowserAuthError(502, 'invalid_response')
+  if (type !== 'application/json') throw bad()
   const declared = Number(response.headers.get('content-length'))
   if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
-    throw new BrowserAuthError(502, 'invalid_response')
+    throw bad()
   }
   const text = await response.text()
   if (new TextEncoder().encode(text).byteLength > MAX_RESPONSE_BYTES) {
-    throw new BrowserAuthError(502, 'invalid_response')
+    throw bad()
   }
   try {
     const value: unknown = JSON.parse(text)
     return isRecord(value) ? value : null
   } catch {
-    throw new BrowserAuthError(502, 'invalid_response')
+    throw bad()
   }
 }
 
@@ -1197,7 +1022,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function parseSecondFactorMethods(value: unknown): SecondFactorMethod[] | null {
+export function parseSecondFactorMethods(value: unknown): SecondFactorMethod[] | null {
   if (
     !Array.isArray(value) ||
     value.length < 1 ||
@@ -1246,7 +1071,7 @@ export function validFederatedLinkRequest(request: CompleteFederatedLinkRequest)
 
 export function parseDate(value: unknown): string {
   if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
-    throw new BrowserAuthError(502, 'invalid_response')
+    throw bad()
   }
   return value
 }
@@ -1258,3 +1083,5 @@ function headersObject(headers: HeadersInit | undefined): Record<string, string>
 function isLoopback(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
 }
+
+const bad = (): BrowserAuthError => new BrowserAuthError(502, 'invalid_response')

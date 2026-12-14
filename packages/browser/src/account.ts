@@ -1,6 +1,6 @@
 
-import { BrowserAuthError, PROVIDER_PATTERN, TOKEN_PATTERN, expectStatus, isRecord, isSecondFactorMethod, parseDate, responseError, responseJson, validFederatedLinkRequest } from './core.js'
-import type { AccountSecurity, AccountSession, AccountSessionPage, BffCapabilities, BrowserContext, BrowserRequestOptions, CompleteFederatedLinkRequest, LinkedIdentity, Passkey, PasskeyLoginRequest, SecondFactorMethod, TotpEnrollment, TrustedDevice } from './core.js'
+import { BrowserAuthError, PROVIDER_PATTERN, TOKEN_PATTERN, expectStatus, isRecord, isSecondFactorMethod, parseDate, parseSecondFactorMethods, responseError, responseJson, validFederatedLinkRequest } from './core.js'
+import type { BrowserAuthFlow, BrowserAuthFlowIntent, BrowserAuthFlowStep, BrowserPrimaryAuthMethod, CompleteSecondFactorRequest, FlowPasswordProgress, PasswordCredentials, AccountSecurity, AccountSession, AccountSessionPage, BffCapabilities, BrowserContext, BrowserRequestOptions, CompleteFederatedLinkRequest, LinkedIdentity, Passkey, PasskeyLoginRequest, SecondFactorMethod, TotpEnrollment, TrustedDevice } from './core.js'
 
 
 export async function passkey(ctx: BrowserContext, request: PasskeyLoginRequest, options?: BrowserRequestOptions): Promise<void> {
@@ -828,3 +828,178 @@ function encodeBase64Url(value: unknown): string {
   for (const byte of bytes) binary += String.fromCharCode(byte)
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
 }
+
+export async function startFlow(ctx: BrowserContext, intent: BrowserAuthFlowIntent, options?: BrowserRequestOptions): Promise<BrowserAuthFlow> {
+  if (!isBrowserAuthFlowIntent(intent)) throw new BrowserAuthError(0, 'invalid_request')
+  const response = await ctx.mutation('/flow', { intent }, options)
+  if (response.status !== 201) throw await responseError(response)
+  return parseBrowserAuthFlow(await responseJson(response))
+}
+
+export async function flow(ctx: BrowserContext, options?: BrowserRequestOptions): Promise<BrowserAuthFlow | null> {
+  const response = await ctx.request('/flow', { method: 'GET' }, options)
+  if (response.status === 204) return null
+  if (response.status !== 200) throw await responseError(response)
+  return parseBrowserAuthFlow(await responseJson(response))
+}
+
+/** Uses the server-owned Flow binding. No Flow ID or retry key is sent by JavaScript. */
+export async function submitFlowPassword(ctx: BrowserContext, credentials: PasswordCredentials, options?: BrowserRequestOptions): Promise<FlowPasswordProgress> {
+  const email = credentials.email.trim()
+  if (email.length < 3 || email.length > 320 ||
+      credentials.password.length < 1 || credentials.password.length > 4_096 ||
+      (credentials.rememberMe !== undefined && typeof credentials.rememberMe !== 'boolean')) {
+    throw new BrowserAuthError(0, 'invalid_request')
+  }
+  const response = await ctx.mutation('/flow/password', {
+    email,
+    password: credentials.password,
+    ...(credentials.rememberMe === undefined ? {} : { rememberMe: credentials.rememberMe }),
+  }, options)
+  if (response.status === 204) return { status: 'authenticated' }
+  if (response.status !== 200) throw await responseError(response)
+  const flow = parseBrowserAuthFlow(await responseJson(response))
+  if (flow.status !== 'pending' || flow.currentStep?.kind !== 'verify_second_factor') {
+    throw new BrowserAuthError(502, 'invalid_response')
+  }
+  return { status: 'second_factor_required', flow }
+}
+
+/** Completes a Flow-bound challenge; trusted-device enrollment is not part of this retry contract. */
+export async function submitFlowSecondFactor(ctx: BrowserContext, request: Pick<CompleteSecondFactorRequest, 'method' | 'proof'>, options?: BrowserRequestOptions): Promise<void> {
+  if (!isSecondFactorMethod(request.method) ||
+      request.proof.length < 1 || request.proof.length > 512) {
+    throw new BrowserAuthError(0, 'invalid_request')
+  }
+  const response = await ctx.mutation('/flow/mfa', {
+    method: request.method,
+    proof: request.proof,
+  }, options)
+  await expectStatus(response, 204)
+}
+
+
+function isBrowserAuthFlowIntent(value: unknown): value is BrowserAuthFlowIntent {
+  return value === 'sign_in' || value === 'sign_up' || value === 'recover' ||
+    value === 'link_identity' || value === 'reauthenticate' || value === 'step_up'
+}
+
+function parseBrowserAuthFlow(value: unknown): BrowserAuthFlow {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== 'string' ||
+    !AUTH_FLOW_ID_PATTERN.test(value.id) ||
+    typeof value.realmId !== 'string' ||
+    !/^[A-Za-z0-9_-]{1,128}$/u.test(value.realmId) ||
+    !isBrowserAuthFlowIntent(value.intent) ||
+    (value.status !== 'pending' && value.status !== 'completed' && value.status !== 'cancelled') ||
+    !Number.isSafeInteger(value.revision) ||
+    (value.revision as number) < 0 ||
+    (value.revision as number) > 16 ||
+    !Number.isSafeInteger(value.completedSteps) ||
+    (value.completedSteps as number) < 0 ||
+    (value.completedSteps as number) > 16 ||
+    !Array.isArray(value.remainingSteps) ||
+    value.remainingSteps.length > 16
+  ) throw new BrowserAuthError(502, 'invalid_response')
+
+  const remainingSteps = value.remainingSteps.map(parseBrowserAuthFlowStep)
+  if (new Set(remainingSteps.map((step) => step.kind)).size !== remainingSteps.length) {
+    throw new BrowserAuthError(502, 'invalid_response')
+  }
+  const currentStep = value.currentStep === undefined
+    ? undefined
+    : parseBrowserAuthFlowStep(value.currentStep)
+  const createdAt = parseDate(value.createdAt)
+  const updatedAt = parseDate(value.updatedAt)
+  const expiresAt = parseDate(value.expiresAt)
+  const createdTime = Date.parse(createdAt)
+  const updatedTime = Date.parse(updatedAt)
+  const expiresTime = Date.parse(expiresAt)
+  const revision = value.revision as number
+  const completedSteps = value.completedSteps as number
+  if (updatedTime < createdTime || updatedTime >= expiresTime) {
+    throw new BrowserAuthError(502, 'invalid_response')
+  }
+  if (value.status === 'pending') {
+    if (
+      currentStep === undefined ||
+      remainingSteps.length < 1 ||
+      completedSteps + remainingSteps.length > 16 ||
+      revision !== completedSteps ||
+      JSON.stringify(currentStep) !== JSON.stringify(remainingSteps[0])
+    ) throw new BrowserAuthError(502, 'invalid_response')
+  } else if (
+    currentStep !== undefined ||
+    remainingSteps.length !== 0 ||
+    (value.status === 'completed' && (completedSteps < 1 || revision !== completedSteps)) ||
+    (value.status === 'cancelled' && (completedSteps > 15 || revision !== completedSteps + 1))
+  ) throw new BrowserAuthError(502, 'invalid_response')
+
+  return {
+    id: value.id,
+    realmId: value.realmId,
+    intent: value.intent,
+    status: value.status,
+    revision,
+    completedSteps,
+    ...(currentStep === undefined ? {} : { currentStep }),
+    remainingSteps,
+    createdAt,
+    updatedAt,
+    expiresAt,
+  }
+}
+
+function parseBrowserAuthFlowStep(value: unknown): BrowserAuthFlowStep {
+  if (!isRecord(value)) throw new BrowserAuthError(502, 'invalid_response')
+  if (
+    value.kind === 'identify' ||
+    value.kind === 'verify_email' ||
+    value.kind === 'complete_profile' ||
+    value.kind === 'select_organization'
+  ) return { kind: value.kind }
+  if (value.kind === 'verify_primary') {
+    if (!Array.isArray(value.methods) || value.methods.length < 1 || value.methods.length > 8) {
+      throw new BrowserAuthError(502, 'invalid_response')
+    }
+    const methods = value.methods.map(parseBrowserPrimaryAuthMethod)
+    const keys = methods.map((method) =>
+      method.kind === 'federated' ? `${method.kind}:${method.providerId}` : method.kind,
+    )
+    if (new Set(keys).size !== keys.length) throw new BrowserAuthError(502, 'invalid_response')
+    return { kind: 'verify_primary', methods }
+  }
+  if (value.kind === 'verify_second_factor') {
+    const methods = parseSecondFactorMethods(value.methods)
+    if (methods === null) throw new BrowserAuthError(502, 'invalid_response')
+    return { kind: 'verify_second_factor', methods }
+  }
+  if (
+    value.kind === 'link_identity' &&
+    typeof value.providerId === 'string' &&
+    PROVIDER_PATTERN.test(value.providerId)
+  ) return { kind: 'link_identity', providerId: value.providerId }
+  if (
+    value.kind === 'accept_terms' &&
+    typeof value.policyVersion === 'string' &&
+    /^[A-Za-z0-9._-]{1,64}$/u.test(value.policyVersion)
+  ) return { kind: 'accept_terms', policyVersion: value.policyVersion }
+  throw new BrowserAuthError(502, 'invalid_response')
+}
+
+function parseBrowserPrimaryAuthMethod(value: unknown): BrowserPrimaryAuthMethod {
+  if (!isRecord(value)) throw new BrowserAuthError(502, 'invalid_response')
+  if (value.kind === 'password' || value.kind === 'email_otp' || value.kind === 'passkey') {
+    return { kind: value.kind }
+  }
+  if (
+    value.kind === 'federated' &&
+    typeof value.providerId === 'string' &&
+    PROVIDER_PATTERN.test(value.providerId)
+  ) return { kind: 'federated', providerId: value.providerId }
+  throw new BrowserAuthError(502, 'invalid_response')
+}
+
+
+const AUTH_FLOW_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu

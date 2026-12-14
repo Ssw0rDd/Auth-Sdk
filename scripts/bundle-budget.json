@@ -1,5 +1,5 @@
 {
-  "browser": { "file": "packages/browser/dist/index.js", "maxGzipBytes": 5100 },
+  "browser": { "file": "packages/browser/dist/index.js", "maxGzipBytes": 4340 },
   "bff": { "file": "packages/bff/dist/index.js", "platform": "node", "maxGzipBytes": 14020 },
   "bff/node": { "file": "packages/bff/dist/node.js", "platform": "node", "maxGzipBytes": 5870 },
   "bff/env": { "file": "packages/bff/dist/env.js", "platform": "node", "includeLazy": true, "maxGzipBytes": 22390 },

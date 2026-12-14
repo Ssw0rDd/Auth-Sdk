@@ -428,6 +428,11 @@ each one below has upgrade steps in
 
 ### Changed
 
+- `@sdk-auth/browser`: the flow, passkey and account methods of `BrowserAuthClient`
+  load a second file (`dist/account-*.js`) on first use, so the main entry is 4.22 kB
+  gzip instead of 5.08. Deploy the whole `dist` folder, and keep the previous
+  build's files for a while after a deploy, so a page opened before it can still
+  load them. The public API and its types are unchanged.
 - Documentation: the root README now leads with the headless path (a backend,
   then your own login page with `@sdk-auth/browser` or plain `fetch`), and
   `@sdk-auth/ui` is presented as an optional extra. New guide
