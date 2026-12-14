@@ -133,8 +133,9 @@ export interface SdkAuthFromEnvOptions {
   onDeliveryError?: (error: unknown) => void
   /**
    * Receives a warning: once at start when `SDK_AUTH_NETWORK_HASH_KEY_B64` is not set (development only:
-   * the per-network limits are off and the lockout covers the whole account). Default: `console.warn`.
-   * The text holds no address, network or e-mail.
+   * the per-network limits are off and the lockout covers the whole account), and once when the key is set,
+   * the breached-password check is on and a request had no client network. Default: `console.warn`. The
+   * text holds no address, network or e-mail.
    */
   onWarn?: (message: string) => void
   /**

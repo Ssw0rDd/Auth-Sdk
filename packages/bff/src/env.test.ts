@@ -97,6 +97,35 @@ describe('createSdkAuthFromEnv', () => {
     await auth.close()
   })
 
+  describe('a breach check without a client network', () => {
+    const run = async (env: Record<string, string>, fetchClientAddress?: () => string) => {
+      const onWarn = vi.fn()
+      const auth = await createSdkAuthFromEnv({ ...base, ...env }, { native: fakeNative().native, onWarn, ...(fetchClientAddress === undefined ? {} : { fetchClientAddress }) })
+      const csrf = await auth.handler(new Request('http://localhost:3100/auth/csrf'))
+      const token = ((await csrf.json()) as { csrfToken: string }).csrfToken
+      const cookie = (csrf.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await auth.handler(new Request('http://localhost:3100/auth/password', {
+          method: 'POST',
+          headers: { origin: 'http://localhost:3100', 'content-type': 'application/json', 'x-csrf-token': token, cookie },
+          body: JSON.stringify({ email: 'a@example.com', password: 'wrong-password' }),
+        }))
+      }
+      return onWarn
+    }
+
+    it('warns once, without any address, when a request has no network', async () => {
+      const onWarn = await run({ SDK_AUTH_BREACH_CHECK: 'api', SDK_AUTH_NETWORK_HASH_KEY_B64: KEYS.network })
+      expect(onWarn).toHaveBeenCalledOnce()
+      expect(String(onWarn.mock.calls[0]?.[0])).toMatch(/per-network limits/u)
+    })
+
+    it('stays quiet when the host gives the network, or the check is off', async () => {
+      expect(await run({ SDK_AUTH_BREACH_CHECK: 'api', SDK_AUTH_NETWORK_HASH_KEY_B64: KEYS.network }, () => '203.0.113.9')).not.toHaveBeenCalled()
+      expect(await run({ SDK_AUTH_BREACH_CHECK: 'off', SDK_AUTH_NETWORK_HASH_KEY_B64: KEYS.network })).not.toHaveBeenCalled()
+    })
+  })
+
   describe('Clear-Site-Data', () => {
     const logoutHeader = async (value: string | undefined) => {
       const auth = await createSdkAuthFromEnv({ ...base, ...(value === undefined ? {} : { SDK_AUTH_CLEAR_SITE_DATA: value }) }, { native: fakeNative().native })

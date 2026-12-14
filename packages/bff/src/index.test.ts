@@ -4829,6 +4829,39 @@ describe('a session preset without remember-me', () => {
   })
 })
 
+describe('password reset by link: the network', () => {
+  it('passes the network the device hook knows to the backend, and nothing when it knows none', async () => {
+    const passwordReset = { request: vi.fn(async () => {}), complete: vi.fn(async (_request: { device?: unknown }) => {}) }
+    const handle = minimalBff({
+      passwordReset,
+      device: async (request) => (request.headers.has('x-net') ? { networkHash: 'n'.repeat(24) } : {}),
+      genericResponseFloorMs: 0,
+    })
+    const issued = await csrf(handle)
+    const body = { token: 'a'.repeat(43), newPassword: 'a-long-new-password' }
+    expect((await handle(post('/auth/password/reset/complete', body, issued.token, issued.cookie, { 'x-net': '1' }))).status).toBe(204)
+    expect((await handle(post('/auth/password/reset/complete', body, issued.token, issued.cookie))).status).toBe(204)
+    expect(passwordReset.complete.mock.calls.map((call) => call[0].device))
+      .toEqual([{ networkHash: 'n'.repeat(24) }, undefined])
+  })
+
+  it('does the same for the reset by code', async () => {
+    const reset = { request: vi.fn(async () => {}), complete: vi.fn(async (..._args: unknown[]) => true) }
+    const handle = minimalBff({
+      passwordResetCode: reset,
+      device: async (request) => (request.headers.has('x-net') ? { networkHash: 'n'.repeat(24) } : {}),
+      genericResponseFloorMs: 0,
+    })
+    const issued = await csrf(handle)
+    const started = await handle(post('/auth/password/reset/code/request', { email: 'user@example.com' }, issued.token, issued.cookie))
+    const cookies = `${issued.cookie}; __Host-ska-reset-code=${cookieValue(started, '__Host-ska-reset-code')}`
+    const body = { code: '12345678', newPassword: 'a-long-new-password' }
+    expect((await handle(post('/auth/password/reset/code/complete', body, issued.token, cookies, { 'x-net': '1' }))).status).toBe(204)
+    expect((await handle(post('/auth/password/reset/code/complete', body, issued.token, cookies))).status).toBe(204)
+    expect(reset.complete.mock.calls.map((call) => call[3])).toEqual([{ networkHash: 'n'.repeat(24) }, undefined])
+  })
+})
+
 describe('what the breach source is shown', () => {
   const registration = () => ({
     register: vi.fn(async () => {}),

@@ -112,6 +112,11 @@ each one below has upgrade steps in
 
 ### Added
 
+- `@sdk-auth/bff/env`: when the breached-password check is on, the network key is
+  set and a request reaches the handler with no client network (the Fetch `handler`
+  without `fetchClientAddress`), `createSdkAuthFromEnv` warns once through `onWarn`
+  (default `console.warn`) that the per-network limits of the check are off. The text
+  holds no address, network or e-mail.
 - `@sdk-auth/bff` and `@sdk-auth/browser`: a password found breached after a
   sign-in. When the backend answers `PASSWORD_CHANGE_REQUIRED` (the Rust server
   or a backend of your own; the Node binding has no breach source in 0.10), it

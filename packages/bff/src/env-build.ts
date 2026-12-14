@@ -557,6 +557,7 @@ export async function buildSdkAuthFromEnv(
   // Only the Node path knows the TCP peer. The Fetch path trusts no header: a
   // client could write it, so the address comes from `fetchClientAddress` or is unknown.
   const addresses = new WeakMap<Request, string>()
+  let warned = false
   const device = async (request: Request) => {
     let reported = addresses.get(request)
     if (reported === undefined && options.fetchClientAddress !== undefined) {
@@ -567,12 +568,14 @@ export async function buildSdkAuthFromEnv(
       }
     }
     const agent = userAgent(request)
-    return {
-      ...(networkKey !== undefined && reported !== undefined && reported.length <= 64 && isIP(reported) !== 0
-        ? { networkHash: await networkHash(reported, networkKey) }
-        : {}),
-      ...(agent === undefined ? {} : { userAgent: agent }),
+    const network = networkKey !== undefined && reported !== undefined && reported.length <= 64 && isIP(reported) !== 0
+      ? { networkHash: await networkHash(reported, networkKey) }
+      : {}
+    if (passwordBreach !== undefined && networkKey !== undefined && !('networkHash' in network) && !warned) {
+      warned = true
+      ;(options.onWarn ?? console.warn)('sdk-auth: a request had no client network, so the per-network limits of the breached-password check are off; give fetchClientAddress, or use nodeHandler()')
     }
+    return { ...network, ...(agent === undefined ? {} : { userAgent: agent }) }
   }
   const configFor = (service: NodeAuthServiceLike & Partial<FullService>): AuthBffConfig => {
     const full = service as FullService
