@@ -52,6 +52,8 @@ export const ENV_VARIABLES = {
   SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST: ['flag', false],
   SDK_AUTH_BREACH_CHECK_TIMEOUT_MS: ['integer', false],
   SDK_AUTH_BREACH_CHECK_MIN_COUNT: ['integer', false],
+  SDK_AUTH_COMPROMISED_PASSWORD: ['enum', false],
+  SDK_AUTH_BREACH_RECHECK_DAYS: ['integer', false],
   SDK_AUTH_PUBLIC_ORIGIN: ['origin', false],
   SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST: ['flag', false],
   SDK_AUTH_BFF_KEY_B64: ['base64-32', true],

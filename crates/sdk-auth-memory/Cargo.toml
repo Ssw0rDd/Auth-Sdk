@@ -24,6 +24,9 @@ sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
 sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 tokio.workspace = true
 
+[dev-dependencies]
+zeroize.workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

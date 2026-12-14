@@ -12,15 +12,16 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sdk_auth_core::{
     AccessValidation, AccountDeletionRequest, ActivateTotp, AttemptDecision, AuditStore,
-    AuthConfig, AuthService, AuthStore, AuthenticatorManagementProof, ChallengeStore,
-    ChangePasswordRequest, CompleteMfaLogin, CreateSession, CreateUser, DeleteAccount, EventStore,
-    FlowReceiptOperation, IdentityStore, LoginAttemptPolicy, LoginOutcome, LoginRequest,
-    MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore, OneTimeChallenge,
-    OneTimeOutcome, PasswordLoginCommit, PasswordLoginGrant, PasswordLoginGuard,
-    PendingTotpEnrollment, RateLimitStore, RefreshRotation, RegisterRequest,
-    RequestEmailChangeRequest, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
-    SetPasswordRequest, StoredMfaLoginChallenge, StoredPasswordUser, StoredTotpFactor, StoredUser,
-    TrustedLoginOutcome, VerifiedManagementProof,
+    AuthConfig, AuthService, AuthStore, AuthenticatorManagementProof, BreachCheckMode,
+    BreachUnavailable, ChallengeStore, ChangePasswordRequest, CompleteMfaLogin,
+    CompromisedPasswordPolicy, CreateSession, CreateUser, DeleteAccount, EventStore,
+    FlowReceiptOperation, IdentityStore, LoginAttemptPolicy, LoginBreachCheck, LoginOutcome,
+    LoginRequest, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore,
+    OneTimeChallenge, OneTimeOutcome, PasswordBreachChecker, PasswordLoginCommit,
+    PasswordLoginGrant, PasswordLoginGuard, PendingTotpEnrollment, RateLimitStore, RefreshRotation,
+    RegisterRequest, RequestEmailChangeRequest, RotateRefresh, RotateTrustedLogin, SessionCheck,
+    SessionStore, SetPasswordRequest, StoredMfaLoginChallenge, StoredPasswordUser,
+    StoredTotpFactor, StoredUser, TrustedLoginOutcome, VerifiedManagementProof,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, TokenDigest, VaultKey,
@@ -843,5 +844,75 @@ async fn optional_queries_without_support_fail_closed() -> Result<(), AuthError>
             .list_user_audit_records(realm_id, UserId::new(), None, 10)
             .await
     ));
+    Ok(())
+}
+
+/// Reports every password.
+struct ListsEverything;
+
+#[async_trait]
+impl PasswordBreachChecker for ListsEverything {
+    async fn check(&self, _sha1: &zeroize::Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
+        Ok(true)
+    }
+}
+
+/// A password marked breached needs the account's status before the
+/// sign-in goes on. A store that cannot say fails the sign-in: going on would
+/// open a session with that password, as if the policy were `flag`.
+#[tokio::test]
+async fn a_breached_password_needs_the_account_status_port() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    let full = service(store.clone(), Argon2PasswordEngine::recommended()?)?;
+    let partial = AuthService::builder()
+        .store(Arc::new(Partial::<true>(store)))
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(Arc::new(XChaCha20Vault::new(
+            "partial-v1",
+            vec![VaultKey::new(
+                "partial-v1",
+                SecretBytes::new(vec![0x2D; 32]),
+            )?],
+        )?))
+        .password_breach_checker(Arc::new(ListsEverything), BreachCheckMode::Api)
+        .login_breach_check(LoginBreachCheck::new(
+            CompromisedPasswordPolicy::RequireChange,
+            Arc::new(|| {}),
+        ))
+        .config(AuthConfig::default())
+        .build()?;
+    let realm_id = RealmId::new();
+    let registration = full
+        .register(RegisterRequest {
+            realm_id,
+            email: EMAIL.to_owned(),
+            password: SecretString::new(PASSWORD),
+            device: DeviceContext::default(),
+        })
+        .await?;
+    full.verify_email(
+        realm_id,
+        &SecretString::new(registration.verification.token.expose_secret()),
+    )
+    .await?;
+    let login = || LoginRequest {
+        realm_id,
+        email: EMAIL.to_owned(),
+        password: SecretString::new(PASSWORD),
+        remember_me: false,
+        device: DeviceContext::default(),
+        trusted_device_token: None,
+    };
+    assert!(matches!(
+        partial.login(login()).await?,
+        LoginOutcome::Authenticated(_)
+    ));
+    let worker = partial
+        .login_breach_worker()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(worker.run_queued().await, 1);
+
+    assert!(unavailable(partial.login(login()).await));
     Ok(())
 }

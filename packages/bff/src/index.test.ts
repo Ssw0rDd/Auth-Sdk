@@ -17,6 +17,7 @@ import {
   AccountConstraintError,
   AuthenticationRejectedError,
   InvalidInputError,
+  PasswordChangeRequiredError,
   RateLimitedError,
   ServiceBusyError,
   type AccountManagementBackend,
@@ -4740,6 +4741,59 @@ describe('Clear-Site-Data', () => {
       expect(build(bad), JSON.stringify(bad)).toThrow(TypeError)
     }
     expect(build(['cache'])).not.toThrow()
+  })
+})
+
+describe('a breached password at sign-in', () => {
+  const change = () => vi.fn(async () => { throw new PasswordChangeRequiredError() })
+
+  it('answers 403 password_change_required with no session, and sends the reset link through the reset path', async () => {
+    const backend = new FakeBackend()
+    backend.password.mockImplementationOnce(change())
+    const passwordReset = { request: vi.fn(async () => {}), complete: vi.fn(async () => {}) }
+    const handle = minimalBff({ backend, passwordReset })
+    const issued = await csrf(handle)
+    const refused = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+    expect([refused.status, await refused.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(refused.headers.get('set-cookie') ?? '').not.toContain('__Host-ska-session')
+    expect(passwordReset.request).toHaveBeenCalledWith({ email: 'owner@example.com' })
+    // A wrong password stays a plain 401 and sends nothing.
+    backend.password.mockRejectedValueOnce(new AuthenticationRejectedError())
+    const wrong = await handle(post('/auth/password', { email: 'owner@example.com', password: 'nope' }, issued.token, issued.cookie))
+    expect(wrong.status).toBe(401)
+    expect(passwordReset.request).toHaveBeenCalledOnce()
+  })
+
+  it('still answers 403 when the host sends no reset mail, or the reset path fails', async () => {
+    for (const passwordReset of [undefined, { request: vi.fn(async () => { throw new Error('mail down') }), complete: vi.fn(async () => {}) }]) {
+      const backend = new FakeBackend()
+      backend.password.mockImplementationOnce(change())
+      const handle = minimalBff({ backend, ...(passwordReset === undefined ? {} : { passwordReset }) })
+      const issued = await csrf(handle)
+      const refused = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+      expect([refused.status, await refused.json()]).toEqual([403, { error: 'password_change_required' }])
+    }
+  })
+
+  it('shows passwordChangeRequired on /session only when it is true', async () => {
+    const read = async (flag: boolean | undefined) => {
+      const backend = new FakeBackend()
+      backend.inspect.mockResolvedValue({
+        backend: backendSession(),
+        public: { userId: 'user-42', email: 'owner@example.com', assuranceLevel: 'aal1', expiresAt: '2026-08-08T20:00:00Z',
+          ...(flag === undefined ? {} : { passwordChangeRequired: flag as true }) },
+      })
+      const handle = minimalBff({ backend })
+      const issued = await csrf(handle)
+      const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+      const session = await handle(new Request(`${origin}/auth/session`, {
+        headers: { cookie: `${issued.cookie}; __Host-ska-session=${cookieValue(login, '__Host-ska-session')}` },
+      }))
+      return (await session.json()).user
+    }
+    expect(await read(true)).toMatchObject({ passwordChangeRequired: true })
+    expect(await read(false)).not.toHaveProperty('passwordChangeRequired')
+    expect(await read(undefined)).not.toHaveProperty('passwordChangeRequired')
   })
 })
 

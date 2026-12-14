@@ -80,6 +80,7 @@ export type BrowserAuthErrorCode =
   | 'no_pending_flow'
   | 'no_pending_link'
   | 'not_found'
+  | 'password_change_required'
   | 'password_compromised'
   | 'password_rejected'
   | 'provider_unavailable'
@@ -121,8 +122,8 @@ const SERVER_ERROR_CODES: ReadonlySet<string> = new Set<BrowserAuthErrorCode>([
   'account_pair_unavailable', 'authentication_failed', 'authentication_required', 'email_change_failed',
   'flow_in_progress', 'flow_not_available', 'flow_step_conflict', 'human_verification_required',
   'invalid_oauth_response', 'invalid_request', 'last_access_method', 'method_not_allowed',
-  'no_pending_challenge', 'no_pending_flow', 'no_pending_link', 'not_found', 'password_compromised',
-  'password_rejected', 'provider_unavailable', 'rate_limited', 'request_rejected', 'reset_failed', 'restore_failed',
+  'no_pending_challenge', 'no_pending_flow', 'no_pending_link', 'not_found', 'password_change_required',
+  'password_compromised', 'password_rejected', 'provider_unavailable', 'rate_limited', 'request_rejected', 'reset_failed', 'restore_failed',
   'temporarily_unavailable', 'verification_failed',
 ])
 
@@ -311,6 +312,8 @@ export interface LinkedIdentity {
 export interface BrowserUser {
   userId: string
   email: string | null
+  /** Present only when true: the password was found breached and must be replaced. */
+  passwordChangeRequired?: true
   assuranceLevel: 'aal1' | 'aal2' | 'aal3'
   assurance?: BrowserSessionAssurance
   expiresAt: string
@@ -774,7 +777,8 @@ export class BrowserAuthClient {
       (email !== null && (typeof email !== 'string' || email.length > 320)) ||
       (assuranceLevel !== 'aal1' && assuranceLevel !== 'aal2' && assuranceLevel !== 'aal3') ||
       typeof expiresAt !== 'string' ||
-      !Number.isFinite(Date.parse(expiresAt))
+      !Number.isFinite(Date.parse(expiresAt)) ||
+      (user.passwordChangeRequired !== undefined && user.passwordChangeRequired !== true)
     ) {
       throw new BrowserAuthError(502, 'invalid_response')
     }
@@ -785,6 +789,7 @@ export class BrowserAuthClient {
         email,
         expiresAt,
         userId,
+        ...(user.passwordChangeRequired === true ? { passwordChangeRequired: true as const } : {}),
         ...(assurance === undefined ? {} : { assurance }),
       },
     }

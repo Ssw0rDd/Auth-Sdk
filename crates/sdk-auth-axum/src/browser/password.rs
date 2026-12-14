@@ -6,7 +6,7 @@ use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
 use sdk_auth::types::SecretString;
 use sdk_auth::{
-    AuthError, CompleteLoginRequest, LoginOutcome, LoginRequest, SecondFactorMethod,
+    AuthError, CompleteLoginRequest, ErrorCode, LoginOutcome, LoginRequest, SecondFactorMethod,
     SecondFactorProof,
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ use super::session::install;
 use super::{
     Failure, LEASE, Shared, State, failure, invalid_request, request_rejected, unavailable,
 };
+use crate::delivery::DeliveryKind;
 use crate::response::{busy, empty, json, problem, rate_limited};
 
 /// A password check that still needs a second factor.
@@ -61,6 +62,38 @@ const fn method_name(method: SecondFactorMethod) -> Option<&'static str> {
 
 fn authentication_failed() -> Response {
     problem(StatusCode::UNAUTHORIZED, "authentication_failed")
+}
+
+/// `403 password_change_required`, with no cookie: the password was right
+/// but is known to be breached. When the host delivers mail, a reset link
+/// goes out through the reset path, under its limits; a refusal there is
+/// logged (a throttled one at debug, once per sign-in of whoever knows the
+/// password) and does not change the answer.
+async fn password_change_required(state: &State, email: &str) -> Response {
+    if let Some(delivery) = &state.config.delivery {
+        match state
+            .kit
+            .recovery()
+            .request_password_reset(state.config.realm_id, email.to_owned())
+            .await
+        {
+            Ok(Some(challenge)) => {
+                super::registration::send(delivery, DeliveryKind::PasswordReset, &challenge);
+            }
+            Ok(None) => {}
+            // Throttled: a link went out recently. Anything else is the
+            // store or the limiter failing.
+            Err(error) if error.code() == ErrorCode::RateLimited => tracing::debug!(
+                code = error.code().as_str(),
+                "no reset link for a password that must change: the reset path is throttled"
+            ),
+            Err(error) => tracing::warn!(
+                code = error.code().as_str(),
+                "no reset link for a password that must change: the reset path refused"
+            ),
+        }
+    }
+    problem(StatusCode::FORBIDDEN, "password_change_required")
 }
 
 fn login_failure(error: &AuthError) -> Response {
@@ -204,6 +237,9 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
         }
         Ok(LoginOutcome::SecondFactorRequired(challenge)) => challenge,
         Ok(_) => return unavailable(),
+        Err(error) if error.code() == ErrorCode::PasswordChangeRequired => {
+            return password_change_required(&state, email).await;
+        }
         Err(error) => return login_failure(&error),
     };
 

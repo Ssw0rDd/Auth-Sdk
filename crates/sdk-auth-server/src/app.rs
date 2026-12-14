@@ -331,6 +331,18 @@ pub async fn start(
     let mut kit = AuthKitBuilder::from_env_source(env).await?;
     warn_about_argon2(env)?;
     warn_about_sessions(env)?;
+    // `require_change` answers a breached sign-in with a reset link; with
+    // nowhere to send one, the sign-in goes on and the session says the
+    // password must change.
+    if config.delivery.is_none()
+        && sdk_auth::env::compromised_password(env)?
+            == sdk_auth::CompromisedPasswordPolicy::RequireChange
+    {
+        tracing::warn!(
+            "SDK_AUTH_COMPROMISED_PASSWORD falls back to flag: without SDK_AUTH_DELIVERY_WEBHOOK_URL no reset link can be sent"
+        );
+        kit = kit.compromised_password(sdk_auth::CompromisedPasswordPolicy::Flag);
+    }
     // The service name a password must not be: the TOTP issuer, unless the
     // operator named the app.
     if sdk_auth::env::plain_var(env, sdk_auth::env::APP_NAME_ENV).is_none() {

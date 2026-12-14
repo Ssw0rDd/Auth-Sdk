@@ -238,6 +238,92 @@ feature, a kit makes no lookup unless `breach_check` is called. The core
 (`sdk-auth-core`) makes no network call itself: `AuthService` looks a
 password up only through the source it is given.
 
+### Breached password after a sign-in
+
+Where the breach check is on, a correct password sign-in also looks the
+account's password up, after the sign-in and off its path: the answer never
+waits for the source. The answer is kept as a mark per account and password
+revision, never the password or its hash. A clean password is looked up again
+once per recheck period. A breached one is not: it stays on the lists, so its
+mark is kept 400 days and only a new password (set, change, reset) ends it.
+
+Because the lookup is not on the sign-in path, the sign-in that queues it still
+opens a session. Under `require_change`, the finding then revokes every session
+the account has open, and the next correct sign-in is refused. A session the
+finding races with is not revoked: one that a second factor completes after the
+lookup answered (the common case for an account with TOTP), or one whose commit
+lands after it. The next sign-in is refused all the same, and `/session` of
+such a session carries `user.passwordChangeRequired: true`. Under `flag`
+sessions are never revoked.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_COMPROMISED_PASSWORD` | `require_change` (default), `flag` or `off`, case-sensitive. `require_change`: once the password is found breached, the next correct sign-in answers `403 {"error":"password_change_required"}` with no session, and a reset link goes out through the reset path, under its limits. `flag`: the sign-in goes on and `/session` carries `user.passwordChangeRequired: true`. `off`: no lookup after a sign-in; new passwords are still looked up. |
+| `SDK_AUTH_BREACH_RECHECK_DAYS` | Days a clean mark is trusted before the password is looked up again: 1 to 90, default 30. A breached mark does not expire with it. |
+
+A policy other than `off` with `SDK_AUTH_BREACH_CHECK=off`, or without the
+feature, stops startup with `MISCONFIGURED`, rather than a check that never
+runs. The same holds in code: `AuthKitBuilder::compromised_password` with
+`require_change` or `flag` and no breach source, or built outside a Tokio
+runtime (the lookups run in tasks of one), stops `build` with `MISCONFIGURED`
+naming `SDK_AUTH_COMPROMISED_PASSWORD`. Left at its default, the same kit
+builds with the stage off, and logs a warning when the missing piece is the
+runtime. `sdk-auth-server` without `SDK_AUTH_DELIVERY_WEBHOOK_URL` has nowhere to
+send the reset link, so `require_change` falls back to `flag` and logs a
+warning at startup; an axum `browser::router` with no delivery under
+`require_change` logs a warning too, and answers the `403` without a link. A wrong password is still `401`, so the `403` tells
+nothing to someone who does not know the password. When the reset path
+refuses the link (throttled after 5 an hour per address, or a store error),
+the answer is the same `403` and the refusal is logged (at debug when it is
+throttled, since whoever knows the password makes one per attempt; as a
+warning otherwise).
+
+The marks live in process memory (100 000 at most; when full, clean marks
+are dropped before breached ones) unless `SDK_AUTH_REDIS_URL` is set; then the
+replicas share them, so a password is looked up once, not once per replica.
+Memory marks are lost at a restart and are not shared between replicas. Redis
+marks are the keys `<namespace>:pwmark:*` (`sdk-auth` by default), and **a mark
+that is lost gives that account one more sign-in with a session**: the next
+correct sign-in finds no mark, opens a session, queues the lookup again, and
+only then is the password marked again (and, under `require_change`, the
+sessions revoked again). Set `maxmemory-policy noeviction` on the Redis that
+holds them, or give them a Redis database of their own that nothing else
+fills: `allkeys-*` policies evict a breached mark like any other key, and a
+`FLUSHDB` removes them all. The rate limiter's counters need the same: an
+evicted counter is a lost block.
+
+A password found breached is recorded as `password_compromised` with
+`{"stage":"login"}` in the audit log and the outbox; under `require_change` the
+sessions it revokes are recorded as `sessions_revoked` with
+`{"stage":"login","reason":"password_compromised"}`, by the system. The lookup
+is not atomic with the mark, the record and the revocation: they are separate
+writes, since the marks may be in Redis. A finding whose mark cannot be written
+is neither recorded nor acted on, and the next sign-in queues the lookup again.
+
+The lookup fails open: an outage of the source, a full set of lookup places or
+a mark that cannot be written never refuses a sign-in. `SDK_AUTH_BREACH_CHECK`
+does not change that: `strict` makes an outage refuse **new passwords**, not
+the sign-in. Marks that cannot be read are the exception: under
+`require_change` (Redis down, or a store of the host's that errors) they fail
+the sign-in with the retryable `503 temporarily_unavailable`
+(`DEPENDENCY_UNAVAILABLE` in the core), because the mark may be there; under
+`flag` the sign-in goes on. The rate limiter lives in the same Redis, so with
+it down the sign-in already fails. Once a password is marked breached, a store that cannot
+read the account's status fails the sign-in with its error rather than open a
+session with that password.
+
+`GET /session` reads the account's password revision and its mark on every call
+(a lookup by address and one mark read, in Redis one round trip), for every
+session, whether or not anyone is marked. A page that polls it adds that to
+the load of the store and of Redis, so count it on a busy deployment; the sign-in path
+itself pays one mark read. Setting `SDK_AUTH_COMPROMISED_PASSWORD=off` removes
+both. In code: `AuthKitBuilder::compromised_password`, `breach_recheck_after` and
+`breach_marks`; `sdk_auth::env::compromised_password(env)` reads the policy
+the way `from_env` does. The Node binding has no breach source: its
+`compromisedPassword` accepts only `off`, and `require_change` or `flag`
+stops it with `MISCONFIGURED`; the check after a sign-in runs in the Rust
+server.
+
 ### Standalone server (`sdk-auth-server`)
 
 `sdk-auth-server` reads the store, vault and Redis variables above plus these.

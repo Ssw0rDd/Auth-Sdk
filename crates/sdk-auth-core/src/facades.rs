@@ -130,6 +130,30 @@ impl IdentityService {
 }
 
 impl AuthenticationService {
+    /// A handle that drains the login stage's breach queue, or `None` when
+    /// that stage is off. See [`crate::LoginBreachWorker`].
+    #[must_use]
+    pub fn login_breach_worker(&self) -> Option<crate::LoginBreachWorker> {
+        self.service.login_breach_worker()
+    }
+
+    /// What a correct sign-in with a password marked breached does. See
+    /// [`AuthService::compromised_password`].
+    #[must_use]
+    pub fn compromised_password(&self) -> crate::CompromisedPasswordPolicy {
+        self.service.compromised_password()
+    }
+
+    /// Whether `user`'s current password is marked compromised by the login
+    /// stage. See [`AuthService::password_change_required`].
+    pub async fn password_change_required(
+        &self,
+        realm_id: RealmId,
+        user: &sdk_auth_types::User,
+    ) -> bool {
+        self.service.password_change_required(realm_id, user).await
+    }
+
     /// Starts a passwordless email-code flow with enumeration-resistant semantics.
     pub async fn request_email_otp(
         &self,
@@ -422,6 +446,12 @@ impl RecoveryService {
     #[must_use]
     pub fn breach_check_counts(&self) -> Option<crate::BreachCheckCounts> {
         self.service.breach_check_counts()
+    }
+
+    /// Both stages' breach counters, or `None` without a breach source.
+    #[must_use]
+    pub fn breach_metrics(&self) -> Option<crate::BreachMetrics> {
+        self.service.breach_metrics()
     }
 
     /// Sets the first password of an account that has none.

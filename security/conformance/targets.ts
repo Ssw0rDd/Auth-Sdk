@@ -65,6 +65,14 @@ export interface Target {
    * Pwned Passwords range API on the Rust server.
    */
   breachSource?: true
+  /**
+   * Present when the target checks the password at sign-in (the Rust server in
+   * 0.10): `serve` makes the stand-in range API answer for that password from now on.
+   * The answer comes `LATE_ANSWER_MS` late, so the sign-in that queues the lookup has
+   * committed its session before the finding can end it: the case checks the sessions the
+   * finding ends, not the race with the one that found it.
+   */
+  signInBreach?: { serve(password: string): void }
 }
 
 export type TargetName = 'typescript' | 'rust'
@@ -105,6 +113,9 @@ const BREACHED = new Set(
   PASSWORD_VECTORS.filter((vector) => vector.expected_reason === 'compromised').map((vector) => vector.password),
 )
 
+/** How late the stand-in answers for a password served after the start (see `Target.signInBreach`). */
+const LATE_ANSWER_MS = 300
+
 /** What a target is started with. */
 export interface StartOptions {
   /**
@@ -112,6 +123,8 @@ export interface StartOptions {
    * at a loopback port nothing listens on, with a refusing (not a fail-open) policy.
    */
   breachOutage?: true
+  /** The policy for a password found breached at sign-in; the server's default is `require_change`. */
+  compromisedPassword?: 'flag'
   /** The session preset (`SDK_AUTH_SESSION_PRESET`, `sessionPreset`); the default is aal1. */
   sessionPreset?: 'aal2'
 }
@@ -218,8 +231,11 @@ async function typescript(mailbox: Mailbox, options: StartOptions): Promise<Targ
  * five minutes, so a repeated prefix may not count again.
  */
 async function rangeStub(passwords: Set<string>) {
-  const hashes = [...passwords].map((password) => createHash('sha1').update(password, 'utf8').digest('hex').toUpperCase())
+  const sha1 = (password: string) => createHash('sha1').update(password, 'utf8').digest('hex').toUpperCase()
+  const hashes = [...passwords].map(sha1)
   let lookups = 0
+  // The prefixes of the passwords served after the start answer late (see `serve`).
+  const late = new Set<string>()
   const server = createServer((request, response) => {
     const prefix = /^\/range\/([0-9A-F]{5})$/.exec(request.url ?? '')?.[1]
     if (request.method !== 'GET' || prefix === undefined || request.headers['add-padding'] !== 'true') {
@@ -229,13 +245,20 @@ async function rangeStub(passwords: Set<string>) {
     lookups += 1
     const lines = hashes.filter((hash) => hash.startsWith(prefix)).map((hash) => `${hash.slice(5)}:3`)
     lines.push('0018A45C4D1DEF81644B54AB7F969B88D65:0')
-    response.writeHead(200, { 'content-type': 'text/plain' }).end(lines.join('\r\n'))
+    const answer = () => response.writeHead(200, { 'content-type': 'text/plain' }).end(lines.join('\r\n'))
+    if (late.has(prefix)) setTimeout(answer, LATE_ANSWER_MS)
+    else answer()
   })
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()))
   const { port } = server.address() as AddressInfo
   return {
     url: `http://127.0.0.1:${port}/range/`,
     lookups: () => lookups,
+    serve: (password: string) => {
+      const hash = sha1(password)
+      hashes.push(hash)
+      late.add(hash.slice(0, 5))
+    },
     close: () =>
       new Promise<void>((done) => {
         server.closeAllConnections()
@@ -274,6 +297,7 @@ async function rust(mailbox: Mailbox, options: StartOptions): Promise<Target> {
     SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_LOG: 'info',
     SDK_AUTH_LOG_JSON: '1',
+    ...(options.compromisedPassword === undefined ? {} : { SDK_AUTH_COMPROMISED_PASSWORD: options.compromisedPassword }),
     ...(options.sessionPreset === undefined ? {} : { SDK_AUTH_SESSION_PRESET: options.sessionPreset }),
   })
   const child = spawn(binary, ['serve'], { env, stdio: ['ignore', 'ignore', 'pipe'] })
@@ -311,6 +335,7 @@ async function rust(mailbox: Mailbox, options: StartOptions): Promise<Target> {
     path: '/auth',
     breachLookups: breach.lookups,
     breachSource: true,
+    signInBreach: { serve: breach.serve },
     async close() {
       child.kill()
       await breach.close()

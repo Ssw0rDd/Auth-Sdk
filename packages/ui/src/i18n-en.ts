@@ -63,6 +63,8 @@ export const enBase = {
   'error.rate_limited': 'Too many attempts in a short time. Wait a moment and try again.',
   'error.human_verification_required': 'Complete the security check and try again.',
   'error.password_compromised': 'This password has appeared in data breaches. Choose another one.',
+  'error.password_change_required':
+    'This password was found in a known data breach and can no longer be used to sign in. Use the reset link we sent you, or choose "Forgot password".',
   'error.password_rejected.too_short': 'The password is too short. Choose a longer one.',
   'error.password_rejected.too_long': 'The password is too long. Choose a shorter one.',
   'error.password_rejected.pattern': 'Predictable password (runs or repeats). Choose another.',

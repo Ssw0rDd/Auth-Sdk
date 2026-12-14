@@ -331,6 +331,14 @@ pub fn router(
     let keys = Arc::new(keys);
     let base_path = config.base_path.clone();
     let hsts = config.hsts.clone();
+    if config.delivery.is_none()
+        && kit.authentication().compromised_password()
+            == sdk_auth::CompromisedPasswordPolicy::RequireChange
+    {
+        tracing::warn!(
+            "a breached password found after a sign-in answers password_change_required, but without a delivery no reset link is sent; set a delivery or use the flag policy"
+        );
+    }
     let state: Shared = Arc::new(State {
         kit,
         cookies: CookieNames::new(config.secure),

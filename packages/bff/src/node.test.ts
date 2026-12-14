@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   AccountConstraintError,
+  AuthenticationRejectedError,
   InvalidInputError,
+  PasswordChangeRequiredError,
   MemoryBrowserSessionStore,
   MemoryOAuthTransactionStore,
   MemoryPendingFlowStore,
@@ -1022,6 +1024,40 @@ describe('a session without remember-me', () => {
     expect(await session({ persistent: false })).toMatchObject({ persistent: false })
     expect(await session({ persistent: true })).not.toHaveProperty('persistent')
     expect(await session({})).not.toHaveProperty('persistent')
+  })
+})
+
+describe('a breached password at sign-in', () => {
+  const authentication = {
+    kind: 'authenticated', accessToken: 'a', refreshToken: 'r',
+    expiresAt: '2099-08-09T00:00:00Z', sessionExpiresAt: '2099-09-09T00:00:00Z',
+  }
+
+  it('maps PASSWORD_CHANGE_REQUIRED to an error that still reads as a rejection', async () => {
+    const service = {
+      login: vi.fn(async () => { throw new Error('PASSWORD_CHANGE_REQUIRED:password change required') }),
+    } as unknown as Parameters<typeof createNodeAuthBackend>[0]['service']
+    const backend = createNodeAuthBackend({ realmId: 'realm-1', service })
+    const error = await backend.password({ email: 'owner@example.com', password: 'secret', rememberMe: false }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(PasswordChangeRequiredError)
+    expect(error).toBeInstanceOf(AuthenticationRejectedError)
+  })
+
+  it('shows passwordChangeRequired on the session only when the native claims say true', async () => {
+    const inspect = async (flag: boolean | undefined) => {
+      const service = {
+        refresh: vi.fn(async () => authentication),
+        inspectAccess: vi.fn(async () => ({
+          userId: 'user-42', email: 'owner@example.com', assuranceLevel: 'aal1', sessionExpiresAt: '2099-09-09T00:00:00Z',
+          ...(flag === undefined ? {} : { passwordChangeRequired: flag }),
+        })),
+      } as unknown as Parameters<typeof createNodeAuthBackend>[0]['service']
+      const backend = createNodeAuthBackend({ realmId: 'realm-1', service })
+      return (await backend.inspect({ accessToken: 'a', refreshToken: 'r', expiresAt: '2099-08-09T00:00:00Z', sessionExpiresAt: '2099-09-09T00:00:00Z' }))?.public
+    }
+    expect(await inspect(true)).toMatchObject({ passwordChangeRequired: true })
+    expect(await inspect(false)).not.toHaveProperty('passwordChangeRequired')
+    expect(await inspect(undefined)).not.toHaveProperty('passwordChangeRequired')
   })
 })
 

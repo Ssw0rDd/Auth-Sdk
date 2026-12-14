@@ -419,7 +419,20 @@ paths:
               schema: { $ref: '#/components/schemas/SecondFactorRequired' }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403':
+          description: >-
+            Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check
+            is needed (human_verification_required, with the action to render). Or the password was
+            right but is known to be breached (password_change_required): no cookie is set, and a
+            reset link is sent through the password reset path, under its limits, when the host
+            delivers mail. A wrong password stays 401. With the Rust server and its default policy
+            (require_change), the check runs after the sign-in that finds the password: that
+            sign-in opens a session, the lookup then ends the sessions the account has open, and
+            the next correct sign-in answers this 403. Where the policy only flags, the sign-in
+            goes on and /session says passwordChangeRequired.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /email-otp/request:
@@ -1677,6 +1690,15 @@ components:
                 assurance:
                   $ref: '#/components/schemas/SessionAssurance'
                 expiresAt: { type: string, format: date-time }
+                passwordChangeRequired:
+                  const: true
+                  description: >-
+                    Present only when true: the account's password was found breached after a
+                    sign-in and must be replaced. With the Rust server it shows where the policy
+                    only flags, and on a session the finding raced with under require_change (a
+                    second factor completed after the lookup answered, or a slow commit): that
+                    session is not ended, and the next sign-in is refused. Missing never means
+                    the password was checked.
     SessionAssurance:
       type: object
       additionalProperties: false
@@ -1700,7 +1722,7 @@ components:
         error:
           type: string
           description: Clients branch on this code; unknown future codes must be treated as a generic failure.
-          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_compromised, password_rejected, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_change_required, password_compromised, password_rejected, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
         reason:
           description: >-
             Only with password_rejected, and with password_compromised (always compromised) for one
@@ -1763,7 +1785,11 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }
     Unavailable:
-      description: A required datastore, provider, delivery service, or SDK dependency is unavailable.
+      description: >-
+        A required datastore, provider, delivery service, or SDK dependency is unavailable. The
+        Rust server also answers it (temporarily_unavailable, retry) to a sign-in under
+        require_change when the marks of the breached-password check cannot be read: with the
+        marks out of reach, a breached password cannot be told from a clean one.
       headers:
         Retry-After:
           description: Sent only when the SDK core is busy (POOL_EXHAUSTED, a full password-hashing queue or connection pool), with the value 1. Other 503 answers omit it.

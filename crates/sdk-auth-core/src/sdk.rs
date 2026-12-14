@@ -12,9 +12,10 @@ use crate::{
     AuditService, AuditStore, AuthConfig, AuthFlowService, AuthFlowStore, AuthService, AuthStore,
     AuthenticationService, AuthenticatorService, AuthorizationConfig, AuthorizationService,
     BlockingExecutor, BreachCheckMode, Clock, EmailOtpStore, FederationConfig, FederationService,
-    FederationStore, IamService, IamStore, IdentityService, LeasedEventStore, OutboxService,
-    PasskeyService, PasskeyStore, PasswordBreachChecker, RateLimitStore, RecoveryService,
-    SessionService, SystemClock, UnitOfWorkCapabilities, UnitOfWorkStore, WebAuthnEngine,
+    FederationStore, IamService, IamStore, IdentityService, LeasedEventStore, LoginBreachCheck,
+    OutboxService, PasskeyService, PasskeyStore, PasswordBreachChecker, RateLimitStore,
+    RecoveryService, SessionService, SystemClock, UnitOfWorkCapabilities, UnitOfWorkStore,
+    WebAuthnEngine,
 };
 
 /// Composite adapter implemented by production and test storage crates.
@@ -229,6 +230,7 @@ pub struct SdkAuthBuilder {
     passkey_store: Option<Arc<dyn PasskeyStore>>,
     webauthn_engine: Option<Arc<dyn WebAuthnEngine>>,
     breach: Option<(Arc<dyn PasswordBreachChecker>, BreachCheckMode)>,
+    login_breach: Option<LoginBreachCheck>,
 }
 
 impl SdkAuthBuilder {
@@ -300,6 +302,16 @@ impl SdkAuthBuilder {
         mode: BreachCheckMode,
     ) -> Self {
         self.breach = Some((checker, mode));
+        self
+    }
+
+    /// Also screens passwords after a correct sign-in; see
+    /// [`AuthServiceBuilder::login_breach_check`](crate::AuthServiceBuilder::login_breach_check).
+    /// A breached password found this way is recorded in this SDK's audit
+    /// store unless `check` names another.
+    #[must_use]
+    pub fn login_breach_check(mut self, check: LoginBreachCheck) -> Self {
+        self.login_breach = Some(check);
         self
     }
 
@@ -453,6 +465,14 @@ impl SdkAuthBuilder {
         }
         if let Some((checker, mode)) = self.breach {
             authentication_builder = authentication_builder.password_breach_checker(checker, mode);
+        }
+        if let Some(check) = self.login_breach {
+            let check = if check.has_audit_store() {
+                check
+            } else {
+                check.audit_store(Arc::clone(&audit_store))
+            };
+            authentication_builder = authentication_builder.login_breach_check(check);
         }
         let legacy_authentication = Arc::new(authentication_builder.build()?);
         let federation = FederationService::with_clock(

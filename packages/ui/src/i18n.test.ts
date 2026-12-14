@@ -145,6 +145,18 @@ describe('errorMessage', () => {
     expect(errorMessage('database_down')).toBe('Something went wrong. Try again.')
   })
 
+  it('sends a breached password to the reset link, in both languages, and names no other cause', async () => {
+    const error = { code: 'password_change_required' }
+    expect(failureText(error, 'login.error')).toBe(ptBR['error.password_change_required'])
+    expect(failureText(error, 'login.error')).toContain('vazamento de dados conhecido')
+    await setSdkAuthLocale('en')
+    expect(errorMessage('password_change_required')).toBe(en['error.password_change_required'])
+    expect(failureText(error, 'login.error')).toContain('known data breach')
+    expect(failureText(error, 'login.error')).toContain('reset link')
+    // A host override still wins over the catalog.
+    expect(failureText(error, { key: 'login.error', override: 'Custom' })).toBe('Custom')
+  })
+
   it('lets connectors name throttling and outages but never tell accounts apart', async () => {
     const element = new SdkAuthLogin()
     document.body.append(element)

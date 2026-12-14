@@ -15,6 +15,9 @@ pub enum ErrorCode {
     InvalidCredentials,
     /// The account cannot perform the operation until its email is verified.
     AccountUnverified,
+    /// The password was right, but it is known to be breached: the account
+    /// gets no session until the password is replaced (by reset).
+    PasswordChangeRequired,
     /// The account is disabled by an administrator or pending deletion.
     AccountDisabled,
     /// A supplied MFA proof is invalid without exposing factor state.
@@ -68,6 +71,7 @@ impl ErrorCode {
             Self::InvalidInput => "INVALID_INPUT",
             Self::InvalidCredentials => "INVALID_CREDENTIALS",
             Self::AccountUnverified => "ACCOUNT_UNVERIFIED",
+            Self::PasswordChangeRequired => "PASSWORD_CHANGE_REQUIRED",
             Self::AccountDisabled => "ACCOUNT_DISABLED",
             Self::SecondFactorInvalid => "SECOND_FACTOR_INVALID",
             Self::MfaNotEnrolled => "MFA_NOT_ENROLLED",
@@ -110,7 +114,7 @@ impl ErrorCode {
             | Self::TokenReused
             | Self::AuthenticatorCompromised
             | Self::SessionRevoked => 401,
-            Self::AccountUnverified | Self::PermissionDenied => 403,
+            Self::AccountUnverified | Self::PasswordChangeRequired | Self::PermissionDenied => 403,
             Self::MfaNotEnrolled | Self::Conflict | Self::OutboxClaimInvalid => 409,
             Self::RateLimited => 429,
             Self::RealmNotInitialized
@@ -281,6 +285,18 @@ impl AuthError {
         )
     }
 
+    /// Creates the refusal of a sign-in whose password was right but is
+    /// known to be breached, with `PASSWORD_CHANGE_REQUIRED` (HTTP `403`).
+    /// No session is issued until the password changes.
+    #[must_use]
+    pub const fn password_change_required() -> Self {
+        Self::new(
+            ErrorCode::PasswordChangeRequired,
+            "the password must be changed before signing in",
+            false,
+        )
+    }
+
     /// Creates the refusal, in `strict` mode, of a request that needed a
     /// breach lookup while the process already ran as many as it allows:
     /// `POOL_EXHAUSTED`, retryable, answered as busy like a full hashing
@@ -407,6 +423,10 @@ mod tests {
         assert_eq!(AuthError::hashing_busy().code(), ErrorCode::PoolExhausted);
         assert!(AuthError::hashing_busy().retryable());
         assert_eq!(ErrorCode::Internal.http_status(), 500);
+        let change = AuthError::password_change_required();
+        assert_eq!(change.code().as_str(), "PASSWORD_CHANGE_REQUIRED");
+        assert_eq!(change.code().http_status(), 403);
+        assert!(!change.retryable());
         assert!(
             [
                 AuthError::invalid_input(),

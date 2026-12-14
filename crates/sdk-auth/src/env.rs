@@ -30,6 +30,8 @@
 //! | `SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST` | `1` allows `http` and loopback for the URL above |
 //! | `SDK_AUTH_BREACH_CHECK_TIMEOUT_MS` | one lookup, resolution included, 500 to 5000, default 1500 |
 //! | `SDK_AUTH_BREACH_CHECK_MIN_COUNT` | fewest reports that make a password breached, 1 to 1000, default 1 |
+//! | `SDK_AUTH_COMPROMISED_PASSWORD` | `require_change` (default), `flag` or `off`: what a correct sign-in does when the account's password is found breached; needs the breach check. A source outage never refuses a sign-in, whatever `SDK_AUTH_BREACH_CHECK` says: `strict` governs new passwords only |
+//! | `SDK_AUTH_BREACH_RECHECK_DAYS` | days a sign-in's clean breach mark is trusted before the password is looked up again, 1 to 90, default 30; a breached mark lasts until the password changes |
 //!
 //! The memory store is never chosen implicitly: it needs
 //! `SDK_AUTH_STORE=memory` and loses every account on restart.
@@ -110,6 +112,12 @@ pub const BREACH_CHECK_INSECURE_LOCALHOST_ENV: &str =
 pub const BREACH_CHECK_TIMEOUT_MS_ENV: &str = "SDK_AUTH_BREACH_CHECK_TIMEOUT_MS";
 /// Fewest reports that make a password breached, 1 to 1000.
 pub const BREACH_CHECK_MIN_COUNT_ENV: &str = "SDK_AUTH_BREACH_CHECK_MIN_COUNT";
+/// `require_change`, `flag` or `off`: what a correct sign-in does when the
+/// account's password is found breached. `require_change` by default.
+pub const COMPROMISED_PASSWORD_ENV: &str = "SDK_AUTH_COMPROMISED_PASSWORD";
+/// Days a sign-in's clean breach mark is trusted before the password is
+/// looked up again, 1 to 90. A breached mark lasts until the password changes.
+pub const BREACH_RECHECK_DAYS_ENV: &str = "SDK_AUTH_BREACH_RECHECK_DAYS";
 
 /// Where configuration values come from. The process environment by default;
 /// tests pass a map instead of mutating global state.
@@ -517,6 +525,10 @@ async fn with_redis(
     config.allow_insecure_localhost = flag(env, REDIS_INSECURE_LOCALHOST_ENV)?;
     let store = std::sync::Arc::new(sdk_auth_redis::RedisRateLimitStore::connect(config).await?);
     let probed = std::sync::Arc::clone(&store);
+    // The replicas share the sign-in breach marks too, so a password is
+    // looked up once, not once per replica.
+    #[cfg(any(feature = "tokio", feature = "breach-check"))]
+    let builder = builder.breach_marks(std::sync::Arc::clone(&store) as _);
     Ok(builder
         .rate_limit_store(store)
         .health_probe(std::sync::Arc::new(move || {
@@ -665,6 +677,7 @@ fn with_breach_check(
     env: &dyn EnvSource,
 ) -> Result<AuthKitBuilder, AuthError> {
     use crate::breach::{BREACH_CHECK_MIN_COUNT, BREACH_CHECK_TIMEOUT_MS, HibpBreachChecker};
+    let policy = compromised_password(env)?;
     let mode = match plain(env, BREACH_CHECK_ENV).as_deref() {
         None | Some("api") => sdk_auth_core::BreachCheckMode::Api,
         Some("strict") => sdk_auth_core::BreachCheckMode::Strict,
@@ -692,7 +705,53 @@ fn with_breach_check(
             .ok_or_else(|| misconfigured("SDK_AUTH_BREACH_CHECK_MIN_COUNT must be 1 to 1000"))?;
         checker = checker.min_count(count)?;
     }
-    Ok(builder.breach_check(std::sync::Arc::new(checker), mode))
+    let mut builder = builder.breach_check(std::sync::Arc::new(checker), mode);
+    // Named, the policy is a promise that the check runs, and a kit built
+    // outside a Tokio runtime refuses to start; left to the default, it only
+    // warns.
+    if plain(env, COMPROMISED_PASSWORD_ENV).is_some() {
+        builder = builder.compromised_password(policy);
+    }
+    if let Some(value) = plain(env, BREACH_RECHECK_DAYS_ENV) {
+        let days = digits::<i64>(&value)
+            .filter(|days| (1..=90).contains(days))
+            .ok_or_else(|| misconfigured("SDK_AUTH_BREACH_RECHECK_DAYS must be 1 to 90"))?;
+        builder = builder.breach_recheck_after(chrono::Duration::days(days));
+    }
+    Ok(builder)
+}
+
+/// What a correct password sign-in does when the account's password is found
+/// breached, from `SDK_AUTH_COMPROMISED_PASSWORD`: `require_change` by
+/// default, and `off` when nothing looks passwords up
+/// (`SDK_AUTH_BREACH_CHECK=off`, or the feature `breach-check` left out).
+/// Naming another policy while nothing looks passwords up is
+/// `MISCONFIGURED`, rather than a sign-in check that silently never runs.
+pub fn compromised_password(
+    env: &dyn EnvSource,
+) -> Result<sdk_auth_core::CompromisedPasswordPolicy, AuthError> {
+    use sdk_auth_core::CompromisedPasswordPolicy as Policy;
+    let named = match plain(env, COMPROMISED_PASSWORD_ENV).as_deref() {
+        None => None,
+        Some("require_change") => Some(Policy::RequireChange),
+        Some("flag") => Some(Policy::Flag),
+        Some("off") => Some(Policy::Off),
+        Some(_) => {
+            return Err(misconfigured(
+                "SDK_AUTH_COMPROMISED_PASSWORD must be require_change, flag or off",
+            ));
+        }
+    };
+    let looked_up =
+        cfg!(feature = "breach-check") && plain(env, BREACH_CHECK_ENV).as_deref() != Some("off");
+    match named {
+        Some(policy) if policy != Policy::Off && !looked_up => Err(misconfigured(
+            "SDK_AUTH_COMPROMISED_PASSWORD needs the breach check",
+        )),
+        Some(policy) => Ok(policy),
+        None if looked_up => Ok(Policy::RequireChange),
+        None => Ok(Policy::Off),
+    }
 }
 
 /// Without the feature, asking for a breach source is an error rather than
@@ -709,6 +768,7 @@ fn with_breach_check(
             BREACH_CHECK_INSECURE_LOCALHOST_ENV,
             BREACH_CHECK_TIMEOUT_MS_ENV,
             BREACH_CHECK_MIN_COUNT_ENV,
+            BREACH_RECHECK_DAYS_ENV,
         ]
         .into_iter()
         .any(|name| plain(env, name).is_some());
@@ -717,6 +777,7 @@ fn with_breach_check(
             "the breach check is not compiled in (feature breach-check)",
         ));
     }
+    compromised_password(env)?;
     Ok(builder)
 }
 
@@ -1550,6 +1611,55 @@ mod tests {
         Ok(())
     }
 
+    /// `require_change` unless named otherwise, `off` when nothing looks
+    /// passwords up, and a named policy with nothing to run it refused.
+    #[test]
+    fn the_compromised_password_policy_needs_the_breach_check() {
+        use sdk_auth_core::CompromisedPasswordPolicy as Policy;
+        let policy = |pairs: &[(&str, &str)]| compromised_password(&env(pairs));
+        let looked_up = cfg!(feature = "breach-check");
+        let default = if looked_up {
+            Policy::RequireChange
+        } else {
+            Policy::Off
+        };
+        assert_eq!(policy(&[]), Ok(default));
+        assert_eq!(
+            policy(&[(COMPROMISED_PASSWORD_ENV, "off")]),
+            Ok(Policy::Off)
+        );
+        assert_eq!(policy(&[(BREACH_CHECK_ENV, "off")]), Ok(Policy::Off));
+        for named in ["require_change", "flag"] {
+            let expected = if looked_up {
+                Ok(if named == "flag" {
+                    Policy::Flag
+                } else {
+                    Policy::RequireChange
+                })
+            } else {
+                Err(ErrorCode::Misconfigured)
+            };
+            assert_eq!(
+                policy(&[(COMPROMISED_PASSWORD_ENV, named)]).map_err(|error| error.code()),
+                expected,
+                "{named}"
+            );
+            assert_eq!(
+                policy(&[(BREACH_CHECK_ENV, "off"), (COMPROMISED_PASSWORD_ENV, named)])
+                    .map_err(|error| error.code()),
+                Err(ErrorCode::Misconfigured),
+                "{named} with the breach check off"
+            );
+        }
+        for wrong in ["on", "FLAG", "require-change"] {
+            assert_eq!(
+                policy(&[(COMPROMISED_PASSWORD_ENV, wrong)]).map_err(|error| error.code()),
+                Err(ErrorCode::Misconfigured),
+                "{wrong}"
+            );
+        }
+    }
+
     #[cfg(all(feature = "breach-check", feature = "memory"))]
     #[tokio::test]
     async fn the_breach_check_is_on_by_default_and_bounded() -> Result<(), AuthError> {
@@ -1567,6 +1677,21 @@ mod tests {
                 (BREACH_CHECK_INSECURE_LOCALHOST_ENV, "1"),
                 (BREACH_CHECK_TIMEOUT_MS_ENV, "500"),
                 (BREACH_CHECK_MIN_COUNT_ENV, "1000"),
+            ])
+            .await?
+        ));
+        // The sign-in stage takes a policy and a recheck period.
+        assert!(checks(
+            &kit(&[
+                (COMPROMISED_PASSWORD_ENV, "flag"),
+                (BREACH_RECHECK_DAYS_ENV, "90"),
+            ])
+            .await?
+        ));
+        assert!(checks(
+            &kit(&[
+                (COMPROMISED_PASSWORD_ENV, "off"),
+                (BREACH_RECHECK_DAYS_ENV, "1"),
             ])
             .await?
         ));
@@ -1593,6 +1718,12 @@ mod tests {
                 "http://mirror.internal.example/range/",
             ),
             (BREACH_CHECK_URL_ENV, "https://169.254.169.254/range/"),
+            (COMPROMISED_PASSWORD_ENV, "on"),
+            (COMPROMISED_PASSWORD_ENV, "Require_Change"),
+            (BREACH_RECHECK_DAYS_ENV, "0"),
+            (BREACH_RECHECK_DAYS_ENV, "91"),
+            (BREACH_RECHECK_DAYS_ENV, "30d"),
+            (BREACH_RECHECK_DAYS_ENV, "+30"),
         ] {
             let error = kit(&[(name, value)]).await.err();
             assert_eq!(

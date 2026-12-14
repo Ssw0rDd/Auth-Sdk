@@ -1,15 +1,13 @@
 //! Authentication and MFA use-case orchestration.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_crypto::{
     EmailOtpCodeEngine, KeyedFingerprint, PasswordEngine, SecretVault, TokenDigest, TokenGenerator,
     digest_token, digest_token_text,
 };
-use sdk_auth_error::{AuthError, ErrorCode, PasswordRejectedReason};
+use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_mfa::{
     generate_recovery_codes, generate_totp_enrollment, matching_totp_counter,
     normalize_recovery_code,
@@ -22,8 +20,8 @@ use sdk_auth_types::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::breach::{BreachGuard, BreachMetrics, LoginBreachCheck, LoginBreachWorker, LoginStage};
 use crate::flow::{FlowOperation, warn_if_clock_behind};
-use crate::ports::BREACH_LOOKUPS_PER_HOLDER;
 use crate::{
     AccessTokenRecord, AccessValidation, AuthConfig, Authentication, BeginTotpEnrollmentRequest,
     BeginTotpReplacementRequest, BlockingExecutor, ChallengeDispatch, ChallengeKind,
@@ -36,7 +34,7 @@ use crate::{
     SecondFactorProof, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
     ports::{
         AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuthFlowMutation, AuthStore,
-        BREACH_LOOKUPS_IN_FLIGHT, BreachCheckCounts, BreachCheckMode, Clock, CompleteEmailChange,
+        BreachCheckCounts, BreachCheckMode, BreachMarkKey, Clock, CompleteEmailChange,
         CompleteEmailOtp, CompleteMfaLogin, CreateSession, CreateTrustedDevice, CreateUser,
         DeleteAccount, DisableAccount, EmailChangeChallenge, EmailChangeKind, EmailChangeOutcome,
         EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore, EnableAccount,
@@ -77,197 +75,16 @@ struct OpenedAuthentication {
     session_expires_at: DateTime<Utc>,
 }
 
-/// The breach source of the password mutations, its mode and what it
-/// answered so far.
-struct BreachGuard {
-    checker: Arc<dyn PasswordBreachChecker>,
-    mode: BreachCheckMode,
-    /// Set by the first unavailable answer, cleared by the next good one: one
-    /// warning per outage, not one per request.
-    down: AtomicBool,
-    /// Lookups running now, at most [`BREACH_LOOKUPS_IN_FLIGHT`].
-    in_flight: AtomicUsize,
-    /// Lookups running now per holder, at most [`BREACH_LOOKUPS_PER_HOLDER`]
-    /// each. A holder leaves the map with its last lookup, so the map never
-    /// has more than [`BREACH_LOOKUPS_IN_FLIGHT`] entries.
-    holders: Mutex<HashMap<String, usize>>,
-    /// Set by the first lookup refused because every place is taken, cleared
-    /// by the next that finds one: one warning per saturation, not one per
-    /// request.
-    saturated: AtomicBool,
-    clean: AtomicU64,
-    breached: AtomicU64,
-    unavailable: AtomicU64,
-    busy: AtomicU64,
-}
-
-/// Why a lookup got no place.
-#[derive(Debug, PartialEq, Eq)]
-enum Refused {
-    /// Its holder already runs [`BREACH_LOOKUPS_PER_HOLDER`] lookups.
-    Holder,
-    /// [`BREACH_LOOKUPS_IN_FLIGHT`] lookups are running.
-    Full,
-}
-
-/// One running lookup; leaves its place, and its holder's, when dropped.
-struct InFlight<'a> {
-    guard: &'a BreachGuard,
-    holder: Option<String>,
-}
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        if let Some(holder) = self.holder.take() {
-            let mut holders = self.guard.holders();
-            if let Some(running) = holders.get_mut(&holder) {
-                *running = running.saturating_sub(1);
-                if *running == 0 {
-                    holders.remove(&holder);
-                }
-            }
-        }
-        self.guard.in_flight.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-impl BreachGuard {
-    fn new(checker: Arc<dyn PasswordBreachChecker>, mode: BreachCheckMode) -> Self {
-        Self {
-            checker,
-            mode,
-            down: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
-            holders: Mutex::new(HashMap::new()),
-            saturated: AtomicBool::new(false),
-            clean: AtomicU64::new(0),
-            breached: AtomicU64::new(0),
-            unavailable: AtomicU64::new(0),
-            busy: AtomicU64::new(0),
-        }
-    }
-
-    fn holders(&self) -> MutexGuard<'_, HashMap<String, usize>> {
-        self.holders.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// A place among the running lookups, and one of `holder`'s when there
-    /// is a holder. The holder's own limit is checked first, so a holder
-    /// past it is told so even when every place is taken.
-    fn enter(&self, holder: Option<&str>) -> Result<InFlight<'_>, Refused> {
-        let mut holders = self.holders();
-        if let Some(holder) = holder
-            && holders
-                .get(holder)
-                .is_some_and(|running| *running >= BREACH_LOOKUPS_PER_HOLDER)
-        {
-            return Err(Refused::Holder);
-        }
-        self.in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
-                (running < BREACH_LOOKUPS_IN_FLIGHT).then_some(running + 1)
-            })
-            .map_err(|_| Refused::Full)?;
-        if let Some(holder) = holder {
-            *holders.entry(holder.to_owned()).or_insert(0) += 1;
-        }
-        Ok(InFlight {
-            guard: self,
-            holder: holder.map(str::to_owned),
-        })
-    }
-
-    /// Looks the password up. A breached password is
-    /// `password_rejected:compromised`; an outage is accepted in `api` and
-    /// refused with the retryable `DEPENDENCY_UNAVAILABLE` in `strict`.
-    /// `holder` (a network or an account) runs at most
-    /// [`BREACH_LOOKUPS_PER_HOLDER`] lookups at once; past that its request
-    /// is `RATE_LIMITED` in either mode and the source is not asked. With
-    /// every lookup place taken the source is not asked either: `api` accepts
-    /// the password as during an outage, and `strict` refuses the request as
-    /// busy. That is counted apart from an outage, with one warning per
-    /// saturation.
-    async fn check(&self, password: &SecretString, holder: Option<&str>) -> Result<(), AuthError> {
-        let _running = match self.enter(holder) {
-            Ok(running) => running,
-            Err(Refused::Holder) => return Err(rate_limited()),
-            Err(Refused::Full) => {
-                self.busy.fetch_add(1, Ordering::Relaxed);
-                if !self.saturated.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        mode = self.mode.as_str(),
-                        "every password breach lookup place is taken"
-                    );
-                }
-                return match self.mode {
-                    BreachCheckMode::Api => Ok(()),
-                    BreachCheckMode::Strict => Err(AuthError::breach_check_busy()),
-                };
-            }
-        };
-        self.saturated.store(false, Ordering::Relaxed);
-        let digest = password_sha1(password);
-        match self.checker.check(&digest).await {
-            Ok(breached) => {
-                if self.down.swap(false, Ordering::Relaxed) {
-                    tracing::info!(stage = "set", "the password breach source answers again");
-                }
-                if breached {
-                    self.breached.fetch_add(1, Ordering::Relaxed);
-                    Err(AuthError::password_rejected(
-                        PasswordRejectedReason::Compromised,
-                    ))
-                } else {
-                    self.clean.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                }
-            }
-            Err(reason) => {
-                self.unavailable.fetch_add(1, Ordering::Relaxed);
-                if !self.down.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        stage = "set",
-                        mode = self.mode.as_str(),
-                        reason = reason.as_str(),
-                        "the password breach source is unavailable"
-                    );
-                }
-                match self.mode {
-                    BreachCheckMode::Api => Ok(()),
-                    BreachCheckMode::Strict => Err(AuthError::breach_check_unavailable()),
-                }
-            }
-        }
-    }
-
-    fn counts(&self) -> BreachCheckCounts {
-        BreachCheckCounts {
-            clean: self.clean.load(Ordering::Relaxed),
-            breached: self.breached.load(Ordering::Relaxed),
-            unavailable: self.unavailable.load(Ordering::Relaxed),
-            busy: self.busy.load(Ordering::Relaxed),
-        }
-    }
-}
-
-/// The SHA-1 of the password exactly as received: the only thing a breach
-/// source gets.
-fn password_sha1(password: &SecretString) -> Zeroizing<[u8; 20]> {
-    use sha1::Digest as _;
-    let mut hasher = sha1::Sha1::new();
-    hasher.update(password.expose_secret().as_bytes());
-    let mut digest = Zeroizing::new([0_u8; 20]);
-    digest.copy_from_slice(&hasher.finalize());
-    digest
-}
-
 /// Authentication application service.
 ///
 /// The core makes no network call of its own. A breach source for new
 /// passwords is injected with
 /// [`AuthServiceBuilder::password_breach_checker`]; without one, no password
-/// is looked up. The `sdk-auth` crate's `AuthKitBuilder` injects HIBP Pwned
-/// Passwords by default when its feature `breach-check` is on.
+/// is looked up. The same source screens passwords after a correct sign-in
+/// when [`AuthServiceBuilder::login_breach_check`] is set, from a queue the
+/// host drains with [`LoginBreachWorker`]. The `sdk-auth` crate's
+/// `AuthKitBuilder` injects HIBP Pwned Passwords and both stages by default
+/// when its feature `breach-check` is on.
 pub struct AuthService {
     store: Arc<dyn AuthStore>,
     rate_limit_store: Option<Arc<dyn RateLimitStore>>,
@@ -279,7 +96,8 @@ pub struct AuthService {
     secret_vault: Arc<dyn SecretVault>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
-    breach: Option<BreachGuard>,
+    breach: Option<Arc<BreachGuard>>,
+    login_breach: Option<Arc<LoginStage>>,
 }
 
 impl AuthService {
@@ -365,7 +183,7 @@ impl AuthService {
     /// after every local rule and before the hashing queue, so a breached
     /// password never takes a hashing slot. `holder` is the network
     /// (`net:{fingerprint}`) or the account (`user:{id}`) asking; see
-    /// [`BREACH_LOOKUPS_PER_HOLDER`].
+    /// [`BREACH_LOOKUPS_PER_HOLDER`](crate::BREACH_LOOKUPS_PER_HOLDER).
     async fn check_breach(
         &self,
         password: &SecretString,
@@ -381,7 +199,57 @@ impl AuthService {
     /// when no breach source is configured.
     #[must_use]
     pub fn breach_check_counts(&self) -> Option<BreachCheckCounts> {
-        self.breach.as_ref().map(BreachGuard::counts)
+        self.breach.as_deref().map(BreachGuard::counts)
+    }
+
+    /// Both stages' breach counters, or `None` when no breach source is
+    /// configured.
+    #[must_use]
+    pub fn breach_metrics(&self) -> Option<BreachMetrics> {
+        self.breach.as_deref().map(BreachGuard::metrics)
+    }
+
+    /// A handle that drains the login stage's queue, or `None` when the
+    /// login stage is off. See [`LoginBreachWorker`].
+    #[must_use]
+    pub fn login_breach_worker(&self) -> Option<LoginBreachWorker> {
+        self.login_breach
+            .as_ref()
+            .map(|stage| LoginBreachWorker::new(Arc::clone(stage), Arc::clone(&self.clock)))
+    }
+
+    /// What a correct sign-in with a password marked breached does: `Off`
+    /// when the login stage is off.
+    #[must_use]
+    pub fn compromised_password(&self) -> crate::CompromisedPasswordPolicy {
+        self.login_breach
+            .as_ref()
+            .map_or(crate::CompromisedPasswordPolicy::Off, |stage| stage.policy)
+    }
+
+    /// Whether `user`'s current password is marked compromised by the login
+    /// stage, for a session to show. False when the stage is off, the
+    /// account has no password, or the marks cannot be read.
+    pub async fn password_change_required(&self, realm_id: RealmId, user: &User) -> bool {
+        let Some(stage) = &self.login_breach else {
+            return false;
+        };
+        let Ok(Some(stored)) = self
+            .store
+            .find_password_user_by_email(realm_id, user.email.normalized())
+            .await
+        else {
+            return false;
+        };
+        if stored.stored.user.id != user.id || stored.stored.password_hash.is_none() {
+            return false;
+        }
+        let key = BreachMarkKey {
+            realm_id,
+            user_id: user.id,
+            revision: stored.revision,
+        };
+        stage.is_compromised(key, self.clock.now()).await
     }
 
     /// Registers a unique email and returns a verification secret to the trusted host.
@@ -1181,6 +1049,27 @@ impl AuthService {
                 "email verification is required",
                 false,
             ));
+        }
+        if let Some(stage) = &self.login_breach {
+            let key = BreachMarkKey {
+                realm_id: request.realm_id,
+                user_id: stored.user.id,
+                revision,
+            };
+            // Only an active account is told: a disabled one answers as a
+            // wrong password does, whatever its password, at the commit. A
+            // store that cannot say fails the sign-in: going on would open a
+            // session with a password known to be breached. So do marks that
+            // cannot be read under `require_change`.
+            if stage.must_change(key, &request.password, now).await? {
+                let status = self
+                    .store
+                    .account_status(request.realm_id, stored.user.id)
+                    .await?;
+                if status.is_some_and(|status| status.disabled_at.is_none()) {
+                    return Err(AuthError::password_change_required());
+                }
+            }
         }
         if self.password_engine.needs_rehash(password_hash) {
             let replacement = self.hash_password(&request.password).await?;
@@ -3967,6 +3856,7 @@ pub struct AuthServiceBuilder {
     clock: Option<Arc<dyn Clock>>,
     config: Option<AuthConfig>,
     breach: Option<(Arc<dyn PasswordBreachChecker>, BreachCheckMode)>,
+    login_breach: Option<LoginBreachCheck>,
 }
 
 impl AuthServiceBuilder {
@@ -3980,6 +3870,19 @@ impl AuthServiceBuilder {
         mode: BreachCheckMode,
     ) -> Self {
         self.breach = Some((checker, mode));
+        self
+    }
+
+    /// Also looks the account's password up after a correct password
+    /// sign-in, with the source of [`Self::password_breach_checker`]; without
+    /// that source, or with the policy `off`, nothing changes. The lookup is
+    /// queued, never made on the sign-in path, and a breached password is
+    /// marked: the next correct sign-in follows `check`'s policy. Under
+    /// `require_change` the finding also revokes the account's open
+    /// sessions.
+    #[must_use]
+    pub fn login_breach_check(mut self, check: LoginBreachCheck) -> Self {
+        self.login_breach = Some(check);
         self
     }
 
@@ -4057,6 +3960,21 @@ impl AuthServiceBuilder {
     pub fn build(self) -> Result<AuthService, AuthError> {
         let config = self.config.unwrap_or_default();
         config.validate()?;
+        let breach = self
+            .breach
+            .map(|(checker, mode)| Arc::new(BreachGuard::new(checker, mode)));
+        let login_breach = match (&breach, self.login_breach) {
+            (Some(guard), Some(check))
+                if check.policy() != crate::CompromisedPasswordPolicy::Off =>
+            {
+                Some(Arc::new(LoginStage::new(
+                    Arc::clone(guard),
+                    check,
+                    self.store.clone(),
+                )))
+            }
+            _ => None,
+        };
         if config.email_otp_mode != EmailOtpMode::Disabled
             && (self.email_otp_engine.is_none() || self.email_otp_store.is_none())
         {
@@ -4073,9 +3991,8 @@ impl AuthServiceBuilder {
             secret_vault: self.secret_vault.ok_or_else(misconfigured)?,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             config,
-            breach: self
-                .breach
-                .map(|(checker, mode)| BreachGuard::new(checker, mode)),
+            breach,
+            login_breach,
         })
     }
 }
@@ -4277,7 +4194,7 @@ fn mfa_not_enrolled() -> AuthError {
     AuthError::new(ErrorCode::MfaNotEnrolled, "MFA is not enrolled", false)
 }
 
-fn rate_limited() -> AuthError {
+pub(crate) fn rate_limited() -> AuthError {
     AuthError::new(
         ErrorCode::RateLimited,
         "authentication is temporarily rate limited",
@@ -4367,61 +4284,4 @@ fn validate_optional_fingerprint(value: Option<&str>, max: usize) -> Result<(), 
 
 const fn uuid_nil() -> uuid::Uuid {
     uuid::Uuid::nil()
-}
-
-#[cfg(test)]
-mod breach_guard_tests {
-    use super::*;
-    use crate::ports::BreachUnavailable;
-
-    struct Clean;
-
-    #[async_trait::async_trait]
-    impl PasswordBreachChecker for Clean {
-        async fn check(&self, _sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
-            Ok(false)
-        }
-    }
-
-    /// A holder gets at most `BREACH_LOOKUPS_PER_HOLDER` places and all of
-    /// them together `BREACH_LOOKUPS_IN_FLIGHT`; a holder leaves the map with
-    /// its last lookup.
-    #[test]
-    fn holders_are_bounded_and_leave_with_their_last_lookup() {
-        let guard = BreachGuard::new(Arc::new(Clean), BreachCheckMode::Api);
-        let mut mine = Vec::new();
-        for _ in 0..BREACH_LOOKUPS_PER_HOLDER {
-            let entered = guard.enter(Some("net:a"));
-            assert!(entered.is_ok());
-            mine.extend(entered.ok());
-        }
-        assert_eq!(guard.enter(Some("net:a")).err(), Some(Refused::Holder));
-        let mut others = Vec::new();
-        for index in BREACH_LOOKUPS_PER_HOLDER..BREACH_LOOKUPS_IN_FLIGHT {
-            let entered = guard.enter(Some(&format!("net:{index}")));
-            assert!(entered.is_ok());
-            others.extend(entered.ok());
-        }
-        assert_eq!(guard.enter(Some("net:new")).err(), Some(Refused::Full));
-        assert_eq!(guard.enter(None).err(), Some(Refused::Full));
-        // Past its own limit a holder is told so, even with every place
-        // taken.
-        assert_eq!(guard.enter(Some("net:a")).err(), Some(Refused::Holder));
-        assert_eq!(
-            guard.holders().len(),
-            BREACH_LOOKUPS_IN_FLIGHT - BREACH_LOOKUPS_PER_HOLDER + 1
-        );
-
-        drop(others);
-        mine.pop();
-        assert!(guard.enter(Some("net:a")).is_ok());
-        assert!(guard.enter(None).is_ok());
-        assert_eq!(
-            guard.holders().get("net:a").copied(),
-            Some(BREACH_LOOKUPS_PER_HOLDER - 1)
-        );
-        drop(mine);
-        assert!(guard.holders().is_empty());
-        assert_eq!(guard.in_flight.load(Ordering::Acquire), 0);
-    }
 }

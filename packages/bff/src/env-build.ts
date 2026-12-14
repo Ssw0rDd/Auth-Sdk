@@ -249,6 +249,19 @@ function clearSiteData(env: Env): Array<'storage' | 'cookies' | 'cache'> | false
   return [...new Set(kinds)]
 }
 
+/**
+ * `off` or absent. The sign-in check needs a breach source the Node binding does not have, so
+ * `require_change` and `flag` stop the start: a policy that would silently never run is worse.
+ */
+function compromisedPassword(env: Env): string | undefined {
+  const name = 'SDK_AUTH_COMPROMISED_PASSWORD'
+  const value = plain(env, name)
+  if (value === undefined || value === 'off') return value
+  return ['require_change', 'flag'].includes(value)
+    ? fail(name, 'the Node binding has no breach source in 0.10; the sign-in check runs in the Rust server (sdk-auth-server)')
+    : fail(name, 'must be require_change, flag or off')
+}
+
 /** `aal1` (the default), `aal2`, `aal3` or `custom`; the limits per preset are the native service's. */
 function sessionPreset(env: Env): string | undefined {
   const value = plain(env, 'SDK_AUTH_SESSION_PRESET')
@@ -311,6 +324,8 @@ function variableNamed(message: string): string {
   const variable = /\bSDK_AUTH_[A-Z0-9_]+\b/u.exec(message)?.[0]
   if (variable !== undefined) return variable
   if (/argon2/iu.test(message)) return 'SDK_AUTH_ARGON2_*'
+  if (/compromisedPassword/u.test(message)) return 'SDK_AUTH_COMPROMISED_PASSWORD'
+  if (/breachRecheckDays/u.test(message)) return 'SDK_AUTH_BREACH_RECHECK_DAYS'
   if (/sessionPreset/u.test(message)) return 'SDK_AUTH_SESSION_PRESET'
   return 'SDK_AUTH_*'
 }
@@ -450,6 +465,8 @@ export async function buildSdkAuthFromEnv(
     vaultKeys,
     sessionIssuedAfter: sessionFloor(env),
     sessionPreset: sessionPreset(env),
+    compromisedPassword: compromisedPassword(env),
+    breachRecheckDays: integer(env, 'SDK_AUTH_BREACH_RECHECK_DAYS', 1, 90),
     accessTtlSeconds: integer(env, 'SDK_AUTH_SESSION_ACCESS_TTL_SECONDS', 1, 31_536_000),
     sessionTtlSeconds: integer(env, 'SDK_AUTH_SESSION_TTL_SECONDS', 1, 31_536_000),
     rememberMeTtlSeconds: integer(env, 'SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS', 1, 31_536_000),

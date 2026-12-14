@@ -1,9 +1,11 @@
 //! Redis-backed distributed login throttling for SDK-Auth.
 //!
-//! This adapter deliberately implements only [`sdk_auth_core::RateLimitStore`].
-//! Identity, sessions and authorization remain in the primary transactional
-//! store. Redis failures are fail-closed and never silently fall back to a
-//! process-local counter.
+//! This adapter deliberately implements only [`sdk_auth_core::RateLimitStore`]
+//! and the sign-in breach marks, [`sdk_auth_core::BreachMarks`]. Identity,
+//! sessions and authorization remain in the primary transactional store.
+//! Redis failures are fail-closed and never silently fall back to a
+//! process-local counter; a breach mark that cannot be read only lets the
+//! sign-in go on, as the core decides.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{
@@ -20,7 +22,10 @@ use chrono::{DateTime, TimeZone as _, Utc};
 use redis::{
     ConnectionAddr, ConnectionInfo, IntoConnectionInfo as _, Script, aio::ConnectionManagerConfig,
 };
-use sdk_auth_core::{AttemptDecision, AttemptKey, LoginAttemptPolicy, RateLimitStore};
+use sdk_auth_core::{
+    AttemptDecision, AttemptKey, BreachMark, BreachMarkKey, BreachMarks, LoginAttemptPolicy,
+    RateLimitStore,
+};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{RealmId, SecretBytes, SecretString};
 use url::{Host, Url};
@@ -335,6 +340,76 @@ impl RedisRateLimitStore {
         let digest = blake3::keyed_hash(privacy_key, &input).to_hex();
         let tag = format!("{}:{{{digest}}}", self.inner.namespace);
         Ok((format!("{tag}:attempts"), format!("{tag}:block")))
+    }
+
+    /// `{namespace}:pwmark:{keyed BLAKE3 of realm, user and revision}`: the
+    /// key names no account.
+    fn mark_key(&self, key: BreachMarkKey) -> Result<String, AuthError> {
+        let privacy_key: &[u8; 32] = self
+            .inner
+            .privacy_key
+            .expose_secret()
+            .try_into()
+            .map_err(|_| AuthError::crypto_failure())?;
+        let mut input = Vec::with_capacity(16 + 7 + 16 + 8 + 2);
+        input.extend_from_slice(key.realm_id.as_uuid().as_bytes());
+        input.push(0);
+        input.extend_from_slice(b"pwmark");
+        input.push(0);
+        input.extend_from_slice(key.user_id.as_uuid().as_bytes());
+        input.extend_from_slice(&key.revision.to_be_bytes());
+        let digest = blake3::keyed_hash(privacy_key, &input).to_hex();
+        Ok(format!("{}:pwmark:{digest}", self.inner.namespace))
+    }
+}
+
+const CLEAN: &str = "clean";
+const COMPROMISED: &str = "compromised";
+
+/// Marks expire in Redis, on Redis' clock; `now` is not used.
+#[async_trait]
+impl BreachMarks for RedisRateLimitStore {
+    async fn get(
+        &self,
+        key: BreachMarkKey,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<BreachMark>, AuthError> {
+        let key = self.mark_key(key)?;
+        let mut connection = self.inner.connection.clone();
+        let value: Option<String> = redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut connection)
+            .await
+            .map_err(|_| AuthError::dependency_unavailable())?;
+        Ok(match value.as_deref() {
+            Some(CLEAN) => Some(BreachMark::Clean),
+            Some(COMPROMISED) => Some(BreachMark::Compromised),
+            _ => None,
+        })
+    }
+
+    async fn put(
+        &self,
+        key: BreachMarkKey,
+        mark: BreachMark,
+        _now: DateTime<Utc>,
+        ttl: chrono::Duration,
+    ) -> Result<(), AuthError> {
+        let ttl_ms = positive_milliseconds(ttl)?;
+        let key = self.mark_key(key)?;
+        let value = match mark {
+            BreachMark::Clean => CLEAN,
+            BreachMark::Compromised => COMPROMISED,
+        };
+        let mut connection = self.inner.connection.clone();
+        redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("PX")
+            .arg(ttl_ms)
+            .query_async::<()>(&mut connection)
+            .await
+            .map_err(|_| AuthError::dependency_unavailable())
     }
 }
 

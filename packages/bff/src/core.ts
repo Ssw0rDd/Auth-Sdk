@@ -1,5 +1,5 @@
 import { AUTH_FLOW_ID_PATTERN, TOKEN_PATTERN, assertAuthFlowBindingUpdate, cloneAuthFlowBinding, parseSecondFactorMethod, validateAuthFlowBinding } from './flow-binding.js'
-import { AccountConstraintError, AuthenticationRejectedError, InvalidInputError, RateLimitedError, SealedRecordUnreadableError, ServiceBusyError, boundedRetryAfter, type PasswordRejectedReason } from './errors.js'
+import { AccountConstraintError, AuthenticationRejectedError, InvalidInputError, PasswordChangeRequiredError, RateLimitedError, SealedRecordUnreadableError, ServiceBusyError, boundedRetryAfter, type PasswordRejectedReason } from './errors.js'
 import { HUMAN_VERIFICATION_HEADER, humanGate, passwordBreachCheck, rememberRateLimited, resolveGuards, type HumanVerificationAction, type HumanVerificationOptions, type PasswordBreachOptions, type ResolvedGuards } from './guards.js'
 
 const loadAccount = () => import('./routes-account.js')
@@ -102,6 +102,8 @@ export interface PublicSession {
   email?: string
   /** Missing on older adapters; consumers must not infer verification. */
   emailVerified?: boolean
+  /** Present only when true: the password was found breached and must be replaced. Missing never means it was checked. */
+  passwordChangeRequired?: true
   assuranceLevel: 'aal1' | 'aal2' | 'aal3'
   assurance?: SessionAssuranceView
   expiresAt: string
@@ -407,6 +409,7 @@ export type BffErrorCode =
   | 'invalid_request'
   | 'last_access_method'
   | 'method_not_allowed'
+  | 'password_change_required'
   | 'no_pending_challenge'
   | 'no_pending_flow'
   | 'no_pending_link'
@@ -1687,6 +1690,11 @@ async function passwordLogin(config: ResolvedConfig, request: Request): Promise<
     validatePasswordOutcome(outcome)
   } catch (error) {
     if (error instanceof RateLimitedError) return rateLimited(error)
+    if (error instanceof PasswordChangeRequiredError) {
+      // The password was right: no session. The link goes out through the reset path, under its limits.
+      await Promise.resolve().then(() => config.passwordReset?.request({ email })).catch(() => {})
+      return problem(403, 'password_change_required')
+    }
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
       : unavailable(error)
@@ -2105,6 +2113,7 @@ function publicSessionView(session: PublicSession): PublicSession {
     userId: session.userId,
     ...(session.email === undefined ? {} : { email: session.email }),
     ...(session.emailVerified === undefined ? {} : { emailVerified: session.emailVerified }),
+    ...(session.passwordChangeRequired === true ? { passwordChangeRequired: true as const } : {}),
     assuranceLevel: session.assuranceLevel,
     ...(session.assurance === undefined ? {} : { assurance: { ...session.assurance, methods: [...session.assurance.methods] } }),
     expiresAt: session.expiresAt,
@@ -2643,6 +2652,7 @@ function validatePublicSession(session: PublicSession): void {
   if (!Number.isFinite(Date.parse(session.expiresAt))) throw new Error('invalid expiry')
   if (session.email !== undefined && session.email.length > 320) throw new Error('invalid email')
   if (session.emailVerified !== undefined && typeof session.emailVerified !== 'boolean') throw new Error('invalid email verification')
+  if (session.passwordChangeRequired !== undefined && typeof session.passwordChangeRequired !== 'boolean') throw new Error('invalid password change flag')
   if (session.assurance !== undefined) validateSessionAssurance(session.assurance)
 }
 

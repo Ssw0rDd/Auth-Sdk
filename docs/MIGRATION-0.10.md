@@ -166,6 +166,85 @@ passa para `password_rejected`.
 
 Veja [CONFIGURATION.md](CONFIGURATION.md#breached-password-check).
 
+### Senha vazada descoberta depois do login (Rust)
+
+**O que muda.** Com a checagem ligada, um login com a senha certa também
+consulta a senha da conta, fora do caminho do login, uma vez a cada 30 dias
+por senha enquanto ela estiver limpa. Uma senha vazada não é consultada de
+novo: a marca dura até a troca da senha. Se ela estiver vazada, o próximo
+login certo recebe
+`403 {"error":"password_change_required"}`, sem sessão, e um link de
+redefinição sai pelo caminho do reset (`SDK_AUTH_COMPROMISED_PASSWORD`, padrão
+`require_change`). Uma senha errada continua `401`.
+
+**O primeiro login ainda abre sessão.** A consulta não está no caminho do
+login, então o login que a enfileira abre sessão normalmente. Em
+`require_change`, quando a consulta acha a senha vazada, as sessões que a conta
+tem abertas nesse momento são revogadas (registro `sessions_revoked` com
+`{"stage":"login","reason":"password_compromised"}`), e o login seguinte é
+recusado. Não são revogadas as sessões que a consulta alcança por corrida: a
+que um segundo fator conclui depois de a consulta responder (o caso comum de
+uma conta com TOTP) e a de um commit que chega depois dela. O `/session` dessas
+traz `user.passwordChangeRequired: true`, e o login seguinte é recusado do mesmo
+jeito. Em `flag` nenhuma sessão é revogada.
+
+**Quem é afetado e o que fazer.**
+
+- **Quem tem usuários com senhas antigas e vazadas:** depois da atualização,
+  eles recebem o `403` e o link de redefinição. A tela de login precisa tratar
+  `password_change_required` (o `@sdk-auth/browser` já tem o código) e mandar
+  a pessoa para o e-mail.
+- **Quem prefere não bloquear:** `SDK_AUTH_COMPROMISED_PASSWORD=flag` deixa o
+  login seguir, e `/session` traz `user.passwordChangeRequired: true` para a
+  aplicação pedir a troca. `off` mantém o login da 0.9.
+- **`sdk-auth-server` sem `SDK_AUTH_DELIVERY_WEBHOOK_URL`:** não há como mandar
+  o link, então o servidor usa `flag` e avisa no log ao subir. Um
+  `browser::router` do axum sem `delivery` em `require_change` também avisa no
+  log, e o `403` sai sem link.
+- **Binding Node (`@sdk-auth/node`):** o binding não tem fonte de vazamentos
+  na 0.10, então a checagem depois do login roda só no servidor Rust.
+  `compromisedPassword` aceita apenas `off` ou ausente; `require_change` ou
+  `flag` para a partida com `MISCONFIGURED`. Não repasse esses valores ao
+  binding.
+- **Quem desliga a checagem** (`SDK_AUTH_BREACH_CHECK=off`) e nomeia uma
+  política diferente de `off`: a partida para com `MISCONFIGURED`.
+- **Várias réplicas:** com `SDK_AUTH_REDIS_URL`, as marcas ficam no Redis e
+  cada senha é consultada uma vez, não uma por réplica. Sem Redis, as marcas
+  ficam na memória de cada processo: somem no reinício e não são divididas.
+- **Marca perdida devolve um login livre:** se a marca some (reinício com
+  marcas em memória, `FLUSHDB`, ou despejo no Redis), o login seguinte com a
+  senha vazada abre sessão e enfileira a consulta de novo; só depois a senha é
+  marcada de novo e, em `require_change`, as sessões são revogadas de novo.
+  Configure `maxmemory-policy noeviction` no Redis que guarda as chaves
+  `<namespace>:pwmark:*` (o namespace padrão é `sdk-auth`), ou use um banco do
+  Redis só para elas. Políticas `allkeys-*` despejam a marca como qualquer
+  outra chave.
+- **`SDK_AUTH_BREACH_CHECK=strict` não muda este estágio:** `strict` faz uma
+  queda da fonte recusar **senhas novas**. O estágio do login nunca recusa por
+  queda da fonte, em nenhum modo.
+- **Marcas ilegíveis recusam o login em `require_change`:** com o Redis das
+  marcas fora do ar, ou um `BreachMarks` próprio que devolve erro, o login com a
+  senha certa responde `503 temporarily_unavailable` (`DEPENDENCY_UNAVAILABLE`
+  no core, retentável), porque a marca pode existir. Em `flag` o login segue. Uma marca que não pôde ser gravada não
+  recusa nada: a descoberta não é registrada nem revoga sessões, e o login
+  seguinte enfileira a consulta de novo.
+- **Kit montado em código:** `AuthKitBuilder::compromised_password` com
+  `require_change` ou `flag`, sem fonte de vazamentos ou fora de um runtime
+  Tokio (as consultas rodam em tarefas dele), para o `build` com `MISCONFIGURED`
+  citando `SDK_AUTH_COMPROMISED_PASSWORD`. Sem chamar o método, o kit sobe com o
+  estágio desligado e avisa no log quando falta o runtime.
+- **Custo do `GET /session`:** com o estágio ligado, cada chamada lê a revisão da
+  senha da conta (uma busca por e-mail no store) e a marca (uma ida ao Redis
+  quando as marcas estão lá), para toda sessão, haja ou não alguém marcado.
+  Conte isso na carga do store e do Redis se o `/session` é consultado com
+  frequência; `SDK_AUTH_COMPROMISED_PASSWORD=off` tira esse custo.
+- **Store próprio:** implemente `AuditStore::append_audit` para que a
+  descoberta entre no audit log e no outbox. Sem ele, a senha é marcada mesmo
+  assim, e o log avisa uma vez por processo que a descoberta não foi
+  registrada. Implemente também `IdentityStore::account_status`: com a senha
+  já marcada como vazada, um store que não responde faz o login falhar com o
+  erro dele, em vez de abrir sessão.
+
 ## `observe.operation` com o modelo da rota
 
 **O que muda.** No BFF TypeScript, o campo `operation` do evento de `observe`

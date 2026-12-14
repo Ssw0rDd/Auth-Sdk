@@ -369,6 +369,8 @@ describe.each(selectedTargets())('%s target', (name) => {
       const email = await verifiedAccount()
       const session = await browser()
       expect((await mutate(session, '/password', { email, password: PASSWORD })).status).toBe(204)
+      // The Rust server looks the sign-in password up in the background: let that finish before counting.
+      await new Promise((done) => setTimeout(done, 1_000))
       const lookups = target.breachLookups?.()
       const reply = await mutate(session, '/password/change', { currentPassword: PASSWORD, newPassword: REFUSED })
       expect([reply.status, reply.json()]).toEqual([400, refusal])
@@ -836,6 +838,131 @@ describe.each(selectedTargets())('%s target with a strict policy and the breach 
     expect((await attempt()).status).toBe(503)
   })
 })
+
+// The password found breached at sign-in (docs/openapi/bff.yaml, `password_change_required`).
+// In 0.10 only the Rust server checks at sign-in: the Node binding has no breach source.
+for (const [title, options] of [
+  ['with the default policy, require_change', {}],
+  ['with the flag policy', { compromisedPassword: 'flag' }],
+] as const) {
+  describe.each(selectedTargets())(`%s target, a breached password at sign-in ${title}`, (name) => {
+    // A debug build hashes slowly, and each case signs in several times.
+    vi.setConfig({ testTimeout: 60_000 })
+    const mailbox = new Mailbox()
+    let target: Target
+
+    beforeAll(async () => {
+      target = await start(name, mailbox, options)
+    })
+    afterAll(async () => {
+      await target?.close()
+    })
+
+    const SKIP = 'sign-in breach check: Rust server only in 0.10'
+    const get = (path: string, headers: Headers = []) => send(target.base, 'GET', `${target.path}${path}`, headers)
+
+    async function browser(): Promise<Browser> {
+      const jar = new CookieJar()
+      const reply = await get('/csrf')
+      jar.absorb(reply)
+      return { jar, csrf: reply.json().csrfToken }
+    }
+    async function mutate(session: Browser, path: string, body: unknown): Promise<Reply> {
+      const reply = await send(
+        target.base,
+        'POST',
+        `${target.path}${path}`,
+        [
+          ['Origin', ORIGIN],
+          ['Sec-Fetch-Site', 'same-origin'],
+          ['Cookie', session.jar.header()],
+          ['X-CSRF-Token', session.csrf],
+          ['Content-Type', 'application/json'],
+        ],
+        JSON.stringify(body),
+      )
+      session.jar.absorb(reply)
+      expectSecure(reply)
+      expectNoTokens(reply)
+      return reply
+    }
+    async function account(password: string): Promise<string> {
+      const email = address()
+      const session = await browser()
+      expect((await mutate(session, '/register', { email, password })).status).toBe(204)
+      const letter = await mailbox.take('email_verification', email)
+      expect((await mutate(session, '/email/verify', { token: letter.token })).status).toBe(204)
+      return email
+    }
+    const signIn = async (email: string, password: string): Promise<[Browser, Reply]> => {
+      const session = await browser()
+      return [session, await mutate(session, '/password', { email, password })]
+    }
+    const flagged = async (session: Browser) => (await get('/session', [['Cookie', session.jar.header()]])).json().user?.passwordChangeRequired === true
+
+    if (options.compromisedPassword === undefined) {
+      it('ends the open sessions, turns the next sign-in into a 403 with a reset mail, and a reset clears it', async (context) => {
+        if (target.signInBreach === undefined) return context.skip(SKIP)
+        const password = 'sign-in breach passphrase 701'
+        const email = await account(password)
+        target.signInBreach.serve(password)
+        // The first sign-in is let through; the check runs after its answer.
+        const [first, opened] = await signIn(email, password)
+        expect(opened.status).toBe(204)
+        let blocked: [Browser, Reply] | undefined
+        await expect.poll(async () => (blocked = await signIn(email, password))[1].status, { timeout: 5_000, interval: 200 }).toBe(403)
+        const [session, reply] = blocked!
+        expect(reply.json()).toEqual({ error: 'password_change_required' })
+        expect(session.jar.values.has('__Host-ska-session')).toBe(false)
+        // The lookup that found the password also ended the sessions the account had open.
+        await expect
+          .poll(async () => (await get('/session', [['Cookie', first.jar.header()]])).json().authenticated, { timeout: 5_000, interval: 200 })
+          .toBe(false)
+        const letter = await mailbox.take('password_reset', email)
+        expect((await signIn(email, `${password} wrong`))[1].status).toBe(401)
+        expect((await mutate(session, '/password/reset/complete', { token: letter.token, newPassword: NEW_PASSWORD })).status).toBe(204)
+        expect((await signIn(email, NEW_PASSWORD))[1].status).toBe(204)
+      })
+    } else {
+      it('lets the next sign-in in, ends no session and marks them passwordChangeRequired', async (context) => {
+        if (target.signInBreach === undefined) return context.skip(SKIP)
+        const password = 'sign-in breach passphrase 702'
+        const email = await account(password)
+        target.signInBreach.serve(password)
+        const [first, opened] = await signIn(email, password)
+        expect(opened.status).toBe(204)
+        let marked: Browser | undefined
+        await expect
+          .poll(async () => {
+            const [session, reply] = await signIn(email, password)
+            marked = session
+            return reply.status === 204 && (await flagged(session))
+          }, { timeout: 5_000, interval: 200 })
+          .toBe(true)
+        expect(await flagged(marked!)).toBe(true)
+        // The flag policy ends no session: the first one is still open, and says so too.
+        const open = await get('/session', [['Cookie', first.jar.header()]])
+        expect([open.json().authenticated, open.json().user?.passwordChangeRequired]).toEqual([true, true])
+      })
+    }
+
+    if (options.compromisedPassword === undefined) {
+      it('does not ask the source again within 30 days of a clean answer, nor on a failed sign-in', async (context) => {
+        if (target.signInBreach === undefined || target.breachLookups === undefined) return context.skip(SKIP)
+        const password = 'sign-in breach passphrase 703'
+        const email = await account(password)
+        const before = target.breachLookups()
+        expect((await signIn(email, password))[1].status).toBe(204)
+        await expect.poll(() => target.breachLookups!(), { timeout: 5_000 }).toBeGreaterThan(before)
+        const asked = target.breachLookups()
+        expect((await signIn(email, password))[1].status).toBe(204)
+        expect((await signIn(email, `${password} wrong`))[1].status).toBe(401)
+        await new Promise((done) => setTimeout(done, 500))
+        expect(target.breachLookups()).toBe(asked)
+      })
+    }
+  })
+}
 
 // A session preset (spec 1 of the session design): aal2 and aal3 sessions end with the
 // browser, whatever the sign-in asks for, so remember-me cannot make the cookie persistent.

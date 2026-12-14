@@ -205,6 +205,14 @@ pub struct NodeAuthOptions {
     /// Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
     /// 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
     pub argon2: Option<NodeArgon2Options>,
+    /// What a correct sign-in does when the account's password is found
+    /// breached. The native service has no breach source, so only `off` is
+    /// accepted: `require_change` and `flag` fail with `MISCONFIGURED`, since
+    /// the sign-in check runs in the Rust server.
+    pub compromised_password: Option<String>,
+    /// Days a sign-in's clean breach mark is trusted before the password is
+    /// looked up again, 1 to 90 (default 30). Only checked here.
+    pub breach_recheck_days: Option<u32>,
 }
 
 /// Asynchronous PostgreSQL composition options for a server-side Node host.
@@ -258,6 +266,14 @@ pub struct NodePostgresAuthOptions {
     /// Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
     /// 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
     pub argon2: Option<NodeArgon2Options>,
+    /// What a correct sign-in does when the account's password is found
+    /// breached. The native service has no breach source, so only `off` is
+    /// accepted: `require_change` and `flag` fail with `MISCONFIGURED`, since
+    /// the sign-in check runs in the Rust server.
+    pub compromised_password: Option<String>,
+    /// Days a sign-in's clean breach mark is trusted before the password is
+    /// looked up again, 1 to 90 (default 30). Only checked here.
+    pub breach_recheck_days: Option<u32>,
 }
 
 /// Rows removed by one `purgeExpired` call.
@@ -684,6 +700,9 @@ pub struct NodeAccessValidation {
     pub step_up_expires_at: Option<String>,
     /// Absolute server-side session expiration.
     pub session_expires_at: String,
+    /// Whether the password must change: the check after a sign-in found it
+    /// breached. Always `false` while the native service has no breach source.
+    pub password_change_required: bool,
 }
 
 /// Secret-free account security capabilities.
@@ -1136,6 +1155,10 @@ impl NodeAuthService {
     /// Opens a migrated SQLite database using a host-provided versioned vault.
     #[napi(constructor)]
     pub fn new(options: NodeAuthOptions) -> Result<Self> {
+        check_login_breach(
+            options.compromised_password.as_deref(),
+            options.breach_recheck_days,
+        )?;
         let store = Arc::new(SqliteAuthStore::open(options.sqlite_path).map_err(node_error)?);
         build_node_service(
             store,
@@ -1198,6 +1221,10 @@ impl NodeAuthService {
                 options.idle_timeout_seconds,
                 options.touch_interval_seconds,
             ],
+        )?;
+        check_login_breach(
+            options.compromised_password.as_deref(),
+            options.breach_recheck_days,
         )?;
         let mut postgres_config = PostgresConfig::new(SecretString::new(options.database_url));
         postgres_config.allow_insecure_localhost =
@@ -2285,24 +2312,29 @@ impl NodeAuthService {
         realm_id: String,
         access_token: String,
     ) -> Result<NodeAccessValidation> {
-        self.auth()
-            .validate_access(parse_realm(&realm_id)?, &SecretString::new(access_token))
+        let realm = parse_realm(&realm_id)?;
+        let validated = self
+            .auth()
+            .validate_access(realm, &SecretString::new(access_token))
             .await
-            .map(|validated| {
-                let assurance = node_session_assurance(&validated.session);
-                NodeAccessValidation {
-                    user_id: validated.user.id.to_string(),
-                    email: validated.user.email.as_str().to_owned(),
-                    email_verified: validated.user.email_verified,
-                    assurance_level: assurance_name(validated.session.assurance().level).to_owned(),
-                    assurance_classification: assurance.classification,
-                    authentication_methods: assurance.methods,
-                    authenticated_at: assurance.authenticated_at,
-                    step_up_expires_at: assurance.step_up_expires_at,
-                    session_expires_at: validated.session.expires_at.to_rfc3339(),
-                }
-            })
-            .map_err(node_error)
+            .map_err(node_error)?;
+        let password_change_required = self
+            .auth()
+            .password_change_required(realm, &validated.user)
+            .await;
+        let assurance = node_session_assurance(&validated.session);
+        Ok(NodeAccessValidation {
+            user_id: validated.user.id.to_string(),
+            email: validated.user.email.as_str().to_owned(),
+            email_verified: validated.user.email_verified,
+            assurance_level: assurance_name(validated.session.assurance().level).to_owned(),
+            assurance_classification: assurance.classification,
+            authentication_methods: assurance.methods,
+            authenticated_at: assurance.authenticated_at,
+            step_up_expires_at: assurance.step_up_expires_at,
+            session_expires_at: validated.session.expires_at.to_rfc3339(),
+            password_change_required,
+        })
     }
 
     /// Returns verified account capabilities without credential material.
@@ -3256,6 +3288,30 @@ fn password_policy(
         policy = policy.with_app_name(&name);
     }
     Ok(policy)
+}
+
+/// Checks `compromisedPassword` and `breachRecheckDays`. The native service
+/// has no breach source, so it looks nothing up after a sign-in: a policy
+/// that asks for that check is refused rather than ignored, and `off` or no
+/// policy passes.
+fn check_login_breach(policy: Option<&str>, recheck_days: Option<u32>) -> Result<()> {
+    match policy {
+        None | Some("off") => {}
+        Some("require_change" | "flag") => {
+            return Err(misconfigured(
+                "the Node binding has no breach source; the sign-in check runs in the Rust server",
+            ));
+        }
+        Some(_) => {
+            return Err(misconfigured(
+                "compromisedPassword must be require_change, flag or off",
+            ));
+        }
+    }
+    if recheck_days.is_some_and(|days| !(1..=90).contains(&days)) {
+        return Err(misconfigured("breachRecheckDays must be 1 to 90"));
+    }
+    Ok(())
 }
 
 fn build_node_service<T>(

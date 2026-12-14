@@ -324,6 +324,11 @@ export interface NodeAccessValidation {
   stepUpExpiresAt?: string
   /** Absolute server-side session expiration. */
   sessionExpiresAt: string
+  /**
+   * Whether the password must change: the check after a sign-in found it
+   * breached. Always `false` while the native service has no breach source.
+   */
+  passwordChangeRequired: boolean
 }
 
 /** Verification or reset material bound to the account address. */
@@ -608,6 +613,18 @@ export interface NodeAuthOptions {
    * 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
    */
   argon2?: NodeArgon2Options
+  /**
+   * What a correct sign-in does when the account's password is found
+   * breached. The native service has no breach source, so only `off` is
+   * accepted: `require_change` and `flag` fail with `MISCONFIGURED`, since
+   * the sign-in check runs in the Rust server.
+   */
+  compromisedPassword?: string
+  /**
+   * Days a sign-in's clean breach mark is trusted before the password is
+   * looked up again, 1 to 90 (default 30). Only checked here.
+   */
+  breachRecheckDays?: number
 }
 
 /** Successful authorization result. */
@@ -958,6 +975,18 @@ export interface NodePostgresAuthOptions {
    * 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
    */
   argon2?: NodeArgon2Options
+  /**
+   * What a correct sign-in does when the account's password is found
+   * breached. The native service has no breach source, so only `off` is
+   * accepted: `require_change` and `flag` fail with `MISCONFIGURED`, since
+   * the sign-in check runs in the Rust server.
+   */
+  compromisedPassword?: string
+  /**
+   * Days a sign-in's clean breach mark is trusted before the password is
+   * looked up again, 1 to 90 (default 30). Only checked here.
+   */
+  breachRecheckDays?: number
 }
 
 /** Non-secret PostgreSQL pool occupancy exposed for readiness and load gates. */

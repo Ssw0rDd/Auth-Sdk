@@ -2959,6 +2959,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "winapi-util",
  "zeroize",
@@ -2998,6 +2999,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "url",
  "zeroize",
 ]
@@ -3065,6 +3067,7 @@ dependencies = [
  "sdk-auth-error",
  "sdk-auth-types",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

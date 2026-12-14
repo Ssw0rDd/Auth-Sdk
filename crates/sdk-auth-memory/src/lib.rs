@@ -2292,6 +2292,11 @@ impl AuditStore for MemoryAuthStore {
         records.truncate(limit as usize);
         Ok(records)
     }
+
+    async fn append_audit(&self, audit: AuditRecord) -> Result<(), AuthError> {
+        self.state.lock().await.record_audit(audit);
+        Ok(())
+    }
 }
 
 #[async_trait]

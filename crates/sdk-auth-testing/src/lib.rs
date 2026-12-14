@@ -81,9 +81,9 @@ pub fn service_url(variable: &str) -> Option<String> {
 
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
 use sdk_auth_core::{
-    AttemptDecision, AttemptKey, AuthConfig, AuthService, ChallengeKind, ClaimEventsRequest, Clock,
-    CreateUser, EventStore, IdentityStore, LeasedEventStore, LoginAttemptPolicy, OneTimeChallenge,
-    RateLimitStore,
+    AttemptDecision, AttemptKey, AuditStore, AuthConfig, AuthService, ChallengeKind,
+    ClaimEventsRequest, Clock, CreateUser, EventStore, IdentityStore, LeasedEventStore,
+    LoginAttemptPolicy, OneTimeChallenge, RateLimitStore,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, OsTokenGenerator, TokenDigest, VaultKey, XChaCha20Vault,
@@ -91,8 +91,8 @@ use sdk_auth_crypto::{
 use sdk_auth_error::AuthError;
 use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_types::{
-    AuthEvent, AuthEventKind, EmailAddress, EventId, OutboxClaimId, RealmId, SecretBytes, User,
-    UserId,
+    AuditRecord, AuthEvent, AuthEventKind, EmailAddress, EventId, OutboxClaimId, RealmId,
+    SecretBytes, User, UserId,
 };
 
 /// Thread-safe clock controlled by a test.
@@ -255,6 +255,88 @@ pub async fn verify_rate_limit_contract(store: &dyn RateLimitStore) -> Result<()
             .await?,
         AttemptDecision::BlockedUntil(_)
     ));
+    Ok(())
+}
+
+/// Verifies [`AuditStore::append_audit`]: a published record is stored with
+/// its outbox event (same id, its metadata as the payload), an unpublished
+/// one alone. Lists the store's pending events, so give it a store no other
+/// test drains.
+pub async fn verify_append_audit_contract<S>(store: &S) -> Result<(), AuthError>
+where
+    S: IdentityStore + AuditStore + EventStore + Send + Sync,
+{
+    let realm_id = RealmId::new();
+    let user_id = UserId::new();
+    let now = instant(500)?;
+    store
+        .create_user(CreateUser {
+            user: User {
+                realm_id,
+                id: user_id,
+                email: EmailAddress::parse(format!(
+                    "audit-{}@example.com",
+                    realm_id.as_uuid().simple()
+                ))?,
+                email_verified: true,
+                created_at: now,
+                updated_at: now,
+            },
+            password_hash: "$argon2id$test-only".to_owned(),
+            challenge: OneTimeChallenge {
+                digest: TokenDigest::from_slice(&[0xA7; 32])?,
+                kind: ChallengeKind::EmailVerification,
+                user_id,
+                expires_at: now + Duration::minutes(5),
+            },
+            event: AuthEvent {
+                id: EventId::new(),
+                realm_id,
+                user_id,
+                kind: AuthEventKind::EmailVerificationRequested,
+                payload: "{}".to_owned(),
+                created_at: now,
+            },
+        })
+        .await?;
+    let compromised = |at| {
+        AuditRecord::succeeded_system_action(
+            realm_id,
+            user_id,
+            AuthEventKind::PasswordCompromised,
+            at,
+        )
+    };
+    let mut published = compromised(now + Duration::seconds(1)).published();
+    r#"{"stage":"login"}"#.clone_into(&mut published.metadata_json);
+    let quiet = compromised(now + Duration::seconds(2));
+    let (published_id, quiet_id) = (published.id.as_uuid(), quiet.id.as_uuid());
+    store.append_audit(published).await?;
+    store.append_audit(quiet).await?;
+
+    let records = store.list_audit_records(realm_id, None, 10).await?;
+    for id in [published_id, quiet_id] {
+        let record = records
+            .iter()
+            .find(|record| record.id.as_uuid() == id)
+            .ok_or_else(AuthError::storage_unavailable)?;
+        assert_eq!(record.kind, AuthEventKind::PasswordCompromised);
+        assert_eq!(record.subject_user_id, Some(user_id));
+    }
+    let events = store.pending_events(100).await?;
+    let event = events
+        .iter()
+        .find(|event| event.id.as_uuid() == published_id)
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(
+        (event.kind, event.user_id, event.payload.as_str()),
+        (
+            AuthEventKind::PasswordCompromised,
+            user_id,
+            r#"{"stage":"login"}"#
+        )
+    );
+    assert!(events.iter().all(|event| event.id.as_uuid() != quiet_id));
     Ok(())
 }
 

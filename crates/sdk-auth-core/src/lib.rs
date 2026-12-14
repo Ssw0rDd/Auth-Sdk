@@ -5,6 +5,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod blocking;
+mod breach;
 mod config;
 mod export;
 mod facades;
@@ -18,6 +19,10 @@ mod sdk;
 mod service;
 mod webauthn;
 
+pub use breach::{
+    BreachMetrics, COMPROMISED_MARK_DAYS, CompromisedPasswordPolicy, LOGIN_BREACH_QUEUE,
+    LoginBreachCheck, LoginBreachWorker, MEMORY_BREACH_MARKS, MemoryBreachMarks,
+};
 pub use config::{
     AuthConfig, EmailOtpMode, LoginAttemptPolicy, SessionOverrides, SessionPreset, SessionTimes,
 };
@@ -63,21 +68,22 @@ pub use ports::BREACH_LOOKUPS_IN_FLIGHT;
 pub use ports::BREACH_LOOKUPS_PER_HOLDER;
 pub use ports::{
     AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuditStore, AuthFlowMutation,
-    AuthFlowStore, AuthStore, BreachCheckCounts, BreachCheckMode, BreachUnavailable,
-    ChallengeStore, ChangePassword, ClaimEventsRequest, ClaimedEvent, Clock, CompleteEmailChange,
-    CompleteEmailOtp, CompleteMfaLogin, CreateSession, CreateTrustedDevice, CreateUser,
-    DeleteAccount, DisableAccount, EmailChangeChallenge, EmailChangeKind, EmailChangeOutcome,
-    EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore, EnableAccount, EventStore,
-    FlowBoundMfaCompletion, FlowBoundPasswordChallenge, FlowBoundPasswordLogin, FlowReceiptGrant,
-    FlowReceiptOperation, IdentityStore, LeasedEventStore, MAX_CLOCK_SKEW, MfaChallengeLookup,
-    MfaCompletionOutcome, MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow,
-    OneTimeChallenge, OneTimeOutcome, PasswordBreachChecker, PasswordLoginCommit,
-    PasswordLoginGrant, PasswordLoginGuard, PendingTotpEnrollment, PurgeExpired, PurgeReport,
-    RateLimitStore, RefreshRotation, RehashPassword, RotateRefresh, RotateTrustedLogin,
-    SessionCheck, SessionStore, SetInitialPassword, StoredEmailOtpChallenge, StoredFlowReceipt,
-    StoredMfaLoginChallenge, StoredPasswordUser, StoredTotpFactor, StoredUser, SystemClock,
-    TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore, VerifiedManagementProof,
-    VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
+    AuthFlowStore, AuthStore, BreachCheckCounts, BreachCheckMode, BreachMark, BreachMarkKey,
+    BreachMarks, BreachUnavailable, ChallengeStore, ChangePassword, ClaimEventsRequest,
+    ClaimedEvent, Clock, CompleteEmailChange, CompleteEmailOtp, CompleteMfaLogin, CreateSession,
+    CreateTrustedDevice, CreateUser, DeleteAccount, DisableAccount, EmailChangeChallenge,
+    EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore,
+    EnableAccount, EventStore, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
+    FlowBoundPasswordLogin, FlowReceiptGrant, FlowReceiptOperation, IdentityStore,
+    LeasedEventStore, MAX_CLOCK_SKEW, MfaChallengeLookup, MfaCompletionOutcome,
+    MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge,
+    OneTimeOutcome, PasswordBreachChecker, PasswordLoginCommit, PasswordLoginGrant,
+    PasswordLoginGuard, PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore,
+    RefreshRotation, RehashPassword, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
+    SetInitialPassword, StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge,
+    StoredPasswordUser, StoredTotpFactor, StoredUser, SystemClock, TrustedLoginOutcome,
+    UnitOfWorkCapabilities, UnitOfWorkStore, VerifiedManagementProof, VerifiedMfaProof,
+    refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 pub use sdk::{SdkAuth, SdkAuthBuilder, SdkStore};
 pub use sdk_auth_crypto::{BlockingExecutor, BlockingFuture, BlockingJob};

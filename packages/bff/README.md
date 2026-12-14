@@ -67,6 +67,9 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
   `SDK_AUTH_SESSION_*` times go to the native service, which checks them per
   preset. With `aal2` or `aal3`, a remember-me box changes nothing: the session
   ends with the browser. Leave it out of the page.
+  `SDK_AUTH_COMPROMISED_PASSWORD` is `off` here: the Node binding has no breach
+  source, so `require_change` and `flag` stop the start (the sign-in check runs in
+  `sdk-auth-server`).
   `SDK_AUTH_CLEAR_SITE_DATA` is `storage` (the default), `cookies` and `cache`
   separated by commas, or `off`; `*` and anything else stops the start.
 - `SDK_AUTH_EMAIL_OTP_KEY_B64` turns on sign-in by email code and needs the

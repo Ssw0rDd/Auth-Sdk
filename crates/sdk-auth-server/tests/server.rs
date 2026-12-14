@@ -2,7 +2,9 @@
 //! talk raw HTTP/1.1 to them, as a reverse proxy would.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +14,7 @@ use sdk_auth_server::config::ServerConfig;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 const ORIGIN: &str = "https://app.example";
 const KEY_A: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -365,6 +368,9 @@ async fn a_sign_up_password_must_not_be_the_service_name() -> Result<(), AuthErr
 /// The upper-case SHA-1 of `BREACHED` is `208B2` followed by this suffix.
 const BREACHED: &str = "Breached-Canary-2026!";
 const BREACHED_SUFFIX: &str = "9B63082481921FAF28765DC06799FDDCBAF";
+/// Clean until the stand-in lists it; its SHA-1 is `A4974` and this suffix.
+const LISTED_LATER: &str = "Unlisted harbor lantern 58";
+const LISTED_LATER_SUFFIX: &str = "17AC0A43FE22A1E344BF3DE53076EF66FFC";
 
 type Lookups = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
@@ -372,6 +378,12 @@ type Lookups = Arc<Mutex<Vec<(String, Option<String>)>>>;
 /// answered with `BREACHED`'s suffix (count 3) and one padding line, and its
 /// request line and `Add-Padding` header are kept.
 async fn breach_stub() -> Result<(SocketAddr, Lookups), AuthError> {
+    breach_stub_listing(Arc::new(AtomicBool::new(false))).await
+}
+
+/// [`breach_stub`], also listing `LISTED_LATER` (count 7) while `later` is
+/// on.
+async fn breach_stub_listing(later: Arc<AtomicBool>) -> Result<(SocketAddr, Lookups), AuthError> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|_| broken("stub bind"))?;
@@ -398,7 +410,11 @@ async fn breach_stub() -> Result<(SocketAddr, Lookups), AuthError> {
             if let Ok(mut seen) = seen.lock() {
                 seen.push((request, padding));
             }
-            let body = format!("{BREACHED_SUFFIX}:3\r\n0018A45C4D1DEF81644B54AB7F969B88D65:0\r\n");
+            let mut body =
+                format!("{BREACHED_SUFFIX}:3\r\n0018A45C4D1DEF81644B54AB7F969B88D65:0\r\n");
+            if later.load(Ordering::SeqCst) {
+                body.push_str(&format!("{LISTED_LATER_SUFFIX}:7\r\n"));
+            }
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -548,4 +564,234 @@ async fn startup_fails_before_binding_when_the_store_is_missing() -> Result<(), 
         Some(sdk_auth::ErrorCode::Misconfigured)
     );
     Ok(())
+}
+
+type Mail = Arc<Mutex<Vec<Value>>>;
+
+/// A loopback webhook receiver: answers `204` and keeps each JSON body.
+async fn mailbox() -> Result<(String, Mail), AuthError> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| broken("mailbox bind"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|_| broken("mailbox address"))?;
+    let mail: Mail = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&mail);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => raw.extend_from_slice(chunk.get(..read).unwrap_or_default()),
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = head
+                    .split("\r\n")
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    if let (Ok(value), Ok(mut kept)) =
+                        (serde_json::from_str::<Value>(body), kept.lock())
+                    {
+                        kept.push(value);
+                    }
+                    break;
+                }
+            }
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    Ok((format!("http://{address}/hooks/auth"), mail))
+}
+
+/// The token of the first `kind` message the mailbox got, within 5 s.
+async fn token_of(mail: &Mail, kind: &str) -> Result<String, AuthError> {
+    for _ in 0..100 {
+        let found = mail.lock().ok().and_then(|mail| {
+            mail.iter()
+                .find(|message| message["type"] == kind)
+                .and_then(|message| message["token"].as_str().map(str::to_owned))
+        });
+        if let Some(token) = found {
+            return Ok(token);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(broken("no message"))
+}
+
+/// A `POST` with a fresh CSRF pair.
+async fn post(public: SocketAddr, path: &str, body: &Value) -> Result<Reply, AuthError> {
+    let csrf = call(public, "GET", "/auth/csrf", &[], "").await?;
+    let token = csrf.json()["csrfToken"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| broken("csrf token"))?;
+    let cookie = csrf
+        .header("set-cookie")
+        .and_then(|cookie| cookie.split(';').next())
+        .map(str::to_owned)
+        .ok_or_else(|| broken("csrf cookie"))?;
+    call(
+        public,
+        "POST",
+        path,
+        &[
+            ("Origin", ORIGIN),
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", &token),
+            ("Content-Type", "application/json"),
+        ],
+        &body.to_string(),
+    )
+    .await
+}
+
+/// A password found breached after a correct sign-in: the lookup runs off
+/// the sign-in path, and the next correct sign-in answers `403
+/// password_change_required` with no session and sends a reset link. The
+/// source is asked once at sign-up and once after the sign-in, no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_found_breached_after_a_sign_in_needs_a_reset() -> Result<(), AuthError> {
+    let later = Arc::new(AtomicBool::new(false));
+    let (stub, seen) = breach_stub_listing(Arc::clone(&later)).await?;
+    let (hook, mail) = mailbox().await?;
+    let url = format!("http://{stub}/range/");
+    let (server, stop) = running(&[
+        ("SDK_AUTH_DELIVERY_WEBHOOK_URL", hook.as_str()),
+        (
+            "SDK_AUTH_DELIVERY_WEBHOOK_SECRET",
+            "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+        ("SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST", "1"),
+        ("SDK_AUTH_ADMIN_ADDR", "off"),
+        ("SDK_AUTH_BREACH_CHECK", "api"),
+        ("SDK_AUTH_BREACH_CHECK_URL", url.as_str()),
+        ("SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST", "1"),
+    ])
+    .await?;
+    let public = server.public;
+    let created = sign_up(public, LISTED_LATER).await?;
+    assert_eq!(created.status, 204, "{}", created.body);
+    let token = token_of(&mail, "email_verification").await?;
+    let verified = post(
+        public,
+        "/auth/email/verify",
+        &serde_json::json!({ "token": token }),
+    )
+    .await?;
+    assert_eq!(verified.status, 204, "{}", verified.body);
+    later.store(true, Ordering::SeqCst);
+
+    let credentials =
+        serde_json::json!({ "email": "pat.reis@example.com", "password": LISTED_LATER });
+    let first = post(public, "/auth/password", &credentials).await?;
+    assert_eq!(first.status, 204, "{}", first.body);
+    let mut refused = None;
+    for _ in 0..40 {
+        let reply = post(public, "/auth/password", &credentials).await?;
+        if reply.status == 403 {
+            refused = Some(reply);
+            break;
+        }
+        assert_eq!(reply.status, 204, "{}", reply.body);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let refused = refused.ok_or_else(|| broken("never refused"))?;
+    assert_eq!(refused.body, r#"{"error":"password_change_required"}"#);
+    assert!(refused.header("set-cookie").is_none());
+    token_of(&mail, "password_reset").await?;
+    assert_eq!(lookups(&seen).len(), 2, "{:?}", lookups(&seen));
+    let _ = stop.send(());
+    server.wait().await
+}
+
+/// What the server logs.
+#[derive(Clone, Default)]
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("log sink poisoned"))?
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink {
+    fn count(&self, text: &str) -> usize {
+        self.0.lock().map_or(0, |logged| {
+            String::from_utf8_lossy(&logged).matches(text).count()
+        })
+    }
+}
+
+/// `require_change` sends a reset link; with no delivery webhook the server
+/// falls back to `flag` and says so once at startup. A policy other than
+/// `off` with the breach check off stops the start.
+#[tokio::test(flavor = "current_thread")]
+async fn without_a_webhook_require_change_falls_back_to_flag() -> Result<(), AuthError> {
+    const FALLBACK: &str = "SDK_AUTH_COMPROMISED_PASSWORD falls back to flag";
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let _logging = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .without_time()
+        .finish()
+        .set_default();
+    let (stub, _) = breach_stub().await?;
+    let url = format!("http://{stub}/range/");
+    let source = [
+        ("SDK_AUTH_ADMIN_ADDR", "off"),
+        ("SDK_AUTH_BREACH_CHECK", "api"),
+        ("SDK_AUTH_BREACH_CHECK_URL", url.as_str()),
+        ("SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST", "1"),
+    ];
+    for (policy, warned) in [(None, 1), (Some("require_change"), 2), (Some("flag"), 2)] {
+        let mut extra = source.to_vec();
+        extra.extend(policy.map(|policy| ("SDK_AUTH_COMPROMISED_PASSWORD", policy)));
+        let (server, stop) = running(&extra).await?;
+        assert_eq!(sink.count(FALLBACK), warned, "{policy:?}");
+        let _ = stop.send(());
+        server.wait().await?;
+    }
+    let mut extra = DELIVERY.to_vec();
+    extra.extend(source);
+    let (server, stop) = running(&extra).await?;
+    assert_eq!(sink.count(FALLBACK), 2, "with a webhook");
+    let _ = stop.send(());
+    server.wait().await?;
+
+    // The breach check is off in `env`.
+    for policy in ["require_change", "flag"] {
+        let refused = running(&[("SDK_AUTH_COMPROMISED_PASSWORD", policy)]).await;
+        assert_eq!(
+            refused.err().map(|error| error.code()),
+            Some(sdk_auth::ErrorCode::Misconfigured),
+            "{policy}"
+        );
+    }
+    let (server, stop) = running(&[("SDK_AUTH_COMPROMISED_PASSWORD", "off")]).await?;
+    assert_eq!(sink.count(FALLBACK), 2);
+    let _ = stop.send(());
+    server.wait().await
 }

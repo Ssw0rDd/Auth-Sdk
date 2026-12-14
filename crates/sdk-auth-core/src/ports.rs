@@ -1654,6 +1654,23 @@ pub trait ChallengeStore: Send + Sync {
     ) -> Result<Option<UserId>, AuthError>;
 }
 
+/// The refusal of [`AuditStore::append_audit`]'s default: a store that
+/// writes audit records only inside the request that caused them.
+const APPEND_AUDIT_UNSUPPORTED: &str = "the store does not append audit records on their own";
+
+pub(crate) const fn append_audit_unsupported() -> AuthError {
+    AuthError::new(
+        sdk_auth_error::ErrorCode::Misconfigured,
+        APPEND_AUDIT_UNSUPPORTED,
+        false,
+    )
+}
+
+/// Whether `error` is [`AuditStore::append_audit`]'s default refusal.
+pub(crate) fn is_append_audit_unsupported(error: &AuthError) -> bool {
+    *error == append_audit_unsupported()
+}
+
 /// Why a breach source gave no answer. The SDK logs the reason with the
 /// outage warning; it names no host, URL or underlying error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1758,6 +1775,51 @@ pub struct BreachCheckCounts {
     /// holder past [`BREACH_LOOKUPS_PER_HOLDER`] is rate limited instead, and
     /// not counted here.
     pub busy: u64,
+}
+
+/// What a breach lookup said about an account's password after a correct
+/// sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreachMark {
+    /// The source does not report the password.
+    Clean,
+    /// The source reports the password: it must be replaced.
+    Compromised,
+}
+
+/// The password a [`BreachMark`] is about: one account's password at one
+/// revision. A new password (set, change, reset) has a new revision, so its
+/// marks start empty; a rehash keeps the revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BreachMarkKey {
+    /// Realm of the account.
+    pub realm_id: RealmId,
+    /// The account.
+    pub user_id: UserId,
+    /// [`StoredPasswordUser::revision`] of the password that was looked up.
+    pub revision: u64,
+}
+
+/// Where the login stage keeps what it learned about each password, so a
+/// password is looked up once per revision and recheck period, not at every
+/// sign-in. Never holds a password or a hash.
+#[async_trait]
+pub trait BreachMarks: Send + Sync {
+    /// The mark of `key`, if one is kept and has not expired at `now`.
+    async fn get(
+        &self,
+        key: BreachMarkKey,
+        now: DateTime<Utc>,
+    ) -> Result<Option<BreachMark>, AuthError>;
+
+    /// Keeps `mark` for `key` until `now + ttl`.
+    async fn put(
+        &self,
+        key: BreachMarkKey,
+        mark: BreachMark,
+        now: DateTime<Utc>,
+        ttl: Duration,
+    ) -> Result<(), AuthError>;
 }
 
 /// Authentication attempt throttling operations.
@@ -1926,6 +1988,16 @@ pub trait AuditStore: Send + Sync {
         _limit: u32,
     ) -> Result<Vec<AuditRecord>, AuthError> {
         Err(AuthError::storage_unavailable())
+    }
+
+    /// Writes one record and, for a [published](AuditRecord::published) one,
+    /// its outbox event, in one transaction of its own. For what the SDK
+    /// learns after the request that caused it, such as a breached password
+    /// found after a sign-in. A store without it refuses with
+    /// `MISCONFIGURED`, and the SDK only logs, once per process, that such
+    /// findings go unrecorded.
+    async fn append_audit(&self, _audit: AuditRecord) -> Result<(), AuthError> {
+        Err(append_audit_unsupported())
     }
 }
 

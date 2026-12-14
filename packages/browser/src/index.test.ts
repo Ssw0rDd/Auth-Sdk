@@ -282,6 +282,36 @@ describe('BrowserAuthClient', () => {
     )
   })
 
+  it('exposes passwordChangeRequired only when it is true, and refuses any other value', async () => {
+    const read = (flag: unknown) => new BrowserAuthClient({
+      baseUrl: 'https://app.example.com/auth',
+      fetch: vi.fn(async () => json({
+        authenticated: true,
+        user: {
+          userId: 'user-42', email: 'owner@example.com', assuranceLevel: 'aal1', expiresAt: '2026-08-08T20:00:00Z',
+          ...(flag === undefined ? {} : { passwordChangeRequired: flag }),
+        },
+      })),
+    }).session()
+    expect(await read(true)).toMatchObject({ user: { passwordChangeRequired: true } })
+    expect(JSON.stringify(await read(undefined))).not.toContain('passwordChangeRequired')
+    for (const bad of [false, 'yes', 1]) {
+      await expect(read(bad)).rejects.toEqual(new BrowserAuthError(502, 'invalid_response'))
+    }
+  })
+
+  it('names a breached password at sign-in with its own code', async () => {
+    const client = new BrowserAuthClient({
+      baseUrl: 'https://app.example.com/auth',
+      fetch: vi.fn(async (input: RequestInfo | URL) =>
+        String(input).endsWith('/csrf') ? json({ csrfToken }) : json({ error: 'password_change_required' }, 403)),
+    })
+    await expect(client.password({ email: 'owner@example.com', password: 'secret' })).rejects.toEqual(
+      new BrowserAuthError(403, 'password_change_required'),
+    )
+    await expect(client.session()).rejects.toEqual(new BrowserAuthError(403, 'password_change_required'))
+  })
+
   it('uses a stable safe error shape', async () => {
     const client = new BrowserAuthClient({
       baseUrl: 'https://app.example.com/auth',

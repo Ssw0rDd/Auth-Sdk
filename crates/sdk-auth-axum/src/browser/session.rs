@@ -69,6 +69,12 @@ struct PublicUser {
     assurance_level: &'static str,
     assurance: PublicAssurance,
     expires_at: String,
+    /// Only on `GET /session`, and only when true: the account's password
+    /// is known to be breached and must be replaced.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    password_change_required: bool,
+    #[serde(skip)]
+    account: User,
 }
 
 #[derive(Serialize)]
@@ -122,6 +128,8 @@ fn public_user(user: &User, session: &Session) -> PublicUser {
             step_up_expires_at: assurance.step_up_expires_at.map(|time| time.to_rfc3339()),
         },
         expires_at: session.expires_at.to_rfc3339(),
+        password_change_required: false,
+        account: user.clone(),
     }
 }
 
@@ -192,13 +200,20 @@ pub(super) async fn current(Extract(state): Extract<Shared>, headers: HeaderMap)
         return json(StatusCode::OK, &anonymous);
     };
     match inspect(&state, &id).await {
-        Ok(Some(user)) => json(
-            StatusCode::OK,
-            &SessionView {
-                authenticated: true,
-                user: Some(user),
-            },
-        ),
+        Ok(Some(mut user)) => {
+            user.password_change_required = state
+                .kit
+                .authentication()
+                .password_change_required(state.config.realm_id, &user.account)
+                .await;
+            json(
+                StatusCode::OK,
+                &SessionView {
+                    authenticated: true,
+                    user: Some(user),
+                },
+            )
+        }
         // Missing, expired, revoked, or sealed with a key no longer held: the
         // cookie leaves, so the browser is not stuck retrying.
         Ok(None) => {

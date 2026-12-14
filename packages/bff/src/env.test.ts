@@ -127,6 +127,42 @@ describe('createSdkAuthFromEnv', () => {
     })
   })
 
+  describe('a breached password at sign-in', () => {
+    it('passes off and the recheck days to the native service', async () => {
+      const set = fakeNative()
+      await createSdkAuthFromEnv({ ...base, SDK_AUTH_COMPROMISED_PASSWORD: 'off', SDK_AUTH_BREACH_RECHECK_DAYS: '7' }, { native: set.native })
+      expect(set.calls[0]?.options).toMatchObject({ compromisedPassword: 'off', breachRecheckDays: 7 })
+      const none = fakeNative()
+      await createSdkAuthFromEnv(base, { native: none.native })
+      expect(none.calls[0]?.options.compromisedPassword).toBeUndefined()
+    })
+
+    it.each([['1', 1], ['90', 90]])('accepts the ends of the recheck range (%s)', async (value, days) => {
+      const { native, calls } = fakeNative()
+      await createSdkAuthFromEnv({ ...base, SDK_AUTH_BREACH_RECHECK_DAYS: value }, { native })
+      expect(calls[0]?.options).toMatchObject({ breachRecheckDays: days })
+    })
+
+    it.each(['require_change', 'flag'])('refuses %s before the native service: the Node binding has no breach source', async (value) => {
+      const { native, calls } = fakeNative()
+      const error = await createSdkAuthFromEnv({ ...base, SDK_AUTH_COMPROMISED_PASSWORD: value }, { native }).catch((e: unknown) => e)
+      expect(error).toMatchObject({ name: 'MisconfiguredError', variable: 'SDK_AUTH_COMPROMISED_PASSWORD' })
+      expect(String((error as Error).message)).toMatch(/no breach source.*sdk-auth-server/u)
+      expect(calls).toEqual([])
+    })
+
+    it.each([
+      ['SDK_AUTH_COMPROMISED_PASSWORD', 'Flag'],
+      ['SDK_AUTH_COMPROMISED_PASSWORD', 'block'],
+      ['SDK_AUTH_BREACH_RECHECK_DAYS', '0'],
+      ['SDK_AUTH_BREACH_RECHECK_DAYS', '91'],
+      ['SDK_AUTH_BREACH_RECHECK_DAYS', 'thirty'],
+    ])('refuses %s=%s', async (name, value) => {
+      await expect(createSdkAuthFromEnv({ ...base, [name]: value }, { native: fakeNative().native }))
+        .rejects.toMatchObject({ name: 'MisconfiguredError', variable: name })
+    })
+  })
+
   describe('session preset', () => {
     const times = {
       SDK_AUTH_SESSION_ACCESS_TTL_SECONDS: '300',
@@ -209,6 +245,8 @@ describe('createSdkAuthFromEnv', () => {
   })
 
   it.each([
+    ['MISCONFIGURED:compromisedPassword is not available without a breach source', 'SDK_AUTH_COMPROMISED_PASSWORD'],
+    ['MISCONFIGURED:breachRecheckDays must be 1 to 90', 'SDK_AUTH_BREACH_RECHECK_DAYS'],
     ['MISCONFIGURED:sessionPreset must be aal1, aal2, aal3 or custom', 'SDK_AUTH_SESSION_PRESET'],
     ['MISCONFIGURED:SDK_AUTH_SESSION_TTL_SECONDS is outside the range of the preset', 'SDK_AUTH_SESSION_TTL_SECONDS'],
   ])('names the variable when the native service refuses with "%s"', async (message, variable) => {

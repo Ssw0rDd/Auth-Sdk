@@ -22,7 +22,11 @@ use super::{
 use crate::delivery::{Delivery, DeliveryKind, OutboundMessage, dispatch};
 use crate::response::{breach_unavailable, busy, empty, problem, rate_limited};
 
-fn send(delivery: &Arc<dyn Delivery>, kind: DeliveryKind, challenge: &ChallengeDispatch) {
+pub(super) fn send(
+    delivery: &Arc<dyn Delivery>,
+    kind: DeliveryKind,
+    challenge: &ChallengeDispatch,
+) {
     dispatch(
         delivery,
         OutboundMessage {

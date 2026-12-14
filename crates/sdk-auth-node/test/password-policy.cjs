@@ -34,6 +34,32 @@ async function exercise(database) {
       (error) => /^MISCONFIGURED:passwordContextWords/.test(error.message) && !error.message.includes('zq'),
     );
   }
+  // The check after a sign-in runs in the Rust server: the binding has no
+  // breach source, so it refuses a policy that asks for it, and accepts
+  // `off`. Names are case-sensitive and the days 1 to 90.
+  for (const extra of [{ compromisedPassword: 'on' }, { compromisedPassword: 'FLAG' }]) {
+    assert.throws(
+      () => new NodeAuthService({ ...options, ...extra }),
+      (error) => error.message === 'MISCONFIGURED:compromisedPassword must be require_change, flag or off',
+    );
+  }
+  for (const compromisedPassword of ['require_change', 'flag']) {
+    assert.throws(
+      () => new NodeAuthService({ ...options, compromisedPassword }),
+      (error) =>
+        error.message ===
+        'MISCONFIGURED:the Node binding has no breach source; the sign-in check runs in the Rust server',
+    );
+  }
+  for (const breachRecheckDays of [0, 91]) {
+    assert.throws(
+      () => new NodeAuthService({ ...options, breachRecheckDays }),
+      (error) => error.message === 'MISCONFIGURED:breachRecheckDays must be 1 to 90',
+    );
+  }
+  for (const extra of [{ compromisedPassword: 'off', breachRecheckDays: 1 }, { breachRecheckDays: 90 }]) {
+    await new NodeAuthService({ ...options, ...extra }).close();
+  }
 
   const realm = randomUUID();
   const email = 'maria.silva@example.com';
@@ -86,6 +112,8 @@ async function exercise(database) {
     await service.resetPassword(realm, reset.token, 'Another-Strong-Pass-77');
     const login = await service.login(realm, email, 'Another-Strong-Pass-77', false);
     assert.equal(login.kind, 'authenticated');
+    const access = await service.inspectAccess(realm, login.authentication.accessToken);
+    assert.equal(access.passwordChangeRequired, false);
   } finally {
     await service.close();
   }

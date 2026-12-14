@@ -15,6 +15,19 @@ export class AuthenticationRejectedError extends Error {
 }
 
 /**
+ * The password was right but is known to be breached (`PASSWORD_CHANGE_REQUIRED`).
+ * The BFF answers `403 password_change_required` with no session and sends a
+ * reset link through the reset path. Still an AuthenticationRejectedError, so a
+ * route that does not know it answers `401` as before.
+ */
+export class PasswordChangeRequiredError extends AuthenticationRejectedError {
+  constructor() {
+    super()
+    this.name = 'PasswordChangeRequiredError'
+  }
+}
+
+/**
  * Input the backend refused before looking up any account, such as a password
  * that fails the realm policy. It is safe to report as `400 invalid_request`
  * because it reveals nothing about which accounts exist. It extends

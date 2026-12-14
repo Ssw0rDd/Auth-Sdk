@@ -31,6 +31,7 @@ import {
   AccountConstraintError,
   AuthenticationRejectedError,
   InvalidInputError,
+  PasswordChangeRequiredError,
   RateLimitedError,
   ServiceBusyError,
 } from './errors.js'
@@ -483,6 +484,8 @@ export interface NodeAuthServiceLike {
     userId: string
     email: string
     emailVerified?: boolean
+    /** Present when the password was found breached after a sign-in (policy `flag`). */
+    passwordChangeRequired?: boolean
     assuranceLevel: string
     assuranceClassification?: string
     authenticationMethods?: string[]
@@ -634,6 +637,7 @@ export function createNodeAuthBackend(options: NodeAuthBackendOptions): AuthBack
             userId: inspected.userId,
             email: inspected.email,
             ...(inspected.emailVerified === undefined ? {} : { emailVerified: inspected.emailVerified }),
+            ...(inspected.passwordChangeRequired === true ? { passwordChangeRequired: true as const } : {}),
             assuranceLevel: parseAssurance(inspected.assuranceLevel),
             ...nativeAssurance(inspected),
             expiresAt: inspected.sessionExpiresAt,
@@ -821,6 +825,7 @@ async function translateNativeError<T>(operation: () => Promise<T>): Promise<T> 
     }
     // Still an AuthenticationRejectedError, so existing handlers are unchanged;
     // registration and reset can tell a policy rejection apart from a refusal.
+    if (code === 'PASSWORD_CHANGE_REQUIRED') throw new PasswordChangeRequiredError()
     if (code === 'INVALID_INPUT') throw new InvalidInputError(passwordReason(error))
     if (code === 'RATE_LIMITED') throw new RateLimitedError()
     // Busy, not broken: the hashing queue or the connection pool is full.

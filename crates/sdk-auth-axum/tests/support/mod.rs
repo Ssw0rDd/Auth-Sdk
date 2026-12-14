@@ -17,7 +17,10 @@ use http_body_util::BodyExt;
 use sdk_auth::chrono::{DateTime, Utc};
 use sdk_auth::crypto::VaultKey;
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
-use sdk_auth::{AuthConfig, AuthError, AuthKit, LoginOutcome, LoginRequest, RegisterRequest};
+use sdk_auth::{
+    AuthConfig, AuthError, AuthKit, BreachCheckMode, CompromisedPasswordPolicy, LoginOutcome,
+    LoginRequest, PasswordBreachChecker, RegisterRequest,
+};
 use sdk_auth_axum::{
     AtomicBlobStore, BffKeys, BrowserConfig, Delivery, DeliveryKind, Lease, MemoryBlobStore,
     OutboundMessage, browser,
@@ -158,6 +161,9 @@ pub struct Setup {
     pub store: Option<Arc<dyn AtomicBlobStore>>,
     pub auth: fn(&mut AuthConfig),
     pub browser: fn(BrowserConfig) -> Result<BrowserConfig, AuthError>,
+    /// A breach source, in `api` mode, and the sign-in policy; none by
+    /// default.
+    pub breach: Option<(Arc<dyn PasswordBreachChecker>, CompromisedPasswordPolicy)>,
 }
 
 impl Default for Setup {
@@ -170,6 +176,7 @@ impl Default for Setup {
             store: None,
             auth: |_| {},
             browser: |config| Ok(config.generic_response_floor(Duration::ZERO)),
+            breach: None,
         }
     }
 }
@@ -190,15 +197,17 @@ pub async fn harness() -> TestResult<Harness> {
 
 pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
     let adjust = setup.auth;
-    let kit = Arc::new(
-        AuthKit::builder()
-            .breach_check_off()
-            .ephemeral_dev_keys()
-            .store(sdk_auth::storage::memory())
-            .configure(adjust)
-            .build()
-            .await?,
-    );
+    let builder = AuthKit::builder()
+        .ephemeral_dev_keys()
+        .store(sdk_auth::storage::memory())
+        .configure(adjust);
+    let builder = match setup.breach {
+        Some((source, policy)) => builder
+            .breach_check(source, BreachCheckMode::Api)
+            .compromised_password(policy),
+        None => builder.breach_check_off(),
+    };
+    let kit = Arc::new(builder.build().await?);
     let realm = RealmId::new();
     let (sender, receiver) = mpsc::unbounded_channel();
     let config = if setup.loopback {

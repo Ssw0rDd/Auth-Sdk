@@ -21,6 +21,7 @@ const SPECIFIC_CODES: ReadonlySet<string> = new Set([
   'rate_limited',
   'human_verification_required',
   'password_compromised',
+  'password_change_required',
   'temporarily_unavailable',
 ])
 

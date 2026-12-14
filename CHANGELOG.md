@@ -12,6 +12,21 @@ each one below has upgrade steps in
 
 ### Breaking
 
+- Rust: where the breach check is on, a correct password sign-in also looks the
+  account's password up, off the sign-in path, once per password and 30 days
+  while it is clean; a breached one stays marked until the password changes.
+  A password found breached blocks the next correct sign-in with
+  `403 password_change_required` and no session, a reset link goes out through
+  the reset path, and the sessions the account has open when the lookup finds
+  it are revoked: `SDK_AUTH_COMPROMISED_PASSWORD=require_change`, the default.
+  A session that a second factor completes after the lookup answered is not
+  revoked; the next sign-in is refused. Marks that cannot be read fail a
+  sign-in with the retryable `503 temporarily_unavailable` under `require_change`.
+  `flag` lets the sign-in go on and `/session` says `passwordChangeRequired`;
+  `off` keeps the 0.9 sign-in. `sdk-auth-server` without
+  `SDK_AUTH_DELIVERY_WEBHOOK_URL` falls back to `flag`, with a warning. Redis
+  marks (the `pwmark` keys) need `maxmemory-policy noeviction`: a lost mark
+  gives that account one more sign-in with a session.
 - Sessions end after 72 hours without use by default. `AuthConfig::default()`
   now sets `session_idle_timeout` to 72 h (it was off) and a new field,
   `session_preset` (`Aal1`, `Aal2`, `Aal3` or `Custom`, default `Aal1`), judges
@@ -97,6 +112,86 @@ each one below has upgrade steps in
 
 ### Added
 
+- `@sdk-auth/bff` and `@sdk-auth/browser`: a password found breached after a
+  sign-in. When the backend answers `PASSWORD_CHANGE_REQUIRED` (the Rust server
+  or a backend of your own; the Node binding has no breach source in 0.10), it
+  becomes `PasswordChangeRequiredError` (still an `AuthenticationRejectedError`,
+  so a route that does not know it answers 401), and `POST /password` answers
+  `403 password_change_required` with no session cookie, sending a reset link
+  through the reset path when the host delivers mail. `/session` carries
+  `user.passwordChangeRequired: true` only when true. The browser client has the
+  `password_change_required` code and the `BrowserUser` field.
+  `createSdkAuthFromEnv` refuses `SDK_AUTH_COMPROMISED_PASSWORD=require_change` or
+  `flag` at start (`MisconfiguredError`, the Node binding has no breach source;
+  `off` or unset passes), and a native refusal of `SDK_AUTH_BREACH_RECHECK_DAYS`
+  or a `SDK_AUTH_SESSION_*` variable is a `MisconfiguredError` naming that variable.
+  `@sdk-auth/ui` shows its own text (en and pt-BR) for the code.
+- Rust core: the breach check after a sign-in.
+  - `LoginBreachCheck` (`AuthServiceBuilder::login_breach_check`) with
+    `CompromisedPasswordPolicy` (`RequireChange`, `Flag`, `Off`). A correct
+    password queues the account's password for a lookup that runs off the
+    sign-in path, once per password revision and recheck period
+    (`recheck_after`, 1 to 90 days, default 30); a new password has a new
+    revision. A breached one is marked for `COMPROMISED_MARK_DAYS` (400) and
+    not looked up again, so only a new password ends it, and recorded as
+    `AuthEventKind::PasswordCompromised`, with `{"stage":"login"}`, in the
+    audit log and the outbox. Under `RequireChange` the next correct sign-in
+    is `ErrorCode::PasswordChangeRequired` (403) with no session, and a wrong
+    password is still `INVALID_CREDENTIALS`; under `Flag` it goes on and
+    `AuthService::password_change_required` says so.
+  - Under `RequireChange` the finding also revokes every session the account
+    has open, as `AuthEventKind::SessionsRevoked` by the system with
+    `{"stage":"login","reason":"password_compromised"}`, only while the
+    password is still the revision that was looked up. A finding whose mark
+    cannot be written is neither recorded nor acted on. A session that a second
+    factor completes after the lookup answered, or whose commit lands after it,
+    is not revoked; the next sign-in is refused.
+  - The lookup fails open: an outage of the source (whatever
+    `SDK_AUTH_BREACH_CHECK` says; `strict` governs new passwords only), a full
+    set of lookup places or a mark that cannot be written never refuses a
+    sign-in. Under `RequireChange`, marks that cannot be read fail the sign-in
+    with the retryable `DEPENDENCY_UNAVAILABLE`; under `Flag` it goes on. Once
+    a password is marked, a store that cannot read the account's status fails
+    the sign-in with its error instead of opening a session.
+    `AuthService::compromised_password` returns the policy in force (`Off`
+    when the stage is off).
+  - The port `BreachMarks`, which never holds a password or a hash: in memory
+    by default (100 000 marks at most, clean marks dropped before breached
+    ones when full), and on `RedisRateLimitStore` so replicas look a password
+    up once (the `pwmark` keys; use `maxmemory-policy noeviction`).
+    `AuditStore::append_audit` writes one record and its outbox event on their
+    own; the memory, SQLite and PostgreSQL stores have it, and
+    `verify_append_audit_contract` in `sdk-auth-testing` checks it. A store
+    without it refuses with `MISCONFIGURED`: the finding is still marked, and
+    the log says once per process that it goes unrecorded.
+  - `AuthKitBuilder::compromised_password`, `breach_recheck_after` and
+    `breach_marks`; the kit runs the lookups in four background tasks, and a
+    lookup that panics ends one run, not the task. Naming `require_change` or
+    `flag` with no breach source, or building the kit outside a Tokio runtime,
+    stops `build` with `MISCONFIGURED` naming `SDK_AUTH_COMPROMISED_PASSWORD`;
+    left at its default, the kit builds with the stage off and warns when the
+    runtime is what is missing. `from_env` reads `SDK_AUTH_COMPROMISED_PASSWORD`
+    (`require_change`, `flag`, `off`, case-sensitive) and
+    `SDK_AUTH_BREACH_RECHECK_DAYS` (1 to 90), keeps the marks in Redis when
+    `SDK_AUTH_REDIS_URL` is set, and stops with `MISCONFIGURED` when a policy
+    other than `off` is named with the breach check off.
+    `sdk_auth::env::compromised_password(env)` reads the policy for a host.
+  - `sdk-auth-axum`: `POST /password` answers `403 password_change_required`
+    with no cookie and, when the host delivers mail, sends a reset link
+    through the reset path under its limits. A refused reset is logged (debug
+    when throttled, warning otherwise) and the answer stays the same.
+    `/session` carries `user.passwordChangeRequired: true` only when true, and
+    reads the account's password revision and mark on every call.
+    `browser::router` with no delivery under `RequireChange` logs a warning
+    when it is built: the `403` goes out without a link.
+  - `@sdk-auth/node`: `compromisedPassword` and `breachRecheckDays` (1 to 90)
+    on the binding options, and `passwordChangeRequired` on `inspectAccess`.
+    The binding has no breach source in 0.10, so `compromisedPassword` takes
+    only `off` (or nothing): `require_change` or `flag` throws
+    `MISCONFIGURED` saying the check after a sign-in runs in the Rust server.
+  - `sdk-auth-server`: `require_change` without
+    `SDK_AUTH_DELIVERY_WEBHOOK_URL` falls back to `flag`, with a warning at
+    startup.
 - Quickstarts of about 55 lines each for Express, Hono and Next.js (App Router):
   `examples/quickstart-express`, `-hono` and `-next`. Each signs up, verifies the
   email (the link is printed, as a real app would mail it), signs in and signs out
