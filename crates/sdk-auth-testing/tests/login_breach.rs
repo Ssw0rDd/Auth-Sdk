@@ -400,6 +400,7 @@ async fn a_password_found_breached_after_a_sign_in_blocks_the_next_one() -> Resu
             set: counts(2, 0, 0),
             login: counts(1, 1, 0),
             dropped: 0,
+            revocations_failed: 0,
         })
     );
     Ok(())
@@ -827,7 +828,7 @@ async fn unreadable_marks_fail_the_sign_in_under_require_change() -> Result<(), 
     let realm = RealmId::new();
     sign_up(&service, realm).await?;
     source.list(LISTED_LATER);
-    login(&service, realm, LISTED_LATER).await?;
+    let user = login(&service, realm, LISTED_LATER).await?.user;
     assert_eq!(worker.run_queued().await, 1);
 
     marks.set_broken(true);
@@ -843,6 +844,20 @@ async fn unreadable_marks_fail_the_sign_in_under_require_change() -> Result<(), 
     );
     // Nothing was queued while the marks could not be read.
     assert_eq!(wakes.count(), 1);
+
+    // Only an active account is told: a disabled one answers as it always
+    // does, not with the retryable error, which would tell whoever knows its
+    // password that it is not disabled.
+    assert!(service.disable_account(realm, user.id).await?);
+    assert_eq!(
+        code(login(&service, realm, LISTED_LATER).await),
+        Some(ErrorCode::AccountDisabled)
+    );
+    assert!(service.enable_account(realm, user.id).await?);
+    assert_eq!(
+        code(login(&service, realm, LISTED_LATER).await),
+        Some(ErrorCode::DependencyUnavailable)
+    );
 
     marks.set_broken(false);
     assert_eq!(

@@ -299,15 +299,21 @@ sessions it revokes are recorded as `sessions_revoked` with
 is not atomic with the mark, the record and the revocation: they are separate
 writes, since the marks may be in Redis. A finding whose mark cannot be written
 is neither recorded nor acted on, and the next sign-in queues the lookup again.
+A revocation that fails after the mark is kept is tried three times in the
+worker task (the kit pauses 1 s, then 2 s, between them), then given up on: the
+log says so at error level, `BreachMetrics::revocations_failed` counts it, and
+the sessions the account had open stay until they expire. The refused sign-in
+never revokes: whoever knows a breached password would end the account's
+sessions with every attempt. The next sign-in is refused all the same.
 
 The lookup fails open: an outage of the source, a full set of lookup places or
 a mark that cannot be written never refuses a sign-in. `SDK_AUTH_BREACH_CHECK`
 does not change that: `strict` makes an outage refuse **new passwords**, not
 the sign-in. Marks that cannot be read are the exception: under
 `require_change` (Redis down, or a store of the host's that errors) they fail
-the sign-in with the retryable `503 temporarily_unavailable`
-(`DEPENDENCY_UNAVAILABLE` in the core), because the mark may be there; under
-`flag` the sign-in goes on. The rate limiter lives in the same Redis, so with
+the sign-in of an active account with the retryable `503 temporarily_unavailable`
+(`DEPENDENCY_UNAVAILABLE` in the core), because the mark may be there; a
+disabled account still answers as disabled. Under `flag` the sign-in goes on. The rate limiter lives in the same Redis, so with
 it down the sign-in already fails. Once a password is marked breached, a store that cannot
 read the account's status fails the sign-in with its error rather than open a
 session with that password.

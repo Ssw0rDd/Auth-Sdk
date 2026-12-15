@@ -25,11 +25,24 @@ fn harness_failure() -> AuthError {
     AuthError::new(ErrorCode::Internal, "kit login stage harness failed", false)
 }
 
-/// Finds every password clean, and can be told to panic.
+/// Finds every password clean, and can be told to hold a lookup, then panic.
 #[derive(Default)]
 struct Source {
     panics: AtomicBool,
+    /// Holds every lookup until it is cleared.
+    hold: AtomicBool,
     calls: AtomicUsize,
+    /// Lookups that have begun and not been dropped.
+    alive: AtomicUsize,
+}
+
+/// Counts a lookup out when its future is dropped, finished or not.
+struct Alive<'a>(&'a AtomicUsize);
+
+impl Drop for Alive<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -37,6 +50,11 @@ impl PasswordBreachChecker for Source {
     #[allow(clippy::panic)]
     async fn check(&self, _sha1: &Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.alive.fetch_add(1, Ordering::SeqCst);
+        let _alive = Alive(&self.alive);
+        while self.hold.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         if self.panics.load(Ordering::SeqCst) {
             panic!("a host's breach source that panics");
         }
@@ -192,11 +210,33 @@ fn outside_a_runtime_a_named_policy_stops_the_kit_and_the_default_says_why() -> 
 }
 
 async fn sign_in(kit: &AuthKit, realm: RealmId) -> Result<(), AuthError> {
+    sign_in_as(kit, realm, EMAIL).await
+}
+
+async fn register_as(kit: &AuthKit, realm: RealmId, email: &str) -> Result<(), AuthError> {
+    let registration = kit
+        .identity()
+        .register(RegisterRequest {
+            realm_id: realm,
+            email: email.to_owned(),
+            password: SecretString::new(PASSWORD),
+            device: DeviceContext::default(),
+        })
+        .await?;
+    kit.identity()
+        .verify_email(
+            realm,
+            &SecretString::new(registration.verification.token.expose_secret()),
+        )
+        .await
+}
+
+async fn sign_in_as(kit: &AuthKit, realm: RealmId, email: &str) -> Result<(), AuthError> {
     let outcome = kit
         .authentication()
         .login(LoginRequest {
             realm_id: realm,
-            email: EMAIL.to_owned(),
+            email: email.to_owned(),
             password: SecretString::new(PASSWORD),
             remember_me: false,
             device: DeviceContext::default(),
@@ -264,5 +304,77 @@ async fn a_lookup_that_panics_does_not_stop_the_background_tasks() -> Result<(),
             .is_some_and(|metrics| metrics.login.clean == 1)
     });
     assert!(looked_up.await, "the password was never looked up again");
+    Ok(())
+}
+
+/// A panicked lookup is logged, without the panic's message, and the lookups
+/// queued behind it run without waiting for another sign-in: four tasks
+/// busy with a held lookup each, two more queued, all four panic, and the
+/// two are taken by the one wake that was kept.
+#[tokio::test(flavor = "current_thread")]
+async fn a_panicked_lookup_is_logged_and_the_queue_behind_it_still_runs() -> Result<(), AuthError> {
+    let logged = Sink::default();
+    let writer = logged.clone();
+    let _logging = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .without_time()
+        .finish()
+        .set_default();
+    let source = source();
+    let kit = builder()
+        .breach_check(Arc::clone(&source) as _, BreachCheckMode::Api)
+        .compromised_password(CompromisedPasswordPolicy::Flag)
+        .build()
+        .await?;
+    let realm = RealmId::new();
+    let emails: Vec<String> = (0..6)
+        .map(|n| format!("pat.reis.{n}@example.com"))
+        .collect();
+    for email in &emails {
+        register_as(&kit, realm, email).await?;
+    }
+
+    source.hold.store(true, Ordering::SeqCst);
+    source.panics.store(true, Ordering::SeqCst);
+    let before = source.calls.load(Ordering::SeqCst);
+    for (index, email) in emails.iter().take(4).enumerate() {
+        sign_in_as(&kit, realm, email).await?;
+        let begun =
+            within_five_seconds(|| source.calls.load(Ordering::SeqCst) == before + index + 1);
+        assert!(begun.await, "lookup {index} never began");
+    }
+    for email in emails.iter().skip(4) {
+        sign_in_as(&kit, realm, email).await?;
+    }
+    source.hold.store(false, Ordering::SeqCst);
+    let all_asked = within_five_seconds(|| source.calls.load(Ordering::SeqCst) == before + 6);
+    assert!(all_asked.await, "the lookups behind the panics never ran");
+    let all_logged = within_five_seconds(|| logged.count("a breach lookup panicked") == 6);
+    assert!(all_logged.await, "{} warnings", logged.count("panicked"));
+    assert_eq!(logged.count("breach source that panics"), 0);
+    Ok(())
+}
+
+/// A kit that is dropped leaves no lookup running behind it: the one in
+/// flight is dropped with the task that waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_kit_stops_the_lookup_in_flight() -> Result<(), AuthError> {
+    let source = source();
+    let kit = builder()
+        .breach_check(Arc::clone(&source) as _, BreachCheckMode::Api)
+        .compromised_password(CompromisedPasswordPolicy::Flag)
+        .build()
+        .await?;
+    let realm = RealmId::new();
+    register_as(&kit, realm, EMAIL).await?;
+
+    source.hold.store(true, Ordering::SeqCst);
+    sign_in(&kit, realm).await?;
+    let begun = within_five_seconds(|| source.alive.load(Ordering::SeqCst) == 1);
+    assert!(begun.await, "the lookup never began");
+    drop(kit);
+    let stopped = within_five_seconds(|| source.alive.load(Ordering::SeqCst) == 0);
+    assert!(stopped.await, "the lookup outlived the kit");
     Ok(())
 }

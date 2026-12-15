@@ -55,8 +55,9 @@ redis = ["dep:sdk-auth-redis"]
 # --- Runtime -------------------------------------------------------------------
 # Runs Argon2 on Tokio's blocking pool, at most one hash per CPU at a time
 # (`TokioBlockingExecutor`), so concurrent logins neither stall other requests
-# nor grow hashing memory without bound.
-tokio = ["dep:tokio", "sdk-auth-crypto/tokio"]
+# nor grow hashing memory without bound. Also runs the tasks of the breach
+# check after a sign-in, which log a lookup that panicked.
+tokio = ["dep:tokio", "dep:tracing", "sdk-auth-crypto/tokio"]
 
 # --- Integration ----------------------------------------------------------------
 # Signed webhook delivery of outbox events (Standard Webhooks format), with an

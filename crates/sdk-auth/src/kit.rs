@@ -91,10 +91,23 @@ pub struct AuthKit {
 #[cfg(any(feature = "tokio", feature = "breach-check"))]
 const LOGIN_BREACH_WORKERS: usize = 4;
 
-/// The tasks that drain the login stage's queue; aborted on drop.
+/// The tasks that drain the login stage's queue; aborted on drop, each with
+/// the run it has in flight.
 #[cfg(any(feature = "tokio", feature = "breach-check"))]
 struct LoginBreachTasks {
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Aborts a run when the task that waits for it ends, so a kit that is
+/// dropped leaves no lookup, mark or revocation running behind it.
+#[cfg(any(feature = "tokio", feature = "breach-check"))]
+struct AbortWithTask(tokio::task::AbortHandle);
+
+#[cfg(any(feature = "tokio", feature = "breach-check"))]
+impl Drop for AbortWithTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[cfg(any(feature = "tokio", feature = "breach-check"))]
@@ -116,11 +129,21 @@ impl LoginBreachTasks {
                         // worker, and the password is queued again by its
                         // next sign-in.
                         let run = worker.clone();
-                        let _ = runtime
-                            .spawn(async move {
-                                run.run_queued().await;
-                            })
-                            .await;
+                        let handle = runtime.spawn(async move {
+                            run.run_queued().await;
+                        });
+                        let _abort = AbortWithTask(handle.abort_handle());
+                        if handle.await.is_err_and(|error| error.is_panic()) {
+                            // Said without the panic's message, which may
+                            // carry what the host's checker was given.
+                            tracing::warn!(
+                                stage = "login",
+                                "a breach lookup panicked and was dropped; the password is queued again by its next sign-in"
+                            );
+                            // The lookups that were queued behind it have not
+                            // run: take them now, not at the next sign-in.
+                            continue;
+                        }
                         // A wake that came while the queue was drained is
                         // kept as a permit, so no queued lookup waits.
                         notify.notified().await;
@@ -984,7 +1007,8 @@ impl AuthKitBuilder {
             };
             let named = self.compromised_password;
             let policy = named.unwrap_or_default();
-            let mut check = sdk_auth_core::LoginBreachCheck::new(policy, wake);
+            let mut check = sdk_auth_core::LoginBreachCheck::new(policy, wake)
+                .revoke_pause(Arc::new(|pause| Box::pin(tokio::time::sleep(pause))));
             if let Some(period) = self.breach_recheck_after {
                 check = check.recheck_after(period)?;
             }

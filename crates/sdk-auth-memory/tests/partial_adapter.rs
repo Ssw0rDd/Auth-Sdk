@@ -6,13 +6,15 @@
 //! The adapter below forwards the mandatory methods to the memory store, so a
 //! fully capable service on the same data can check that nothing changed.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration as Pause;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sdk_auth_core::{
-    AccessValidation, AccountDeletionRequest, ActivateTotp, AttemptDecision, AuditStore,
-    AuthConfig, AuthService, AuthStore, AuthenticatorManagementProof, BreachCheckMode,
+    AccessValidation, AccountDeletionRequest, AccountStatus, ActivateTotp, AttemptDecision,
+    AuditStore, AuthConfig, AuthService, AuthStore, AuthenticatorManagementProof, BreachCheckMode,
     BreachUnavailable, ChallengeStore, ChangePasswordRequest, CompleteMfaLogin,
     CompromisedPasswordPolicy, CreateSession, CreateUser, DeleteAccount, EventStore,
     FlowReceiptOperation, IdentityStore, LoginAttemptPolicy, LoginBreachCheck, LoginOutcome,
@@ -38,9 +40,25 @@ use sdk_auth_types::{
 const PASSWORD: &str = "correct horse battery staple";
 const EMAIL: &str = "partial-adapter@example.com";
 
+/// What a test makes of the ports the adapter forwards: whether `account_status`
+/// (optional, failing closed by default) is forwarded, how many of the next
+/// revocations of an account's sessions fail, and how many were asked for.
+#[derive(Default)]
+struct Switches {
+    account_status: AtomicBool,
+    fail_revocations: AtomicU32,
+    revocations: AtomicU32,
+}
+
 /// Forwards the mandatory methods of every authentication port. `LOGIN`
 /// additionally forwards the atomic password-login port.
-struct Partial<const LOGIN: bool>(Arc<MemoryAuthStore>);
+struct Partial<const LOGIN: bool>(Arc<MemoryAuthStore>, Arc<Switches>);
+
+impl<const LOGIN: bool> Partial<LOGIN> {
+    fn new(store: Arc<MemoryAuthStore>) -> Self {
+        Self(store, Arc::default())
+    }
+}
 
 #[async_trait]
 impl IdentityStore for Partial<false> {
@@ -84,6 +102,18 @@ impl IdentityStore for Partial<true> {
         normalized_email: &str,
     ) -> Result<Option<StoredPasswordUser>, AuthError> {
         IdentityStore::find_password_user_by_email(&*self.0, realm_id, normalized_email).await
+    }
+
+    async fn account_status(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<Option<AccountStatus>, AuthError> {
+        if !self.1.account_status.load(Ordering::SeqCst) {
+            // What the port does when an adapter leaves it out.
+            return Err(AuthError::storage_unavailable());
+        }
+        IdentityStore::account_status(&*self.0, realm_id, user_id).await
     }
 
     async fn commit_password_login(
@@ -164,6 +194,17 @@ impl<const LOGIN: bool> SessionStore for Partial<LOGIN> {
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<u64, AuthError> {
+        self.1.revocations.fetch_add(1, Ordering::SeqCst);
+        let refused = self
+            .1
+            .fail_revocations
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if refused {
+            return Err(AuthError::storage_unavailable());
+        }
         SessionStore::revoke_all_sessions(&*self.0, realm_id, user_id, keep, now, audit).await
     }
 
@@ -491,7 +532,7 @@ where
         let store = Arc::new(MemoryAuthStore::new());
         let full = service(store.clone(), Argon2PasswordEngine::recommended()?)?;
         let partial = service(
-            Arc::new(Partial::<LOGIN>(store)),
+            Arc::new(Partial::<LOGIN>::new(store)),
             Argon2PasswordEngine::recommended()?,
         )?;
         let realm_id = RealmId::new();
@@ -644,7 +685,7 @@ async fn an_outdated_hash_is_not_upgraded_without_the_rehash_port() -> Result<()
             ..Argon2Settings::default()
         })
     };
-    let partial = service(Arc::new(Partial::<true>(store.clone())), stronger()?)?;
+    let partial = service(Arc::new(Partial::<true>::new(store.clone())), stronger()?)?;
     let realm_id = RealmId::new();
     let registration = full
         .register(RegisterRequest {
@@ -787,7 +828,7 @@ async fn credential_changes_without_their_ports_fail_closed() -> Result<(), Auth
 
 #[tokio::test]
 async fn optional_queries_without_support_fail_closed() -> Result<(), AuthError> {
-    let store = Partial::<true>(Arc::new(MemoryAuthStore::new()));
+    let store = Partial::<true>::new(Arc::new(MemoryAuthStore::new()));
     let realm_id = RealmId::new();
     let now = Utc::now();
     let digest = sdk_auth_crypto::digest_token(&OpaqueToken::new("an-opaque-bearer-token"));
@@ -865,7 +906,7 @@ async fn a_breached_password_needs_the_account_status_port() -> Result<(), AuthE
     let store = Arc::new(MemoryAuthStore::new());
     let full = service(store.clone(), Argon2PasswordEngine::recommended()?)?;
     let partial = AuthService::builder()
-        .store(Arc::new(Partial::<true>(store)))
+        .store(Arc::new(Partial::<true>::new(store)))
         .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
         .token_generator(Arc::new(OsTokenGenerator))
         .secret_vault(Arc::new(XChaCha20Vault::new(
@@ -914,5 +955,147 @@ async fn a_breached_password_needs_the_account_status_port() -> Result<(), AuthE
     assert_eq!(worker.run_queued().await, 1);
 
     assert!(unavailable(partial.login(login()).await));
+    Ok(())
+}
+
+async fn verified_account(service: &AuthService, realm_id: RealmId) -> Result<(), AuthError> {
+    let registration = service
+        .register(RegisterRequest {
+            realm_id,
+            email: EMAIL.to_owned(),
+            password: SecretString::new(PASSWORD),
+            device: DeviceContext::default(),
+        })
+        .await?;
+    service
+        .verify_email(
+            realm_id,
+            &SecretString::new(registration.verification.token.expose_secret()),
+        )
+        .await
+}
+
+/// A finding under `require_change` ends the account's sessions after its
+/// mark is kept. A store that fails then is tried again in the worker, with
+/// the host's pause between the attempts, and given up on after the third:
+/// logged as an error and counted. The refused sign-in that follows never
+/// ends sessions, however often it is made: whoever knows the password would
+/// end the account's sessions with every attempt.
+#[tokio::test]
+async fn a_failed_revocation_is_tried_again_in_the_worker_and_never_by_a_refused_sign_in()
+-> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    let full = service(store.clone(), Argon2PasswordEngine::recommended()?)?;
+    let adapter = Partial::<true>::new(store.clone());
+    let switches = Arc::clone(&adapter.1);
+    switches.account_status.store(true, Ordering::SeqCst);
+    let pauses = Arc::new(Mutex::new(Vec::<Pause>::new()));
+    let recorded = Arc::clone(&pauses);
+    let check = LoginBreachCheck::new(CompromisedPasswordPolicy::RequireChange, Arc::new(|| {}))
+        .revoke_pause(Arc::new(move |pause| {
+            recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pause);
+            Box::pin(async {})
+        }));
+    let partial = AuthService::builder()
+        .store(Arc::new(adapter))
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(Arc::new(XChaCha20Vault::new(
+            "partial-v1",
+            vec![VaultKey::new(
+                "partial-v1",
+                SecretBytes::new(vec![0x2D; 32]),
+            )?],
+        )?))
+        .password_breach_checker(Arc::new(ListsEverything), BreachCheckMode::Api)
+        .login_breach_check(check)
+        .config(AuthConfig::default())
+        .build()?;
+    let worker = partial
+        .login_breach_worker()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let login = |realm_id: RealmId| LoginRequest {
+        realm_id,
+        email: EMAIL.to_owned(),
+        password: SecretString::new(PASSWORD),
+        remember_me: false,
+        device: DeviceContext::default(),
+        trusted_device_token: None,
+    };
+    let sign_in = |realm_id: RealmId| {
+        let partial = &partial;
+        let request = login(realm_id);
+        async move {
+            match partial.login(request).await? {
+                LoginOutcome::Authenticated(authentication) => Ok(SecretString::new(
+                    authentication.tokens.access_token.expose_secret(),
+                )),
+                _ => Err(AuthError::storage_unavailable()),
+            }
+        }
+    };
+    let pauses_taken = || {
+        let mut taken = pauses.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *taken)
+    };
+    let revocations = || switches.revocations.load(Ordering::SeqCst);
+    let (healing, failing) = (RealmId::new(), RealmId::new());
+    verified_account(&full, healing).await?;
+    verified_account(&full, failing).await?;
+
+    // Two refusals, then the store is back: the third attempt ends the
+    // session, once, after the pauses of 1 s and 2 s.
+    let opened = sign_in(healing).await?;
+    assert!(full.validate_access(healing, &opened).await.is_ok());
+    switches.fail_revocations.store(2, Ordering::SeqCst);
+    assert_eq!(worker.run_queued().await, 1);
+    assert_eq!(revocations(), 3);
+    assert_eq!(pauses_taken(), [Pause::from_secs(1), Pause::from_secs(2)]);
+    assert!(full.validate_access(healing, &opened).await.is_err());
+    let audit = store.list_audit_records(healing, None, 100).await?;
+    let ended = audit
+        .iter()
+        .filter(|record| record.kind == AuthEventKind::SessionsRevoked)
+        .count();
+    assert_eq!(ended, 1, "recorded once, not once per attempt");
+    assert_eq!(
+        partial.breach_metrics().map(|m| m.revocations_failed),
+        Some(0)
+    );
+
+    // Three refusals: given up on. The session stays until it expires, and
+    // the count says so.
+    let kept = sign_in(failing).await?;
+    switches.fail_revocations.store(3, Ordering::SeqCst);
+    assert_eq!(worker.run_queued().await, 1);
+    assert_eq!(revocations(), 6);
+    assert_eq!(pauses_taken(), [Pause::from_secs(1), Pause::from_secs(2)]);
+    assert!(full.validate_access(failing, &kept).await.is_ok());
+    assert_eq!(
+        partial.breach_metrics().map(|m| m.revocations_failed),
+        Some(1)
+    );
+
+    // The refused sign-in asks the store for nothing of the kind.
+    for _ in 0..3 {
+        assert_eq!(
+            partial
+                .login(login(failing))
+                .await
+                .err()
+                .map(|error| error.code()),
+            Some(ErrorCode::PasswordChangeRequired)
+        );
+    }
+    assert_eq!(worker.run_queued().await, 0);
+    assert_eq!(revocations(), 6);
+    assert!(full.validate_access(failing, &kept).await.is_ok());
+    assert_eq!(
+        partial.breach_metrics().map(|m| m.revocations_failed),
+        Some(1)
+    );
     Ok(())
 }

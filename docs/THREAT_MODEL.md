@@ -29,9 +29,14 @@ Configuração em `CONFIGURATION.md` ("Breached password after a sign-in").
     registradas como `sessions_revoked` do sistema, e só se a revisão da senha
     ainda for a que foi consultada (uma troca de senha no meio preserva as
     sessões novas).
-  - Marcas ilegíveis recusam o login em `require_change` (`503
-    temporarily_unavailable`); em `flag` o login segue. Uma queda da fonte nunca
-    recusa o login, em nenhum `SDK_AUTH_BREACH_CHECK`.
+  - Marcas ilegíveis recusam o login de conta ativa em `require_change` (`503
+    temporarily_unavailable`); conta desabilitada segue respondendo como
+    desabilitada, e em `flag` o login segue. Uma queda da fonte nunca recusa o
+    login, em nenhum `SDK_AUTH_BREACH_CHECK`.
+  - Uma revogação que falha depois de a marca gravada é tentada 3 vezes na
+    tarefa do kit (pausas de 1 s e 2 s); depois disso vira erro no log e conta
+    em `revocations_failed`. O login recusado nunca revoga: quem sabe a senha
+    vazada derrubaria as sessões da vítima a cada tentativa.
   - Auditoria e log sem PII: `password_compromised` com `{"stage":"login"}`,
     `sessions_revoked` com o motivo, contadores sem rótulo e um `Debug` da fila
     que omite o digest. O digest fica em memória (`Zeroizing`) até a tarefa
@@ -52,6 +57,17 @@ Configuração em `CONFIGURATION.md` ("Breached password after a sign-in").
     dois eventos `password_compromised`. Marcas de revisões antigas ficam órfãs
     até o TTL.
   - O `GET /session` lê a revisão da senha e a marca em toda chamada.
+  - Se as 3 tentativas de revogação falham, as sessões abertas valem até
+    expirar (o login seguinte já é recusado). O contador
+    `revocations_failed` é o aviso.
+- **Para a 0.11.**
+  - Em conta com segundo fator, a sessão do primeiro login sobrevive à
+    revogação: reconsultar a marca ao concluir o segundo fator (uma leitura
+    fora do caminho do login) e responder o mesmo `403`.
+  - No BFF TypeScript com backend próprio, o `403` espera o envio do link de
+    redefinição, sem piso de tempo e sem log (a rota `/password/reset/request`
+    usa o piso). Só ocorre depois da senha certa, então não é oráculo, mas um
+    envio lento atrasa o `403`.
 - **Prova.** `sdk-auth-testing/tests/login_breach.rs` (marca, revogação,
   revisão trocada no meio, marca perdida, marcas ilegíveis, TTL de cada marca),
   `sdk-auth-axum/tests/browser_breach.rs` (`403` sem cookie, `401` idêntico,

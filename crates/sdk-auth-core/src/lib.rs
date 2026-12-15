@@ -22,7 +22,8 @@ mod webauthn;
 
 pub use breach::{
     BreachMetrics, COMPROMISED_MARK_DAYS, CompromisedPasswordPolicy, LOGIN_BREACH_QUEUE,
-    LoginBreachCheck, LoginBreachWorker, MEMORY_BREACH_MARKS, MemoryBreachMarks,
+    LoginBreachCheck, LoginBreachWorker, MEMORY_BREACH_MARKS, MemoryBreachMarks, REVOKE_ATTEMPTS,
+    RevokePause,
 };
 pub use config::{
     AuthConfig, EmailOtpMode, LoginAttemptPolicy, SessionOverrides, SessionPreset, SessionTimes,

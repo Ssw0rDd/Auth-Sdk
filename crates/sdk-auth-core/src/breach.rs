@@ -8,8 +8,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration as Pause;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -37,6 +40,15 @@ pub const MEMORY_BREACH_MARKS: usize = 100_000;
 /// recheck period would let the next correct sign-in open a session before
 /// the lookup marked it again.
 pub const COMPROMISED_MARK_DAYS: i64 = 400;
+
+/// Times the login stage tries to end an account's sessions after it has
+/// marked the password breached. The mark stops every later lookup, so a
+/// revocation that is given up on is not made again.
+pub const REVOKE_ATTEMPTS: usize = 3;
+
+/// The pauses between those attempts, when the host supplies a
+/// [`RevokePause`].
+const REVOKE_PAUSES: [Pause; REVOKE_ATTEMPTS - 1] = [Pause::from_secs(1), Pause::from_secs(2)];
 
 /// What a correct sign-in does when the account's password is known to be
 /// breached.
@@ -77,6 +89,11 @@ pub struct BreachMetrics {
     pub login: BreachCheckCounts,
     /// Login-stage lookups dropped because the queue was full.
     pub dropped: u64,
+    /// Findings under `require_change` whose sessions could not be revoked
+    /// in any of [`REVOKE_ATTEMPTS`] attempts. The password stays marked, so
+    /// the next sign-in is refused, but the sessions the account had open
+    /// live until they expire.
+    pub revocations_failed: u64,
 }
 
 /// Which lookup a [`BreachGuard`] answers, for the counters and the log.
@@ -177,6 +194,7 @@ pub(crate) struct BreachGuard {
     set: Counters,
     login: Counters,
     dropped: AtomicU64,
+    revocations_failed: AtomicU64,
 }
 
 impl BreachGuard {
@@ -191,6 +209,7 @@ impl BreachGuard {
             set: Counters::default(),
             login: Counters::default(),
             dropped: AtomicU64::new(0),
+            revocations_failed: AtomicU64::new(0),
         }
     }
 
@@ -329,9 +348,14 @@ impl BreachGuard {
             set: self.set.snapshot(),
             login: self.login.snapshot(),
             dropped: self.dropped.load(Ordering::Relaxed),
+            revocations_failed: self.revocations_failed.load(Ordering::Relaxed),
         }
     }
 }
+
+/// A pause the host supplies between two attempts to end an account's
+/// sessions, such as `|pause| Box::pin(tokio::time::sleep(pause))`.
+pub type RevokePause = Arc<dyn Fn(Pause) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// The SHA-1 of the password exactly as received: the only thing a breach
 /// source gets.
@@ -366,6 +390,7 @@ pub struct LoginBreachCheck {
     marks: Arc<dyn BreachMarks>,
     audit: Option<Arc<dyn AuditStore>>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    revoke_pause: Option<RevokePause>,
 }
 
 impl LoginBreachCheck {
@@ -381,6 +406,7 @@ impl LoginBreachCheck {
             marks: Arc::new(MemoryBreachMarks::new()),
             audit: None,
             wake,
+            revoke_pause: None,
         }
     }
 
@@ -416,6 +442,18 @@ impl LoginBreachCheck {
     #[must_use]
     pub fn audit_store(mut self, audit: Arc<dyn AuditStore>) -> Self {
         self.audit = Some(audit);
+        self
+    }
+
+    /// Waits `pause` between the attempts to end an account's sessions after
+    /// a finding (1 s, then 2 s), so a store that is briefly away is tried
+    /// again once it is back. The core has no timer: a host with a runtime
+    /// passes its own sleep. Without one the attempts follow each other at
+    /// once. The pause runs in the worker task that took the lookup, never on
+    /// the sign-in path.
+    #[must_use]
+    pub fn revoke_pause(mut self, pause: RevokePause) -> Self {
+        self.revoke_pause = Some(pause);
         self
     }
 
@@ -464,6 +502,7 @@ pub(crate) struct LoginStage {
     /// The accounts and sessions the finding revokes, under `require_change`.
     accounts: Option<Arc<dyn AuthStore>>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    revoke_pause: Option<RevokePause>,
     queue: Mutex<LoginQueue>,
 }
 
@@ -481,6 +520,7 @@ impl LoginStage {
             audit: check.audit,
             accounts,
             wake: check.wake,
+            revoke_pause: check.revoke_pause,
             queue: Mutex::new(LoginQueue::default()),
         }
     }
@@ -643,7 +683,7 @@ impl LoginBreachWorker {
         if breached {
             self.record_compromised(job.key, now).await;
             if stage.policy == CompromisedPasswordPolicy::RequireChange {
-                self.revoke_sessions(job.key, now).await;
+                self.revoke_sessions(job.key).await;
             }
         }
     }
@@ -652,22 +692,45 @@ impl LoginBreachWorker {
     /// them is marked breached, and no session is to outlive that finding.
     /// Skipped when the account's password has changed since the sign-in that
     /// queued the lookup: the sessions then belong to the new password.
-    async fn revoke_sessions(&self, key: BreachMarkKey, now: DateTime<Utc>) {
+    ///
+    /// The mark is already kept, so no later lookup comes back to this, and
+    /// the refused sign-in must never end sessions (whoever knows the password
+    /// would end the account's sessions with every attempt). So a store that
+    /// fails is tried [`REVOKE_ATTEMPTS`] times here, with the host's pause
+    /// between them, and then given up on, loudly and counted.
+    async fn revoke_sessions(&self, key: BreachMarkKey) {
         let Some(accounts) = &self.stage.accounts else {
             return;
         };
-        match Self::revoke_current(accounts.as_ref(), key, now).await {
-            Ok(0) => {}
-            Ok(revoked) => tracing::info!(
-                stage = "login",
-                sessions = revoked,
-                "the sessions of an account whose password is breached were revoked"
-            ),
-            Err(_) => tracing::warn!(
-                stage = "login",
-                "the sessions of an account whose password is breached could not be revoked"
-            ),
+        for attempt in 0..REVOKE_ATTEMPTS {
+            match Self::revoke_current(accounts.as_ref(), key, self.clock.now()).await {
+                Ok(0) => return,
+                Ok(revoked) => {
+                    tracing::info!(
+                        stage = "login",
+                        sessions = revoked,
+                        "the sessions of an account whose password is breached were revoked"
+                    );
+                    return;
+                }
+                Err(_) => {
+                    if let (Some(pause), Some(pause_hook)) =
+                        (REVOKE_PAUSES.get(attempt), &self.stage.revoke_pause)
+                    {
+                        pause_hook(*pause).await;
+                    }
+                }
+            }
         }
+        self.stage
+            .guard
+            .revocations_failed
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::error!(
+            stage = "login",
+            attempts = REVOKE_ATTEMPTS,
+            "the sessions of an account whose password is breached could not be revoked; its password stays marked and the sessions it has open stay until they expire"
+        );
     }
 
     async fn revoke_current(

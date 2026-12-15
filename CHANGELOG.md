@@ -534,6 +534,23 @@ each one below has upgrade steps in
 
 ### Fixed
 
+- Rust core, breach check after a sign-in: a finding whose sessions cannot be
+  revoked is no longer given up on after one try. Under `require_change`, once
+  the mark is kept, a failing store is asked to end the account's sessions up to
+  three times (`REVOKE_ATTEMPTS`), in the worker task and never on a refused
+  sign-in, with the pause the host supplies between the attempts
+  (`LoginBreachCheck::revoke_pause`, `RevokePause`; the `sdk-auth` kit sleeps
+  1 s, then 2 s). After the third the log says so at error level and
+  `BreachMetrics::revocations_failed` (a new field: build the struct with
+  `..Default::default()`) counts it.
+- Rust core: marks that cannot be read under `require_change` fail the sign-in
+  of an active account with the retryable `DEPENDENCY_UNAVAILABLE`, as before,
+  but no longer the sign-in of a disabled one, which answers as disabled, as it
+  does when the marks are readable.
+- Rust kit: dropping an `AuthKit` now also stops the breach lookup, mark write
+  or revocation that a background task had in flight. A lookup that panics is
+  logged as a warning, without the panic's message, and the lookups queued
+  behind it run at once instead of waiting for the next sign-in.
 - `scripts/release/build-native.mjs` and `strip-platform-requires.mjs` did nothing, and
   exited 0, when started through a symlink or a Windows junction: the "is this the
   entry script" guard compared paths as written. It now compares real paths.

@@ -1127,16 +1127,20 @@ impl AuthService {
                 revision,
             };
             // Only an active account is told: a disabled one answers as a
-            // wrong password does, whatever its password, at the commit. A
-            // store that cannot say fails the sign-in: going on would open a
-            // session with a password known to be breached. So do marks that
-            // cannot be read under `require_change`.
-            if stage.must_change(key, &request.password, now).await? {
+            // wrong password does, whatever its password, at the commit. That
+            // holds for what the stage refuses with as well as for the `403`:
+            // marks that cannot be read under `require_change` fail the
+            // sign-in of an active account, not of a disabled one. A store
+            // that cannot say fails the sign-in: going on would open a
+            // session with a password that may be breached.
+            let verdict = stage.must_change(key, &request.password, now).await;
+            if !matches!(verdict, Ok(false)) {
                 let status = self
                     .store
                     .account_status(request.realm_id, stored.user.id)
                     .await?;
                 if status.is_some_and(|status| status.disabled_at.is_none()) {
+                    verdict?;
                     return Err(AuthError::password_change_required());
                 }
             }
