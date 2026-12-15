@@ -3965,7 +3965,7 @@ describe('busy backend', () => {
   })
 })
 
-describe('hardening from the T48 review', () => {
+describe('hardening from the BFF security review', () => {
   const key = new Uint8Array(32).fill(9)
 
   it('refuses an IPv6 address with an unbracketed port instead of hashing it raw', async () => {
