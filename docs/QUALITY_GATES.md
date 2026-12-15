@@ -475,7 +475,7 @@ em `THREAT_MODEL.md`, na atualização de mesma data.
       memória dá um `console.warn` só, que cita
       `allowInMemoryStoresInProduction`, e nenhum com o opt-in nem em
       `*.localhost`;
-  - `index.test.ts`, "hardening from the T48 review":
+  - `index.test.ts`, "hardening from the BFF security review":
     - IPv6 com porta sem colchetes lança `invalid network address`, e as formas
       com porta e colchetes seguem valendo;
     - resposta do HIBP sem corpo, vazia ou com HTML é queda: `isBreached`
