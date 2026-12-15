@@ -1,21 +1,21 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sdk_auth_core::{
-    ActivateTotp, AttemptDecision, CompleteMfaLogin, CreateTrustedDevice, MfaChallengeLookup,
-    MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore, PendingTotpEnrollment,
-    RotateTrustedLogin, StoredMfaLoginChallenge, StoredTotpFactor, TrustedLoginOutcome,
-    VerifiedMfaProof,
+    ActivateTotp, AttemptDecision, AuthFlowStepKind, CompleteMfaLogin, CreateTrustedDevice,
+    FlowBoundMfaCompletion, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome,
+    MfaStore, PendingTotpEnrollment, RotateTrustedLogin, StoredMfaLoginChallenge, StoredTotpFactor,
+    TrustedLoginOutcome, VerifiedManagementProof, VerifiedMfaProof,
 };
 use sdk_auth_crypto::{AeadAlgorithm, SealedSecret, TokenDigest};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{
-    AuthEvent, DeviceContext, MfaEnrollmentId, MfaFactorId, RealmId, TrustedDevice,
-    TrustedDeviceId, UserId,
+    AuthEvent, AuthFlowId, DeviceContext, MfaEnrollmentId, MfaFactorId, RealmId, SessionId,
+    TrustedDevice, TrustedDeviceId, UserId,
 };
 use sqlx::{PgConnection, Row as _, postgres::PgRow};
 use uuid::Uuid;
 
-use crate::{PostgresAuthStore, mapping, session};
+use crate::{PostgresAuthStore, flow, mapping, session};
 
 #[async_trait]
 impl MfaStore for PostgresAuthStore {
@@ -229,10 +229,8 @@ impl MfaStore for PostgresAuthStore {
         challenge: StoredMfaLoginChallenge,
     ) -> Result<(), AuthError> {
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
-        sqlx::query("DELETE FROM mfa_login_challenges WHERE realm_id=$1 AND user_id=$2 AND consumed_at IS NULL")
-            .bind(challenge.realm_id.as_uuid()).bind(challenge.user_id.as_uuid())
-            .execute(&mut *transaction).await.map_err(mapping::storage)?;
-        insert_mfa_challenge(&mut transaction, &challenge).await?;
+        lock_user(&mut transaction, challenge.realm_id, challenge.user_id).await?;
+        replace_login_challenge(&mut transaction, &challenge).await?;
         transaction.commit().await.map_err(mapping::storage)
     }
 
@@ -242,7 +240,7 @@ impl MfaStore for PostgresAuthStore {
         digest: TokenDigest,
         now: DateTime<Utc>,
     ) -> Result<MfaChallengeLookup, AuthError> {
-        let row = sqlx::query("SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at FROM mfa_login_challenges WHERE realm_id=$1 AND digest=$2")
+        let row = sqlx::query("SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision FROM mfa_login_challenges c WHERE realm_id=$1 AND digest=$2 AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)")
             .bind(realm_id.as_uuid()).bind(digest.as_bytes().as_slice())
             .fetch_optional(&self.pool).await.map_err(mapping::storage)?;
         let Some(row) = row else {
@@ -315,7 +313,8 @@ impl MfaStore for PostgresAuthStore {
         let realm_id = command.session.session.realm_id;
         let user_id = command.session.session.user_id;
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
-        let row = sqlx::query("SELECT user_id,attempts,max_attempts,expires_at,consumed_at FROM mfa_login_challenges WHERE realm_id=$1 AND digest=$2 FOR UPDATE")
+        let password_revision = lock_user(&mut transaction, realm_id, user_id).await?;
+        let row = sqlx::query("SELECT user_id,attempts,max_attempts,expires_at,consumed_at,password_revision,flow_id FROM mfa_login_challenges WHERE realm_id=$1 AND digest=$2 FOR UPDATE")
             .bind(realm_id.as_uuid()).bind(command.challenge_digest.as_bytes().as_slice())
             .fetch_optional(&mut *transaction).await.map_err(mapping::storage)?;
         let Some(row) = row else {
@@ -328,10 +327,26 @@ impl MfaStore for PostgresAuthStore {
         {
             return Ok(MfaCompletionOutcome::Invalid);
         }
+        if row
+            .try_get::<Option<Uuid>, _>("flow_id")
+            .map_err(mapping::storage)?
+            .is_some()
+        {
+            return Ok(MfaCompletionOutcome::Invalid);
+        }
         let consumed_at: Option<DateTime<Utc>> =
             row.try_get("consumed_at").map_err(mapping::storage)?;
         if consumed_at.is_some() {
             return Ok(MfaCompletionOutcome::Reused);
+        }
+        if u64::try_from(
+            row.try_get::<i64, _>("password_revision")
+                .map_err(mapping::storage)?,
+        )
+        .map_err(|_| AuthError::storage_unavailable())?
+            != password_revision
+        {
+            return Ok(MfaCompletionOutcome::Invalid);
         }
         if row
             .try_get::<DateTime<Utc>, _>("expires_at")
@@ -415,66 +430,169 @@ impl MfaStore for PostgresAuthStore {
         })
     }
 
+    async fn complete_flow_mfa_login(
+        &self,
+        command: FlowBoundMfaCompletion,
+    ) -> Result<MfaCompletionOutcome, AuthError> {
+        command.validate()?;
+        let completion = &command.completion;
+        let realm_id = completion.session.session.realm_id;
+        let user_id = completion.session.session.user_id;
+        let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        let password_revision = lock_user(&mut transaction, realm_id, user_id).await?;
+        let row = sqlx::query(
+            "SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision,password_revision FROM mfa_login_challenges WHERE realm_id=$1 AND digest=$2 FOR UPDATE",
+        )
+        .bind(realm_id.as_uuid())
+        .bind(completion.challenge_digest.as_bytes().as_slice())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(mapping::storage)?;
+        let Some(row) = row else {
+            return Ok(MfaCompletionOutcome::Invalid);
+        };
+        let stored = stored_mfa_challenge(&row, realm_id, completion.challenge_digest)?;
+        if stored.consumed_at.is_some() {
+            return Ok(MfaCompletionOutcome::Reused);
+        }
+        if u64::try_from(
+            row.try_get::<i64, _>("password_revision")
+                .map_err(mapping::storage)?,
+        )
+        .map_err(|_| AuthError::schema_incompatible())?
+            != password_revision
+        {
+            return Ok(MfaCompletionOutcome::Invalid);
+        }
+        let challenge = stored.challenge;
+        if challenge.expires_at <= completion.now {
+            return Ok(MfaCompletionOutcome::Expired);
+        }
+        if challenge.attempts >= challenge.max_attempts {
+            return Ok(MfaCompletionOutcome::RateLimited);
+        }
+        let row = sqlx::query(
+            "SELECT realm_id,id,intent,steps,completed_steps,revision,status,created_at,updated_at,expires_at FROM auth_flows WHERE realm_id=$1 AND id=$2 FOR UPDATE",
+        )
+        .bind(command.flow.realm_id.as_uuid())
+        .bind(command.flow.flow_id.as_uuid())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(mapping::storage)?;
+        let mut auth_flow = row
+            .as_ref()
+            .map(flow::stored_auth_flow)
+            .transpose()?
+            .ok_or_else(|| {
+                AuthError::new(
+                    ErrorCode::TokenInvalid,
+                    "authentication flow is invalid",
+                    false,
+                )
+            })?;
+        command.validate_flow(&challenge, &auth_flow)?;
+        auth_flow.advance(
+            command.flow.expected_revision,
+            AuthFlowStepKind::VerifySecondFactor,
+            completion.now,
+        )?;
+        match completion.proof {
+            VerifiedMfaProof::Totp { factor_id, counter } => {
+                let factor = sqlx::query("SELECT id,last_accepted_counter FROM mfa_totp_factors WHERE realm_id=$1 AND user_id=$2 FOR UPDATE")
+                    .bind(realm_id.as_uuid()).bind(user_id.as_uuid())
+                    .fetch_optional(&mut *transaction).await.map_err(mapping::storage)?;
+                let Some(factor) = factor else {
+                    return Ok(MfaCompletionOutcome::Invalid);
+                };
+                if MfaFactorId::from_uuid(
+                    factor.try_get::<Uuid, _>("id").map_err(mapping::storage)?,
+                ) != factor_id
+                {
+                    return Ok(MfaCompletionOutcome::Invalid);
+                }
+                let counter = counter_to_sql(counter)?;
+                if factor
+                    .try_get::<Option<i64>, _>("last_accepted_counter")
+                    .map_err(mapping::storage)?
+                    .is_some_and(|last| counter <= last)
+                {
+                    return Ok(MfaCompletionOutcome::Reused);
+                }
+                sqlx::query("UPDATE mfa_totp_factors SET last_accepted_counter=$1,updated_at=$2 WHERE realm_id=$3 AND user_id=$4 AND id=$5")
+                    .bind(counter).bind(completion.now).bind(realm_id.as_uuid()).bind(user_id.as_uuid()).bind(factor_id.as_uuid())
+                    .execute(&mut *transaction).await.map_err(mapping::storage)?;
+            }
+            VerifiedMfaProof::RecoveryCode(digest) => {
+                let recovery = sqlx::query("SELECT consumed_at FROM mfa_recovery_codes WHERE realm_id=$1 AND user_id=$2 AND digest=$3 FOR UPDATE")
+                    .bind(realm_id.as_uuid()).bind(user_id.as_uuid()).bind(digest.as_bytes().as_slice())
+                    .fetch_optional(&mut *transaction).await.map_err(mapping::storage)?;
+                let Some(recovery) = recovery else {
+                    return Ok(MfaCompletionOutcome::Invalid);
+                };
+                if recovery
+                    .try_get::<Option<DateTime<Utc>>, _>("consumed_at")
+                    .map_err(mapping::storage)?
+                    .is_some()
+                {
+                    return Ok(MfaCompletionOutcome::Reused);
+                }
+                let changed = sqlx::query("UPDATE mfa_recovery_codes SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND digest=$4 AND consumed_at IS NULL")
+                    .bind(completion.now).bind(realm_id.as_uuid()).bind(user_id.as_uuid()).bind(digest.as_bytes().as_slice())
+                    .execute(&mut *transaction).await.map_err(mapping::storage)?.rows_affected();
+                if changed != 1 {
+                    return Ok(MfaCompletionOutcome::Reused);
+                }
+            }
+        }
+        let consumed = sqlx::query("UPDATE mfa_login_challenges SET consumed_at=$1 WHERE realm_id=$2 AND digest=$3 AND consumed_at IS NULL")
+            .bind(completion.now).bind(realm_id.as_uuid()).bind(completion.challenge_digest.as_bytes().as_slice())
+            .execute(&mut *transaction).await.map_err(mapping::storage)?.rows_affected();
+        if consumed != 1 {
+            return Ok(MfaCompletionOutcome::Reused);
+        }
+        session::insert_session(&mut transaction, &completion.session).await?;
+        let trusted_device = if let Some(trusted) = &completion.trusted_device {
+            insert_trusted_device(&mut transaction, trusted).await?;
+            Some(Box::new(trusted.device.clone()))
+        } else {
+            None
+        };
+        insert_events(&mut transaction, &completion.events).await?;
+        let snapshot = auth_flow.snapshot();
+        let changed = sqlx::query("UPDATE auth_flows SET completed_steps=$1,revision=$2,status=$3,updated_at=$4 WHERE realm_id=$5 AND id=$6 AND revision=$7")
+            .bind(i32::try_from(snapshot.completed_steps).map_err(|_| AuthError::storage_unavailable())?)
+            .bind(i64::try_from(snapshot.revision).map_err(|_| AuthError::storage_unavailable())?)
+            .bind(flow::auth_flow_status_name(snapshot.status)?)
+            .bind(snapshot.updated_at).bind(snapshot.realm_id.as_uuid()).bind(snapshot.id.as_uuid())
+            .bind(i64::try_from(command.flow.expected_revision).map_err(|_| AuthError::storage_unavailable())?)
+            .execute(&mut *transaction).await.map_err(mapping::storage)?.rows_affected();
+        if changed != 1 {
+            return Err(AuthError::new(
+                ErrorCode::Conflict,
+                "authentication flow changed",
+                true,
+            ));
+        }
+        if let Some(receipt) = &command.receipt {
+            crate::password_login::insert_receipt(&mut transaction, receipt).await?;
+        }
+        let session = completion.session.session.clone();
+        transaction.commit().await.map_err(mapping::storage)?;
+        Ok(MfaCompletionOutcome::Completed {
+            session: Box::new(session),
+            trusted_device,
+        })
+    }
+
     async fn rotate_trusted_and_create_session(
         &self,
         command: RotateTrustedLogin,
     ) -> Result<TrustedLoginOutcome, AuthError> {
-        let RotateTrustedLogin {
-            realm_id,
-            user_id,
-            presented,
-            replacement,
-            session: new_session,
-            now,
-            mut replay_event,
-        } = command;
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
-        let row = sqlx::query("SELECT d.id,d.user_id,d.device_name,d.network_hash,d.user_agent,d.created_at,d.last_used_at,d.expires_at,d.revoked_at,t.expires_at AS token_expires_at,t.consumed_at FROM trusted_device_tokens t JOIN trusted_devices d ON d.realm_id=t.realm_id AND d.id=t.device_id WHERE t.realm_id=$1 AND t.digest=$2 FOR UPDATE OF t,d")
-            .bind(realm_id.as_uuid()).bind(presented.as_bytes().as_slice())
-            .fetch_optional(&mut *transaction).await.map_err(mapping::storage)?;
-        let Some(row) = row else {
-            return Ok(TrustedLoginOutcome::Invalid);
-        };
-        let stored = stored_trusted_token(&row, realm_id)?;
-        let mut device = stored.device;
-        if stored.consumed_at.is_some() {
-            sqlx::query("UPDATE trusted_devices SET revoked_at=COALESCE(revoked_at,$1) WHERE realm_id=$2 AND id=$3")
-                .bind(now).bind(realm_id.as_uuid()).bind(device.id.as_uuid()).execute(&mut *transaction).await.map_err(mapping::storage)?;
-            replay_event.user_id = device.user_id;
-            mapping::insert_event(&mut transaction, &replay_event).await?;
-            transaction.commit().await.map_err(mapping::storage)?;
-            return Ok(TrustedLoginOutcome::Reused);
-        }
-        if device.user_id != user_id
-            || device.revoked_at.is_some()
-            || device.expires_at <= now
-            || stored.token_expires_at <= now
-        {
-            return Ok(TrustedLoginOutcome::Invalid);
-        }
-        let changed = sqlx::query("UPDATE trusted_device_tokens SET consumed_at=$1 WHERE realm_id=$2 AND digest=$3 AND consumed_at IS NULL")
-            .bind(now).bind(realm_id.as_uuid()).bind(presented.as_bytes().as_slice()).execute(&mut *transaction).await.map_err(mapping::storage)?.rows_affected();
-        if changed != 1 {
-            return Ok(TrustedLoginOutcome::Reused);
-        }
-        sqlx::query("INSERT INTO trusted_device_tokens(realm_id,digest,device_id,expires_at) VALUES($1,$2,$3,$4)")
-            .bind(realm_id.as_uuid()).bind(replacement.as_bytes().as_slice()).bind(device.id.as_uuid()).bind(device.expires_at)
-            .execute(&mut *transaction).await.map_err(mapping::storage)?;
-        sqlx::query("UPDATE trusted_devices SET last_used_at=$1 WHERE realm_id=$2 AND id=$3")
-            .bind(now)
-            .bind(realm_id.as_uuid())
-            .bind(device.id.as_uuid())
-            .execute(&mut *transaction)
-            .await
-            .map_err(mapping::storage)?;
-        device.last_used_at = now;
-        let created_session = new_session.session.clone();
-        session::insert_session(&mut transaction, &new_session).await?;
+        lock_user(&mut transaction, command.realm_id, command.user_id).await?;
+        let outcome = rotate_trusted_login(&mut transaction, command).await?;
         transaction.commit().await.map_err(mapping::storage)?;
-        Ok(TrustedLoginOutcome::Authenticated {
-            session: Box::new(created_session),
-            trusted_device: Box::new(device),
-        })
+        Ok(outcome)
     }
 
     async fn accept_management_totp(
@@ -514,10 +632,14 @@ impl MfaStore for PostgresAuthStore {
         &self,
         realm_id: RealmId,
         user_id: UserId,
+        session_id: SessionId,
+        proof: VerifiedManagementProof,
         digests: Vec<TokenDigest>,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        // Match activation/disable before touching either factor or recovery rows.
+        lock_user(&mut transaction, realm_id, user_id).await?;
         let factor = sqlx::query(
             "SELECT 1 FROM mfa_totp_factors WHERE realm_id=$1 AND user_id=$2 FOR UPDATE",
         )
@@ -533,6 +655,20 @@ impl MfaStore for PostgresAuthStore {
                 false,
             ));
         }
+        let session_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=$1 AND user_id=$2 AND id=$3 AND revoked_at IS NULL AND expires_at>$4)",
+        )
+        .bind(realm_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(session_id.as_uuid())
+        .bind(event.created_at)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(mapping::storage)?;
+        if !session_active {
+            return Err(AuthError::invalid_credentials());
+        }
+        consume_management_proof(&mut transaction, realm_id, user_id, proof).await?;
         sqlx::query("DELETE FROM mfa_recovery_codes WHERE realm_id=$1 AND user_id=$2")
             .bind(realm_id.as_uuid())
             .bind(user_id.as_uuid())
@@ -557,10 +693,27 @@ impl MfaStore for PostgresAuthStore {
         &self,
         realm_id: RealmId,
         user_id: UserId,
+        session_id: SessionId,
+        proof: VerifiedManagementProof,
         now: DateTime<Utc>,
         event: AuthEvent,
     ) -> Result<bool, AuthError> {
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        lock_user(&mut transaction, realm_id, user_id).await?;
+        let session_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=$1 AND user_id=$2 AND id=$3 AND revoked_at IS NULL AND expires_at>$4)",
+        )
+        .bind(realm_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(session_id.as_uuid())
+        .bind(now)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(mapping::storage)?;
+        if !session_active {
+            return Err(AuthError::invalid_credentials());
+        }
+        consume_management_proof(&mut transaction, realm_id, user_id, proof).await?;
         let changed = sqlx::query("DELETE FROM mfa_totp_factors WHERE realm_id=$1 AND user_id=$2")
             .bind(realm_id.as_uuid())
             .bind(user_id.as_uuid())
@@ -589,6 +742,29 @@ impl MfaStore for PostgresAuthStore {
         mapping::insert_event(&mut transaction, &event).await?;
         transaction.commit().await.map_err(mapping::storage)?;
         Ok(true)
+    }
+
+    async fn trusted_device_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        let row = sqlx::query(
+            "SELECT d.user_id FROM trusted_device_tokens t JOIN trusted_devices d ON d.realm_id=t.realm_id AND d.id=t.device_id WHERE t.realm_id=$1 AND t.digest=$2 AND t.consumed_at IS NULL AND d.revoked_at IS NULL AND d.expires_at>$3",
+        )
+        .bind(realm_id.as_uuid())
+        .bind(digest.as_bytes().as_slice())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(mapping::storage)?;
+        row.map(|row| {
+            row.try_get::<Uuid, _>("user_id")
+                .map(UserId::from_uuid)
+                .map_err(mapping::storage)
+        })
+        .transpose()
     }
 
     async fn list_trusted_devices(
@@ -673,19 +849,155 @@ impl MfaStore for PostgresAuthStore {
     }
 }
 
-async fn lock_user(
+async fn consume_management_proof(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    realm_id: RealmId,
+    user_id: UserId,
+    proof: VerifiedManagementProof,
+) -> Result<(), AuthError> {
+    let changed = match proof {
+        VerifiedManagementProof::Totp { factor_id, counter } => {
+            let counter = counter_to_sql(counter)?;
+            sqlx::query("UPDATE mfa_totp_factors SET last_accepted_counter=$1 WHERE realm_id=$2 AND user_id=$3 AND id=$4 AND (last_accepted_counter IS NULL OR last_accepted_counter<$1)")
+                .bind(counter)
+                .bind(realm_id.as_uuid())
+                .bind(user_id.as_uuid())
+                .bind(factor_id.as_uuid())
+                .execute(&mut **transaction)
+                .await
+                .map_err(mapping::storage)?
+                .rows_affected()
+        }
+        VerifiedManagementProof::RecoveryCode { digest, used_event } => {
+            let changed = sqlx::query("UPDATE mfa_recovery_codes SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND digest=$4 AND consumed_at IS NULL")
+                .bind(used_event.created_at)
+                .bind(realm_id.as_uuid())
+                .bind(user_id.as_uuid())
+                .bind(digest.as_bytes().as_slice())
+                .execute(&mut **transaction)
+                .await
+                .map_err(mapping::storage)?
+                .rows_affected();
+            if changed == 1 {
+                mapping::insert_event(transaction, &used_event).await?;
+            }
+            changed
+        }
+    };
+    if changed != 1 {
+        return Err(AuthError::new(
+            ErrorCode::SecondFactorInvalid,
+            "second-factor verification failed",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// Locks the user row and returns its password revision.
+///
+/// A user that no longer exists (deleted while the request was in flight)
+/// is a final answer, not an outage: it maps to the non-retryable
+/// `invalid_credentials`, so clients do not retry against a missing account.
+pub(crate) async fn lock_user(
     connection: &mut PgConnection,
     realm_id: RealmId,
     user_id: UserId,
-) -> Result<(), AuthError> {
-    sqlx::query("SELECT id FROM users WHERE realm_id=$1 AND id=$2 FOR UPDATE")
+) -> Result<u64, AuthError> {
+    lock_user_if_present(connection, realm_id, user_id)
+        .await?
+        .ok_or_else(AuthError::invalid_credentials)
+}
+
+/// Like [`lock_user`], but reports a missing user as `None`.
+pub(crate) async fn lock_user_if_present(
+    connection: &mut PgConnection,
+    realm_id: RealmId,
+    user_id: UserId,
+) -> Result<Option<u64>, AuthError> {
+    // Serialize credential/MFA transitions without blocking FK KEY SHARE
+    // checks made by session/challenge insertions. Always acquire this first.
+    let revision = sqlx::query_scalar::<_, i64>(
+        "SELECT password_revision FROM users WHERE realm_id=$1 AND id=$2 FOR NO KEY UPDATE",
+    )
+    .bind(realm_id.as_uuid())
+    .bind(user_id.as_uuid())
+    .fetch_optional(connection)
+    .await
+    .map_err(mapping::storage)?;
+    revision
+        .map(|revision| u64::try_from(revision).map_err(|_| AuthError::storage_unavailable()))
+        .transpose()
+}
+
+pub(crate) async fn rotate_trusted_login(
+    connection: &mut PgConnection,
+    command: RotateTrustedLogin,
+) -> Result<TrustedLoginOutcome, AuthError> {
+    let RotateTrustedLogin {
+        realm_id,
+        user_id,
+        presented,
+        replacement,
+        session: new_session,
+        now,
+        mut replay_event,
+    } = command;
+    let row = sqlx::query("SELECT d.id,d.user_id,d.device_name,d.network_hash,d.user_agent,d.created_at,d.last_used_at,d.expires_at,d.revoked_at,t.expires_at AS token_expires_at,t.consumed_at FROM trusted_device_tokens t JOIN trusted_devices d ON d.realm_id=t.realm_id AND d.id=t.device_id WHERE t.realm_id=$1 AND t.digest=$2 AND d.user_id=$3 FOR UPDATE OF t,d")
+        .bind(realm_id.as_uuid()).bind(presented.as_bytes().as_slice()).bind(user_id.as_uuid())
+        .fetch_optional(&mut *connection).await.map_err(mapping::storage)?;
+    let Some(row) = row else {
+        return Ok(TrustedLoginOutcome::Invalid);
+    };
+    let stored = stored_trusted_token(&row, realm_id)?;
+    let mut device = stored.device;
+    if stored.consumed_at.is_some() {
+        sqlx::query("UPDATE trusted_devices SET revoked_at=COALESCE(revoked_at,$1) WHERE realm_id=$2 AND id=$3")
+            .bind(now).bind(realm_id.as_uuid()).bind(device.id.as_uuid()).execute(&mut *connection).await.map_err(mapping::storage)?;
+        replay_event.user_id = user_id;
+        mapping::insert_event(connection, &replay_event).await?;
+        return Ok(TrustedLoginOutcome::Reused);
+    }
+    if device.revoked_at.is_some() || device.expires_at <= now || stored.token_expires_at <= now {
+        return Ok(TrustedLoginOutcome::Invalid);
+    }
+    let changed = sqlx::query("UPDATE trusted_device_tokens SET consumed_at=$1 WHERE realm_id=$2 AND digest=$3 AND consumed_at IS NULL")
+        .bind(now).bind(realm_id.as_uuid()).bind(presented.as_bytes().as_slice()).execute(&mut *connection).await.map_err(mapping::storage)?.rows_affected();
+    if changed != 1 {
+        return Ok(TrustedLoginOutcome::Reused);
+    }
+    sqlx::query("INSERT INTO trusted_device_tokens(realm_id,digest,device_id,expires_at) VALUES($1,$2,$3,$4)")
+        .bind(realm_id.as_uuid()).bind(replacement.as_bytes().as_slice()).bind(device.id.as_uuid()).bind(device.expires_at)
+        .execute(&mut *connection).await.map_err(mapping::storage)?;
+    sqlx::query("UPDATE trusted_devices SET last_used_at=$1 WHERE realm_id=$2 AND id=$3")
+        .bind(now)
         .bind(realm_id.as_uuid())
-        .bind(user_id.as_uuid())
-        .fetch_optional(connection)
+        .bind(device.id.as_uuid())
+        .execute(&mut *connection)
         .await
-        .map_err(mapping::storage)?
-        .ok_or_else(AuthError::storage_unavailable)
-        .map(|_| ())
+        .map_err(mapping::storage)?;
+    device.last_used_at = now;
+    let created_session = new_session.session.clone();
+    session::insert_session(connection, &new_session).await?;
+    Ok(TrustedLoginOutcome::Authenticated {
+        session: Box::new(created_session),
+        trusted_device: Box::new(device),
+    })
+}
+
+pub(crate) async fn replace_login_challenge(
+    connection: &mut PgConnection,
+    challenge: &StoredMfaLoginChallenge,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "DELETE FROM mfa_login_challenges WHERE realm_id=$1 AND user_id=$2 AND consumed_at IS NULL AND flow_id IS NULL",
+    )
+    .bind(challenge.realm_id.as_uuid())
+    .bind(challenge.user_id.as_uuid())
+    .execute(&mut *connection)
+    .await
+    .map_err(mapping::storage)?;
+    insert_mfa_challenge(connection, challenge).await
 }
 
 async fn insert_factor(
@@ -719,12 +1031,15 @@ async fn insert_mfa_challenge(
     connection: &mut PgConnection,
     challenge: &StoredMfaLoginChallenge,
 ) -> Result<(), AuthError> {
-    sqlx::query("INSERT INTO mfa_login_challenges(realm_id,digest,user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+    sqlx::query("INSERT INTO mfa_login_challenges(realm_id,digest,user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,password_revision,flow_id,flow_revision) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,(SELECT password_revision FROM users WHERE realm_id=$1 AND id=$3),$12,$13)")
         .bind(challenge.realm_id.as_uuid()).bind(challenge.digest.as_bytes().as_slice()).bind(challenge.user_id.as_uuid())
         .bind(challenge.device.name.as_deref()).bind(challenge.device.network_hash.as_deref()).bind(challenge.device.user_agent.as_deref())
         .bind(challenge.remember_me).bind(i32::try_from(challenge.attempts).map_err(|_| AuthError::storage_unavailable())?)
         .bind(i32::try_from(challenge.max_attempts).map_err(|_| AuthError::storage_unavailable())?)
-        .bind(challenge.expires_at).bind(challenge.created_at).execute(connection).await.map(|_| ()).map_err(mapping::storage)
+        .bind(challenge.expires_at).bind(challenge.created_at)
+        .bind(challenge.flow_binding.map(|binding| binding.flow_id.as_uuid()))
+        .bind(challenge.flow_binding.map(|binding| i64::try_from(binding.expected_revision).map_err(|_| AuthError::invalid_input())).transpose()?)
+        .execute(connection).await.map(|_| ()).map_err(mapping::storage)
 }
 
 async fn insert_recovery_code(
@@ -886,6 +1201,20 @@ fn stored_mfa_challenge(
             .map_err(|_| AuthError::storage_unavailable())?,
             expires_at: row.try_get("expires_at").map_err(mapping::storage)?,
             created_at: row.try_get("created_at").map_err(mapping::storage)?,
+            flow_binding: match (
+                row.try_get::<Option<Uuid>, _>("flow_id")
+                    .map_err(mapping::storage)?,
+                row.try_get::<Option<i64>, _>("flow_revision")
+                    .map_err(mapping::storage)?,
+            ) {
+                (None, None) => None,
+                (Some(flow_id), Some(expected_revision)) => Some(sdk_auth_core::MfaFlowBinding {
+                    flow_id: AuthFlowId::from_uuid(flow_id),
+                    expected_revision: u64::try_from(expected_revision)
+                        .map_err(|_| AuthError::schema_incompatible())?,
+                }),
+                _ => return Err(AuthError::schema_incompatible()),
+            },
         },
         consumed_at: row.try_get("consumed_at").map_err(mapping::storage)?,
     })

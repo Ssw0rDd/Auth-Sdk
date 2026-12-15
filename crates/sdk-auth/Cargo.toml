@@ -1,0 +1,111 @@
+[package]
+name = "sdk-auth"
+description = "Single-dependency entry point for SDK-Auth: choose login methods and storage with Cargo features"
+version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+readme = "README.md"
+keywords = ["authentication", "passkey", "oauth", "mfa", "session"]
+categories = ["authentication", "web-programming"]
+
+# Every login method that lives in the portable core (password, logout,
+# sessions, password recovery, email verification, TOTP, recovery codes,
+# trusted devices, IAM and API keys) is always compiled. Features below only
+# add adapters with their own dependency trees, so disabling one really removes
+# code and transitive crates from the build.
+[features]
+default = ["memory"]
+
+# --- Login methods -----------------------------------------------------------
+# Passwordless 8-digit code delivered by email.
+email-otp = []
+# WebAuthn passkeys. The upstream verifier requires a native OpenSSL today; see
+# docs/adr/0007-portable-core-native-webauthn.md before enabling it.
+passkey = ["dep:sdk-auth-webauthn"]
+# Passkeys with OpenSSL built from source and linked statically.
+passkey-vendored-openssl = ["passkey", "sdk-auth-webauthn/vendored-openssl"]
+# Generic OAuth 2.0 / OpenID Connect sign-in (any compliant issuer).
+oauth = ["dep:sdk-auth-oauth"]
+google = ["oauth"]
+microsoft = ["oauth"]
+github = ["oauth"]
+apple = ["oauth"]
+linkedin = ["oauth"]
+# Every built-in social profile with an executable adapter.
+social = ["google", "microsoft", "github", "apple", "linkedin"]
+
+# --- Storage -------------------------------------------------------------------
+# In-process store for tests and local development only.
+memory = ["dep:sdk-auth-memory"]
+# Transactional single-node store (bundled SQLite, needs a C compiler).
+sqlite = ["dep:sdk-auth-sqlite"]
+# Official multi-instance store (PostgreSQL 16-18 over Rustls).
+postgres = ["dep:sdk-auth-postgres"]
+# Distributed, fail-closed login rate limiting (Redis 7/8).
+redis = ["dep:sdk-auth-redis"]
+
+# --- Runtime -------------------------------------------------------------------
+# Runs Argon2 on Tokio's blocking pool, at most one hash per CPU at a time
+# (`TokioBlockingExecutor`), so concurrent logins neither stall other requests
+# nor grow hashing memory without bound.
+tokio = ["dep:tokio", "sdk-auth-crypto/tokio"]
+
+# --- Integration ----------------------------------------------------------------
+# Signed webhook delivery of outbox events (Standard Webhooks format), with an
+# SSRF guard. Pulls reqwest with Rustls.
+webhooks = ["tokio", "tokio/net", "dep:reqwest", "dep:hmac", "dep:sha2", "dep:serde_json", "dep:tracing", "dep:url"]
+
+# Everything that builds without native system libraries.
+portable-full = ["email-otp", "social", "memory", "sqlite", "postgres", "redis", "tokio", "webhooks"]
+# Everything, including the OpenSSL-backed passkey adapter.
+full = ["portable-full", "passkey"]
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+rand_core.workspace = true
+sdk-auth-core = { path = "../sdk-auth-core", version = "=0.9.0" }
+sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.9.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
+serde.workspace = true
+zeroize.workspace = true
+
+sdk-auth-memory = { path = "../sdk-auth-memory", version = "=0.9.0", optional = true }
+sdk-auth-oauth = { path = "../sdk-auth-oauth", version = "=0.9.0", optional = true }
+sdk-auth-postgres = { path = "../sdk-auth-postgres", version = "=0.9.0", optional = true }
+sdk-auth-redis = { path = "../sdk-auth-redis", version = "=0.9.0", optional = true }
+sdk-auth-sqlite = { path = "../sdk-auth-sqlite", version = "=0.9.0", optional = true }
+sdk-auth-webauthn = { path = "../sdk-auth-webauthn", version = "=0.9.0", optional = true }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
+hmac = { workspace = true, optional = true }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"], optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { version = "0.11.0", optional = true }
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[[example]]
+name = "quickstart"
+required-features = ["memory"]
+
+[[example]]
+name = "load"
+required-features = ["memory"]
+
+[package.metadata.docs.rs]
+features = ["portable-full"]
+
+[lints]
+workspace = true

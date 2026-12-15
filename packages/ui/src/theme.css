@@ -1,5 +1,28 @@
-:root {
-  /* Forge material system */
+/*
+ * The components carry their own fallback tokens, so they render without this
+ * file. Importing it gives two things:
+ *
+ * 1. Global defaults that are safe on any page (focus ring, box-sizing).
+ * 2. The optional "forge" preset: red/black material, dark colour scheme and
+ *    page background. It applies only where the host opts in with
+ *    `class="ska-forge"` or `data-ska-theme="forge"` on <html>, <body> or a
+ *    wrapper. Without the opt-in, the host keeps its own background and the
+ *    components keep their built-in forge-coloured surfaces.
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ska-flare, #ff6a5c);
+  outline-offset: 3px;
+}
+
+.ska-forge,
+[data-ska-theme='forge'] {
   --ska-void: #050608;
   --ska-void-lift: #0b0d11;
   --ska-iron: #12151b;
@@ -32,32 +55,19 @@
   -moz-osx-font-smoothing: grayscale;
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-html {
-  background: var(--ska-void);
-}
-
-body {
+html.ska-forge,
+html[data-ska-theme='forge'],
+body.ska-forge,
+body[data-ska-theme='forge'] {
   margin: 0;
   min-width: 20rem;
   min-height: 100dvh;
-  color: var(--ska-bone);
-  background: var(--ska-void);
 }
 
-::selection {
+.ska-forge ::selection,
+[data-ska-theme='forge'] ::selection {
   background: color-mix(in srgb, var(--ska-ember) 45%, transparent);
   color: var(--ska-bone);
-}
-
-:focus-visible {
-  outline: 2px solid var(--ska-flare);
-  outline-offset: 3px;
 }
 
 @media (prefers-reduced-motion: reduce) {

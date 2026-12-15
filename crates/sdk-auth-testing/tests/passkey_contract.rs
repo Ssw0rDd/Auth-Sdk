@@ -1,5 +1,9 @@
 //! Cross-adapter passkey orchestration and replay/clone regression contract.
 
+// Exercises are public so database adapters can call them through
+// `sdk_auth_testing::contracts`; the exercise names document them.
+#![allow(missing_docs)]
+
 use std::sync::Arc;
 
 use sdk_auth_core::{
@@ -149,6 +153,7 @@ async fn verified_password_session(
             realm_id,
             email: "passkey@example.com".to_owned(),
             password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     sdk.identity()
@@ -175,7 +180,7 @@ async fn verified_password_session(
     }
 }
 
-pub(crate) async fn exercise<T>(store: Arc<T>) -> Result<(), AuthError>
+pub async fn exercise<T>(store: Arc<T>) -> Result<(), AuthError>
 where
     T: SdkStore + PasskeyStore + 'static,
 {

@@ -1,0 +1,173 @@
+//! `sdk-auth-server`: see the crate README.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use sdk_auth::AuthError;
+use sdk_auth::env::ProcessEnv;
+use sdk_auth_server::config::{LogSettings, ServerConfig};
+use sdk_auth_server::{app, keygen, probe};
+
+const USAGE: &str = "\
+usage: sdk-auth-server <command>
+
+commands:
+  serve               run the server (configuration from the environment)
+  migrate             apply the store's schema migrations and exit
+  keygen --out <dir>  write fresh keys to <dir>, one file per variable;
+                      prints the *_FILE lines, never a key
+  health              exit 0 when the local server answers GET /readyz with 200
+  --version           print the version
+
+Variables: docs/config/env.schema.json";
+
+enum Command {
+    Serve,
+    Migrate,
+    Keygen(PathBuf),
+    Health,
+    Version,
+    Help,
+}
+
+fn parse(args: &[String]) -> Option<Command> {
+    match args {
+        [command] if command == "serve" => Some(Command::Serve),
+        [command] if command == "migrate" => Some(Command::Migrate),
+        [command] if command == "health" => Some(Command::Health),
+        [command] if command == "--version" || command == "-V" => Some(Command::Version),
+        [command] if command == "--help" || command == "-h" || command == "help" => {
+            Some(Command::Help)
+        }
+        [command, flag, dir] if command == "keygen" && flag == "--out" && !dir.is_empty() => {
+            Some(Command::Keygen(PathBuf::from(dir)))
+        }
+        _ => None,
+    }
+}
+
+fn init_logging(settings: LogSettings) {
+    let Some(level) = settings.level else {
+        return;
+    };
+    let builder = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_target(false)
+        .with_writer(std::io::stderr);
+    // A second subscriber cannot be installed; the first one stays.
+    let _ = if settings.json {
+        builder.json().try_init()
+    } else {
+        builder.with_ansi(false).try_init()
+    };
+}
+
+/// Prints the error's fixed message: it names the variable at fault and
+/// never carries a value.
+fn fail(error: &AuthError) -> ExitCode {
+    eprintln!("sdk-auth-server: {error} ({})", error.code().as_str());
+    ExitCode::FAILURE
+}
+
+async fn run(command: Command) -> Result<(), AuthError> {
+    match command {
+        Command::Serve => {
+            let config = ServerConfig::from_env(&ProcessEnv)?;
+            app::serve(&ProcessEnv, config, app::termination()).await
+        }
+        Command::Migrate => {
+            sdk_auth::env::migrate(&ProcessEnv).await?;
+            println!("migrations applied");
+            Ok(())
+        }
+        Command::Health => {
+            let listen = ServerConfig::listen_address(&ProcessEnv)?;
+            match probe::http_status(
+                probe::probe_address(listen),
+                "/readyz",
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                Ok(200) => Ok(()),
+                _ => Err(AuthError::dependency_unavailable()),
+            }
+        }
+        Command::Keygen(dir) => {
+            println!("# sdk-auth-server keygen: key files, never the keys themselves.");
+            for line in keygen::generate(&dir)? {
+                println!("{line}");
+            }
+            println!(
+                "# A new realm id (not a secret); keep it for the life of the deployment:\nSDK_AUTH_REALM_ID={}",
+                sdk_auth::types::RealmId::new()
+            );
+            Ok(())
+        }
+        Command::Version => {
+            println!("sdk-auth-server {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = parse(&args) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    match LogSettings::from_env(&ProcessEnv) {
+        Ok(settings) => init_logging(settings),
+        Err(error) => return fail(&error),
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("sdk-auth-server: cannot start the async runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(command)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn only_exact_commands_parse() {
+        assert!(matches!(parse(&args("serve")), Some(Command::Serve)));
+        assert!(matches!(parse(&args("migrate")), Some(Command::Migrate)));
+        assert!(matches!(parse(&args("health")), Some(Command::Health)));
+        assert!(matches!(
+            parse(&args("keygen --out keys")),
+            Some(Command::Keygen(dir)) if dir.as_os_str() == "keys"
+        ));
+        for bad in [
+            "",
+            "serve now",
+            "keygen",
+            "keygen keys",
+            "keygen --out",
+            "Serve",
+        ] {
+            assert!(parse(&args(bad)).is_none(), "{bad:?}");
+        }
+    }
+}

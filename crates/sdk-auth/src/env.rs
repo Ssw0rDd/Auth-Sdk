@@ -1,0 +1,685 @@
+//! Configuration from the process environment: [`AuthKit::from_env`].
+//!
+//! Every secret may instead come from a file named by the same variable with
+//! a `_FILE` suffix (Docker and Kubernetes secrets). Setting both is an error.
+//!
+//! | Variable | Meaning |
+//! |---|---|
+//! | `SDK_AUTH_VAULT_KEY_B64` | active 32-byte vault key (required) |
+//! | `SDK_AUTH_VAULT_KEY_ID` | its identifier, default `auth-v1` |
+//! | `SDK_AUTH_RETIRED_VAULT_KEY_B64`, `SDK_AUTH_RETIRED_VAULT_KEY_ID` | previous key during rotation |
+//! | `SDK_AUTH_STORE` | `postgres`, `sqlite` or `memory`; inferred from the URL or path when unset |
+//! | `SDK_AUTH_POSTGRES_URL` | PostgreSQL URL (`verify-full` TLS unless the next flag) |
+//! | `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext to a loopback database |
+//! | `SDK_AUTH_POSTGRES_MAX_CONNECTIONS` | pool size, default 16 |
+//! | `SDK_AUTH_SQLITE_PATH` | SQLite file, migrated on open |
+//! | `SDK_AUTH_REDIS_URL`, `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | distributed rate limiter (both or neither) |
+//! | `SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext to a loopback Redis |
+//! | `SDK_AUTH_EMAIL_OTP_KEY_B64` | email-OTP pepper (feature `email-otp`) |
+//! | `SDK_AUTH_SESSION_ISSUED_AFTER` | RFC 3339 instant; sessions created earlier are refused (after a restore or a key compromise) |
+//! | `SDK_AUTH_MAX_CONCURRENT_HASHES` | password hashes at once, 1 to 256 (feature `tokio`) |
+//! | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` | wait for a hashing slot, 100 to 30000, default 2000 (feature `tokio`) |
+//!
+//! The memory store is never chosen implicitly: it needs
+//! `SDK_AUTH_STORE=memory` and loses every account on restart.
+
+use sdk_auth_error::{AuthError, ErrorCode};
+use zeroize::Zeroizing;
+
+use crate::keys;
+use crate::kit::{AuthKit, AuthKitBuilder};
+
+/// Chooses the store: `postgres`, `sqlite` or `memory`.
+pub const STORE_ENV: &str = "SDK_AUTH_STORE";
+/// PostgreSQL connection URL.
+pub const POSTGRES_URL_ENV: &str = "SDK_AUTH_POSTGRES_URL";
+/// `1` allows plaintext PostgreSQL to a loopback address.
+pub const POSTGRES_INSECURE_LOCALHOST_ENV: &str = "SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST";
+/// PostgreSQL pool size.
+pub const POSTGRES_MAX_CONNECTIONS_ENV: &str = "SDK_AUTH_POSTGRES_MAX_CONNECTIONS";
+/// SQLite database file.
+pub const SQLITE_PATH_ENV: &str = "SDK_AUTH_SQLITE_PATH";
+/// Redis URL of the distributed rate limiter.
+pub const REDIS_URL_ENV: &str = "SDK_AUTH_REDIS_URL";
+/// 32-byte key that hides emails and networks in Redis key names.
+pub const REDIS_PRIVACY_KEY_ENV: &str = "SDK_AUTH_REDIS_PRIVACY_KEY_B64";
+/// `1` allows plaintext Redis to a loopback address.
+pub const REDIS_INSECURE_LOCALHOST_ENV: &str = "SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST";
+/// Previous vault key, kept while ciphertexts are rewrapped.
+pub const RETIRED_VAULT_KEY_ENV: &str = "SDK_AUTH_RETIRED_VAULT_KEY_B64";
+/// Identifier of the previous vault key.
+pub const RETIRED_VAULT_KEY_ID_ENV: &str = "SDK_AUTH_RETIRED_VAULT_KEY_ID";
+/// RFC 3339 instant; sessions created earlier are refused.
+pub const SESSION_ISSUED_AFTER_ENV: &str = "SDK_AUTH_SESSION_ISSUED_AFTER";
+/// How far ahead of now the session floor may be. A later floor would
+/// refuse every new session until that moment.
+const MAX_SESSION_FLOOR_LEAD_MINUTES: i64 = 5;
+/// Password hashes computed at once, 1 to 256.
+pub const MAX_CONCURRENT_HASHES_ENV: &str = "SDK_AUTH_MAX_CONCURRENT_HASHES";
+/// Longest wait for a hashing slot in milliseconds, 100 to 30000.
+pub const HASH_QUEUE_TIMEOUT_MS_ENV: &str = "SDK_AUTH_HASH_QUEUE_TIMEOUT_MS";
+
+/// Where configuration values come from. The process environment by default;
+/// tests pass a map instead of mutating global state.
+pub trait EnvSource: Send + Sync {
+    /// The value of `name`, if set.
+    fn var(&self, name: &str) -> Option<String>;
+}
+
+/// The real process environment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessEnv;
+
+impl EnvSource for ProcessEnv {
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+}
+
+impl<S: std::hash::BuildHasher + Send + Sync> EnvSource
+    for std::collections::HashMap<String, String, S>
+{
+    fn var(&self, name: &str) -> Option<String> {
+        self.get(name).cloned()
+    }
+}
+
+fn misconfigured(message: &'static str) -> AuthError {
+    AuthError::new(ErrorCode::Misconfigured, message, false)
+}
+
+/// A plain (non-secret) variable, trimmed; empty counts as unset.
+pub fn plain_var(env: &dyn EnvSource, name: &str) -> Option<String> {
+    env.var(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn plain(env: &dyn EnvSource, name: &str) -> Option<String> {
+    plain_var(env, name)
+}
+
+/// A flag: unset, `0` or `false` is off; `1` or `true` is on; anything else
+/// is an error rather than a guess.
+pub fn flag_var(env: &dyn EnvSource, name: &str) -> Result<bool, AuthError> {
+    flag(env, name)
+}
+
+fn flag(env: &dyn EnvSource, name: &str) -> Result<bool, AuthError> {
+    match plain(env, name).as_deref() {
+        None | Some("0" | "false") => Ok(false),
+        Some("1" | "true") => Ok(true),
+        Some(_) => Err(misconfigured("boolean SDK-Auth variable must be 0 or 1")),
+    }
+}
+
+/// Reads a secret from `name` or from the file named by `name_FILE`.
+///
+/// Empty values count as unset. Both set, or an unreadable file, is an
+/// error, never a silent fallback.
+pub fn secret_var(env: &dyn EnvSource, name: &str) -> Result<Option<Zeroizing<String>>, AuthError> {
+    let direct = env
+        .var(name)
+        .map(Zeroizing::new)
+        .filter(|value| !value.trim().is_empty());
+    let file = plain(env, &format!("{name}_FILE"));
+    match (direct, file) {
+        (Some(_), Some(_)) => Err(misconfigured(
+            "an SDK-Auth secret is set both directly and through _FILE",
+        )),
+        (Some(value), None) => Ok(Some(Zeroizing::new(value.trim().to_owned()))),
+        (None, Some(path)) => {
+            let content = Zeroizing::new(
+                std::fs::read_to_string(path)
+                    .map_err(|_| misconfigured("an SDK-Auth secret file cannot be read"))?,
+            );
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                return Err(misconfigured("an SDK-Auth secret file is empty"));
+            }
+            Ok(Some(Zeroizing::new(trimmed.to_owned())))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn required_secret(env: &dyn EnvSource, name: &str) -> Result<Zeroizing<String>, AuthError> {
+    secret_var(env, name)?.ok_or_else(|| misconfigured("required SDK-Auth variable is missing"))
+}
+
+/// The store selected by the environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreKind {
+    /// `SDK_AUTH_POSTGRES_URL`.
+    Postgres,
+    /// `SDK_AUTH_SQLITE_PATH`.
+    Sqlite,
+    /// `SDK_AUTH_STORE=memory`, development only.
+    Memory,
+}
+
+/// Decides the store without connecting to it.
+pub fn store_kind(env: &dyn EnvSource) -> Result<StoreKind, AuthError> {
+    let postgres = secret_var(env, POSTGRES_URL_ENV)?.is_some();
+    let sqlite = plain(env, SQLITE_PATH_ENV).is_some();
+    match plain(env, STORE_ENV)
+        .map(|kind| kind.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("postgres") if postgres && !sqlite => Ok(StoreKind::Postgres),
+        Some("sqlite") if sqlite && !postgres => Ok(StoreKind::Sqlite),
+        Some("memory") if !postgres && !sqlite => Ok(StoreKind::Memory),
+        Some("postgres" | "sqlite" | "memory") => Err(misconfigured(
+            "SDK_AUTH_STORE does not match the configured database variables",
+        )),
+        Some(_) => Err(misconfigured(
+            "SDK_AUTH_STORE must be postgres, sqlite or memory",
+        )),
+        None => match (postgres, sqlite) {
+            (true, false) => Ok(StoreKind::Postgres),
+            (false, true) => Ok(StoreKind::Sqlite),
+            (true, true) => Err(misconfigured(
+                "both SDK_AUTH_POSTGRES_URL and SDK_AUTH_SQLITE_PATH are set",
+            )),
+            (false, false) => Err(misconfigured(
+                "no SDK-Auth store configured: set SDK_AUTH_POSTGRES_URL or SDK_AUTH_SQLITE_PATH",
+            )),
+        },
+    }
+}
+
+impl AuthKitBuilder {
+    /// A builder configured from the process environment (see the
+    /// [module documentation](crate::env)), with the store already
+    /// connected. Add providers or policies, then call `build`.
+    pub async fn from_env() -> Result<Self, AuthError> {
+        Self::from_env_source(&ProcessEnv).await
+    }
+
+    /// Like [`Self::from_env`], reading from `env`.
+    pub async fn from_env_source(env: &dyn EnvSource) -> Result<Self, AuthError> {
+        let vault = required_secret(env, keys::VAULT_KEY_ENV)?;
+        let vault_id = plain(env, keys::VAULT_KEY_ID_ENV)
+            .unwrap_or_else(|| keys::DEFAULT_VAULT_KEY_ID.to_owned());
+        let mut builder =
+            Self::default().vault_key(keys::vault_key_from_base64(&vault_id, &vault)?);
+        if let Some(retired) = secret_var(env, RETIRED_VAULT_KEY_ENV)? {
+            let id = plain(env, RETIRED_VAULT_KEY_ID_ENV)
+                .ok_or_else(|| misconfigured("SDK_AUTH_RETIRED_VAULT_KEY_ID is required"))?;
+            if id == vault_id {
+                return Err(misconfigured(
+                    "retired and active vault keys need different ids",
+                ));
+            }
+            builder = builder.retired_vault_key(keys::vault_key_from_base64(&id, &retired)?);
+        }
+        if let Some(floor) = session_floor(env, chrono::Utc::now())? {
+            builder = builder.session_issued_after(floor);
+        }
+        builder = with_hashing(builder, env)?;
+        builder = with_store(builder, env).await?;
+        builder = with_redis(builder, env).await?;
+        with_email_otp(builder, env)
+    }
+}
+
+/// Applies the configured store's schema migrations without starting the
+/// SDK: PostgreSQL through its migrator; SQLite migrates on open; the memory
+/// store has none. Run it before deploying a new version.
+pub async fn migrate(env: &dyn EnvSource) -> Result<(), AuthError> {
+    match store_kind(env)? {
+        StoreKind::Postgres => migrate_postgres(env).await,
+        StoreKind::Sqlite => migrate_sqlite(env),
+        StoreKind::Memory => Ok(()),
+    }
+}
+
+#[cfg(feature = "postgres")]
+async fn migrate_postgres(env: &dyn EnvSource) -> Result<(), AuthError> {
+    sdk_auth_postgres::PostgresMigrator::migrate(&postgres_config(env)?)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(not(feature = "postgres"))]
+async fn migrate_postgres(_env: &dyn EnvSource) -> Result<(), AuthError> {
+    Err(misconfigured(
+        "PostgreSQL support is not compiled in (feature postgres)",
+    ))
+}
+
+#[cfg(feature = "sqlite")]
+fn migrate_sqlite(env: &dyn EnvSource) -> Result<(), AuthError> {
+    let path = plain(env, SQLITE_PATH_ENV)
+        .ok_or_else(|| misconfigured("SDK_AUTH_SQLITE_PATH is required"))?;
+    sdk_auth_sqlite::SqliteMigrator::migrate(path).map(|_| ())
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn migrate_sqlite(_env: &dyn EnvSource) -> Result<(), AuthError> {
+    Err(misconfigured(
+        "SQLite support is not compiled in (feature sqlite)",
+    ))
+}
+
+impl AuthKit {
+    /// Builds a kit entirely from the process environment. See the
+    /// [module documentation](crate::env) for the variables.
+    pub async fn from_env() -> Result<Self, AuthError> {
+        AuthKitBuilder::from_env().await?.build().await
+    }
+}
+
+async fn with_store(
+    builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    match store_kind(env)? {
+        StoreKind::Postgres => postgres_store(builder, env).await,
+        StoreKind::Sqlite => sqlite_store(builder, env),
+        StoreKind::Memory => memory_store(builder),
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_config(env: &dyn EnvSource) -> Result<sdk_auth_postgres::PostgresConfig, AuthError> {
+    let url = required_secret(env, POSTGRES_URL_ENV)?;
+    let mut config =
+        sdk_auth_postgres::PostgresConfig::new(sdk_auth_types::SecretString::new(url.as_str()));
+    config.allow_insecure_localhost = flag(env, POSTGRES_INSECURE_LOCALHOST_ENV)?;
+    if let Some(size) = plain(env, POSTGRES_MAX_CONNECTIONS_ENV) {
+        config.pool.max_connections = size
+            .parse()
+            .map_err(|_| misconfigured("SDK_AUTH_POSTGRES_MAX_CONNECTIONS must be a number"))?;
+    }
+    Ok(config)
+}
+
+#[cfg(feature = "postgres")]
+async fn postgres_store(
+    builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    let config = postgres_config(env)?;
+    let store = std::sync::Arc::new(sdk_auth_postgres::PostgresAuthStore::connect(config).await?);
+    let probed = std::sync::Arc::clone(&store);
+    Ok(builder
+        .store(store)
+        .health_probe(std::sync::Arc::new(move || {
+            let store = std::sync::Arc::clone(&probed);
+            Box::pin(async move { store.health_check().await })
+        })))
+}
+
+#[cfg(not(feature = "postgres"))]
+async fn postgres_store(
+    _builder: AuthKitBuilder,
+    _env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    Err(misconfigured(
+        "PostgreSQL support is not compiled in (feature postgres)",
+    ))
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_store(builder: AuthKitBuilder, env: &dyn EnvSource) -> Result<AuthKitBuilder, AuthError> {
+    let path = plain(env, SQLITE_PATH_ENV)
+        .ok_or_else(|| misconfigured("SDK_AUTH_SQLITE_PATH is required"))?;
+    Ok(builder.store(crate::storage::sqlite(path)?))
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn sqlite_store(
+    _builder: AuthKitBuilder,
+    _env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    Err(misconfigured(
+        "SQLite support is not compiled in (feature sqlite)",
+    ))
+}
+
+#[cfg(feature = "memory")]
+fn memory_store(builder: AuthKitBuilder) -> Result<AuthKitBuilder, AuthError> {
+    Ok(builder.store(crate::storage::memory()))
+}
+
+#[cfg(not(feature = "memory"))]
+fn memory_store(_builder: AuthKitBuilder) -> Result<AuthKitBuilder, AuthError> {
+    Err(misconfigured(
+        "the memory store is not compiled in (feature memory)",
+    ))
+}
+
+#[cfg(feature = "redis")]
+async fn with_redis(
+    builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    let url = secret_var(env, REDIS_URL_ENV)?;
+    let key = secret_var(env, REDIS_PRIVACY_KEY_ENV)?;
+    let (url, key) = match (url, key) {
+        (None, None) => return Ok(builder),
+        (Some(url), Some(key)) => (url, key),
+        _ => {
+            return Err(misconfigured(
+                "SDK_AUTH_REDIS_URL and SDK_AUTH_REDIS_PRIVACY_KEY_B64 go together",
+            ));
+        }
+    };
+    let mut config = sdk_auth_redis::RedisRateLimitConfig::new(
+        sdk_auth_types::SecretString::new(url.as_str()),
+        keys::secret_from_base64(&key)?,
+    );
+    config.allow_insecure_localhost = flag(env, REDIS_INSECURE_LOCALHOST_ENV)?;
+    let store = std::sync::Arc::new(sdk_auth_redis::RedisRateLimitStore::connect(config).await?);
+    let probed = std::sync::Arc::clone(&store);
+    Ok(builder
+        .rate_limit_store(store)
+        .health_probe(std::sync::Arc::new(move || {
+            let store = std::sync::Arc::clone(&probed);
+            Box::pin(async move { store.health_check().await })
+        })))
+}
+
+#[cfg(not(feature = "redis"))]
+async fn with_redis(
+    builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    if secret_var(env, REDIS_URL_ENV)?.is_some() {
+        return Err(misconfigured(
+            "Redis support is not compiled in (feature redis)",
+        ));
+    }
+    Ok(builder)
+}
+
+/// The session floor, if set: an RFC 3339 instant with an offset, at most
+/// five minutes after `now`.
+fn session_floor(
+    env: &dyn EnvSource,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, AuthError> {
+    let Some(value) = plain(env, SESSION_ISSUED_AFTER_ENV) else {
+        return Ok(None);
+    };
+    let floor = chrono::DateTime::parse_from_rfc3339(&value)
+        .map_err(|_| {
+            misconfigured(
+                "SDK_AUTH_SESSION_ISSUED_AFTER must be an RFC 3339 time with an offset (Z or +hh:mm)",
+            )
+        })?
+        .with_timezone(&chrono::Utc);
+    if floor > now + chrono::Duration::minutes(MAX_SESSION_FLOOR_LEAD_MINUTES) {
+        return Err(misconfigured(
+            "SDK_AUTH_SESSION_ISSUED_AFTER is more than 5 minutes in the future",
+        ));
+    }
+    Ok(Some(floor))
+}
+
+#[cfg(feature = "tokio")]
+fn with_hashing(
+    mut builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    if let Some(value) = plain(env, MAX_CONCURRENT_HASHES_ENV) {
+        let limit = value
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| sdk_auth_crypto::CONCURRENT_HASHES.contains(limit))
+            .and_then(std::num::NonZeroUsize::new)
+            .ok_or_else(|| misconfigured("SDK_AUTH_MAX_CONCURRENT_HASHES must be 1 to 256"))?;
+        builder = builder.max_concurrent_hashes(limit);
+    }
+    if let Some(value) = plain(env, HASH_QUEUE_TIMEOUT_MS_ENV) {
+        let millis = value
+            .parse::<u64>()
+            .ok()
+            .filter(|millis| sdk_auth_crypto::HASH_QUEUE_TIMEOUT_MS.contains(millis))
+            .ok_or_else(|| misconfigured("SDK_AUTH_HASH_QUEUE_TIMEOUT_MS must be 100 to 30000"))?;
+        builder = builder.hash_queue_timeout(std::time::Duration::from_millis(millis));
+    }
+    Ok(builder)
+}
+
+#[cfg(not(feature = "tokio"))]
+fn with_hashing(builder: AuthKitBuilder, env: &dyn EnvSource) -> Result<AuthKitBuilder, AuthError> {
+    if plain(env, MAX_CONCURRENT_HASHES_ENV).is_some()
+        || plain(env, HASH_QUEUE_TIMEOUT_MS_ENV).is_some()
+    {
+        return Err(misconfigured(
+            "the hashing queue is not compiled in (feature tokio)",
+        ));
+    }
+    Ok(builder)
+}
+
+#[cfg(feature = "email-otp")]
+fn with_email_otp(
+    builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    Ok(match secret_var(env, keys::EMAIL_OTP_KEY_ENV)? {
+        Some(key) => builder.email_otp_key(keys::secret_from_base64(&key)?),
+        None => builder,
+    })
+}
+
+#[cfg(not(feature = "email-otp"))]
+fn with_email_otp(
+    builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    if secret_var(env, keys::EMAIL_OTP_KEY_ENV)?.is_some() {
+        return Err(misconfigured(
+            "email OTP is not compiled in (feature email-otp)",
+        ));
+    }
+    Ok(builder)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[test]
+    fn store_is_inferred_and_never_memory_by_default() -> Result<(), AuthError> {
+        assert_eq!(
+            store_kind(&env(&[(POSTGRES_URL_ENV, "postgres://db")]))?,
+            StoreKind::Postgres
+        );
+        assert_eq!(
+            store_kind(&env(&[(SQLITE_PATH_ENV, "auth.db")]))?,
+            StoreKind::Sqlite
+        );
+        assert_eq!(
+            store_kind(&env(&[(STORE_ENV, "memory")]))?,
+            StoreKind::Memory
+        );
+        assert!(store_kind(&env(&[])).is_err());
+        assert!(
+            store_kind(&env(&[
+                (POSTGRES_URL_ENV, "postgres://db"),
+                (SQLITE_PATH_ENV, "auth.db")
+            ]))
+            .is_err()
+        );
+        assert!(store_kind(&env(&[(STORE_ENV, "memory"), (SQLITE_PATH_ENV, "auth.db")])).is_err());
+        assert!(store_kind(&env(&[(STORE_ENV, "mysql")])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn secrets_come_from_the_variable_or_a_file_but_not_both() -> Result<(), AuthError> {
+        let path = std::env::temp_dir().join(format!("sdk-auth-env-{}", uuid_like()));
+        std::fs::write(&path, format!("{KEY}\n")).map_err(|_| misconfigured("test"))?;
+        let file_name = path.to_string_lossy().into_owned();
+
+        let from_file = env(&[("SDK_AUTH_VAULT_KEY_B64_FILE", file_name.as_str())]);
+        assert_eq!(
+            secret_var(&from_file, keys::VAULT_KEY_ENV)?
+                .as_deref()
+                .map(String::as_str),
+            Some(KEY)
+        );
+        let both = env(&[
+            ("SDK_AUTH_VAULT_KEY_B64", KEY),
+            ("SDK_AUTH_VAULT_KEY_B64_FILE", file_name.as_str()),
+        ]);
+        assert!(secret_var(&both, keys::VAULT_KEY_ENV).is_err());
+        let missing = env(&[("SDK_AUTH_VAULT_KEY_B64_FILE", "does/not/exist")]);
+        assert!(secret_var(&missing, keys::VAULT_KEY_ENV).is_err());
+        assert!(
+            secret_var(
+                &env(&[("SDK_AUTH_VAULT_KEY_B64", "  ")]),
+                keys::VAULT_KEY_ENV
+            )?
+            .is_none()
+        );
+        let _removed = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn session_floor_is_rfc3339_and_not_far_ahead() -> Result<(), AuthError> {
+        use chrono::TimeZone as _;
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 8, 10, 0, 0)
+            .single()
+            .ok_or_else(|| misconfigured("test clock"))?;
+        let floor = |value: &str| session_floor(&env(&[(SESSION_ISSUED_AFTER_ENV, value)]), now);
+
+        assert_eq!(session_floor(&env(&[]), now)?, None);
+        assert_eq!(
+            session_floor(&env(&[(SESSION_ISSUED_AFTER_ENV, " ")]), now)?,
+            None
+        );
+        assert_eq!(
+            floor("2026-12-08T09:00:00Z")?,
+            Some(now - chrono::Duration::hours(1))
+        );
+        assert_eq!(floor("2026-12-08T07:00:00-03:00")?, Some(now));
+        assert_eq!(
+            floor("2026-12-08T10:05:00Z")?,
+            Some(now + chrono::Duration::minutes(5))
+        );
+        for value in [
+            "2026-12-08T10:05:01Z",
+            "2027-01-01T00:00:00Z",
+            "2026-12-08T10:00:00",
+            "2026-12-08",
+            "yesterday",
+        ] {
+            let error = floor(value).err();
+            assert_eq!(
+                error.as_ref().map(AuthError::code),
+                Some(ErrorCode::Misconfigured)
+            );
+            let message = error.map(|error| error.message()).unwrap_or_default();
+            assert!(message.contains(SESSION_ISSUED_AFTER_ENV), "{message}");
+            assert!(!message.contains(value), "{message}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn hashing_limits_are_bounded_and_never_echo_the_value() {
+        let message = |pairs: &[(&str, &str)]| {
+            with_hashing(AuthKitBuilder::default(), &env(pairs))
+                .err()
+                .map(|error| (error.code(), error.message()))
+        };
+        for (name, value) in [
+            (MAX_CONCURRENT_HASHES_ENV, "0"),
+            (MAX_CONCURRENT_HASHES_ENV, "257"),
+            (MAX_CONCURRENT_HASHES_ENV, "-1"),
+            (MAX_CONCURRENT_HASHES_ENV, "eight"),
+            (HASH_QUEUE_TIMEOUT_MS_ENV, "99"),
+            (HASH_QUEUE_TIMEOUT_MS_ENV, "30001"),
+            (HASH_QUEUE_TIMEOUT_MS_ENV, "2s"),
+        ] {
+            let (code, text) = message(&[(name, value)]).unwrap_or((ErrorCode::Internal, ""));
+            assert_eq!(code, ErrorCode::Misconfigured, "{name}={value}");
+            assert!(text.contains(name), "{text}");
+            assert!(!text.contains(value), "{text}");
+        }
+        for pairs in [
+            &[][..],
+            &[
+                (MAX_CONCURRENT_HASHES_ENV, "1"),
+                (HASH_QUEUE_TIMEOUT_MS_ENV, "100"),
+            ][..],
+            &[
+                (MAX_CONCURRENT_HASHES_ENV, "256"),
+                (HASH_QUEUE_TIMEOUT_MS_ENV, "30000"),
+            ][..],
+            &[(MAX_CONCURRENT_HASHES_ENV, " 4 ")][..],
+        ] {
+            assert!(message(pairs).is_none(), "{pairs:?}");
+        }
+    }
+
+    #[cfg(not(feature = "tokio"))]
+    #[test]
+    fn hashing_limits_need_the_tokio_feature() {
+        let result = with_hashing(
+            AuthKitBuilder::default(),
+            &env(&[(MAX_CONCURRENT_HASHES_ENV, "4")]),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn flags_accept_only_explicit_values() {
+        assert!(matches!(flag(&env(&[("F", "1")]), "F"), Ok(true)));
+        assert!(matches!(flag(&env(&[]), "F"), Ok(false)));
+        assert!(flag(&env(&[("F", "yes")]), "F").is_err());
+    }
+
+    fn uuid_like() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        format!("{nanos}-{}", std::process::id())
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn builds_a_memory_kit_and_requires_the_vault_key() -> Result<(), AuthError> {
+        let kit = AuthKitBuilder::from_env_source(&env(&[
+            (STORE_ENV, "memory"),
+            (keys::VAULT_KEY_ENV, KEY),
+        ]))
+        .await?
+        .build()
+        .await;
+        assert!(kit?.health_check().await.is_ok());
+        assert!(
+            AuthKitBuilder::from_env_source(&env(&[(STORE_ENV, "memory")]))
+                .await
+                .is_err()
+        );
+        let mismatched_redis = AuthKitBuilder::from_env_source(&env(&[
+            (STORE_ENV, "memory"),
+            (keys::VAULT_KEY_ENV, KEY),
+            (REDIS_URL_ENV, "redis://127.0.0.1:6380"),
+        ]))
+        .await;
+        assert!(mismatched_redis.is_err());
+        Ok(())
+    }
+}

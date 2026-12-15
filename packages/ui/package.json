@@ -1,11 +1,36 @@
 {
   "name": "@sdk-auth/ui",
-  "version": "0.7.0-alpha.1",
+  "version": "0.9.0",
   "description": "Accessible SDK-Auth login Web Component with React bindings",
+  "keywords": [
+    "auth",
+    "login",
+    "web-components",
+    "lit",
+    "react",
+    "passkeys",
+    "mfa",
+    "accessibility"
+  ],
+  "homepage": "https://github.com/Ssw0rDd/Auth-Sdk#readme",
+  "bugs": {
+    "url": "https://github.com/Ssw0rDd/Auth-Sdk/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ssw0rDd/Auth-Sdk.git",
+    "directory": "packages/ui"
+  },
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "sideEffects": [
     "*.css",
-    "**/*.css"
+    "**/*.css",
+    "./dist/index.js",
+    "./dist/identities.js",
+    "./dist/link.js",
+    "./dist/entry.js",
+    "./dist/auth-*.js"
   ],
   "files": [
     "dist",
@@ -21,33 +46,66 @@
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js"
     },
-    "./theme.css": "./dist/theme.css"
+    "./identities": {
+      "types": "./dist/identities.d.ts",
+      "import": "./dist/identities.js"
+    },
+    "./identities/react": {
+      "types": "./dist/identities-react.d.ts",
+      "import": "./dist/identities-react.js"
+    },
+    "./link": {
+      "types": "./dist/link.d.ts",
+      "import": "./dist/link.js"
+    },
+    "./link/react": {
+      "types": "./dist/link-react.d.ts",
+      "import": "./dist/link-react.js"
+    },
+    "./entry": {
+      "types": "./dist/entry.d.ts",
+      "import": "./dist/entry.js"
+    },
+    "./entry/react": {
+      "types": "./dist/entry-react.d.ts",
+      "import": "./dist/entry-react.js"
+    },
+    "./theme.css": "./dist/theme.css",
+    "./theme-tokens": {
+      "types": "./dist/theme-tokens.d.ts"
+    }
   },
   "scripts": {
     "build": "vite build && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "prepack": "npm run build",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
-    "@fontsource/manrope": "5.3.0",
-    "@fontsource/syne": "5.3.0",
-    "@fontsource/ibm-plex-mono": "5.3.0",
     "@lit/react": "1.0.8",
     "lit": "3.3.3"
   },
   "peerDependencies": {
     "react": ">=19.0.0"
   },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/react": "19.2.14",
     "jsdom": "30.0.1",
     "react": "19.2.8",
     "typescript": "7.0.2",
-    "vite": "8.2.1",
-    "vitest": "4.1.10"
+    "vite": "8.2.4",
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": ">=22"
   },
-  "license": "MIT OR Apache-2.0"
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

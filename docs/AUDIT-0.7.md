@@ -122,3 +122,13 @@ listagem faz uma consulta ordenada e agrupa scopes em memória.
   distribuídos permanecem condicionados aos jobs de serviço.
 - Não houve pentest externo, OpenID conformance, análise formal nem auditoria de
   código de dependências de terceiros.
+
+### Evidência posterior da integração GoLive — 2026-08-24
+
+Os dois primeiros limites acima descrevem o momento da auditoria 0.7 e foram
+posteriormente exercitados sem reescrever o resultado histórico: WebAuthn passou
+teste release em Linux/OpenSSL; Node e OAuth nativos foram compilados/importados
+na imagem staging; Redis real passou contrato distribuído; e PostgreSQL 18
+passou migration, contrato completo e contrato distribuído. Permanecem os
+limites externos: artefatos ainda não assinados/atestados, conformance remota,
+carga de autenticação em escala e auditoria independente.

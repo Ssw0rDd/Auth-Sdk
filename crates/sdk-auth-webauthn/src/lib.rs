@@ -17,10 +17,12 @@ use webauthn_rs::prelude::{
     Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
     RegisterPublicKeyCredential, Webauthn, WebauthnBuilder,
 };
+use webauthn_rs_proto::ResidentKeyRequirement;
 
 const PROVIDER_ID: &str = "webauthn-rs-passkey";
 const STATE_FORMAT: u16 = 1;
-const CREDENTIAL_FORMAT: u16 = 1;
+const LEGACY_CREDENTIAL_FORMAT: u16 = 1;
+const CREDENTIAL_FORMAT: u16 = 2;
 const MAX_ORIGINS_PER_REALM: usize = 16;
 
 /// Immutable WebAuthn relying-party configuration for one SDK realm.
@@ -106,13 +108,38 @@ impl WebAuthnRegistry {
             .iter()
             .map(|credential| {
                 if credential.provider_id != PROVIDER_ID
-                    || credential.format_version != CREDENTIAL_FORMAT
+                    || !matches!(
+                        credential.format_version,
+                        LEGACY_CREDENTIAL_FORMAT | CREDENTIAL_FORMAT
+                    )
                 {
                     return Err(incompatible());
                 }
                 serde_json::from_slice(&credential.blob).map_err(|_| incompatible())
             })
             .collect()
+    }
+
+    fn decode_discoverable_credentials(
+        credentials: &[VersionedPasskeyCredential],
+    ) -> Result<Vec<Passkey>, AuthError> {
+        credentials
+            .iter()
+            .map(|credential| {
+                if credential.provider_id != PROVIDER_ID
+                    || !matches!(
+                        credential.format_version,
+                        LEGACY_CREDENTIAL_FORMAT | CREDENTIAL_FORMAT
+                    )
+                {
+                    return Err(incompatible());
+                }
+                let decoded =
+                    serde_json::from_slice(&credential.blob).map_err(|_| incompatible())?;
+                Ok((credential.format_version == CREDENTIAL_FORMAT).then_some(decoded))
+            })
+            .collect::<Result<Vec<Option<Passkey>>, AuthError>>()
+            .map(|decoded| decoded.into_iter().flatten().collect())
     }
 }
 
@@ -164,10 +191,17 @@ impl WebAuthnEngine for WebAuthnRegistry {
                     .collect(),
             )
         };
-        let (options, state) = self
+        let (mut options, state) = self
             .realm(realm_id)?
             .start_passkey_registration(user_id.as_uuid(), user_name, display_name, exclude)
             .map_err(|_| verification_failed())?;
+        let selection = options
+            .public_key
+            .authenticator_selection
+            .as_mut()
+            .ok_or_else(internal)?;
+        selection.resident_key = Some(ResidentKeyRequirement::Required);
+        selection.require_resident_key = true;
         Ok(WebAuthnCeremony {
             public_options_json: serde_json::to_string(&options).map_err(|_| internal())?,
             provider_id: PROVIDER_ID.to_owned(),
@@ -188,6 +222,15 @@ impl WebAuthnEngine for WebAuthnRegistry {
         }
         let response: RegisterPublicKeyCredential =
             serde_json::from_str(response_json).map_err(|_| verification_failed())?;
+        if response
+            .extensions
+            .cred_props
+            .as_ref()
+            .and_then(|properties| properties.rk)
+            != Some(true)
+        {
+            return Err(verification_failed());
+        }
         let state: PasskeyRegistration =
             serde_json::from_slice(state).map_err(|_| incompatible())?;
         let passkey = self
@@ -208,7 +251,7 @@ impl WebAuthnEngine for WebAuthnRegistry {
         realm_id: RealmId,
         credentials: &[VersionedPasskeyCredential],
     ) -> Result<WebAuthnCeremony, AuthError> {
-        let credentials = Self::decode_credentials(credentials)?;
+        let credentials = Self::decode_discoverable_credentials(credentials)?;
         if credentials.is_empty() {
             return Err(verification_failed());
         }
@@ -243,7 +286,7 @@ impl WebAuthnEngine for WebAuthnRegistry {
             .realm(realm_id)?
             .finish_passkey_authentication(&response, &state)
             .map_err(|_| verification_failed())?;
-        let mut decoded = Self::decode_credentials(credentials)?;
+        let mut decoded = Self::decode_discoverable_credentials(credentials)?;
         let Some(passkey) = decoded
             .iter_mut()
             .find(|credential| credential.cred_id() == result.cred_id())
@@ -331,6 +374,15 @@ mod tests {
         )?;
         assert!(!challenge.public_options_json.is_empty());
         assert!(!challenge.state.is_empty());
+        let options: serde_json::Value = serde_json::from_str(&challenge.public_options_json)?;
+        assert_eq!(
+            options["publicKey"]["authenticatorSelection"]["residentKey"],
+            "required"
+        );
+        assert_eq!(
+            options["publicKey"]["authenticatorSelection"]["requireResidentKey"],
+            true
+        );
         assert!(WebAuthnRegistry::new(vec![secure.clone(), secure]).is_err());
         Ok(())
     }

@@ -103,6 +103,10 @@ id_type!(
     ApiKeyId,
     "Stable public identifier for a revocable API key."
 );
+id_type!(
+    AuthFlowId,
+    "Stable identifier for one resumable authentication flow."
+);
 
 /// Validated email address with deterministic lookup normalization.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -296,6 +300,8 @@ pub struct User {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AuthenticationMethod {
+    /// A single-use code delivered to a verified email channel.
+    EmailOtp,
     /// Password-only authentication for accounts without MFA.
     Password,
     /// Password followed by a TOTP proof.
@@ -344,6 +350,55 @@ pub struct AuthenticationAssurance {
     pub user_verified: bool,
 }
 
+/// Policy-neutral classification that can represent methods outside NIST AAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AssuranceClassification {
+    /// Email-channel OTP; intentionally not represented as a NIST AAL.
+    UnclassifiedEmail,
+    /// One conventional authentication factor.
+    SingleFactor,
+    /// Two distinct authentication factors.
+    MultiFactor,
+    /// A verifier-bound ceremony resistant to credential phishing.
+    PhishingResistant,
+}
+
+/// Individual evidence established during the authentication ceremony.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AuthenticationEvidence {
+    /// Code delivered through the email channel.
+    EmailOtp,
+    /// Locally verified password.
+    Password,
+    /// Time-based one-time password.
+    Totp,
+    /// Single-use MFA recovery code.
+    RecoveryCode,
+    /// Rotating trusted-device credential after password verification.
+    TrustedDevice,
+    /// WebAuthn passkey with user verification.
+    Passkey,
+    /// Externally verified federated identity.
+    Federated,
+}
+
+/// Explicit session evidence for authorization and step-up decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAssurance {
+    /// Conservative classification established by the complete ceremony.
+    pub classification: AssuranceClassification,
+    /// Ordered evidence used by the ceremony.
+    pub methods: Vec<AuthenticationEvidence>,
+    /// Time at which the session authentication ceremony completed.
+    pub authenticated_at: DateTime<Utc>,
+    /// Policy-derived end of fresh strong proof, when applicable.
+    pub step_up_expires_at: Option<DateTime<Utc>>,
+}
+
 /// Public view of a device session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -378,7 +433,8 @@ impl Session {
     #[must_use]
     pub const fn assurance(&self) -> AuthenticationAssurance {
         let level = match self.authentication_method {
-            AuthenticationMethod::Password
+            AuthenticationMethod::EmailOtp
+            | AuthenticationMethod::Password
             | AuthenticationMethod::PasswordTrustedDevice
             | AuthenticationMethod::Federated => AssuranceLevel::Aal1,
             AuthenticationMethod::PasswordTotp | AuthenticationMethod::PasswordRecoveryCode => {
@@ -393,6 +449,71 @@ impl Session {
             second_factor_verified_at: self.second_factor_verified_at,
             phishing_resistant: matches!(self.authentication_method, AuthenticationMethod::Passkey),
             user_verified: matches!(self.authentication_method, AuthenticationMethod::Passkey),
+        }
+    }
+
+    /// Returns evidence without assigning email OTP to a NIST assurance level.
+    ///
+    /// `max_step_up_age` is application policy. Non-positive values disable
+    /// fresh step-up projection instead of accidentally extending it.
+    #[must_use]
+    pub fn session_assurance(&self, max_step_up_age: chrono::Duration) -> SessionAssurance {
+        let (classification, methods, strong_proof_at) = match self.authentication_method {
+            AuthenticationMethod::EmailOtp => (
+                AssuranceClassification::UnclassifiedEmail,
+                vec![AuthenticationEvidence::EmailOtp],
+                None,
+            ),
+            AuthenticationMethod::Password => (
+                AssuranceClassification::SingleFactor,
+                vec![AuthenticationEvidence::Password],
+                None,
+            ),
+            AuthenticationMethod::PasswordTotp => (
+                AssuranceClassification::MultiFactor,
+                vec![
+                    AuthenticationEvidence::Password,
+                    AuthenticationEvidence::Totp,
+                ],
+                self.second_factor_verified_at,
+            ),
+            AuthenticationMethod::PasswordRecoveryCode => (
+                AssuranceClassification::MultiFactor,
+                vec![
+                    AuthenticationEvidence::Password,
+                    AuthenticationEvidence::RecoveryCode,
+                ],
+                self.second_factor_verified_at,
+            ),
+            AuthenticationMethod::PasswordTrustedDevice => (
+                AssuranceClassification::SingleFactor,
+                vec![
+                    AuthenticationEvidence::Password,
+                    AuthenticationEvidence::TrustedDevice,
+                ],
+                None,
+            ),
+            AuthenticationMethod::Passkey => (
+                AssuranceClassification::PhishingResistant,
+                vec![AuthenticationEvidence::Passkey],
+                Some(self.created_at),
+            ),
+            AuthenticationMethod::Federated => (
+                AssuranceClassification::SingleFactor,
+                vec![AuthenticationEvidence::Federated],
+                None,
+            ),
+        };
+        let step_up_expires_at = if max_step_up_age <= chrono::Duration::zero() {
+            None
+        } else {
+            strong_proof_at.map(|verified_at| (verified_at + max_step_up_age).min(self.expires_at))
+        };
+        SessionAssurance {
+            classification,
+            methods,
+            authenticated_at: self.created_at,
+            step_up_expires_at,
         }
     }
 }
@@ -456,6 +577,10 @@ pub enum AuthEventKind {
     EmailVerified,
     /// Deliver an email verification link.
     EmailVerificationRequested,
+    /// Deliver an email authentication code through a trusted adapter.
+    EmailOtpRequested,
+    /// Record first-time creation of an email-OTP-backed user.
+    EmailOtpUserRegistered,
     /// Deliver a password reset link.
     PasswordResetRequested,
     /// Notify monitoring that refresh token reuse was detected.
@@ -488,6 +613,8 @@ pub enum AuthEventKind {
     PasskeyCloneSuspected,
     /// Record an explicit external-identity link after fresh account proof.
     FederatedIdentityLinked,
+    /// Record revocation of one external identity after fresh account proof.
+    FederatedIdentityUnlinked,
     /// Record first-time creation of a provider-backed user and identity.
     FederatedUserRegistered,
     /// Notify that a realm completed its one-time IAM bootstrap.
@@ -502,6 +629,24 @@ pub enum AuthEventKind {
     IamServiceAccountChanged,
     /// Record an API-key lifecycle mutation without including the credential.
     IamApiKeyChanged,
+    /// Record that an account was disabled or scheduled for deletion.
+    AccountDisabled,
+    /// Record that a disabled account was enabled again.
+    AccountEnabled,
+    /// Record the final deletion of an account. The payload carries no
+    /// personal data.
+    AccountDeleted,
+    /// Record a request to move the account to a new email address.
+    EmailChangeRequested,
+    /// Record a confirmed email change.
+    EmailChanged,
+    /// Record that the previous owner undid an email change.
+    EmailChangeReverted,
+    /// Record the first local password of an account that had none.
+    PasswordSet,
+    /// A sign-in from a device the account has not used before (same user
+    /// agent and network). Not emitted for the first sign-in of an account.
+    NewDeviceSignIn,
 }
 
 /// Durable event persisted atomically with authentication state.
@@ -609,12 +754,39 @@ impl AuditRecord {
         }
     }
 
+    /// Also publishes the record: the store writes an outbox event with the
+    /// same id, kind, subject and metadata, in the same transaction.
+    #[must_use]
+    pub fn published(mut self) -> Self {
+        self.outbox_event_id = Some(EventId::from_uuid(self.id.as_uuid()));
+        self
+    }
+
+    /// The outbox twin of a [published](Self::published) record (also of a
+    /// record built by [`Self::from_outbox_event`]); `None` otherwise.
+    #[must_use]
+    pub fn published_event(&self) -> Option<AuthEvent> {
+        let event_id = self.outbox_event_id?;
+        if event_id.as_uuid() != self.id.as_uuid() {
+            return None;
+        }
+        Some(AuthEvent {
+            id: event_id,
+            realm_id: self.realm_id,
+            user_id: self.subject_user_id?,
+            kind: self.kind,
+            payload: self.metadata_json.clone(),
+            created_at: self.occurred_at,
+        })
+    }
+
     /// Creates an audit record coupled to an existing secret-free outbox event.
     #[must_use]
     pub fn from_outbox_event(event: &AuthEvent) -> Self {
         let system_actor = matches!(
             event.kind,
             AuthEventKind::EmailVerificationRequested
+                | AuthEventKind::EmailOtpRequested
                 | AuthEventKind::PasswordResetRequested
                 | AuthEventKind::RefreshTokenReuseDetected
         );
@@ -681,6 +853,36 @@ mod tests {
         assert_eq!(passkey.level, AssuranceLevel::Aal2);
         assert!(passkey.phishing_resistant);
         assert!(passkey.user_verified);
+    }
+
+    #[test]
+    fn session_assurance_keeps_email_otp_outside_nist_aal() {
+        let email =
+            session(AuthenticationMethod::EmailOtp).session_assurance(chrono::Duration::minutes(5));
+        assert_eq!(
+            email.classification,
+            AssuranceClassification::UnclassifiedEmail
+        );
+        assert_eq!(email.methods, vec![AuthenticationEvidence::EmailOtp]);
+        assert_eq!(email.step_up_expires_at, None);
+
+        let mut totp_session = session(AuthenticationMethod::PasswordTotp);
+        totp_session.expires_at = totp_session.created_at + chrono::Duration::hours(1);
+        let totp = totp_session.session_assurance(chrono::Duration::minutes(5));
+        assert_eq!(totp.classification, AssuranceClassification::MultiFactor);
+        assert_eq!(
+            totp.methods,
+            vec![
+                AuthenticationEvidence::Password,
+                AuthenticationEvidence::Totp
+            ]
+        );
+        assert_eq!(
+            totp.step_up_expires_at,
+            totp_session
+                .second_factor_verified_at
+                .map(|at| at + chrono::Duration::minutes(5))
+        );
     }
 
     #[test]

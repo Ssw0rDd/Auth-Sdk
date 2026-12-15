@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::{
     AuthService, Authentication, AuthenticatorManagementProof, Clock, CreateSession, SystemClock,
+    identity::{IdentityFacts, IdentityPolicy, IdentityResolution, IdentityResolver},
     service::event,
 };
 
@@ -50,6 +51,42 @@ impl FederationConfig {
     }
 }
 
+/// How far a provider email attribute may be trusted at the moment it was observed.
+///
+/// The grade is decided by the provider adapter from the token, the issuer and
+/// the address domain. It is not persisted: `User.email_verified` stays a local
+/// fact and is never backfilled from this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EmailEvidenceGrade {
+    /// The provider did not assert ownership. The address never identifies or registers anyone.
+    Hint,
+    /// The provider asserted ownership of an address it does not control, or one it lets the
+    /// user change. It never registers or links on its own.
+    ProviderVerified,
+    /// The provider controls the address and asserted ownership. It may register a new user
+    /// or locate a link candidate that still has to prove control.
+    Authoritative,
+}
+
+impl EmailEvidenceGrade {
+    /// Returns whether this grade may create a user or select a link candidate.
+    #[must_use]
+    pub const fn permits_registration(self) -> bool {
+        matches!(self, Self::Authoritative)
+    }
+}
+
+/// Typed email evidence observed by the Core while resolving one login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailEvidence {
+    /// Address exactly as the provider returned it.
+    pub address: EmailAddress,
+    /// Trust grade decided by the adapter.
+    pub grade: EmailEvidenceGrade,
+    /// Trusted server time at which the Core observed the claim.
+    pub observed_at: DateTime<Utc>,
+}
+
 /// Claims whose signature, issuer, audience and nonce were checked by a trusted provider adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedFederatedClaims {
@@ -61,8 +98,8 @@ pub struct VerifiedFederatedClaims {
     pub subject: String,
     /// Email attribute returned by the provider, when available.
     pub email: Option<String>,
-    /// Whether the provider asserted ownership of the email attribute.
-    pub email_verified: bool,
+    /// How far the email attribute may be trusted. Ignored when `email` is absent.
+    pub email_evidence: EmailEvidenceGrade,
 }
 
 /// Provider-independent request after a provider adapter has verified its response.
@@ -192,6 +229,19 @@ pub trait FederationStore: Send + Sync {
         &self,
         command: RegisterFederatedUser,
     ) -> Result<FederatedRegistrationResolution, AuthError>;
+
+    /// Revokes one active identity when the account keeps another access method.
+    async fn unlink_federated_identity(
+        &self,
+        command: UnlinkFederatedIdentity,
+    ) -> Result<UnlinkFederatedIdentityResolution, AuthError>;
+
+    /// Lists active identities of one user, newest first.
+    async fn list_federated_identities(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<Vec<FederatedIdentity>, AuthError>;
 }
 
 /// Atomic first-login command for a verified external identity.
@@ -272,6 +322,50 @@ pub enum FederatedLoginOutcome {
 /// Fresh authenticator proof required to link an external identity.
 pub type FederatedLinkProof = AuthenticatorManagementProof;
 
+/// Authenticated request to revoke one external identity.
+#[derive(Debug)]
+pub struct UnlinkFederatedIdentityRequest {
+    /// Realm that owns the account and the identity.
+    pub realm_id: RealmId,
+    /// Active access bearer for the account that owns the identity.
+    pub access_token: SecretString,
+    /// Exact external authority.
+    pub issuer: String,
+    /// Durable external subject. This is never an email.
+    pub subject: String,
+    /// Fresh passkey or password plus current MFA proof.
+    pub proof: FederatedLinkProof,
+}
+
+/// Atomic command that revokes one identity or leaves it unchanged.
+#[derive(Debug)]
+pub struct UnlinkFederatedIdentity {
+    /// Realm that owns the identity.
+    pub realm_id: RealmId,
+    /// Account that must own the active identity.
+    pub user_id: UserId,
+    /// Exact external authority.
+    pub issuer: String,
+    /// Durable external subject.
+    pub subject: String,
+    /// Revocation time committed with the audit record.
+    pub now: DateTime<Utc>,
+    /// Secret-free audit record committed in the same transaction.
+    pub audit: AuditRecord,
+}
+
+/// Result of an unlink that never removes the account's last access method.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum UnlinkFederatedIdentityResolution {
+    /// The identity was active for this account and is now revoked.
+    Revoked(Box<FederatedIdentity>),
+    /// No active identity with this subject belongs to the account.
+    Missing,
+    /// Password, passkey, and every other active identity are absent.
+    LastAccessMethod,
+}
+
 /// Authenticated request to consume an account-link challenge.
 #[derive(Debug)]
 pub struct CompleteFederatedLinkRequest {
@@ -331,25 +425,39 @@ impl FederationService {
         &self,
         request: BeginFederatedLoginRequest,
     ) -> Result<FederatedLoginOutcome, AuthError> {
+        let email_evidence = request.claims.email_evidence;
         let claims = validate_claims(request.claims)?;
         let device = self.auth.validate_external_device(request.device)?;
         let now = self.clock.now();
-        if let Some(user_id) = self
+        let resolver = self.resolver();
+        let subject_owner = self
             .store
             .resolve_federated_user(request.realm_id, claims.identity.clone(), now)
-            .await?
-        {
-            return Ok(FederatedLoginOutcome::Authenticated(Box::new(
-                self.auth
-                    .authenticate_external_user(
-                        request.realm_id,
-                        user_id,
-                        device,
-                        request.remember_me,
-                        now,
-                    )
-                    .await?,
-            )));
+            .await?;
+        match resolver.resolve(IdentityFacts {
+            subject_owner,
+            email_evidence: claims.verified_email.as_ref().map(|_| email_evidence),
+            email_owner: None,
+        }) {
+            IdentityResolution::ExistingIdentity(user_id) => {
+                return Ok(FederatedLoginOutcome::Authenticated(Box::new(
+                    self.auth
+                        .authenticate_external_user(
+                            request.realm_id,
+                            user_id,
+                            device,
+                            request.remember_me,
+                            now,
+                        )
+                        .await?,
+                )));
+            }
+            IdentityResolution::CompleteProfile if claims.verified_email.is_none() => {
+                return Ok(FederatedLoginOutcome::RegistrationRequired);
+            }
+            IdentityResolution::ProofRequired(_)
+            | IdentityResolution::RegistrationAllowed
+            | IdentityResolution::CompleteProfile => {}
         }
         let Some(verified_email) = claims.verified_email else {
             return Ok(FederatedLoginOutcome::RegistrationRequired);
@@ -368,8 +476,17 @@ impl FederationService {
             created_at: now,
         };
         let resolution = self.store.begin_federated_link(pending.clone()).await?;
-        match resolution {
-            FederatedResolution::KnownIdentity(user_id) => {
+        let (subject_owner, email_owner) = match resolution {
+            FederatedResolution::KnownIdentity(user_id) => (Some(user_id), None),
+            FederatedResolution::LinkRequired(user_id) => (None, Some(user_id)),
+            FederatedResolution::RegistrationRequired => (None, None),
+        };
+        match resolver.resolve(IdentityFacts {
+            subject_owner,
+            email_evidence: Some(email_evidence),
+            email_owner,
+        }) {
+            IdentityResolution::ExistingIdentity(user_id) => {
                 Ok(FederatedLoginOutcome::Authenticated(Box::new(
                     self.auth
                         .authenticate_external_user(
@@ -382,21 +499,52 @@ impl FederationService {
                         .await?,
                 )))
             }
-            FederatedResolution::LinkRequired(user_id) => {
+            IdentityResolution::ProofRequired(user_id) => {
+                // The host mails the link to the existing account, so the
+                // address spends its delivery budget like a reset request.
+                self.auth
+                    .throttle_delivery(
+                        request.realm_id,
+                        "link",
+                        pending.verified_email.normalized(),
+                    )
+                    .await?;
                 Ok(FederatedLoginOutcome::LinkRequired(FederatedLinkDispatch {
                     user_id,
                     token,
                     expires_at,
                 }))
             }
-            FederatedResolution::RegistrationRequired if !self.config.allow_registration => {
-                Ok(FederatedLoginOutcome::RegistrationRequired)
-            }
-            FederatedResolution::RegistrationRequired => {
+            IdentityResolution::CompleteProfile => Ok(FederatedLoginOutcome::RegistrationRequired),
+            IdentityResolution::RegistrationAllowed => {
+                self.auth.throttle_signup(request.realm_id, &device).await?;
                 self.register_or_retry(pending, token, device, request.remember_me, now)
                     .await
             }
         }
+    }
+
+    /// Lists the active external identities of the authenticated account.
+    ///
+    /// Any active session is enough to read; revoking still needs fresh proof.
+    #[tracing::instrument(name = "sdk_auth.federation.list_identities", skip_all)]
+    pub async fn list_identities(
+        &self,
+        realm_id: RealmId,
+        access_token: &SecretString,
+    ) -> Result<Vec<FederatedIdentity>, AuthError> {
+        let validated = self.auth.validate_access(realm_id, access_token).await?;
+        self.store
+            .list_federated_identities(realm_id, validated.user.id)
+            .await
+    }
+
+    /// Returns the shared identity policy for this realm configuration.
+    #[must_use]
+    pub fn resolver(&self) -> IdentityResolver {
+        IdentityResolver::new(IdentityPolicy {
+            allow_registration: self.config.allow_registration,
+        })
     }
 
     async fn register_or_retry(
@@ -515,7 +663,8 @@ impl FederationService {
                     user_id,
                     AuthEventKind::FederatedIdentityLinked,
                     now,
-                ),
+                )
+                .published(),
             })
             .await?
         {
@@ -534,6 +683,67 @@ impl FederationService {
             FederatedLinkResolution::Conflict => Err(AuthError::new(
                 ErrorCode::Conflict,
                 "the external identity is already linked",
+                false,
+            )),
+        }
+    }
+
+    /// Revokes one external identity after the same fresh proof required to link it.
+    ///
+    /// The account must keep a password, an active passkey, or another active
+    /// external identity. Email OTP is not treated as that remaining method.
+    #[tracing::instrument(name = "sdk_auth.federation.unlink_identity", skip_all)]
+    pub async fn unlink_identity(
+        &self,
+        request: UnlinkFederatedIdentityRequest,
+    ) -> Result<FederatedIdentity, AuthError> {
+        let issuer = Url::parse(request.issuer.trim()).map_err(|_| AuthError::invalid_input())?;
+        if issuer.scheme() != "https"
+            || issuer.host_str().is_none()
+            || !issuer.username().is_empty()
+            || issuer.password().is_some()
+            || issuer.query().is_some()
+            || issuer.fragment().is_some()
+            || issuer.as_str().len() > 2_048
+        {
+            return Err(AuthError::invalid_input());
+        }
+        let subject = request.subject.trim().to_owned();
+        if subject.is_empty() || subject.len() > 255 || subject.chars().any(char::is_control) {
+            return Err(AuthError::invalid_input());
+        }
+        let user_id = self
+            .auth
+            .verify_federated_link_step_up(request.realm_id, &request.access_token, &request.proof)
+            .await?;
+        let now = self.clock.now();
+        match self
+            .store
+            .unlink_federated_identity(UnlinkFederatedIdentity {
+                realm_id: request.realm_id,
+                user_id,
+                issuer: issuer.to_string(),
+                subject,
+                now,
+                audit: AuditRecord::succeeded_user_action(
+                    request.realm_id,
+                    user_id,
+                    AuthEventKind::FederatedIdentityUnlinked,
+                    now,
+                )
+                .published(),
+            })
+            .await?
+        {
+            UnlinkFederatedIdentityResolution::Revoked(identity) => Ok(*identity),
+            UnlinkFederatedIdentityResolution::Missing => Err(AuthError::new(
+                ErrorCode::InvalidInput,
+                "federated identity is not active for this account",
+                false,
+            )),
+            UnlinkFederatedIdentityResolution::LastAccessMethod => Err(AuthError::new(
+                ErrorCode::Conflict,
+                "federated identity is the last access method",
                 false,
             )),
         }
@@ -579,7 +789,7 @@ fn validate_claims(claims: VerifiedFederatedClaims) -> Result<ValidatedClaims, A
     if subject.is_empty() || subject.len() > 255 || subject.chars().any(char::is_control) {
         return Err(AuthError::invalid_input());
     }
-    let verified_email = if claims.email_verified {
+    let verified_email = if claims.email_evidence.permits_registration() {
         claims.email.map(EmailAddress::parse).transpose()?
     } else {
         None
@@ -606,28 +816,28 @@ mod tests {
                 issuer: "https://accounts.example.com".to_owned(),
                 subject: "stable".to_owned(),
                 email: None,
-                email_verified: false,
+                email_evidence: EmailEvidenceGrade::Hint,
             },
             VerifiedFederatedClaims {
                 provider_id: "google".to_owned(),
                 issuer: "http://accounts.example.com".to_owned(),
                 subject: "stable".to_owned(),
                 email: None,
-                email_verified: false,
+                email_evidence: EmailEvidenceGrade::Hint,
             },
             VerifiedFederatedClaims {
                 provider_id: "google".to_owned(),
                 issuer: "https://accounts.example.com?tenant=other".to_owned(),
                 subject: "stable".to_owned(),
                 email: None,
-                email_verified: false,
+                email_evidence: EmailEvidenceGrade::Hint,
             },
             VerifiedFederatedClaims {
                 provider_id: "google".to_owned(),
                 issuer: "https://accounts.example.com".to_owned(),
                 subject: "\n".to_owned(),
                 email: None,
-                email_verified: false,
+                email_evidence: EmailEvidenceGrade::Hint,
             },
         ] {
             assert!(validate_claims(claims).is_err());

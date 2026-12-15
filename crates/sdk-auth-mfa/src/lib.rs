@@ -273,4 +273,22 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn base32_matches_the_rfc_4648_vectors_without_padding() {
+        // RFC 4648 section 10. Authenticators decode the seed with these rules,
+        // so the trailing partial group must be encoded exactly like this.
+        let vectors: [(&[u8], &str); 7] = [
+            (b"", ""),
+            (b"f", "MY"),
+            (b"fo", "MZXQ"),
+            (b"foo", "MZXW6"),
+            (b"foob", "MZXW6YQ"),
+            (b"fooba", "MZXW6YTB"),
+            (b"foobar", "MZXW6YTBOI"),
+        ];
+        for (input, expected) in vectors {
+            assert_eq!(base32_encode(input), expected, "{input:?}");
+        }
+    }
 }
