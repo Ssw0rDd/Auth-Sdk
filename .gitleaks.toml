@@ -18,6 +18,18 @@ regexes = [
   '''^roxo-elefante-canta-jazz-93$''',
   '''^hunter2-secret$''',
   '''^canary-password$''',
+  # Throwaway passwords of the 0.10 password-policy tests: the e2e journeys
+  # and the clone-to-login smoke (sign up, then change or reset), the
+  # length and pattern cases of the validation tests, and the conformance
+  # cases of password_rejected (one past the 128-character maximum, and
+  # digits around a context word).
+  '''^Violet-Harbor-Quartz-4821$''',
+  '''^Quartz-Harbor-Violet-1284$''',
+  '''^Vq3-mZt9-Hw2-Lp$''',
+  '''^HUNTER2hunter3$''',
+  '''^7391Acme5826$''',
+  '''^7391Orbit5826$''',
+  '''^Tq9-mZw3-Hv2-Lp8-Yc5-Nb4-Rd6-Xs1-Ge0-Ua7-Fj3-Ok9-Iw2-Pz5-Bn8-Mt4-Tq9-mZw3-Hv2-Lp8-Yc5-Nb4-Rd6-Xs1-Ge0-Ua7-Fj3-Ok9-Iw2-Pz5-Bn8-Mt4$''',
   # Password of the disposable PostgreSQL in docker-compose.test.yml and CI.
   '''^sdk_auth_test$''',
   # Unsigned JWT-shaped string in an OIDC unit test ({"tid":"tenant","n":1}).
