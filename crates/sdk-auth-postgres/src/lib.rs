@@ -4,7 +4,9 @@
 //! missing, incompatible, or partially imported schemas.
 
 mod config;
+mod email_otp;
 mod federation;
+mod flow;
 mod iam;
 mod identity;
 mod journal;
@@ -12,6 +14,7 @@ mod mapping;
 mod mfa;
 mod migrate;
 mod passkey;
+mod password_login;
 mod rate_limit;
 mod session;
 
@@ -22,7 +25,11 @@ use sqlx::{PgPool, Row as _};
 const REQUIRED_TABLES: &[&str] = &[
     "access_tokens",
     "audit_log",
+    "auth_flows",
+    "auth_flow_receipts",
+    "auth_flow_receipt_tombstones",
     "challenges",
+    "email_otp_challenges",
     "federated_identities",
     "federated_link_challenges",
     "iam_api_key_scopes",
@@ -63,6 +70,8 @@ pub struct PostgresPoolStatus {
     pub idle: u32,
     /// Configured upper bound.
     pub max: u32,
+    /// Whether graceful shutdown has closed this pool.
+    pub closed: bool,
 }
 
 /// PostgreSQL-backed implementation of all SDK-Auth persistence ports.
@@ -101,6 +110,7 @@ impl PostgresAuthStore {
             size: self.pool.size(),
             idle: u32::try_from(self.pool.num_idle()).unwrap_or(u32::MAX),
             max: self.max_connections,
+            closed: self.pool.is_closed(),
         }
     }
 

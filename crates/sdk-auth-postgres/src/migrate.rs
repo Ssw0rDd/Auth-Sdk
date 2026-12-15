@@ -5,11 +5,28 @@ use sqlx::Row as _;
 use crate::{PostgresConfig, config, mapping};
 
 /// Current PostgreSQL schema understood by this SDK release.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 7;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 14;
 
 const SCHEMA_V6: &str = include_str!("../migrations/0001_v6.sql");
 const SCHEMA_V7: &str = include_str!("../migrations/0002_v7.sql");
-const MIGRATIONS: &[(u32, &str)] = &[(6, SCHEMA_V6), (7, SCHEMA_V7)];
+const SCHEMA_V8: &str = include_str!("../migrations/0003_v8.sql");
+const SCHEMA_V9: &str = include_str!("../migrations/0004_v9.sql");
+const SCHEMA_V10: &str = include_str!("../migrations/0005_v10.sql");
+const SCHEMA_V11: &str = include_str!("../migrations/0006_v11.sql");
+const SCHEMA_V12: &str = include_str!("../migrations/0007_v12.sql");
+const SCHEMA_V13: &str = include_str!("../migrations/0008_v13.sql");
+const SCHEMA_V14: &str = include_str!("../migrations/0009_v14.sql");
+const MIGRATIONS: &[(u32, &str)] = &[
+    (6, SCHEMA_V6),
+    (7, SCHEMA_V7),
+    (8, SCHEMA_V8),
+    (9, SCHEMA_V9),
+    (10, SCHEMA_V10),
+    (11, SCHEMA_V11),
+    (12, SCHEMA_V12),
+    (13, SCHEMA_V13),
+    (14, SCHEMA_V14),
+];
 const MIGRATION_LOCK_ID: i64 = 0x5344_4B41_5554_4806;
 
 fn validate_migration_prefix(installed: &[u32]) -> Result<(), AuthError> {
@@ -130,8 +147,13 @@ mod tests {
         assert!(validate_migration_prefix(&[]).is_ok());
         assert!(validate_migration_prefix(&[6]).is_ok());
         assert!(validate_migration_prefix(&[6, 7]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8, 9]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8, 9, 10]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8, 9, 10, 11, 12]).is_ok());
+        assert!(validate_migration_prefix(&[6, 7, 8, 9, 10, 11, 12, 13, 14]).is_ok());
         assert!(validate_migration_prefix(&[7]).is_err());
         assert!(validate_migration_prefix(&[6, 8]).is_err());
-        assert!(validate_migration_prefix(&[6, 7, 8]).is_err());
+        assert!(validate_migration_prefix(&[6, 7, 9]).is_err());
     }
 }

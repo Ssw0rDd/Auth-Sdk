@@ -1,22 +1,34 @@
 //! Cross-adapter authentication and security regression contract.
 
+// Exercises are public so database adapters can call them through
+// `sdk_auth_testing::contracts`; the exercise names document them.
+#![allow(missing_docs)]
+
 use std::sync::Arc;
 
 use chrono::{Duration, TimeZone as _, Utc};
-use hmac::{Hmac, KeyInit as _, Mac as _};
 use sdk_auth_core::{
     AuthConfig, AuthService, AuthStore, BeginTotpEnrollmentRequest, BeginTotpReplacementRequest,
-    Clock, CompleteLoginRequest, ConfirmTotpEnrollmentRequest, LoginOutcome, LoginRequest,
-    ManageMfaRequest, MfaManagementProof, RefreshRequest, RegisterRequest, ResetPasswordRequest,
-    RevokeTrustedDeviceRequest, SecondFactorProof,
+    ChangePasswordRequest, Clock, CompleteEmailOtpRequest, CompleteLoginRequest,
+    ConfirmTotpEnrollmentRequest, EmailOtpLookup, EmailOtpMode, EmailOtpStore,
+    ImportLegacyUserRequest, LegacyUserImportOutcome, LoginOutcome, LoginRequest, ManageMfaRequest,
+    MfaManagementProof, RefreshRequest, RegisterRequest, RequestEmailOtpRequest,
+    ResetPasswordRequest, RevokeTrustedDeviceRequest, SecondFactorProof,
 };
-use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
+use sdk_auth_crypto::{
+    Argon2PasswordEngine, Blake3EmailOtpEngine, EmailOtpCodeEngine, OsTokenGenerator, TokenDigest,
+    VaultKey, XChaCha20Vault,
+};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_sqlite::{SqliteAuthStore, SqliteMigrator};
 use sdk_auth_testing::ManualClock;
-use sdk_auth_types::{AuthenticationMethod, DeviceContext, RealmId, SecretBytes, SecretString};
-use sha1::Sha1;
+use sdk_auth_types::{
+    AuthenticationMethod, DeviceContext, RealmId, SecretBytes, SecretString, UserId,
+};
+#[path = "support/totp.rs"]
+mod totp_support;
+pub use totp_support::test_totp;
 
 fn vault() -> Result<Arc<XChaCha20Vault>, AuthError> {
     Ok(Arc::new(XChaCha20Vault::new(
@@ -43,45 +55,7 @@ fn second_factor(outcome: LoginOutcome) -> Result<sdk_auth_core::MfaLoginChallen
     }
 }
 
-fn test_totp(base32: &str, unix_seconds: i64) -> Result<String, AuthError> {
-    let seed = decode_base32(base32)?;
-    let counter = u64::try_from(unix_seconds).map_err(|_| AuthError::crypto_failure())? / 30;
-    let mut mac = Hmac::<Sha1>::new_from_slice(&seed).map_err(|_| AuthError::crypto_failure())?;
-    mac.update(&counter.to_be_bytes());
-    let digest = mac.finalize().into_bytes();
-    let offset = usize::from(digest[digest.len() - 1] & 0x0f);
-    let binary = (u32::from(digest[offset] & 0x7f) << 24)
-        | (u32::from(digest[offset + 1]) << 16)
-        | (u32::from(digest[offset + 2]) << 8)
-        | u32::from(digest[offset + 3]);
-    Ok(format!("{:06}", binary % 1_000_000))
-}
-
-fn decode_base32(value: &str) -> Result<Vec<u8>, AuthError> {
-    let mut output = Vec::with_capacity(value.len() * 5 / 8);
-    let mut buffer = 0_u32;
-    let mut bits = 0_u8;
-    for byte in value.bytes() {
-        let digit = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'2'..=b'7' => byte - b'2' + 26,
-            _ => return Err(AuthError::invalid_input()),
-        };
-        buffer = (buffer << 5) | u32::from(digit);
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            output.push(((buffer >> bits) & 0xff) as u8);
-        }
-    }
-    if output.len() == 20 {
-        Ok(output)
-    } else {
-        Err(AuthError::invalid_input())
-    }
-}
-
-pub(crate) fn service(store: Arc<dyn AuthStore>) -> Result<Arc<AuthService>, AuthError> {
+pub fn service(store: Arc<dyn AuthStore>) -> Result<Arc<AuthService>, AuthError> {
     Ok(Arc::new(
         AuthService::builder()
             .store(store)
@@ -140,7 +114,7 @@ fn rotating_vault(
     Ok(Arc::new(XChaCha20Vault::new(active_key_id, vault_keys)?))
 }
 
-async fn register_verify_login(
+pub async fn register_verify_login(
     service: &AuthService,
     realm_id: RealmId,
 ) -> Result<sdk_auth_core::Authentication, AuthError> {
@@ -149,6 +123,7 @@ async fn register_verify_login(
             realm_id,
             email: "User@example.com".to_owned(),
             password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     service
@@ -174,7 +149,690 @@ async fn register_verify_login(
     authenticated(outcome)
 }
 
-pub(crate) async fn exercise_contract(service: Arc<AuthService>) -> Result<(), AuthError> {
+pub async fn exercise_email_otp(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+) -> Result<(), AuthError> {
+    let service = email_otp_service(
+        Arc::clone(&auth_store),
+        otp_store,
+        EmailOtpMode::SignInOrSignUp,
+    )?;
+    let realm_id = RealmId::new();
+
+    let requested = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: " Person@Example.com ".to_owned(),
+            network_hash: Some("network-a".to_owned()),
+            device_hash: Some("device-a".to_owned()),
+        })
+        .await?;
+    let first = requested
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(first.code.expose_secret().len(), 8);
+    assert_eq!(first.recipient_email, "Person@Example.com");
+    let authenticated = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: "person@example.com".to_owned(),
+            code: SecretString::new(first.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await?;
+    assert_eq!(
+        authenticated.session.authentication_method,
+        AuthenticationMethod::EmailOtp
+    );
+    assert!(authenticated.user.email_verified);
+    let user_id = authenticated.user.id;
+
+    let second = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: "person@example.com".to_owned(),
+            network_hash: Some("network-b".to_owned()),
+            device_hash: Some("device-b".to_owned()),
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(second.recipient_email, "Person@Example.com");
+    let authenticated_again = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: "person@example.com".to_owned(),
+            code: SecretString::new(second.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await?;
+    assert_eq!(authenticated_again.user.id, user_id);
+
+    // Password registration and email-OTP signup for one new address must
+    // leave a single owner. The two inserts use different user ids, so the
+    // unique email constraint has to reject one of them.
+    let race_email = "password-otp-race@example.test";
+    let race_delivery = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: race_email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let race_code = race_delivery.code.expose_secret().to_owned();
+    let (registered, completed) = tokio::join!(
+        service.register(RegisterRequest {
+            realm_id,
+            email: race_email.to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
+        }),
+        service.complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: race_email.to_owned(),
+            code: SecretString::new(race_code),
+            remember_me: false,
+            device: DeviceContext::default(),
+        }),
+    );
+    assert_eq!(
+        usize::from(registered.is_ok()) + usize::from(completed.is_ok()),
+        1,
+        "password and email OTP must not both create the address"
+    );
+    let owner = auth_store
+        .find_user_by_email(realm_id, race_email)
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    if let Ok(registration) = &registered {
+        assert_eq!(registration.user.id, owner.user.id);
+    }
+    if let Ok(authentication) = &completed {
+        assert_eq!(authentication.user.id, owner.user.id);
+    }
+    Ok(())
+}
+
+fn email_otp_service(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+    mode: EmailOtpMode,
+) -> Result<AuthService, AuthError> {
+    let config = AuthConfig {
+        email_otp_mode: mode,
+        ..AuthConfig::default()
+    };
+    AuthService::builder()
+        .store(auth_store)
+        .email_otp_store(otp_store)
+        .email_otp_engine(Arc::new(Blake3EmailOtpEngine::new(SecretBytes::new(
+            vec![0x33; 32],
+        ))?))
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(vault()?)
+        .config(config)
+        .build()
+}
+
+#[tokio::test]
+async fn memory_email_otp_sign_up_and_repeat_login_reuse_one_user() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    exercise_email_otp(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn sqlite_email_otp_sign_up_and_repeat_login_reuse_one_user() -> Result<(), AuthError> {
+    let store = Arc::new(SqliteAuthStore::in_memory()?);
+    exercise_email_otp(store.clone(), store).await
+}
+
+pub async fn exercise_password_reset_retires_email_otp(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+) -> Result<(), AuthError> {
+    let service = email_otp_service(
+        Arc::clone(&auth_store),
+        otp_store,
+        EmailOtpMode::SignInOrSignUp,
+    )?;
+    let realm_id = RealmId::new();
+    let email = "reset-otp@example.test";
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
+        })
+        .await?;
+    let outstanding = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let reset = service
+        .request_password_reset(realm_id, email.to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    service
+        .reset_password(ResetPasswordRequest {
+            realm_id,
+            reset_token: SecretString::new(reset.token.expose_secret()),
+            new_password: SecretString::new("new correct horse battery staple"),
+        })
+        .await?;
+    let retired = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            code: SecretString::new(outstanding.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await;
+    assert_eq!(
+        retired.err().map(|error| error.code()),
+        Some(ErrorCode::TokenReused)
+    );
+    let fresh = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let authenticated = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            code: SecretString::new(fresh.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await?;
+    assert_eq!(
+        authenticated.session.authentication_method,
+        AuthenticationMethod::EmailOtp
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_password_reset_retires_outstanding_email_otp() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    exercise_password_reset_retires_email_otp(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn sqlite_password_reset_retires_outstanding_email_otp() -> Result<(), AuthError> {
+    let store = Arc::new(SqliteAuthStore::in_memory()?);
+    exercise_password_reset_retires_email_otp(store.clone(), store).await
+}
+
+/// Refresh, password reset and "sign out everywhere" racing on one account.
+///
+/// Whatever order the store serializes them in, nothing deadlocks or fails as
+/// a storage error, and no session issued before the reset (including one
+/// refreshed while the reset ran) still grants access afterwards.
+pub async fn exercise_session_revocation_race(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+    const ROUNDS: usize = 6;
+    for _ in 0..ROUNDS {
+        let service = service(Arc::clone(&store))?;
+        let realm_id = RealmId::new();
+        let first = register_verify_login(&service, realm_id).await?;
+        let second = authenticated(
+            service
+                .login(LoginRequest {
+                    realm_id,
+                    email: "user@example.com".to_owned(),
+                    password: SecretString::new("correct horse battery staple"),
+                    remember_me: false,
+                    trusted_device_token: None,
+                    device: DeviceContext::default(),
+                })
+                .await?,
+        )?;
+        let reset = service
+            .request_password_reset(realm_id, "user@example.com".to_owned())
+            .await?
+            .ok_or_else(AuthError::storage_unavailable)?;
+        let refresh = |authentication: &sdk_auth_core::Authentication| RefreshRequest {
+            realm_id,
+            refresh_token: SecretString::new(authentication.tokens.refresh_token.expose_secret()),
+        };
+        let everywhere = SecretString::new(second.tokens.access_token.expose_secret());
+        let (refreshed_first, reset_result, revoked, refreshed_second) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(
+                    service.refresh(refresh(&first)),
+                    service.reset_password(ResetPasswordRequest {
+                        realm_id,
+                        reset_token: SecretString::new(reset.token.expose_secret()),
+                        new_password: SecretString::new("new correct horse battery staple"),
+                    }),
+                    service.revoke_all_sessions(realm_id, &everywhere),
+                    service.refresh(refresh(&second)),
+                )
+            })
+            .await
+            .map_err(|_| AuthError::storage_unavailable())?;
+        reset_result?;
+        for code in [
+            refreshed_first.as_ref().err().map(AuthError::code),
+            revoked.as_ref().err().map(AuthError::code),
+            refreshed_second.as_ref().err().map(AuthError::code),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(
+                !matches!(
+                    code,
+                    ErrorCode::StorageUnavailable | ErrorCode::DependencyUnavailable
+                ),
+                "a racing operation failed as a storage error: {code:?}"
+            );
+        }
+        let issued = [&first, &second]
+            .into_iter()
+            .chain(refreshed_first.as_ref().ok())
+            .chain(refreshed_second.as_ref().ok());
+        for authentication in issued {
+            let access = SecretString::new(authentication.tokens.access_token.expose_secret());
+            assert!(
+                service.validate_access(realm_id, &access).await.is_err(),
+                "an access token issued before the reset still works"
+            );
+            assert!(
+                service.refresh(refresh(authentication)).await.is_err(),
+                "a refresh token issued before the reset still works"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_session_revocation_race() -> Result<(), AuthError> {
+    exercise_session_revocation_race(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_session_revocation_race() -> Result<(), AuthError> {
+    exercise_session_revocation_race(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+pub async fn exercise_password_change_retires_email_otp(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+) -> Result<(), AuthError> {
+    let service = email_otp_service(
+        Arc::clone(&auth_store),
+        otp_store,
+        EmailOtpMode::SignInOrSignUp,
+    )?;
+    let realm_id = RealmId::new();
+    let email = "change-otp@example.test";
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
+        })
+        .await?;
+    let verification = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            code: SecretString::new(verification.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await?;
+    let session = authenticated(
+        service
+            .login(LoginRequest {
+                realm_id,
+                email: email.to_owned(),
+                password: SecretString::new("correct horse battery staple"),
+                remember_me: false,
+                device: DeviceContext::default(),
+                trusted_device_token: None,
+            })
+            .await?,
+    )?;
+    let outstanding = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    service
+        .change_password(ChangePasswordRequest {
+            realm_id,
+            access_token: SecretString::new(session.tokens.access_token.expose_secret()),
+            current_password: SecretString::new("correct horse battery staple"),
+            second_factor: None,
+            new_password: SecretString::new("new correct horse battery staple"),
+        })
+        .await?;
+    let retired = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            code: SecretString::new(outstanding.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await;
+    assert_eq!(
+        retired.err().map(|error| error.code()),
+        Some(ErrorCode::TokenReused)
+    );
+    let rejected = service
+        .login(LoginRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            remember_me: false,
+            device: DeviceContext::default(),
+            trusted_device_token: None,
+        })
+        .await;
+    assert_eq!(
+        rejected.err().map(|error| error.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_password_change_retires_outstanding_email_otp() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    exercise_password_change_retires_email_otp(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn sqlite_password_change_retires_outstanding_email_otp() -> Result<(), AuthError> {
+    let store = Arc::new(SqliteAuthStore::in_memory()?);
+    exercise_password_change_retires_email_otp(store.clone(), store).await
+}
+
+pub async fn exercise_password_reset_races_email_otp(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+) -> Result<(), AuthError> {
+    let service = email_otp_service(
+        Arc::clone(&auth_store),
+        otp_store,
+        EmailOtpMode::SignInOrSignUp,
+    )?;
+    let realm_id = RealmId::new();
+    let email = "race-otp@example.test";
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
+        })
+        .await?;
+    let delivery = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let reset = service
+        .request_password_reset(realm_id, email.to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let code = delivery.code.expose_secret().to_owned();
+    let reset_token = reset.token.expose_secret().to_owned();
+    let raced = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            service.complete_email_otp(CompleteEmailOtpRequest {
+                realm_id,
+                email: email.to_owned(),
+                code: SecretString::new(code.clone()),
+                remember_me: false,
+                device: DeviceContext::default(),
+            }),
+            service.reset_password(ResetPasswordRequest {
+                realm_id,
+                reset_token: SecretString::new(reset_token),
+                new_password: SecretString::new("new correct horse battery staple"),
+            }),
+        )
+    })
+    .await
+    .map_err(|_| AuthError::storage_unavailable())?;
+    let (otp_result, reset_result) = raced;
+    reset_result?;
+    if let Ok(authentication) = otp_result {
+        let refreshed = service
+            .refresh(RefreshRequest {
+                realm_id,
+                refresh_token: SecretString::new(
+                    authentication.tokens.refresh_token.expose_secret(),
+                ),
+            })
+            .await;
+        assert_eq!(
+            refreshed.err().map(|error| error.code()),
+            Some(ErrorCode::SessionRevoked)
+        );
+    } else {
+        let code = otp_result.err().map(|error| error.code());
+        assert!(
+            code == Some(ErrorCode::TokenReused) || code == Some(ErrorCode::InvalidCredentials),
+            "unexpected email OTP race result: {code:?}"
+        );
+    }
+    let old_password = service
+        .login(LoginRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            remember_me: false,
+            device: DeviceContext::default(),
+            trusted_device_token: None,
+        })
+        .await;
+    assert_eq!(
+        old_password.err().map(|error| error.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_password_reset_races_email_otp() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    exercise_password_reset_races_email_otp(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn sqlite_password_reset_races_email_otp() -> Result<(), AuthError> {
+    let store = Arc::new(SqliteAuthStore::in_memory()?);
+    exercise_password_reset_races_email_otp(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn email_otp_existing_only_is_generic_and_verifies_the_original_user() -> Result<(), AuthError>
+{
+    let store = Arc::new(MemoryAuthStore::new());
+    let service = email_otp_service(
+        store.clone(),
+        store.clone(),
+        EmailOtpMode::ExistingUsersOnly,
+    )?;
+    let realm_id = RealmId::new();
+    let unknown = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: "unknown@example.com".to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?;
+    assert!(unknown.delivery.is_none());
+    let decoy = store
+        .load_email_otp(realm_id, "unknown@example.com", Utc::now())
+        .await?;
+    assert!(matches!(
+        decoy,
+        EmailOtpLookup::Active(challenge) if !challenge.creates_user
+    ));
+
+    let registered = service
+        .register(RegisterRequest {
+            realm_id,
+            email: "existing@example.com".to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
+        })
+        .await?;
+    let delivery = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: "EXISTING@example.com".to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let authenticated = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: "existing@example.com".to_owned(),
+            code: SecretString::new(delivery.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await?;
+    assert_eq!(authenticated.user.id, registered.user.id);
+    assert!(authenticated.user.email_verified);
+    Ok(())
+}
+
+#[tokio::test]
+async fn email_otp_attempts_survive_resends_and_success_is_single_use() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    let service = email_otp_service(store.clone(), store, EmailOtpMode::SignInOrSignUp)?;
+    let realm_id = RealmId::new();
+    let request = || RequestEmailOtpRequest {
+        realm_id,
+        email: "limited@example.com".to_owned(),
+        network_hash: None,
+        device_hash: None,
+    };
+    let complete = |code: &str| CompleteEmailOtpRequest {
+        realm_id,
+        email: "limited@example.com".to_owned(),
+        code: SecretString::new(code),
+        remember_me: false,
+        device: DeviceContext::default(),
+    };
+    let _first = service.request_email_otp(request()).await?;
+    for _ in 0..4 {
+        assert_eq!(
+            service
+                .complete_email_otp(complete("00000000"))
+                .await
+                .err()
+                .map(|error| error.code()),
+            Some(ErrorCode::InvalidCredentials)
+        );
+    }
+    let replacement = service
+        .request_email_otp(request())
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(
+        service
+            .complete_email_otp(complete("00000000"))
+            .await
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::RateLimited)
+    );
+    assert_eq!(
+        service
+            .complete_email_otp(complete(replacement.code.expose_secret()))
+            .await
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::RateLimited)
+    );
+
+    let replay_email = "replay@example.com";
+    let delivery = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: replay_email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let replay_request = || CompleteEmailOtpRequest {
+        realm_id,
+        email: replay_email.to_owned(),
+        code: SecretString::new(delivery.code.expose_secret()),
+        remember_me: false,
+        device: DeviceContext::default(),
+    };
+    service.complete_email_otp(replay_request()).await?;
+    assert_eq!(
+        service
+            .complete_email_otp(replay_request())
+            .await
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::TokenReused)
+    );
+    Ok(())
+}
+
+pub async fn exercise_contract(service: Arc<AuthService>) -> Result<(), AuthError> {
     let realm_id = RealmId::new();
     let authentication = register_verify_login(&service, realm_id).await?;
     let user_id = authentication.user.id;
@@ -233,7 +891,7 @@ pub(crate) async fn exercise_contract(service: Arc<AuthService>) -> Result<(), A
     Ok(())
 }
 
-pub(crate) async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
     let instant = Utc
         .with_ymd_and_hms(2026, 7, 28, 12, 0, 0)
         .single()
@@ -511,7 +1169,7 @@ pub(crate) async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(
     Ok(())
 }
 
-pub(crate) async fn exercise_vault_rewrap(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+pub async fn exercise_vault_rewrap(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
     let instant = Utc
         .with_ymd_and_hms(2026, 7, 28, 15, 0, 0)
         .single()
@@ -587,7 +1245,7 @@ pub(crate) async fn exercise_vault_rewrap(store: Arc<dyn AuthStore>) -> Result<(
     Ok(())
 }
 
-pub(crate) async fn exercise_mfa_management(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+pub async fn exercise_mfa_management(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
     let instant = Utc
         .with_ymd_and_hms(2026, 7, 28, 18, 0, 0)
         .single()
@@ -772,6 +1430,875 @@ pub(crate) async fn exercise_mfa_management(store: Arc<dyn AuthStore>) -> Result
     Ok(())
 }
 
+/// A reset must close already-persisted password proofs without removing MFA.
+pub async fn exercise_reset_closes_pending_mfa(
+    store: Arc<dyn AuthStore>,
+    check_enrollment_first: bool,
+) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let service = service_with_clock(Arc::clone(&store), Arc::clone(&clock))?;
+    let realm = RealmId::new();
+    let initial = register_verify_login(&service, realm).await?;
+    let access = || SecretString::new(initial.tokens.access_token.expose_secret());
+    let old = "correct horse battery staple";
+    let new = "a different strong password after account recovery";
+    let enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id: realm,
+            access_token: access(),
+            password: SecretString::new(old),
+            issuer: "Example".to_owned(),
+        })
+        .await?;
+    let activation = service
+        .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+            realm_id: realm,
+            access_token: access(),
+            enrollment_id: enrollment.id,
+            code: SecretString::new(test_totp(
+                enrollment.base32_secret.expose_secret(),
+                clock.now().timestamp(),
+            )?),
+            trust_current_device: true,
+        })
+        .await?;
+    let factor_before = store
+        .find_totp_factor(realm, initial.user.id)
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let replacement = service
+        .begin_totp_replacement(BeginTotpReplacementRequest {
+            realm_id: realm,
+            access_token: access(),
+            issuer: "Example".to_owned(),
+            proof: MfaManagementProof {
+                password: SecretString::new(old),
+                second_factor: SecondFactorProof::RecoveryCode(SecretString::new(
+                    activation.recovery_codes[0].expose_secret(),
+                )),
+            },
+        })
+        .await?;
+    let login = |password: &str, trusted_device_token| LoginRequest {
+        realm_id: realm,
+        email: "user@example.com".to_owned(),
+        password: SecretString::new(password),
+        remember_me: false,
+        trusted_device_token,
+        device: DeviceContext::default(),
+    };
+    let pending = second_factor(service.login(login(old, None)).await?)?;
+    let pending_digest = sdk_auth_crypto::digest_token(&pending.token);
+    let reset = service
+        .request_password_reset(realm, "user@example.com".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let reset_request = |realm_id, token: &str| ResetPasswordRequest {
+        realm_id,
+        reset_token: SecretString::new(token),
+        new_password: SecretString::new(new),
+    };
+    // Rejected tokens must not erase a valid pending challenge or enrollment.
+    for request in [
+        reset_request(realm, "unknown-reset"),
+        reset_request(RealmId::new(), reset.token.expose_secret()),
+    ] {
+        assert_eq!(
+            service
+                .reset_password(request)
+                .await
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::TokenInvalid)
+        );
+    }
+    assert!(matches!(
+        store
+            .load_mfa_login_challenge(realm, pending_digest, clock.now())
+            .await?,
+        sdk_auth_core::MfaChallengeLookup::Active { .. }
+    ));
+    assert!(
+        store
+            .find_totp_enrollment(realm, initial.user.id, replacement.id)
+            .await?
+            .is_some()
+    );
+
+    // The same email in a different realm must keep its access and pending seed.
+    let other_realm = RealmId::new();
+    let other = register_verify_login(&service, other_realm).await?;
+    let other_access = || SecretString::new(other.tokens.access_token.expose_secret());
+    let other_enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id: other_realm,
+            access_token: other_access(),
+            password: SecretString::new(old),
+            issuer: "Example".to_owned(),
+        })
+        .await?;
+
+    service
+        .reset_password(reset_request(realm, reset.token.expose_secret()))
+        .await?;
+    if check_enrollment_first {
+        assert!(
+            store
+                .find_totp_enrollment(realm, initial.user.id, replacement.id)
+                .await?
+                .is_none(),
+            "reset must erase the pre-reset pending enrollment"
+        );
+    }
+    assert_eq!(
+        service
+            .complete_login(CompleteLoginRequest {
+                realm_id: realm,
+                challenge_token: SecretString::new(pending.token.expose_secret()),
+                proof: SecondFactorProof::RecoveryCode(SecretString::new(
+                    activation.recovery_codes[1].expose_secret()
+                )),
+                trust_device: true,
+            })
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::SecondFactorInvalid),
+        "a persisted old-password MFA challenge must not survive reset"
+    );
+    assert!(
+        store
+            .find_totp_enrollment(realm, initial.user.id, replacement.id)
+            .await?
+            .is_none()
+    );
+    assert!(service.validate_access(realm, &access()).await.is_err());
+    assert!(
+        service
+            .refresh(RefreshRequest {
+                realm_id: realm,
+                refresh_token: SecretString::new(initial.tokens.refresh_token.expose_secret()),
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        service
+            .reset_password(reset_request(realm, reset.token.expose_secret()))
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::TokenReused)
+    );
+    assert_eq!(
+        service
+            .login(login(old, None))
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    assert_eq!(
+        store
+            .find_totp_factor(realm, initial.user.id)
+            .await?
+            .map(|f| f.id),
+        Some(factor_before.id)
+    );
+    assert!(
+        service
+            .validate_access(other_realm, &other_access())
+            .await
+            .is_ok()
+    );
+    assert!(
+        store
+            .find_totp_enrollment(other_realm, other.user.id, other_enrollment.id)
+            .await?
+            .is_some()
+    );
+
+    let trusted = activation
+        .trusted_device_grant
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let fresh = second_factor(
+        service
+            .login(login(
+                new,
+                Some(SecretString::new(trusted.token.expose_secret())),
+            ))
+            .await?,
+    )?;
+    let authenticated = service
+        .complete_login(CompleteLoginRequest {
+            realm_id: realm,
+            challenge_token: SecretString::new(fresh.token.expose_secret()),
+            // Rejected old challenge must not consume this otherwise-valid proof.
+            proof: SecondFactorProof::RecoveryCode(SecretString::new(
+                activation.recovery_codes[1].expose_secret(),
+            )),
+            trust_device: false,
+        })
+        .await?;
+    let fresh_access = SecretString::new(authenticated.tokens.access_token.expose_secret());
+    assert!(
+        service
+            .account_security(realm, &fresh_access)
+            .await?
+            .mfa_enabled
+    );
+    assert_eq!(
+        service
+            .list_sessions(realm, &fresh_access)
+            .await?
+            .iter()
+            .filter(|s| s.revoked_at.is_none())
+            .count(),
+        1
+    );
+    clock.advance(Duration::seconds(30))?;
+    let fresh = second_factor(service.login(login(new, None)).await?)?;
+    service
+        .complete_login(CompleteLoginRequest {
+            realm_id: realm,
+            challenge_token: SecretString::new(fresh.token.expose_secret()),
+            proof: SecondFactorProof::Totp(SecretString::new(test_totp(
+                enrollment.base32_secret.expose_secret(),
+                clock.now().timestamp(),
+            )?)),
+            trust_device: false,
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_reset_closes_pending_mfa_login() -> Result<(), AuthError> {
+    exercise_reset_closes_pending_mfa(Arc::new(MemoryAuthStore::new()), false).await
+}
+
+#[tokio::test]
+async fn sqlite_reset_closes_pending_mfa_login() -> Result<(), AuthError> {
+    exercise_reset_closes_pending_mfa(Arc::new(SqliteAuthStore::in_memory()?), false).await
+}
+
+#[tokio::test]
+async fn memory_reset_erases_pending_mfa_enrollment() -> Result<(), AuthError> {
+    exercise_reset_closes_pending_mfa(Arc::new(MemoryAuthStore::new()), true).await
+}
+
+#[tokio::test]
+async fn sqlite_reset_erases_pending_mfa_enrollment() -> Result<(), AuthError> {
+    exercise_reset_closes_pending_mfa(Arc::new(SqliteAuthStore::in_memory()?), true).await
+}
+
+async fn exercise_password_change(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+    let service = service(store)?;
+    let realm = RealmId::new();
+    let initial = register_verify_login(&service, realm).await?;
+    let access = SecretString::new(initial.tokens.access_token.expose_secret());
+    let state = service.account_security(realm, &access).await?;
+    assert!(state.email_verified && state.has_password && !state.mfa_enabled);
+    let request = |password: &str, new_password: &str| sdk_auth_core::ChangePasswordRequest {
+        realm_id: realm,
+        access_token: SecretString::new(access.expose_secret()),
+        current_password: SecretString::new(password),
+        new_password: SecretString::new(new_password),
+        second_factor: None,
+    };
+    let old = "correct horse battery staple";
+    let new = "a different secure password for this account";
+    assert_eq!(
+        service
+            .change_password(request("wrong password", new))
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    assert_eq!(
+        service
+            .change_password(request(old, "weak"))
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::InvalidInput)
+    );
+    assert!(service.validate_access(realm, &access).await.is_ok());
+    let reset = service
+        .request_password_reset(realm, "user@example.com".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let (a, b) = tokio::join!(
+        service.change_password(request(old, new)),
+        service.change_password(request(old, new))
+    );
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    assert!(service.validate_access(realm, &access).await.is_err());
+    assert!(
+        service
+            .refresh(RefreshRequest {
+                realm_id: realm,
+                refresh_token: SecretString::new(initial.tokens.refresh_token.expose_secret())
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .reset_password(ResetPasswordRequest {
+                realm_id: realm,
+                reset_token: SecretString::new(reset.token.expose_secret()),
+                new_password: SecretString::new(old)
+            })
+            .await
+            .is_err()
+    );
+    let login = |password: &str| LoginRequest {
+        realm_id: realm,
+        email: "user@example.com".to_owned(),
+        password: SecretString::new(password),
+        remember_me: false,
+        trusted_device_token: None,
+        device: DeviceContext::default(),
+    };
+    assert!(service.login(login(old)).await.is_err());
+    let changed = authenticated(service.login(login(new)).await?)?;
+    assert_eq!(
+        service
+            .list_sessions(
+                realm,
+                &SecretString::new(changed.tokens.access_token.expose_secret())
+            )
+            .await?
+            .iter()
+            .filter(|s| s.revoked_at.is_none())
+            .count(),
+        1
+    );
+    assert_eq!(
+        service
+            .pending_events(100)
+            .await?
+            .iter()
+            .filter(|e| e.kind == sdk_auth_types::AuthEventKind::PasswordChanged)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+async fn exercise_password_change_with_mfa(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+    let service = service(store)?;
+    let realm = RealmId::new();
+    let initial = register_verify_login(&service, realm).await?;
+    let access = SecretString::new(initial.tokens.access_token.expose_secret());
+    let enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id: realm,
+            access_token: SecretString::new(access.expose_secret()),
+            password: SecretString::new("correct horse battery staple"),
+            issuer: "Example".to_owned(),
+        })
+        .await?;
+    let activation = service
+        .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+            realm_id: realm,
+            access_token: SecretString::new(access.expose_secret()),
+            enrollment_id: enrollment.id,
+            code: SecretString::new(test_totp(
+                enrollment.base32_secret.expose_secret(),
+                Utc::now().timestamp(),
+            )?),
+            trust_current_device: true,
+        })
+        .await?;
+    assert!(service.account_security(realm, &access).await?.mfa_enabled);
+    let pending_before_change = second_factor(
+        service
+            .login(LoginRequest {
+                realm_id: realm,
+                email: "user@example.com".to_owned(),
+                password: SecretString::new("correct horse battery staple"),
+                remember_me: false,
+                trusted_device_token: None,
+                device: DeviceContext::default(),
+            })
+            .await?,
+    )?;
+    let request = |proof| sdk_auth_core::ChangePasswordRequest {
+        realm_id: realm,
+        access_token: SecretString::new(access.expose_secret()),
+        current_password: SecretString::new("correct horse battery staple"),
+        new_password: SecretString::new("another strong replacement password"),
+        second_factor: proof,
+    };
+    assert_eq!(
+        service
+            .change_password(request(None))
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some(ErrorCode::SecondFactorInvalid)
+    );
+    service
+        .change_password(request(Some(SecondFactorProof::RecoveryCode(
+            SecretString::new(activation.recovery_codes[0].expose_secret()),
+        ))))
+        .await?;
+    assert!(service.validate_access(realm, &access).await.is_err());
+    assert!(
+        service
+            .complete_login(CompleteLoginRequest {
+                realm_id: realm,
+                challenge_token: SecretString::new(pending_before_change.token.expose_secret()),
+                proof: SecondFactorProof::RecoveryCode(SecretString::new(
+                    activation.recovery_codes[2].expose_secret()
+                )),
+                trust_device: false,
+            })
+            .await
+            .is_err(),
+        "a login initiated with the old password must not survive replacement"
+    );
+    let outcome = service
+        .login(LoginRequest {
+            realm_id: realm,
+            email: "user@example.com".to_owned(),
+            password: SecretString::new("another strong replacement password"),
+            remember_me: false,
+            trusted_device_token: activation
+                .trusted_device_grant
+                .map(|d| SecretString::new(d.token.expose_secret())),
+            device: DeviceContext::default(),
+        })
+        .await?;
+    let challenge = second_factor(outcome)?;
+    let authenticated = service
+        .complete_login(CompleteLoginRequest {
+            realm_id: realm,
+            challenge_token: SecretString::new(challenge.token.expose_secret()),
+            proof: SecondFactorProof::RecoveryCode(SecretString::new(
+                activation.recovery_codes[1].expose_secret(),
+            )),
+            trust_device: false,
+        })
+        .await?;
+    assert!(
+        service
+            .account_security(
+                realm,
+                &SecretString::new(authenticated.tokens.access_token.expose_secret())
+            )
+            .await?
+            .mfa_enabled
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_password_change_is_atomic_and_revokes_access() -> Result<(), AuthError> {
+    exercise_password_change(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_password_change_is_atomic_and_revokes_access() -> Result<(), AuthError> {
+    exercise_password_change(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+#[tokio::test]
+async fn memory_password_change_requires_and_preserves_mfa() -> Result<(), AuthError> {
+    exercise_password_change_with_mfa(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_password_change_requires_and_preserves_mfa() -> Result<(), AuthError> {
+    exercise_password_change_with_mfa(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+#[tokio::test]
+async fn memory_delivers_secrets_to_the_stored_address() -> Result<(), AuthError> {
+    stored_delivery_address(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_delivers_secrets_to_the_stored_address() -> Result<(), AuthError> {
+    stored_delivery_address(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+async fn stored_delivery_address(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+    let service = service(store)?;
+    let realm_id = RealmId::new();
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: "Alice@case-sensitive.example".to_owned(),
+            password: SecretString::new("a sufficiently long passphrase"),
+            device: Default::default(),
+        })
+        .await?;
+    let verification = service
+        .request_email_verification(realm_id, "alice@case-sensitive.example".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(verification.recipient_email, "Alice@case-sensitive.example");
+    let reset = service
+        .request_password_reset(realm_id, "alice@case-sensitive.example".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(reset.recipient_email, "Alice@case-sensitive.example");
+    assert!(
+        service
+            .request_password_reset(realm_id, "missing@case-sensitive.example".to_owned())
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+/// Reissue retires the previous secret and keeps the address stored at issue time.
+///
+/// The SDK has no operation that rewrites `users.email`. A second request cannot
+/// point an outstanding verification or reset at another mailbox.
+pub async fn exercise_reissue_keeps_stored_recipient(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let service = service(store)?;
+    let realm_id = RealmId::new();
+    let stored = "Alice@case-sensitive.example";
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: stored.to_owned(),
+            password: SecretString::new("a sufficiently long passphrase"),
+            device: Default::default(),
+        })
+        .await?;
+    let first_verification = service
+        .request_email_verification(realm_id, "alice@case-sensitive.example".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(first_verification.recipient_email, stored);
+    let retired_verification = first_verification.token.expose_secret().to_owned();
+    let replacement_verification = service
+        .request_email_verification(realm_id, " Alice@case-sensitive.example ".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(replacement_verification.recipient_email, stored);
+    assert_eq!(
+        service
+            .verify_email(realm_id, &SecretString::new(retired_verification))
+            .await
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::TokenInvalid)
+    );
+    service
+        .verify_email(
+            realm_id,
+            &SecretString::new(replacement_verification.token.expose_secret()),
+        )
+        .await?;
+
+    let first_reset = service
+        .request_password_reset(realm_id, "alice@case-sensitive.example".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(first_reset.recipient_email, stored);
+    let retired_reset = first_reset.token.expose_secret().to_owned();
+    let replacement_reset = service
+        .request_password_reset(realm_id, "Alice@case-sensitive.example".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(replacement_reset.recipient_email, stored);
+    assert_eq!(
+        service
+            .reset_password(ResetPasswordRequest {
+                realm_id,
+                reset_token: SecretString::new(retired_reset),
+                new_password: SecretString::new("another sufficiently long passphrase"),
+            })
+            .await
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::TokenInvalid)
+    );
+    service
+        .reset_password(ResetPasswordRequest {
+            realm_id,
+            reset_token: SecretString::new(replacement_reset.token.expose_secret()),
+            new_password: SecretString::new("another sufficiently long passphrase"),
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_reissue_keeps_stored_recipient() -> Result<(), AuthError> {
+    exercise_reissue_keeps_stored_recipient(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_reissue_keeps_stored_recipient() -> Result<(), AuthError> {
+    exercise_reissue_keeps_stored_recipient(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+/// Eight overlapping reissues leave one live verification secret for the stored address.
+pub async fn exercise_concurrent_reissue_keeps_one_secret(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let service = service(store)?;
+    let realm_id = RealmId::new();
+    let stored = "Alice@case-sensitive.example";
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: stored.to_owned(),
+            password: SecretString::new("a sufficiently long passphrase"),
+            device: Default::default(),
+        })
+        .await?;
+    // Every racer must fit in the per-address delivery budget, which sign-up
+    // already used once.
+    let racers = AuthConfig::default().delivery_attempts.max_failures as usize - 1;
+    let mut joins = Vec::with_capacity(racers);
+    for _ in 0..racers {
+        let service = Arc::clone(&service);
+        joins.push(tokio::spawn(async move {
+            service
+                .request_email_verification(realm_id, "alice@case-sensitive.example".to_owned())
+                .await
+        }));
+    }
+    let mut dispatches = Vec::with_capacity(joins.len());
+    for join in joins {
+        let dispatch = join
+            .await
+            .map_err(|_| AuthError::storage_unavailable())??
+            .ok_or_else(AuthError::storage_unavailable)?;
+        assert_eq!(dispatch.recipient_email, stored);
+        dispatches.push(dispatch);
+    }
+    let mut accepted = 0;
+    for dispatch in dispatches {
+        if service
+            .verify_email(realm_id, &SecretString::new(dispatch.token.expose_secret()))
+            .await
+            .is_ok()
+        {
+            accepted += 1;
+        }
+    }
+    assert_eq!(accepted, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_concurrent_reissue_keeps_one_secret() -> Result<(), AuthError> {
+    exercise_concurrent_reissue_keeps_one_secret(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_concurrent_reissue_keeps_one_secret() -> Result<(), AuthError> {
+    exercise_concurrent_reissue_keeps_one_secret(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+struct FixedEmailOtp {
+    inner: Blake3EmailOtpEngine,
+}
+
+impl EmailOtpCodeEngine for FixedEmailOtp {
+    fn generate(&self) -> Result<SecretString, AuthError> {
+        Ok(SecretString::new("13572468".to_owned()))
+    }
+
+    fn digest(
+        &self,
+        realm_id: RealmId,
+        normalized_email: &str,
+        code: &SecretString,
+    ) -> TokenDigest {
+        self.inner.digest(realm_id, normalized_email, code)
+    }
+}
+
+/// Enrolled TOTP must not email a code, and completing that code must not open a session.
+pub async fn exercise_enrolled_totp_blocks_email_otp(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+) -> Result<(), AuthError> {
+    let instant = Utc
+        .with_ymd_and_hms(2026, 8, 1, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let config = AuthConfig {
+        email_otp_mode: EmailOtpMode::SignInOrSignUp,
+        ..AuthConfig::default()
+    };
+    let service = AuthService::builder()
+        .store(auth_store)
+        .email_otp_store(otp_store)
+        .email_otp_engine(Arc::new(FixedEmailOtp {
+            inner: Blake3EmailOtpEngine::new(SecretBytes::new(vec![0x33; 32]))?,
+        }))
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(vault()?)
+        .clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .config(config)
+        .build()?;
+    let realm_id = RealmId::new();
+    let authenticated = register_verify_login(&service, realm_id).await?;
+    let access = SecretString::new(authenticated.tokens.access_token.expose_secret());
+    let enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id,
+            access_token: SecretString::new(access.expose_secret()),
+            password: SecretString::new("correct horse battery staple"),
+            issuer: "SDK Auth Contract".to_owned(),
+        })
+        .await?;
+    let enrollment_code = test_totp(
+        enrollment.base32_secret.expose_secret(),
+        clock.now().timestamp(),
+    )?;
+    service
+        .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+            realm_id,
+            access_token: SecretString::new(access.expose_secret()),
+            enrollment_id: enrollment.id,
+            code: SecretString::new(enrollment_code),
+            trust_current_device: false,
+        })
+        .await?;
+    let requested = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: "user@example.com".to_owned(),
+            network_hash: Some("network-otp".to_owned()),
+            device_hash: Some("device-otp".to_owned()),
+        })
+        .await?;
+    assert!(requested.delivery.is_none());
+    let wrong = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: "user@example.com".to_owned(),
+            code: SecretString::new("00000000".to_owned()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await;
+    assert_eq!(
+        wrong.err().map(|error| error.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    let known = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: "user@example.com".to_owned(),
+            code: SecretString::new("13572468".to_owned()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await;
+    assert_eq!(
+        known.err().map(|error| error.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_enrolled_totp_blocks_email_otp() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    exercise_enrolled_totp_blocks_email_otp(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn sqlite_enrolled_totp_blocks_email_otp() -> Result<(), AuthError> {
+    let store = Arc::new(SqliteAuthStore::in_memory()?);
+    exercise_enrolled_totp_blocks_email_otp(store.clone(), store).await
+}
+
+pub async fn restore_floor<S>(store: Arc<S>) -> Result<(), AuthError>
+where
+    S: AuthStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 10, 17, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let service = service_with_clock(store.clone(), clock.clone())?;
+    let realm_id = RealmId::new();
+    let first = register_verify_login(&service, realm_id).await?;
+    let access = SecretString::new(first.tokens.access_token.expose_secret());
+    let refresh = SecretString::new(first.tokens.refresh_token.expose_secret());
+    service.validate_access(realm_id, &access).await?;
+    clock.advance(Duration::minutes(2))?;
+    let restored = AuthService::builder()
+        .store(store)
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(vault()?)
+        .clock(clock)
+        .config(AuthConfig {
+            session_issued_after: Some(instant + Duration::minutes(1)),
+            ..AuthConfig::default()
+        })
+        .build()?;
+    assert_eq!(
+        restored
+            .validate_access(realm_id, &access)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.code()),
+        Err(ErrorCode::SessionRevoked)
+    );
+    assert_eq!(
+        restored
+            .refresh(RefreshRequest {
+                realm_id,
+                refresh_token: refresh,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|error| error.code()),
+        Err(ErrorCode::SessionRevoked)
+    );
+    let fresh = authenticated(
+        restored
+            .login(LoginRequest {
+                realm_id,
+                email: "user@example.com".to_owned(),
+                password: SecretString::new("correct horse battery staple"),
+                remember_me: false,
+                trusted_device_token: None,
+                device: DeviceContext::default(),
+            })
+            .await?,
+    )?;
+    restored
+        .validate_access(
+            realm_id,
+            &SecretString::new(fresh.tokens.access_token.expose_secret()),
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_rejects_sessions_issued_before_the_restore_floor() -> Result<(), AuthError> {
+    restore_floor(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_rejects_sessions_issued_before_the_restore_floor() -> Result<(), AuthError> {
+    restore_floor(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
 #[tokio::test]
 async fn memory_adapter_satisfies_auth_contract() -> Result<(), AuthError> {
     exercise_contract(service(Arc::new(MemoryAuthStore::new()))?).await
@@ -913,6 +2440,79 @@ async fn password_reset_revokes_sessions_and_is_single_use() -> Result<(), AuthE
 }
 
 #[tokio::test]
+async fn legacy_import_preserves_uuid_but_requires_verification_and_password_reset()
+-> Result<(), AuthError> {
+    let service = service(Arc::new(MemoryAuthStore::new()))?;
+    let realm_id = RealmId::new();
+    let user_id = UserId::new();
+    let request = || ImportLegacyUserRequest {
+        realm_id,
+        user_id,
+        email: "legacy@example.com".to_owned(),
+        created_at: Utc::now() - Duration::days(365),
+    };
+    let imported = service.import_legacy_user(request()).await?;
+    let verification_token = match imported {
+        LegacyUserImportOutcome::Imported(registration) => {
+            assert_eq!(registration.user.id, user_id);
+            assert!(!registration.user.email_verified);
+            registration.verification.token.expose_secret().to_owned()
+        }
+        LegacyUserImportOutcome::AlreadyPresent(_) => {
+            return Err(AuthError::storage_unavailable());
+        }
+    };
+    assert!(matches!(
+        service.import_legacy_user(request()).await?,
+        LegacyUserImportOutcome::AlreadyPresent(user) if user.id == user_id
+    ));
+
+    let before_reset = service
+        .login(LoginRequest {
+            realm_id,
+            email: "legacy@example.com".to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            remember_me: false,
+            device: DeviceContext::default(),
+            trusted_device_token: None,
+        })
+        .await;
+    assert_eq!(
+        before_reset.err().map(|error| error.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+
+    service
+        .verify_email(realm_id, &SecretString::new(verification_token))
+        .await?;
+    let reset = service
+        .request_password_reset(realm_id, "legacy@example.com".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    service
+        .reset_password(ResetPasswordRequest {
+            realm_id,
+            reset_token: SecretString::new(reset.token.expose_secret()),
+            new_password: SecretString::new("correct horse battery staple"),
+        })
+        .await?;
+    let authenticated = authenticated(
+        service
+            .login(LoginRequest {
+                realm_id,
+                email: "legacy@example.com".to_owned(),
+                password: SecretString::new("correct horse battery staple"),
+                remember_me: false,
+                device: DeviceContext::default(),
+                trusted_device_token: None,
+            })
+            .await?,
+    )?;
+    assert_eq!(authenticated.user.id, user_id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_refresh_allows_one_rotation_then_revokes_family() -> Result<(), AuthError> {
     let service = service(Arc::new(MemoryAuthStore::new()))?;
     let realm_id = RealmId::new();
@@ -968,6 +2568,7 @@ async fn duplicate_identity_and_event_secrets_are_handled_safely() -> Result<(),
             realm_id,
             email: "user@example.com".to_owned(),
             password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     let duplicate = service
@@ -975,6 +2576,7 @@ async fn duplicate_identity_and_event_secrets_are_handled_safely() -> Result<(),
             realm_id,
             email: "USER@example.com".to_owned(),
             password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
         })
         .await;
     assert_eq!(
@@ -1025,6 +2627,56 @@ async fn login_rate_limit_blocks_repeated_unknown_credentials() -> Result<(), Au
 }
 
 #[tokio::test]
+async fn successful_logins_do_not_consume_the_network_failure_budget() -> Result<(), AuthError> {
+    exercise_successful_logins_keep_network_budget(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_successful_logins_do_not_consume_the_network_failure_budget()
+-> Result<(), AuthError> {
+    exercise_successful_logins_keep_network_budget(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+async fn exercise_successful_logins_keep_network_budget(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let service = service(store)?;
+    let realm_id = RealmId::new();
+    let registration = service
+        .register(RegisterRequest {
+            realm_id,
+            email: "repeat@example.com".to_owned(),
+            password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
+        })
+        .await?;
+    service
+        .verify_email(
+            realm_id,
+            &SecretString::new(registration.verification.token.expose_secret()),
+        )
+        .await?;
+    for _ in 0..6 {
+        let outcome = service
+            .login(LoginRequest {
+                realm_id,
+                email: "repeat@example.com".to_owned(),
+                password: SecretString::new("correct horse battery staple"),
+                remember_me: false,
+                trusted_device_token: None,
+                device: DeviceContext {
+                    name: Some("repeat device".to_owned()),
+                    network_hash: Some("network:success".to_owned()),
+                    user_agent: None,
+                },
+            })
+            .await?;
+        assert!(matches!(outcome, LoginOutcome::Authenticated(_)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn email_verification_lifecycle_is_single_use_and_non_enumerating() -> Result<(), AuthError> {
     let service = service(Arc::new(MemoryAuthStore::new()))?;
     let realm_id = RealmId::new();
@@ -1033,6 +2685,7 @@ async fn email_verification_lifecycle_is_single_use_and_non_enumerating() -> Res
             realm_id,
             email: "verify@example.com".to_owned(),
             password: SecretString::new("a sufficiently long passphrase"),
+            device: Default::default(),
         })
         .await?;
     let unverified_login = service
@@ -1059,6 +2712,7 @@ async fn email_verification_lifecycle_is_single_use_and_non_enumerating() -> Res
         .request_email_verification(realm_id, "verify@example.com".to_owned())
         .await?
         .ok_or_else(AuthError::storage_unavailable)?;
+    assert_eq!(replacement.recipient_email, "verify@example.com");
     let initial = service
         .verify_email(
             realm_id,
@@ -1161,6 +2815,7 @@ async fn expiration_paths_reject_old_access_and_challenges() -> Result<(), AuthE
             realm_id,
             email: "expired@example.com".to_owned(),
             password: SecretString::new("a sufficiently long passphrase"),
+            device: Default::default(),
         })
         .await?;
     clock.advance(Duration::hours(25))?;
@@ -1229,6 +2884,7 @@ async fn invalid_input_and_builder_guards_are_enforced() -> Result<(), AuthError
             realm_id,
             email: "weak@example.com".to_owned(),
             password: SecretString::new("short"),
+            device: Default::default(),
         })
         .await;
     assert_eq!(
@@ -1285,6 +2941,7 @@ async fn wrong_and_unknown_accounts_share_public_error() -> Result<(), AuthError
             realm_id,
             email: "known@example.com".to_owned(),
             password: SecretString::new("a sufficiently long passphrase"),
+            device: Default::default(),
         })
         .await?;
     service

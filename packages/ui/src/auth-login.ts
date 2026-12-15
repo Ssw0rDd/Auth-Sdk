@@ -1,11 +1,17 @@
-import '@fontsource/manrope/latin-400.css'
-import '@fontsource/manrope/latin-600.css'
-import '@fontsource/syne/latin-700.css'
-import '@fontsource/ibm-plex-mono/latin-500.css'
-
 import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
 
-export type AuthProvider = 'google' | 'github' | 'microsoft'
+import { LocaleController, msg, msgParts } from './i18n'
+
+export type BuiltInAuthProvider =
+  | 'google'
+  | 'github'
+  | 'microsoft'
+  | 'apple'
+  | 'facebook'
+  | 'discord'
+  | 'linkedin'
+  | 'gitlab'
+export type AuthProvider = BuiltInAuthProvider | (string & {})
 
 export interface PasswordSubmitDetail {
   email: string
@@ -23,42 +29,74 @@ export interface PasskeySubmitDetail {
   rememberMe: boolean
 }
 
-const providerLabels: Readonly<Record<AuthProvider, string>> = {
-  google: 'Continuar com Google',
-  github: 'Continuar com GitHub',
-  microsoft: 'Continuar com Microsoft',
+export interface EmailOtpRequestDetail {
+  email: string
 }
 
-const providerMarks: Readonly<Record<AuthProvider, string>> = {
+export interface EmailOtpSubmitDetail {
+  email: string
+  code: string
+  rememberMe: boolean
+}
+
+/** Brand names are not translated; the "Continue with" wording comes from the catalog. */
+const providerNames: Readonly<Record<BuiltInAuthProvider, string>> = {
+  google: 'Google',
+  github: 'GitHub',
+  microsoft: 'Microsoft',
+  apple: 'Apple',
+  facebook: 'Facebook',
+  discord: 'Discord',
+  linkedin: 'LinkedIn',
+  gitlab: 'GitLab',
+}
+
+const providerMarks: Readonly<Record<BuiltInAuthProvider, string>> = {
   google: 'G',
   github: 'GH',
   microsoft: 'MS',
+  apple: 'A',
+  facebook: 'F',
+  discord: 'D',
+  linkedin: 'IN',
+  gitlab: 'GL',
 }
 
 export class SdkAuthLogin extends LitElement {
   static properties = {
     busy: { type: Boolean, reflect: true },
     error: { type: String },
+    emailOtpEmail: { attribute: false },
+    emailOtpPending: { type: Boolean, attribute: 'email-otp-pending', reflect: true },
     heading: { type: String },
     providers: { attribute: false },
     showPasskey: { type: Boolean, attribute: 'show-passkey' },
+    showEmailOtp: { type: Boolean, attribute: 'show-email-otp' },
     showRememberMe: { type: Boolean, attribute: 'show-remember-me' },
   }
 
   declare busy: boolean
   declare error: string
+  declare emailOtpEmail: string
+  declare emailOtpPending: boolean
   declare heading: string
   declare providers: AuthProvider[]
   declare showPasskey: boolean
+  declare showEmailOtp: boolean
   declare showRememberMe: boolean
+
+  private readonly i18n = new LocaleController(this)
 
   constructor() {
     super()
     this.busy = false
     this.error = ''
-    this.heading = 'Entre sem perder o controle.'
+    this.emailOtpEmail = ''
+    this.emailOtpPending = false
+    this.heading = this.i18n.bind('heading', 'login.heading')
     this.providers = ['google', 'github', 'microsoft']
     this.showPasskey = false
+    this.showEmailOtp = false
     this.showRememberMe = true
   }
 
@@ -76,6 +114,9 @@ export class SdkAuthLogin extends LitElement {
     super.updated(changed)
     if (changed.has('error') && this.error) {
       this.renderRoot.querySelector<HTMLElement>('#auth-error')?.focus({ preventScroll: true })
+    }
+    if (changed.has('emailOtpPending') && this.emailOtpPending) {
+      this.renderRoot.querySelector<HTMLInputElement>('#email-otp-code')?.focus({ preventScroll: true })
     }
   }
 
@@ -132,8 +173,51 @@ export class SdkAuthLogin extends LitElement {
     )
   }
 
+  private handleEmailOtpRequest(): void {
+    if (this.busy) return
+    const email = this.renderRoot.querySelector<HTMLInputElement>('#email')
+    if (email === null || !email.reportValidity()) return
+    this.dispatchEvent(
+      new CustomEvent<EmailOtpRequestDetail>('sdk-auth:email-otp-request', {
+        bubbles: true,
+        composed: true,
+        detail: { email: email.value.trim() },
+      }),
+    )
+  }
+
+  private handleEmailOtpSubmit(event: SubmitEvent): void {
+    event.preventDefault()
+    if (this.busy) return
+    const form = event.currentTarget
+    if (!(form instanceof HTMLFormElement) || !form.reportValidity()) return
+    const data = new FormData(form)
+    this.dispatchEvent(
+      new CustomEvent<EmailOtpSubmitDetail>('sdk-auth:email-otp-submit', {
+        bubbles: true,
+        composed: true,
+        detail: {
+          email: this.emailOtpEmail,
+          code: String(data.get('code') ?? ''),
+          rememberMe: data.get('rememberMe') === 'on',
+        },
+      }),
+    )
+  }
+
+  private cancelEmailOtp(): void {
+    if (this.busy) return
+    this.emailOtpPending = false
+    this.emailOtpEmail = ''
+    this.error = ''
+    void this.updateComplete.then(() => {
+      this.renderRoot.querySelector<HTMLInputElement>('#email')?.focus({ preventScroll: true })
+    })
+  }
+
   protected render() {
-    const providerButtons = this.providers.map(
+    const configuredProviders = [...new Set(this.providers.filter(validProviderId))].slice(0, 8)
+    const providerButtons = configuredProviders.map(
       (provider) => html`
         <button
           class="provider"
@@ -141,8 +225,10 @@ export class SdkAuthLogin extends LitElement {
           ?disabled=${this.busy}
           @click=${() => this.handleProvider(provider)}
         >
-          <span class="provider-mark" aria-hidden="true">${providerMarks[provider]}</span>
-          <span>${providerLabels[provider]}</span>
+          <span class="provider-mark" aria-hidden="true">
+            <slot name=${`mark-${provider}`}>${providerMark(provider)}</slot>
+          </span>
+          <span>${providerLabel(provider)}</span>
           <span class="provider-arrow" aria-hidden="true">↗</span>
         </button>
       `,
@@ -159,13 +245,11 @@ export class SdkAuthLogin extends LitElement {
             <span class="eyebrow">SDK–AUTH / SECURE ENTRY</span>
           </div>
           <div class="statement">
-            <p class="signal"><span></span> Canal verificado</p>
+            <p class="signal"><span></span> ${msg('common.verifiedChannel')}</p>
             <h1 id="sdk-auth-heading">${this.heading}</h1>
-            <p class="lede">
-              Uma identidade. Várias formas de provar que ela é sua. Seus tokens ficam no servidor.
-            </p>
+            <p class="lede">${msg('login.lede')}</p>
           </div>
-          <div class="trust-line" aria-label="Propriedades de segurança">
+          <div class="trust-line" aria-label=${msg('login.securityProperties')}>
             <span>PKCE S256</span><span>PASSKEY READY</span><span>NO AUTO-LINK</span>
           </div>
         </section>
@@ -175,27 +259,79 @@ export class SdkAuthLogin extends LitElement {
           <div class="auth-cut-core"></div>
         </div>
 
-        <section class="entry" aria-label="Acessar conta">
+        <section class="entry" aria-label=${msg('login.entry')}>
           <div class="entry-head">
-            <p class="step">PROVA / 01</p>
-            <p class="hint">Use o método que você reconhece.</p>
+            <p class="step">${msg('common.step', { step: this.emailOtpPending ? '02' : '01' })}</p>
+            <p class="hint">
+              ${this.emailOtpPending ? msg('login.hint.otp') : msg('login.hint.methods')}
+            </p>
           </div>
 
+          ${this.emailOtpPending
+            ? html`
+                <div class="otp-context">
+                  <span class="otp-signal" aria-hidden="true">•••• ••••</span>
+                  <p>${msgParts('login.otp.sent', { email: html`<strong>${this.emailOtpEmail}</strong>` })}</p>
+                </div>
+                <form class="otp-form" @submit=${this.handleEmailOtpSubmit} novalidate>
+                  <div class="field">
+                    <label for="email-otp-code">${msg('login.otp.code')}</label>
+                    <input
+                      id="email-otp-code"
+                      name="code"
+                      class="otp-code"
+                      type="text"
+                      inputmode="numeric"
+                      autocomplete="one-time-code"
+                      pattern="[0-9]{8}"
+                      minlength="8"
+                      maxlength="8"
+                      placeholder="00000000"
+                      aria-describedby=${this.error ? 'auth-error' : 'otp-guidance'}
+                      ?disabled=${this.busy}
+                      required
+                    />
+                    <p id="otp-guidance" class="field-guidance">${msg('login.otp.guidance')}</p>
+                  </div>
+
+                  ${this.showRememberMe
+                    ? html`<label class="remember">
+                        <input name="rememberMe" type="checkbox" ?disabled=${this.busy} />
+                        <span>${msg('login.rememberMe')}</span>
+                      </label>`
+                    : nothing}
+
+                  ${this.error
+                    ? html`<p id="auth-error" class="error" role="alert" tabindex="-1">
+                        <span aria-hidden="true">!</span>${this.error}
+                      </p>`
+                    : html`<p class="status" aria-live="polite">${this.busy ? msg('common.verifying.status') : ''}</p>`}
+
+                  <button class="submit" type="submit" ?disabled=${this.busy}>
+                    <span>${this.busy ? msg('common.verifying.button') : msg('login.otp.submit')}</span>
+                    <span class="submit-key" aria-hidden="true">→</span>
+                  </button>
+                  <button class="back" type="button" ?disabled=${this.busy} @click=${this.cancelEmailOtp}>
+                    ${msg('login.otp.back')}
+                  </button>
+                </form>
+              `
+            : html`
           <div class="providers">${providerButtons}</div>
 
           ${this.showPasskey
             ? html`<button class="passkey" type="button" ?disabled=${this.busy} @click=${this.handlePasskey}>
                 <span class="passkey-mark" aria-hidden="true">◆</span>
-                <span>Entrar com uma passkey</span>
+                <span>${msg('login.passkey')}</span>
                 <span aria-hidden="true">→</span>
               </button>`
             : nothing}
 
-          <div class="separator"><span>ou use sua senha</span></div>
+          <div class="separator"><span>${msg('login.separator')}</span></div>
 
           <form @submit=${this.handleSubmit} novalidate>
             <div class="field">
-              <label for="email">E-mail</label>
+              <label for="email">${msg('common.email')}</label>
               <input
                 id="email"
                 name="email"
@@ -204,16 +340,24 @@ export class SdkAuthLogin extends LitElement {
                 inputmode="email"
                 autocapitalize="none"
                 spellcheck="false"
-                placeholder="voce@exemplo.com…"
+                placeholder=${msg('login.email.placeholder')}
                 aria-describedby=${this.error ? 'auth-error' : nothing}
                 ?disabled=${this.busy}
                 required
               />
             </div>
 
+            ${this.showEmailOtp
+              ? html`<button class="email-otp-action" type="button" ?disabled=${this.busy} @click=${this.handleEmailOtpRequest}>
+                  <span aria-hidden="true">•••• ••••</span>
+                  <span>${msg('login.emailOtp.request')}</span>
+                  <span aria-hidden="true">→</span>
+                </button>`
+              : nothing}
+
             <div class="field">
               <div class="password-label">
-                <label for="password">Senha</label>
+                <label for="password">${msg('login.password')}</label>
                 <slot name="forgot-password"></slot>
               </div>
               <input
@@ -221,7 +365,7 @@ export class SdkAuthLogin extends LitElement {
                 name="password"
                 type="password"
                 autocomplete="current-password"
-                placeholder="Digite sua senha…"
+                placeholder=${msg('login.password.placeholder')}
                 aria-describedby=${this.error ? 'auth-error' : nothing}
                 ?disabled=${this.busy}
                 required
@@ -231,7 +375,7 @@ export class SdkAuthLogin extends LitElement {
             ${this.showRememberMe
               ? html`<label class="remember">
                   <input name="rememberMe" type="checkbox" ?disabled=${this.busy} />
-                  <span>Lembrar este dispositivo</span>
+                  <span>${msg('login.rememberMe')}</span>
                 </label>`
               : nothing}
 
@@ -239,15 +383,17 @@ export class SdkAuthLogin extends LitElement {
               ? html`<p id="auth-error" class="error" role="alert" tabindex="-1">
                   <span aria-hidden="true">!</span>${this.error}
                 </p>`
-              : html`<p class="status" aria-live="polite">${this.busy ? 'Verificando…' : ''}</p>`}
+              : html`<p class="status" aria-live="polite">${this.busy ? msg('common.verifying.status') : ''}</p>`}
 
             <button class="submit" type="submit" ?disabled=${this.busy}>
-              <span>${this.busy ? 'Verificando' : 'Entrar com senha'}</span>
+              <span>${this.busy ? msg('common.verifying.button') : msg('login.password.submit')}</span>
               <span class="submit-key" aria-hidden="true">→</span>
             </button>
           </form>
 
-          <p class="register"><slot name="register">Ainda não tem conta?</slot></p>
+          `}
+
+          <p class="register"><slot name="register">${msg('login.register')}</slot></p>
         </section>
       </div>
     `
@@ -272,10 +418,20 @@ export class SdkAuthLogin extends LitElement {
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', 'Segoe UI', sans-serif);
       color-scheme: dark;
+      container-type: inline-size;
+    }
+
+    :host([hidden]) {
+      display: none;
     }
 
     * {
       box-sizing: border-box;
+    }
+
+    button:focus-visible {
+      outline: 2px solid var(--_flare);
+      outline-offset: 2px;
     }
 
     button,
@@ -346,7 +502,7 @@ export class SdkAuthLogin extends LitElement {
     .entry {
       position: relative;
       z-index: 1;
-      padding: clamp(1.85rem, 4.5vw, 4.75rem);
+      padding: clamp(1.85rem, 4.5cqi, 4.75rem);
     }
 
     .manifest {
@@ -432,12 +588,13 @@ export class SdkAuthLogin extends LitElement {
       max-width: 11ch;
       margin: 1.15rem 0 1.45rem;
       font-family: var(--ska-font-display, 'Syne', 'Arial Black', sans-serif);
-      font-size: clamp(3.2rem, 6.8vw, 7.35rem);
+      font-size: clamp(2.65rem, 9.5cqi, 7.35rem);
       font-weight: 700;
       letter-spacing: -0.07em;
       line-height: 0.84;
       text-wrap: balance;
-      overflow-wrap: anywhere;
+      overflow-wrap: normal;
+      hyphens: auto;
       background: linear-gradient(180deg, #fff8f4 18%, color-mix(in srgb, var(--_bone) 88%, var(--_flare)) 100%);
       -webkit-background-clip: text;
       background-clip: text;
@@ -448,7 +605,7 @@ export class SdkAuthLogin extends LitElement {
       max-width: 30rem;
       margin: 0;
       color: color-mix(in srgb, var(--_mist) 82%, var(--_ash));
-      font-size: clamp(0.95rem, 1.45vw, 1.12rem);
+      font-size: clamp(0.95rem, 1.8cqi, 1.12rem);
       line-height: 1.7;
     }
 
@@ -509,6 +666,8 @@ export class SdkAuthLogin extends LitElement {
 
     .provider,
     .passkey,
+    .email-otp-action,
+    .back,
     .submit {
       width: 100%;
       min-height: 3.3rem;
@@ -549,6 +708,83 @@ export class SdkAuthLogin extends LitElement {
         border-color 170ms ease,
         background 170ms ease,
         transform 170ms var(--_ease);
+    }
+
+    .email-otp-action,
+    .back {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 0.8rem;
+      min-height: 2.85rem;
+      border: 1px solid color-mix(in srgb, var(--_ember) 32%, var(--_ash));
+      border-radius: var(--ska-radius-sm, 0.55rem);
+      background: color-mix(in srgb, var(--_ember) 6%, var(--_void-lift));
+      color: var(--_mist);
+      cursor: pointer;
+      padding: 0.45rem 0.75rem;
+      text-align: left;
+      font-size: 0.75rem;
+      transition:
+        border-color 170ms ease,
+        color 170ms ease,
+        transform 170ms var(--_ease);
+    }
+
+    .email-otp-action span:first-child,
+    .otp-signal {
+      color: var(--_flare);
+      font-family: var(--ska-font-data, monospace);
+      font-size: 0.6rem;
+      letter-spacing: 0.08em;
+    }
+
+    .email-otp-action:hover:not(:disabled),
+    .back:hover:not(:disabled) {
+      border-color: var(--_ember);
+      color: var(--_bone);
+      transform: translateX(0.12rem);
+    }
+
+    .back {
+      display: block;
+      width: fit-content;
+      min-height: auto;
+      justify-self: center;
+      border-color: transparent;
+      background: transparent;
+      color: var(--_ash);
+      padding: 0.5rem 0.75rem;
+      text-align: center;
+    }
+
+    .otp-context {
+      display: grid;
+      gap: 0.65rem;
+      margin: 1.75rem 0 1.4rem;
+      padding: 1rem;
+      border-left: 0.18rem solid var(--_ember);
+      background:
+        linear-gradient(90deg, color-mix(in srgb, var(--_ember) 10%, transparent), transparent 75%),
+        color-mix(in srgb, var(--_void-lift) 76%, transparent);
+    }
+
+    .otp-context p,
+    .field-guidance {
+      margin: 0;
+      color: var(--_ash);
+      font-size: 0.75rem;
+      line-height: 1.55;
+      overflow-wrap: anywhere;
+    }
+
+    .otp-context strong {
+      color: var(--_bone);
+      font-weight: 600;
+    }
+
+    .field-guidance {
+      font-size: 0.68rem;
     }
 
     .passkey-mark {
@@ -632,7 +868,8 @@ export class SdkAuthLogin extends LitElement {
     }
 
     input[type='email'],
-    input[type='password'] {
+    input[type='password'],
+    .otp-code {
       width: 100%;
       min-height: 3.2rem;
       border: 1px solid color-mix(in srgb, var(--_ash) 30%, transparent);
@@ -661,7 +898,8 @@ export class SdkAuthLogin extends LitElement {
     }
 
     input[type='email']:focus,
-    input[type='password']:focus {
+    input[type='password']:focus,
+    .otp-code:focus {
       border-color: color-mix(in srgb, var(--_ember) 80%, var(--_ash));
       box-shadow:
         inset 0.18rem 0 0 var(--_ember),
@@ -895,7 +1133,7 @@ export class SdkAuthLogin extends LitElement {
       }
     }
 
-    @media (max-width: 780px) {
+    @container (max-width: 780px) {
       .shell {
         grid-template-columns: 1fr;
         min-height: auto;
@@ -918,7 +1156,7 @@ export class SdkAuthLogin extends LitElement {
       h1 {
         max-width: 9ch;
         margin-top: 1.65rem;
-        font-size: clamp(2.65rem, 12.5vw, 4.35rem);
+        font-size: clamp(2.35rem, 12.5cqi, 4.35rem);
       }
 
       .lede {
@@ -988,6 +1226,8 @@ export class SdkAuthLogin extends LitElement {
       .shell,
       .provider,
       .passkey,
+      .email-otp-action,
+      .back,
       .submit,
       input {
         border: 1px solid CanvasText;
@@ -1006,6 +1246,22 @@ export class SdkAuthLogin extends LitElement {
       }
     }
   `
+}
+
+function providerLabel(provider: AuthProvider): string {
+  const name = provider in providerNames
+    ? providerNames[provider as BuiltInAuthProvider]
+    : provider.replaceAll(/[-_]+/gu, ' ').replace(/^./u, (value) => value.toUpperCase())
+  return msg('login.provider', { provider: name })
+}
+
+function providerMark(provider: AuthProvider): string {
+  if (provider in providerMarks) return providerMarks[provider as BuiltInAuthProvider]
+  return provider.slice(0, 2).toUpperCase()
+}
+
+function validProviderId(provider: AuthProvider): boolean {
+  return /^[a-z][a-z0-9_-]{0,31}$/u.test(provider)
 }
 
 if (!customElements.get('sdk-auth-login')) {

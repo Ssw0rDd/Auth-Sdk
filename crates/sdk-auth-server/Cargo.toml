@@ -1,0 +1,51 @@
+[package]
+name = "sdk-auth-server"
+version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Standalone SDK-Auth server: the token-blind browser routes of docs/openapi/bff.yaml, configured entirely from the environment"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+readme = "README.md"
+
+[[bin]]
+name = "sdk-auth-server"
+path = "src/main.rs"
+
+[features]
+default = ["postgres", "sqlite", "redis", "memory"]
+# Stores the server can be pointed at (`SDK_AUTH_STORE`).
+postgres = ["sdk-auth/postgres"]
+sqlite = ["sdk-auth/sqlite"]
+# Only with SDK_AUTH_STORE=memory, for trying the server out: loses every
+# account on restart.
+memory = ["sdk-auth/memory"]
+# Shared rate limits and browser state across replicas (`SDK_AUTH_REDIS_URL`).
+redis = ["sdk-auth/redis", "sdk-auth-axum/redis"]
+
+[dependencies]
+async-trait.workspace = true
+axum = { workspace = true, features = ["matched-path"] }
+base64.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+rand_core.workspace = true
+sdk-auth = { path = "../sdk-auth", version = "=0.8.0", default-features = false, features = ["tokio", "webhooks"] }
+sdk-auth-axum = { path = "../sdk-auth-axum", version = "=0.8.0" }
+serde_json.workspace = true
+sha2 = "0.11.0"
+tokio = { workspace = true, features = ["net", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tower.workspace = true
+
+[lints]
+workspace = true

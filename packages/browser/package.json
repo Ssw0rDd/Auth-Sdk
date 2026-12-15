@@ -1,9 +1,31 @@
 {
   "name": "@sdk-auth/browser",
-  "version": "0.7.0-alpha.1",
+  "version": "0.8.0",
   "description": "Token-blind browser client for the SDK-Auth BFF",
+  "keywords": [
+    "auth",
+    "authentication",
+    "bff",
+    "browser",
+    "session",
+    "passkeys"
+  ],
+  "homepage": "https://github.com/Ssw0rDd/Auth-Sdk#readme",
+  "bugs": {
+    "url": "https://github.com/Ssw0rDd/Auth-Sdk/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ssw0rDd/Auth-Sdk.git",
+    "directory": "packages/browser"
+  },
+  "license": "MIT OR Apache-2.0",
   "type": "module",
-  "files": ["dist", "LICENSE-APACHE", "LICENSE-MIT"],
+  "files": [
+    "dist",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -12,14 +34,20 @@
   },
   "scripts": {
     "build": "vite build && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "prepack": "npm run build",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
   "devDependencies": {
     "typescript": "7.0.2",
-    "vite": "8.2.1",
-    "vitest": "4.1.10"
+    "vite": "8.2.4",
+    "vitest": "4.1.12"
   },
-  "engines": { "node": ">=22" },
-  "license": "MIT OR Apache-2.0"
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

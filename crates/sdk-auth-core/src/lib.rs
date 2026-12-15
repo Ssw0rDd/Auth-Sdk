@@ -3,52 +3,78 @@
 //! Hosts provide storage and cryptographic adapters. The core owns validation,
 //! state transitions, token rotation, realm isolation, and security events.
 
+mod blocking;
 mod config;
+mod export;
 mod facades;
 mod federation;
+mod flow;
 mod iam;
+mod identity;
 mod model;
 mod ports;
 mod sdk;
 mod service;
 mod webauthn;
 
-pub use config::{AuthConfig, LoginAttemptPolicy};
+pub use config::{AuthConfig, EmailOtpMode, LoginAttemptPolicy};
+pub use export::{
+    AccountDataExport, EXPORT_AUDIT_LIMIT, ExportedAccount, ExportedAuditRecord, ExportedDevice,
+    ExportedIdentity, ExportedPasskey, ExportedSession,
+};
 pub use facades::{
     AuditService, AuthenticationService, AuthenticatorService, IdentityService, OutboxService,
     RecoveryService, SessionService,
 };
 pub use federation::{
-    BeginFederatedLoginRequest, CompleteFederatedLink, CompleteFederatedLinkRequest,
-    FederatedIdentity, FederatedIdentityKey, FederatedLinkDispatch, FederatedLinkProof,
-    FederatedLinkResolution, FederatedLoginOutcome, FederatedRegistrationResolution,
-    FederatedResolution, FederationConfig, FederationService, FederationStore,
-    PendingFederatedLink, RegisterFederatedUser, VerifiedFederatedClaims,
+    BeginFederatedLoginRequest, CompleteFederatedLink, CompleteFederatedLinkRequest, EmailEvidence,
+    EmailEvidenceGrade, FederatedIdentity, FederatedIdentityKey, FederatedLinkDispatch,
+    FederatedLinkProof, FederatedLinkResolution, FederatedLoginOutcome,
+    FederatedRegistrationResolution, FederatedResolution, FederationConfig, FederationService,
+    FederationStore, PendingFederatedLink, RegisterFederatedUser, UnlinkFederatedIdentity,
+    UnlinkFederatedIdentityRequest, UnlinkFederatedIdentityResolution, VerifiedFederatedClaims,
+};
+pub use flow::{
+    AdvanceAuthFlow, AuthFlow, AuthFlowIntent, AuthFlowService, AuthFlowSnapshot, AuthFlowStatus,
+    AuthFlowStep, AuthFlowStepKind, CancelAuthFlow, PrimaryAuthMethod, StartAuthFlow,
 };
 pub use iam::{
-    ApiKeyAuthentication, ApiKeyGrant, AuthorizationConfig, AuthorizationCredential,
-    AuthorizationService, AuthorizeRequest, BootstrapIam, CreateApiKey, CreatePermission,
-    CreateRole, CreateServiceAccount, IamAdminProof, IamService, IamStore, RotateApiKey,
-    StoredApiKey,
+    ApiKeyAuthentication, ApiKeyGrant, ApplicationPermissionSpec, AuthorizationConfig,
+    AuthorizationCredential, AuthorizationService, AuthorizeRequest, BootstrapIam, CreateApiKey,
+    CreatePermission, CreateRole, CreateServiceAccount, IamAdminProof, IamService, IamStore,
+    ReconcileApplicationRole, ReconciledApplicationRole, RotateApiKey, StoredApiKey,
 };
+pub use identity::{IdentityFacts, IdentityPolicy, IdentityResolution, IdentityResolver};
 pub use model::{
-    AccessTokenRecord, AccessValidation, Authentication, BeginTotpEnrollmentRequest,
-    BeginTotpReplacementRequest, ChallengeDispatch, ChallengeKind, CompleteLoginRequest,
-    ConfirmTotpEnrollmentRequest, LoginOutcome, LoginRequest, ManageMfaRequest, MfaLoginChallenge,
-    MfaManagementProof, RefreshRequest, RegisterRequest, Registration, ResetPasswordRequest,
-    RevokeTrustedDeviceRequest, SecondFactorMethod, SecondFactorProof, TotpActivation,
-    TotpEnrollment, TrustedDeviceGrant,
+    AccessTokenRecord, AccessValidation, AccountDeletionRequest, AccountSecurityState,
+    Authentication, BeginTotpEnrollmentRequest, BeginTotpReplacementRequest, ChallengeDispatch,
+    ChallengeKind, ChangePasswordRequest, CompleteEmailOtpRequest, CompleteLoginRequest,
+    ConfirmTotpEnrollmentRequest, EmailChangeConfirmation, EmailOtpDelivery,
+    ImportLegacyUserRequest, LegacyUserImportOutcome, LoginOutcome, LoginRequest, ManageMfaRequest,
+    MfaLoginChallenge, MfaManagementProof, RefreshRequest, RegisterRequest, Registration,
+    RequestEmailChangeRequest, RequestEmailOtpOutcome, RequestEmailOtpRequest,
+    ResetPasswordRequest, RevokeTrustedDeviceRequest, ScheduledAccountDeletion, SecondFactorMethod,
+    SecondFactorProof, SetPasswordRequest, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
 };
 pub use ports::{
-    ActivateTotp, AttemptDecision, AuditStore, AuthStore, ChallengeStore, ClaimEventsRequest,
-    ClaimedEvent, Clock, CompleteMfaLogin, CreateSession, CreateTrustedDevice, CreateUser,
-    EventStore, IdentityStore, LeasedEventStore, MfaChallengeLookup, MfaCompletionOutcome,
-    MfaEnrollmentOutcome, MfaStore, OneTimeChallenge, OneTimeOutcome, PendingTotpEnrollment,
-    RateLimitStore, RefreshRotation, RotateTrustedLogin, SessionStore, StoredMfaLoginChallenge,
-    StoredTotpFactor, StoredUser, SystemClock, TrustedLoginOutcome, UnitOfWorkCapabilities,
-    UnitOfWorkStore, VerifiedMfaProof,
+    AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuditStore, AuthFlowMutation,
+    AuthFlowStore, AuthStore, ChallengeStore, ChangePassword, ClaimEventsRequest, ClaimedEvent,
+    Clock, CompleteEmailChange, CompleteEmailOtp, CompleteMfaLogin, CreateSession,
+    CreateTrustedDevice, CreateUser, DeleteAccount, DisableAccount, EmailChangeChallenge,
+    EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore,
+    EnableAccount, EventStore, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
+    FlowBoundPasswordLogin, FlowReceiptGrant, FlowReceiptOperation, IdentityStore,
+    LeasedEventStore, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome,
+    MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge, OneTimeOutcome,
+    PasswordLoginCommit, PasswordLoginGrant, PasswordLoginGuard, PendingTotpEnrollment,
+    PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation, RehashPassword, RotateRefresh,
+    RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword, StoredEmailOtpChallenge,
+    StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasswordUser, StoredTotpFactor, StoredUser,
+    SystemClock, TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore,
+    VerifiedManagementProof, VerifiedMfaProof,
 };
 pub use sdk::{SdkAuth, SdkAuthBuilder, SdkStore};
+pub use sdk_auth_crypto::{BlockingExecutor, BlockingFuture, BlockingJob};
 pub use service::{AuthService, AuthServiceBuilder};
 pub use webauthn::{
     AuthenticatorManagementProof, BeginPasskeyLoginRequest, BeginPasskeyRegistrationRequest,

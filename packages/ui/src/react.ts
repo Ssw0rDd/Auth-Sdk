@@ -10,6 +10,8 @@ export const AuthLogin = createComponent({
   react: React,
   events: {
     onPasswordSubmit: 'sdk-auth:password-submit',
+    onEmailOtpRequest: 'sdk-auth:email-otp-request',
+    onEmailOtpSubmit: 'sdk-auth:email-otp-submit',
     onPasskeySubmit: 'sdk-auth:passkey',
     onProviderSubmit: 'sdk-auth:provider',
   },

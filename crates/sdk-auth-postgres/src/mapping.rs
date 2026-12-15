@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sdk_auth_core::{ChallengeKind, StoredUser};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{
@@ -50,6 +51,26 @@ pub(crate) async fn insert_event(
     connection: &mut PgConnection,
     event: &AuthEvent,
 ) -> Result<(), AuthError> {
+    insert_outbox_row(connection, event).await?;
+    let audit = AuditRecord::from_outbox_event(event);
+    insert_audit_row(connection, &audit).await
+}
+
+/// Writes the audit row and, for a published record, its outbox event.
+pub(crate) async fn insert_audit(
+    connection: &mut PgConnection,
+    audit: &AuditRecord,
+) -> Result<(), AuthError> {
+    if let Some(event) = audit.published_event() {
+        insert_outbox_row(connection, &event).await?;
+    }
+    insert_audit_row(connection, audit).await
+}
+
+async fn insert_outbox_row(
+    connection: &mut PgConnection,
+    event: &AuthEvent,
+) -> Result<(), AuthError> {
     let payload: serde_json::Value =
         serde_json::from_str(&event.payload).map_err(|_| AuthError::storage_unavailable())?;
     sqlx::query(
@@ -63,35 +84,65 @@ pub(crate) async fn insert_event(
     .bind(event.created_at)
     .execute(&mut *connection)
     .await
-    .map_err(storage)?;
-    let audit = AuditRecord::from_outbox_event(event);
-    insert_audit(connection, &audit).await
+    .map(|_| ())
+    .map_err(storage)
 }
 
-pub(crate) async fn insert_audit(
+/// The column values of one `audit_log` row, in insert order.
+pub(crate) struct AuditRow {
+    pub(crate) id: Uuid,
+    pub(crate) realm_id: Uuid,
+    pub(crate) actor_kind: &'static str,
+    pub(crate) actor_user_id: Option<Uuid>,
+    pub(crate) subject_user_id: Option<Uuid>,
+    pub(crate) kind: &'static str,
+    pub(crate) outcome: &'static str,
+    pub(crate) metadata: serde_json::Value,
+    pub(crate) occurred_at: DateTime<Utc>,
+    pub(crate) outbox_event_id: Option<Uuid>,
+}
+
+impl AuditRow {
+    pub(crate) fn new(audit: &AuditRecord) -> Result<Self, AuthError> {
+        let (actor_kind, actor_user_id) = match audit.actor {
+            AuditActor::System => ("system", None),
+            AuditActor::User(user_id) => ("user", Some(user_id.as_uuid())),
+            _ => return Err(AuthError::storage_unavailable()),
+        };
+        Ok(Self {
+            id: audit.id.as_uuid(),
+            realm_id: audit.realm_id.as_uuid(),
+            actor_kind,
+            actor_user_id,
+            subject_user_id: audit.subject_user_id.map(UserId::as_uuid),
+            kind: event_name(audit.kind)?,
+            outcome: audit_outcome_name(audit.outcome)?,
+            metadata: serde_json::from_str(&audit.metadata_json)
+                .map_err(|_| AuthError::storage_unavailable())?,
+            occurred_at: audit.occurred_at,
+            outbox_event_id: audit.outbox_event_id.map(EventId::as_uuid),
+        })
+    }
+}
+
+async fn insert_audit_row(
     connection: &mut PgConnection,
     audit: &AuditRecord,
 ) -> Result<(), AuthError> {
-    let (actor_kind, actor_user_id) = match audit.actor {
-        AuditActor::System => ("system", None),
-        AuditActor::User(user_id) => ("user", Some(user_id.as_uuid())),
-        _ => return Err(AuthError::storage_unavailable()),
-    };
-    let metadata: serde_json::Value =
-        serde_json::from_str(&audit.metadata_json).map_err(|_| AuthError::storage_unavailable())?;
+    let row = AuditRow::new(audit)?;
     sqlx::query(
         "INSERT INTO audit_log(id,realm_id,actor_kind,actor_user_id,subject_user_id,kind,outcome,metadata,occurred_at,outbox_event_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
     )
-    .bind(audit.id.as_uuid())
-    .bind(audit.realm_id.as_uuid())
-    .bind(actor_kind)
-    .bind(actor_user_id)
-    .bind(audit.subject_user_id.map(UserId::as_uuid))
-    .bind(event_name(audit.kind)?)
-    .bind(audit_outcome_name(audit.outcome)?)
-    .bind(metadata)
-    .bind(audit.occurred_at)
-    .bind(audit.outbox_event_id.map(EventId::as_uuid))
+    .bind(row.id)
+    .bind(row.realm_id)
+    .bind(row.actor_kind)
+    .bind(row.actor_user_id)
+    .bind(row.subject_user_id)
+    .bind(row.kind)
+    .bind(row.outcome)
+    .bind(row.metadata)
+    .bind(row.occurred_at)
+    .bind(row.outbox_event_id)
     .execute(connection)
     .await
     .map(|_| ())
@@ -152,6 +203,7 @@ pub(crate) const fn challenge_name(kind: ChallengeKind) -> &'static str {
     match kind {
         ChallengeKind::EmailVerification => "email_verification",
         ChallengeKind::PasswordReset => "password_reset",
+        ChallengeKind::AccountRestore => "account_restore",
     }
 }
 
@@ -160,6 +212,7 @@ pub(crate) fn authentication_method_name(
 ) -> Result<&'static str, AuthError> {
     #[allow(unreachable_patterns)]
     Ok(match value {
+        AuthenticationMethod::EmailOtp => "email_otp",
         AuthenticationMethod::Password => "password",
         AuthenticationMethod::PasswordTotp => "password_totp",
         AuthenticationMethod::PasswordRecoveryCode => "password_recovery_code",
@@ -172,6 +225,7 @@ pub(crate) fn authentication_method_name(
 
 pub(crate) fn parse_authentication_method(value: &str) -> Result<AuthenticationMethod, AuthError> {
     match value {
+        "email_otp" => Ok(AuthenticationMethod::EmailOtp),
         "password" => Ok(AuthenticationMethod::Password),
         "password_totp" => Ok(AuthenticationMethod::PasswordTotp),
         "password_recovery_code" => Ok(AuthenticationMethod::PasswordRecoveryCode),
@@ -197,6 +251,8 @@ pub(crate) fn event_name(kind: AuthEventKind) -> Result<&'static str, AuthError>
         AuthEventKind::SessionsRevoked => "sessions_revoked",
         AuthEventKind::EmailVerified => "email_verified",
         AuthEventKind::EmailVerificationRequested => "email_verification_requested",
+        AuthEventKind::EmailOtpRequested => "email_otp_requested",
+        AuthEventKind::EmailOtpUserRegistered => "email_otp_user_registered",
         AuthEventKind::PasswordResetRequested => "password_reset_requested",
         AuthEventKind::RefreshTokenReuseDetected => "refresh_token_reuse_detected",
         AuthEventKind::PasswordChanged => "password_changed",
@@ -213,6 +269,7 @@ pub(crate) fn event_name(kind: AuthEventKind) -> Result<&'static str, AuthError>
         AuthEventKind::PasskeyRevoked => "passkey_revoked",
         AuthEventKind::PasskeyCloneSuspected => "passkey_clone_suspected",
         AuthEventKind::FederatedIdentityLinked => "federated_identity_linked",
+        AuthEventKind::FederatedIdentityUnlinked => "federated_identity_unlinked",
         AuthEventKind::FederatedUserRegistered => "federated_user_registered",
         AuthEventKind::IamRealmBootstrapped => "iam_realm_bootstrapped",
         AuthEventKind::IamPermissionChanged => "iam_permission_changed",
@@ -220,6 +277,14 @@ pub(crate) fn event_name(kind: AuthEventKind) -> Result<&'static str, AuthError>
         AuthEventKind::IamAssignmentChanged => "iam_assignment_changed",
         AuthEventKind::IamServiceAccountChanged => "iam_service_account_changed",
         AuthEventKind::IamApiKeyChanged => "iam_api_key_changed",
+        AuthEventKind::AccountDisabled => "account_disabled",
+        AuthEventKind::AccountEnabled => "account_enabled",
+        AuthEventKind::AccountDeleted => "account_deleted",
+        AuthEventKind::EmailChangeRequested => "email_change_requested",
+        AuthEventKind::EmailChanged => "email_changed",
+        AuthEventKind::EmailChangeReverted => "email_change_reverted",
+        AuthEventKind::PasswordSet => "password_set",
+        AuthEventKind::NewDeviceSignIn => "new_device_sign_in",
         _ => return Err(AuthError::storage_unavailable()),
     })
 }
@@ -231,6 +296,8 @@ pub(crate) fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> 
         "sessions_revoked" => Ok(AuthEventKind::SessionsRevoked),
         "email_verified" => Ok(AuthEventKind::EmailVerified),
         "email_verification_requested" => Ok(AuthEventKind::EmailVerificationRequested),
+        "email_otp_requested" => Ok(AuthEventKind::EmailOtpRequested),
+        "email_otp_user_registered" => Ok(AuthEventKind::EmailOtpUserRegistered),
         "password_reset_requested" => Ok(AuthEventKind::PasswordResetRequested),
         "refresh_token_reuse_detected" => Ok(AuthEventKind::RefreshTokenReuseDetected),
         "password_changed" => Ok(AuthEventKind::PasswordChanged),
@@ -247,6 +314,7 @@ pub(crate) fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> 
         "passkey_revoked" => Ok(AuthEventKind::PasskeyRevoked),
         "passkey_clone_suspected" => Ok(AuthEventKind::PasskeyCloneSuspected),
         "federated_identity_linked" => Ok(AuthEventKind::FederatedIdentityLinked),
+        "federated_identity_unlinked" => Ok(AuthEventKind::FederatedIdentityUnlinked),
         "federated_user_registered" => Ok(AuthEventKind::FederatedUserRegistered),
         "iam_realm_bootstrapped" => Ok(AuthEventKind::IamRealmBootstrapped),
         "iam_permission_changed" => Ok(AuthEventKind::IamPermissionChanged),
@@ -254,6 +322,14 @@ pub(crate) fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> 
         "iam_assignment_changed" => Ok(AuthEventKind::IamAssignmentChanged),
         "iam_service_account_changed" => Ok(AuthEventKind::IamServiceAccountChanged),
         "iam_api_key_changed" => Ok(AuthEventKind::IamApiKeyChanged),
+        "account_disabled" => Ok(AuthEventKind::AccountDisabled),
+        "account_enabled" => Ok(AuthEventKind::AccountEnabled),
+        "account_deleted" => Ok(AuthEventKind::AccountDeleted),
+        "email_change_requested" => Ok(AuthEventKind::EmailChangeRequested),
+        "email_changed" => Ok(AuthEventKind::EmailChanged),
+        "email_change_reverted" => Ok(AuthEventKind::EmailChangeReverted),
+        "password_set" => Ok(AuthEventKind::PasswordSet),
+        "new_device_sign_in" => Ok(AuthEventKind::NewDeviceSignIn),
         _ => Err(AuthError::storage_unavailable()),
     }
 }

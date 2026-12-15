@@ -5,33 +5,43 @@
 
 use std::sync::Arc;
 
-use chrono::Duration;
-use napi::{Error, Result, Status, bindgen_prelude::Uint8Array};
+use chrono::{DateTime, Duration, Utc};
+use napi::{
+    Env, Error, Result, Status,
+    bindgen_prelude::{PromiseRaw, Uint8Array},
+};
 use napi_derive::napi;
 use sdk_auth_authorization::{
     ApiKey, CredentialKind, PermissionDefinition, PermissionKey, PrincipalId, Role, RoleKey,
     ServiceAccount,
 };
 use sdk_auth_core::{
-    AuthConfig, AuthService, AuthenticatorManagementProof, AuthorizationCredential,
-    AuthorizeRequest, BeginFederatedLoginRequest, BeginPasskeyLoginRequest,
-    BeginPasskeyRegistrationRequest, BeginTotpEnrollmentRequest, BeginTotpReplacementRequest,
+    AdvanceAuthFlow, ApplicationPermissionSpec, AuthConfig, AuthFlow, AuthFlowIntent,
+    AuthFlowStatus, AuthFlowStep, AuthFlowStepKind, AuthService, AuthenticatorManagementProof,
+    AuthorizationCredential, AuthorizeRequest, BeginFederatedLoginRequest,
+    BeginPasskeyLoginRequest, BeginPasskeyRegistrationRequest, BeginTotpEnrollmentRequest,
+    BeginTotpReplacementRequest, CancelAuthFlow, CompleteEmailOtpRequest,
     CompleteFederatedLinkRequest, CompleteLoginRequest, ConfirmTotpEnrollmentRequest,
-    FederatedLoginOutcome, FinishPasskeyLoginRequest, FinishPasskeyRegistrationRequest,
-    IamAdminProof, LoginOutcome, LoginRequest, ManageMfaRequest, MfaManagementProof, PasskeyStore,
-    RateLimitStore, RefreshRequest, RegisterRequest, RenamePasskeyRequest, ResetPasswordRequest,
-    RevokePasskeyRequest, RevokeTrustedDeviceRequest, SdkAuth, SdkStore, SecondFactorMethod,
-    SecondFactorProof, VerifiedFederatedClaims,
+    EmailEvidenceGrade, EmailOtpMode, EmailOtpStore, FederatedLoginOutcome,
+    FinishPasskeyLoginRequest, FinishPasskeyRegistrationRequest, IamAdminProof,
+    ImportLegacyUserRequest, LegacyUserImportOutcome, LoginOutcome, LoginRequest, ManageMfaRequest,
+    MfaManagementProof, PasskeyStore, PrimaryAuthMethod, RateLimitStore, ReconcileApplicationRole,
+    RefreshRequest, RegisterRequest, RenamePasskeyRequest, RequestEmailOtpRequest,
+    ResetPasswordRequest, RevokePasskeyRequest, RevokeTrustedDeviceRequest, SdkAuth, SdkStore,
+    SecondFactorMethod, SecondFactorProof, StartAuthFlow, UnlinkFederatedIdentityRequest,
+    VerifiedFederatedClaims,
 };
-use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
+use sdk_auth_crypto::{
+    Argon2PasswordEngine, Blake3EmailOtpEngine, OsTokenGenerator, VaultKey, XChaCha20Vault,
+};
 use sdk_auth_error::AuthError;
 use sdk_auth_postgres::{PostgresAuthStore, PostgresConfig, PostgresMigrator};
 use sdk_auth_redis::{RedisRateLimitConfig, RedisRateLimitStore};
 use sdk_auth_sqlite::{SqliteAuthStore, SqliteMigrator};
 use sdk_auth_types::{
-    ApiKeyId, AssuranceLevel, DeviceContext, MfaEnrollmentId, Passkey, PasskeyId, PermissionId,
-    RealmId, RoleId, SecretBytes, SecretString, ServiceAccountId, TrustedDevice, TrustedDeviceId,
-    UserId,
+    ApiKeyId, AssuranceClassification, AssuranceLevel, AuthFlowId, AuthenticationEvidence,
+    DeviceContext, MfaEnrollmentId, Passkey, PasskeyId, PermissionId, RealmId, RoleId, SecretBytes,
+    SecretString, ServiceAccountId, Session, SessionId, TrustedDevice, TrustedDeviceId, UserId,
 };
 #[cfg(feature = "webauthn")]
 use sdk_auth_webauthn::{WebAuthnRealmConfig, WebAuthnRegistry};
@@ -47,6 +57,44 @@ pub struct NodeVaultKey {
     pub material: Uint8Array,
 }
 
+// Never carry a JavaScript-backed Uint8Array into an async PostgreSQL task.
+// Its N-API reference keeps the JS object alive, but does not make its bytes
+// independently owned by Rust.
+struct OwnedNodeVaultKey {
+    key_id: String,
+    material: SecretBytes,
+}
+
+struct OwnedNodeEmailOtpOptions {
+    mode: String,
+    pepper: SecretBytes,
+}
+
+fn own_vault_keys(keys: Vec<NodeVaultKey>) -> Vec<OwnedNodeVaultKey> {
+    keys.into_iter()
+        .map(|key| OwnedNodeVaultKey {
+            key_id: key.key_id,
+            material: SecretBytes::new(key.material.to_vec()),
+        })
+        .collect()
+}
+
+fn own_email_otp(options: Option<NodeEmailOtpOptions>) -> Option<OwnedNodeEmailOtpOptions> {
+    options.map(|options| OwnedNodeEmailOtpOptions {
+        mode: options.mode,
+        pepper: SecretBytes::new(options.pepper.to_vec()),
+    })
+}
+
+fn parse_session_floor(value: Option<String>) -> Result<Option<DateTime<Utc>>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    DateTime::parse_from_rfc3339(value.trim())
+        .map(|instant| Some(instant.with_timezone(&Utc)))
+        .map_err(|_| invalid_input())
+}
+
 /// Constructor options for the server-side authentication service.
 #[napi(object)]
 pub struct NodeAuthOptions {
@@ -58,6 +106,10 @@ pub struct NodeAuthOptions {
     pub vault_keys: Vec<NodeVaultKey>,
     /// Optional exact-origin WebAuthn relying parties, one per SDK realm.
     pub webauthn_realms: Option<Vec<NodeWebAuthnRealmOptions>>,
+    /// Optional passwordless email-code policy and private pepper.
+    pub email_otp: Option<NodeEmailOtpOptions>,
+    /// RFC 3339 instant kept outside the database. Sessions created earlier are rejected.
+    pub session_issued_after: Option<String>,
 }
 
 /// Asynchronous PostgreSQL composition options for a server-side Node host.
@@ -75,6 +127,70 @@ pub struct NodePostgresAuthOptions {
     pub webauthn_realms: Option<Vec<NodeWebAuthnRealmOptions>>,
     /// Optional dedicated Redis rate limiter. PostgreSQL is used when absent.
     pub redis_rate_limit: Option<NodeRedisRateLimitOptions>,
+    /// Optional passwordless email-code policy and private pepper.
+    pub email_otp: Option<NodeEmailOtpOptions>,
+    /// RFC 3339 instant kept outside the database. Sessions created earlier are rejected.
+    pub session_issued_after: Option<String>,
+}
+
+/// Rows removed by one `purgeExpired` call.
+#[napi(object)]
+pub struct NodePurgeReport {
+    /// Sessions that expired or were revoked, with their tokens.
+    pub sessions: u32,
+    /// Expired tokens of sessions that remain.
+    pub tokens: u32,
+    /// Expired verification, reset, OTP, MFA and passkey challenges.
+    pub challenges: u32,
+    /// Idle login attempt counters.
+    pub attempts: u32,
+}
+
+/// One outbox event leased to this consumer by `claimEvents`.
+#[napi(object)]
+pub struct NodeClaimedEvent {
+    /// Event id; receivers deduplicate on it.
+    pub id: String,
+    /// Lease to pass to `acknowledgeEvent` and `releaseClaim`.
+    pub claim_id: String,
+    /// Realm of the event.
+    pub realm_id: String,
+    /// User of the event.
+    pub user_id: String,
+    /// Snake-case kind, such as `login_succeeded`.
+    pub kind: String,
+    /// Secret-free JSON payload.
+    pub payload: String,
+    /// RFC 3339 creation time.
+    pub created_at: String,
+    /// RFC 3339 instant after which another consumer may claim the event.
+    pub lease_expires_at: String,
+}
+
+fn saturating_u32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// Non-secret PostgreSQL pool occupancy exposed for readiness and load gates.
+#[napi(object)]
+pub struct NodePostgresPoolStatus {
+    /// Current total number of open connections.
+    pub size: u32,
+    /// Current number of idle connections.
+    pub idle: u32,
+    /// Configured upper bound.
+    pub max: u32,
+    /// Whether graceful shutdown has closed the pool.
+    pub closed: bool,
+}
+
+/// Passwordless email-code configuration for a trusted Node.js host.
+#[napi(object)]
+pub struct NodeEmailOtpOptions {
+    /// `existing_users_only` or `sign_in_or_sign_up`.
+    pub mode: String,
+    /// Dedicated 32-byte secret used only to digest email codes.
+    pub pepper: Uint8Array,
 }
 
 /// Dedicated distributed throttling options for the Node composition root.
@@ -106,7 +222,9 @@ pub struct NodeWebAuthnRealmOptions {
 /// Fresh proof for passkey registration or revocation.
 #[napi(object)]
 pub struct NodeAuthenticatorManagementProof {
-    /// `current_passkey_session` or `password`.
+    /// `current_passkey_session`, `current_mfa_session`, `recent_sign_in`
+    /// (account without a password, signed in within the management window)
+    /// or `password`.
     pub kind: String,
     /// Current password when `kind` is `password`.
     pub password: Option<String>,
@@ -131,6 +249,15 @@ pub struct NodeIamAdminProof {
     pub second_factor: String,
 }
 
+/// One application permission requested during role reconciliation.
+#[napi(object)]
+pub struct NodeApplicationPermissionSpec {
+    /// Immutable canonical `resource:action` key.
+    pub key: String,
+    /// Human-readable catalog description used on first creation.
+    pub description: String,
+}
+
 /// Result of an explicit SQLite migration.
 #[napi(object)]
 pub struct NodeMigrationReport {
@@ -153,6 +280,186 @@ pub struct NodeDeviceContext {
     pub user_agent: Option<String>,
 }
 
+/// Server-only password operation bound to a Flow revision and retry key.
+#[napi(object)]
+pub struct NodeIdempotentPasswordFlowRequest {
+    /// Realm that owns the Flow and account.
+    pub realm_id: String,
+    /// Account email submitted to password verification.
+    pub email: String,
+    /// Plaintext password used only for this verification.
+    pub password: String,
+    /// Whether to request a longer-lived refresh session.
+    pub remember_me: bool,
+    /// Existing sign-in Flow identifier.
+    pub flow_id: String,
+    /// Revision observed before this password step.
+    pub expected_revision: u32,
+    /// Generate and retain on the trusted host; never take this from the browser.
+    pub retry_key: String,
+    /// Optional trusted-host device summary.
+    pub device: Option<NodeDeviceContext>,
+}
+
+/// Server-only second-factor operation bound to a Flow revision and retry key.
+#[napi(object)]
+pub struct NodeIdempotentSecondFactorFlowRequest {
+    /// Realm that owns the Flow and account.
+    pub realm_id: String,
+    /// Opaque challenge returned by the password step.
+    pub challenge_token: String,
+    /// `totp` or `recovery_code`.
+    pub proof_kind: String,
+    /// User-provided second-factor proof.
+    pub proof: String,
+    /// Existing sign-in Flow identifier.
+    pub flow_id: String,
+    /// Revision observed before this second-factor step.
+    pub expected_revision: u32,
+    /// Generate and retain on the trusted host; never take this from the browser.
+    pub retry_key: String,
+}
+
+/// Intent that owns one resumable authentication flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[napi(string_enum = "snake_case")]
+pub enum NodeAuthFlowIntent {
+    /// Authenticate an existing account.
+    SignIn,
+    /// Create and verify a new account.
+    SignUp,
+    /// Recover access to an existing account.
+    Recover,
+    /// Attach an external identity to an authenticated account.
+    LinkIdentity,
+    /// Establish fresh proof for account management.
+    Reauthenticate,
+    /// Increase assurance before a protected operation.
+    StepUp,
+}
+
+/// Lifecycle of a resumable authentication flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[napi(string_enum = "snake_case")]
+pub enum NodeAuthFlowStatus {
+    /// A current step remains to be completed.
+    Pending,
+    /// Every required step completed exactly once.
+    Completed,
+    /// The caller explicitly abandoned the flow.
+    Cancelled,
+}
+
+/// Stable discriminant used for compare-and-advance operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[napi(string_enum = "snake_case")]
+pub enum NodeAuthFlowStepKind {
+    /// Collect an account identifier.
+    Identify,
+    /// Verify one primary strategy.
+    VerifyPrimary,
+    /// Verify control of an email address.
+    VerifyEmail,
+    /// Verify one configured second factor.
+    VerifySecondFactor,
+    /// Prove and attach an external identity.
+    LinkIdentity,
+    /// Collect application-required profile fields.
+    CompleteProfile,
+    /// Select an active organization context.
+    SelectOrganization,
+    /// Accept an immutable policy version.
+    AcceptTerms,
+}
+
+/// One primary strategy offered by a secret-free Flow step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[napi(discriminant = "kind", discriminant_case = "snake_case")]
+pub enum NodePrimaryAuthMethod {
+    /// Locally verified password.
+    Password,
+    /// Single-use code delivered to an email channel.
+    EmailOtp,
+    /// WebAuthn passkey ceremony.
+    Passkey,
+    /// External OAuth or OpenID Connect provider.
+    Federated {
+        /// Stable provider registry identifier.
+        provider_id: String,
+    },
+}
+
+/// One second-factor strategy offered by a Flow step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[napi(string_enum = "snake_case")]
+pub enum NodeFlowSecondFactorMethod {
+    /// Time-based one-time password.
+    Totp,
+    /// Single-use recovery code.
+    RecoveryCode,
+}
+
+/// Ordered, secret-free authentication requirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[napi(discriminant = "kind", discriminant_case = "snake_case")]
+pub enum NodeAuthFlowStep {
+    /// Collect the account identifier.
+    Identify,
+    /// Verify exactly one of the offered primary methods.
+    VerifyPrimary {
+        /// Allowed methods selected by host policy.
+        methods: Vec<NodePrimaryAuthMethod>,
+    },
+    /// Verify control of the primary email channel.
+    VerifyEmail,
+    /// Verify exactly one configured second factor.
+    VerifySecondFactor {
+        /// Allowed second-factor methods.
+        methods: Vec<NodeFlowSecondFactorMethod>,
+    },
+    /// Attach a specific provider identity after fresh proof.
+    LinkIdentity {
+        /// Stable provider registry identifier.
+        provider_id: String,
+    },
+    /// Collect application-required profile information.
+    CompleteProfile,
+    /// Select the active organization for the new session.
+    SelectOrganization,
+    /// Accept an immutable policy version.
+    AcceptTerms {
+        /// Host-defined immutable policy version.
+        policy_version: String,
+    },
+}
+
+/// Public secret-free projection of one resumable authentication flow.
+#[napi(object, object_from_js = false)]
+pub struct NodeAuthFlow {
+    /// Stable flow identifier.
+    pub id: String,
+    /// Owning realm identifier.
+    pub realm_id: String,
+    /// User-visible flow intent.
+    pub intent: NodeAuthFlowIntent,
+    /// Pending or terminal lifecycle.
+    pub status: NodeAuthFlowStatus,
+    /// Optimistic concurrency revision.
+    pub revision: u32,
+    /// Number of ordered requirements already completed.
+    pub completed_steps: u32,
+    /// Current requirement; absent for terminal flows.
+    pub current_step: Option<NodeAuthFlowStep>,
+    /// Current and subsequent requirements; empty for terminal flows.
+    pub remaining_steps: Vec<NodeAuthFlowStep>,
+    /// Creation time in RFC 3339 format.
+    pub created_at: String,
+    /// Last successful transition time in RFC 3339 format.
+    pub updated_at: String,
+    /// Absolute expiration time in RFC 3339 format.
+    pub expires_at: String,
+}
+
 /// Successful registration returned to the trusted Node.js host.
 #[napi(object)]
 pub struct NodeRegistration {
@@ -166,6 +473,30 @@ pub struct NodeRegistration {
     pub verification_expires_at: String,
 }
 
+/// UUID-preserving legacy identity accepted only by an offline trusted host.
+#[napi(object)]
+pub struct NodeLegacyUserImportRequest {
+    /// Realm receiving the identity.
+    pub realm_id: String,
+    /// Stable legacy UUID.
+    pub user_id: String,
+    /// Operator-reviewed primary email mapping.
+    pub email: String,
+    /// Original RFC 3339 account creation timestamp.
+    pub created_at: String,
+}
+
+/// Idempotent result of staging one legacy identity.
+#[napi(object)]
+pub struct NodeLegacyUserImportResult {
+    /// `imported` or `already_present`.
+    pub status: String,
+    /// Stable preserved user identifier.
+    pub user_id: String,
+    /// Validated primary email.
+    pub email: String,
+}
+
 /// Successful authentication or refresh result.
 #[napi(object)]
 pub struct NodeAuthentication {
@@ -175,6 +506,14 @@ pub struct NodeAuthentication {
     pub email: String,
     /// Conservative `aal1`, `aal2`, or `aal3` session assurance.
     pub assurance_level: String,
+    /// Policy-neutral classification that does not mislabel email OTP as NIST AAL.
+    pub assurance_classification: String,
+    /// Ordered authentication evidence established by the ceremony.
+    pub authentication_methods: Vec<String>,
+    /// Time at which the session authentication ceremony completed.
+    pub authenticated_at: String,
+    /// End of the default five-minute fresh-proof window, when applicable.
+    pub step_up_expires_at: Option<String>,
     /// Active session identifier.
     pub session_id: String,
     /// Short-lived access bearer token.
@@ -200,10 +539,66 @@ pub struct NodeAccessValidation {
     pub user_id: String,
     /// Validated primary email.
     pub email: String,
+    /// Primary email verification asserted by the SDK, never by the browser.
+    pub email_verified: bool,
     /// Conservative `aal1`, `aal2`, or `aal3` session assurance.
     pub assurance_level: String,
+    /// Policy-neutral classification that does not mislabel email OTP as NIST AAL.
+    pub assurance_classification: String,
+    /// Ordered authentication evidence established by the ceremony.
+    pub authentication_methods: Vec<String>,
+    /// Time at which the session authentication ceremony completed.
+    pub authenticated_at: String,
+    /// End of the default five-minute fresh-proof window, when applicable.
+    pub step_up_expires_at: Option<String>,
     /// Absolute server-side session expiration.
     pub session_expires_at: String,
+}
+
+/// Secret-free account security capabilities.
+#[napi(object)]
+pub struct NodeAccountSecurity {
+    /// Whether the primary email has been verified.
+    pub email_verified: bool,
+    /// Whether a local password exists.
+    pub has_password: bool,
+    /// Whether an active TOTP factor exists.
+    pub mfa_enabled: bool,
+}
+
+/// Owned active session metadata. No bearer or network fingerprint is exposed.
+#[napi(object)]
+pub struct NodeSessionView {
+    /// Non-secret session identifier, usable only by its authenticated owner.
+    pub id: String,
+    /// Whether this is the requesting session.
+    pub current: bool,
+    /// Host-supplied device label, when available.
+    pub device_name: Option<String>,
+    /// Session creation time.
+    pub created_at: String,
+    /// Most recent activity time.
+    pub last_seen_at: String,
+    /// Absolute session expiry.
+    pub expires_at: String,
+}
+
+/// Bounded page of active sessions.
+#[napi(object)]
+pub struct NodeSessionPage {
+    /// At most 32 owned sessions.
+    pub sessions: Vec<NodeSessionView>,
+    /// Last session ID when another page exists.
+    pub next_cursor: Option<String>,
+}
+
+/// Revocation result; `current` is derived server-side.
+#[napi(object)]
+pub struct NodeSessionRevocation {
+    /// Whether an owned session was revoked.
+    pub revoked: bool,
+    /// Whether the caller's own session was revoked.
+    pub current: bool,
 }
 
 /// WebAuthn challenge with server-side state referenced by an opaque handle.
@@ -277,6 +672,40 @@ pub struct NodeFederatedIdentityLink {
     pub provider_id: String,
     /// Exact verified issuer.
     pub issuer: String,
+    /// Revocation time in RFC 3339 format, when this call revoked the identity.
+    pub revoked_at: Option<String>,
+}
+
+/// One active external identity owned by the authenticated account.
+#[napi(object)]
+pub struct NodeFederatedIdentity {
+    /// SDK identity-link identifier.
+    pub identity_id: String,
+    /// Provider configuration key.
+    pub provider_id: String,
+    /// Exact external authority.
+    pub issuer: String,
+    /// Durable external subject needed to unlink.
+    pub subject: String,
+    /// Provider-verified email observed when the link was created.
+    pub verified_email: String,
+    /// Link creation time in RFC 3339 format.
+    pub created_at: String,
+    /// Most recent provider authentication in RFC 3339 format, when recorded.
+    pub last_used_at: Option<String>,
+}
+
+fn federated_email_evidence(
+    email_verified: bool,
+    email_evidence: Option<String>,
+) -> std::result::Result<EmailEvidenceGrade, AuthError> {
+    match email_evidence.as_deref() {
+        Some("authoritative") => Ok(EmailEvidenceGrade::Authoritative),
+        Some("provider_verified") => Ok(EmailEvidenceGrade::ProviderVerified),
+        Some("hint") => Ok(EmailEvidenceGrade::Hint),
+        None if !email_verified => Ok(EmailEvidenceGrade::Hint),
+        Some(_) | None => Err(AuthError::invalid_input()),
+    }
 }
 
 /// Trusted claims and browser context for one federated-login resolution.
@@ -292,8 +721,15 @@ pub struct NodeVerifiedFederatedLoginRequest {
     pub subject: String,
     /// Optional provider email attribute.
     pub email: Option<String>,
-    /// Whether the provider verified ownership of the email attribute.
+    /// Compatibility flag. It cannot make an address authoritative.
+    ///
+    /// `true` without `email_evidence` is rejected. `false` without a grade
+    /// stays a hint and cannot register or link.
     pub email_verified: bool,
+    /// Adapter grade: `hint`, `provider_verified`, or `authoritative`.
+    ///
+    /// When present, this grade wins. The boolean cannot raise it.
+    pub email_evidence: Option<String>,
     /// Whether the resulting SDK session uses extended lifetime.
     pub remember_me: bool,
     /// Bounded device metadata for the resulting SDK session.
@@ -303,8 +739,72 @@ pub struct NodeVerifiedFederatedLoginRequest {
 /// One-time challenge returned to a trusted delivery layer.
 #[napi(object)]
 pub struct NodeChallenge {
+    /// Stored account address. Deliver only here.
+    pub recipient_email: String,
     /// One-time bearer secret.
     pub token: String,
+    /// Expiration in RFC 3339 format.
+    pub expires_at: String,
+}
+
+/// Email code returned only to the trusted delivery layer.
+#[napi(object)]
+pub struct NodeEmailOtpDelivery {
+    /// Address that must receive the code. Never replace it with the request text.
+    pub recipient_email: String,
+    /// Exactly eight decimal digits. Never send this value to the browser response.
+    pub code: String,
+    /// Challenge expiration in RFC 3339 format.
+    pub expires_at: String,
+}
+
+/// Verification or reset material bound to the account address.
+#[napi(object)]
+pub struct NodeAccountEmailDelivery {
+    /// Stored account address. Do not replace this with the request text.
+    pub recipient_email: String,
+    /// One-time bearer secret.
+    pub token: String,
+    /// Expiration in RFC 3339 format.
+    pub expires_at: String,
+}
+
+/// Disabled and deletion state of an account.
+#[napi(object)]
+pub struct NodeAccountStatus {
+    /// When the account was disabled, in RFC 3339 format.
+    pub disabled_at: Option<String>,
+    /// When a self-service deletion becomes final, in RFC 3339 format.
+    pub deletion_scheduled_at: Option<String>,
+}
+
+/// A scheduled self-service deletion.
+#[napi(object)]
+pub struct NodeScheduledAccountDeletion {
+    /// When the account is deleted for good, in RFC 3339 format.
+    pub delete_at: String,
+    /// Send this to the account address: it restores the account until `delete_at`.
+    pub restore: NodeAccountEmailDelivery,
+}
+
+/// A confirmed email change. Every session of the account was revoked.
+#[napi(object)]
+pub struct NodeEmailChangeConfirmation {
+    /// Account identifier.
+    pub user_id: String,
+    /// The new, verified address.
+    pub email: String,
+    /// Send this to the previous address: it undoes the change.
+    pub revert: NodeAccountEmailDelivery,
+}
+
+/// Email code bound to the account address, or the accepted signup address.
+#[napi(object)]
+pub struct NodeEmailOtpAccountDelivery {
+    /// Address that must receive the code.
+    pub recipient_email: String,
+    /// Exactly eight decimal digits.
+    pub code: String,
     /// Expiration in RFC 3339 format.
     pub expires_at: String,
 }
@@ -380,6 +880,15 @@ pub struct NodeRole {
     pub reserved: bool,
     /// Whether assignments through this role are active.
     pub enabled: bool,
+}
+
+/// Existing or newly created application role and permission definitions.
+#[napi(object)]
+pub struct NodeReconciledApplicationRole {
+    /// Stable application role.
+    pub role: NodeRole,
+    /// Stable permission definitions in request order.
+    pub permissions: Vec<NodePermission>,
 }
 
 /// Public service-account metadata.
@@ -473,6 +982,7 @@ pub async fn migrate_postgres(
 #[napi]
 pub struct NodeAuthService {
     inner: Arc<SdkAuth>,
+    postgres_store: Option<Arc<PostgresAuthStore>>,
 }
 
 impl NodeAuthService {
@@ -498,25 +1008,33 @@ impl NodeAuthService {
         let store = Arc::new(SqliteAuthStore::open(options.sqlite_path).map_err(node_error)?);
         build_node_service(
             store,
-            options.active_key_id,
-            options.vault_keys,
-            options.webauthn_realms,
             None,
+            NodeServiceInputs {
+                active_key_id: options.active_key_id,
+                vault_keys: own_vault_keys(options.vault_keys),
+                webauthn_realms: options.webauthn_realms,
+                rate_limit_store: None,
+                email_otp: own_email_otp(options.email_otp),
+                session_issued_after: parse_session_floor(options.session_issued_after)?,
+            },
         )
     }
 
     /// Connects asynchronously to an explicitly migrated PostgreSQL database.
-    #[napi(factory)]
-    pub async fn connect_postgres(options: NodePostgresAuthOptions) -> Result<Self> {
+    #[napi]
+    pub fn connect_postgres<'env>(
+        env: &'env Env,
+        options: NodePostgresAuthOptions,
+    ) -> Result<PromiseRaw<'env, NodeAuthService>> {
+        // Snapshot every JS-backed secret on the calling thread, before the
+        // future can be polled on a Tokio worker or cross a database await.
+        let vault_keys = own_vault_keys(options.vault_keys);
+        let email_otp = own_email_otp(options.email_otp);
+        let session_issued_after = parse_session_floor(options.session_issued_after)?;
         let mut postgres_config = PostgresConfig::new(SecretString::new(options.database_url));
         postgres_config.allow_insecure_localhost =
             options.allow_insecure_localhost.unwrap_or(false);
-        let store = Arc::new(
-            PostgresAuthStore::connect(postgres_config)
-                .await
-                .map_err(node_error)?,
-        );
-        let rate_limit_store = if let Some(redis) = options.redis_rate_limit {
+        let redis_config = options.redis_rate_limit.map(|redis| {
             let mut config = RedisRateLimitConfig::new(
                 SecretString::new(redis.redis_url),
                 SecretBytes::new(redis.privacy_key.to_vec()),
@@ -525,30 +1043,159 @@ impl NodeAuthService {
                 config.namespace = namespace;
             }
             config.allow_insecure_localhost = redis.allow_insecure_localhost.unwrap_or(false);
-            Some(Arc::new(
-                RedisRateLimitStore::connect(config)
+            config
+        });
+        env.spawn_future(async move {
+            let postgres_store = Arc::new(
+                PostgresAuthStore::connect(postgres_config)
                     .await
                     .map_err(node_error)?,
-            ) as Arc<dyn RateLimitStore>)
-        } else {
-            None
-        };
-        build_node_service(
-            store,
-            options.active_key_id,
-            options.vault_keys,
-            options.webauthn_realms,
-            rate_limit_store,
-        )
+            );
+            let rate_limit_store = if let Some(config) = redis_config {
+                Some(Arc::new(
+                    RedisRateLimitStore::connect(config)
+                        .await
+                        .map_err(node_error)?,
+                ) as Arc<dyn RateLimitStore>)
+            } else {
+                None
+            };
+            build_node_service(
+                Arc::clone(&postgres_store),
+                Some(postgres_store),
+                NodeServiceInputs {
+                    active_key_id: options.active_key_id,
+                    vault_keys,
+                    webauthn_realms: options.webauthn_realms,
+                    rate_limit_store,
+                    email_otp,
+                    session_issued_after,
+                },
+            )
+        })
+    }
+
+    /// Returns non-secret PostgreSQL pool occupancy, or null for SQLite services.
+    #[napi]
+    pub fn postgres_pool_status(&self) -> Option<NodePostgresPoolStatus> {
+        self.postgres_store.as_ref().map(|store| {
+            let status = store.pool_status();
+            NodePostgresPoolStatus {
+                size: status.size,
+                idle: status.idle,
+                max: status.max,
+                closed: status.closed,
+            }
+        })
+    }
+
+    /// Gracefully closes the PostgreSQL pool. Safe to call more than once.
+    #[napi]
+    pub async fn close(&self) -> Result<()> {
+        if let Some(store) = &self.postgres_store {
+            store.close().await;
+        }
+        Ok(())
+    }
+
+    /// Starts and persists one ordered, mechanism-neutral authentication flow.
+    ///
+    /// Steps contain presentation metadata only. Passwords, codes, provider
+    /// tokens and WebAuthn ceremony state must stay in their dedicated paths.
+    #[napi]
+    pub async fn start_auth_flow(
+        &self,
+        realm_id: String,
+        intent: NodeAuthFlowIntent,
+        steps: Vec<NodeAuthFlowStep>,
+    ) -> Result<NodeAuthFlow> {
+        let steps = steps
+            .into_iter()
+            .map(core_flow_step)
+            .collect::<Result<Vec<_>>>()?;
+        self.inner
+            .flows()
+            .start(StartAuthFlow {
+                realm_id: parse_realm(&realm_id)?,
+                intent: core_flow_intent(intent),
+                steps,
+            })
+            .await
+            .map_err(node_error)
+            .and_then(node_auth_flow)
+    }
+
+    /// Resumes a flow only from its owning realm.
+    #[napi]
+    pub async fn get_auth_flow(
+        &self,
+        realm_id: String,
+        flow_id: String,
+    ) -> Result<Option<NodeAuthFlow>> {
+        self.inner
+            .flows()
+            .find(
+                parse_realm(&realm_id)?,
+                AuthFlowId::parse(&flow_id).map_err(node_error)?,
+            )
+            .await
+            .map_err(node_error)?
+            .map(node_auth_flow)
+            .transpose()
+    }
+
+    /// Advances the current Flow step after its dedicated mechanism verified proof.
+    #[napi]
+    pub async fn advance_auth_flow(
+        &self,
+        realm_id: String,
+        flow_id: String,
+        expected_revision: u32,
+        expected_step: NodeAuthFlowStepKind,
+    ) -> Result<NodeAuthFlow> {
+        self.inner
+            .flows()
+            .advance(AdvanceAuthFlow {
+                realm_id: parse_realm(&realm_id)?,
+                flow_id: AuthFlowId::parse(&flow_id).map_err(node_error)?,
+                expected_revision: u64::from(expected_revision),
+                expected_step: core_flow_step_kind(expected_step),
+            })
+            .await
+            .map_err(node_error)
+            .and_then(node_auth_flow)
+    }
+
+    /// Cancels one pending flow with compare-and-swap semantics.
+    #[napi]
+    pub async fn cancel_auth_flow(
+        &self,
+        realm_id: String,
+        flow_id: String,
+        expected_revision: u32,
+    ) -> Result<NodeAuthFlow> {
+        self.inner
+            .flows()
+            .cancel(CancelAuthFlow {
+                realm_id: parse_realm(&realm_id)?,
+                flow_id: AuthFlowId::parse(&flow_id).map_err(node_error)?,
+                expected_revision: u64::from(expected_revision),
+            })
+            .await
+            .map_err(node_error)
+            .and_then(node_auth_flow)
     }
 
     /// Registers an account and returns a delivery-only verification token.
+    ///
+    /// `device.networkHash` feeds the per-network sign-up limit.
     #[napi]
     pub async fn register(
         &self,
         realm_id: String,
         email: String,
         password: String,
+        device: Option<NodeDeviceContext>,
     ) -> Result<NodeRegistration> {
         let result = self
             .auth()
@@ -556,6 +1203,7 @@ impl NodeAuthService {
                 realm_id: parse_realm(&realm_id)?,
                 email,
                 password: SecretString::new(password),
+                device: device.map_or_else(DeviceContext::default, node_device),
             })
             .await
             .map_err(node_error)?;
@@ -567,12 +1215,165 @@ impl NodeAuthService {
         })
     }
 
+    /// Stages an exact legacy UUID/email mapping without importing its password hash.
+    #[napi]
+    pub async fn import_legacy_user(
+        &self,
+        request: NodeLegacyUserImportRequest,
+    ) -> Result<NodeLegacyUserImportResult> {
+        let created_at = DateTime::parse_from_rfc3339(&request.created_at)
+            .map_err(|_| invalid_input())?
+            .with_timezone(&Utc);
+        self.auth()
+            .import_legacy_user(ImportLegacyUserRequest {
+                realm_id: parse_realm(&request.realm_id)?,
+                user_id: UserId::parse(&request.user_id).map_err(node_error)?,
+                email: request.email,
+                created_at,
+            })
+            .await
+            .map(|outcome| match outcome {
+                LegacyUserImportOutcome::Imported(registration) => NodeLegacyUserImportResult {
+                    status: "imported".to_owned(),
+                    user_id: registration.user.id.to_string(),
+                    email: registration.user.email.as_str().to_owned(),
+                },
+                LegacyUserImportOutcome::AlreadyPresent(user) => NodeLegacyUserImportResult {
+                    status: "already_present".to_owned(),
+                    user_id: user.id.to_string(),
+                    email: user.email.as_str().to_owned(),
+                },
+            })
+            .map_err(node_error)
+    }
+
+    /// Creates a replacement verification challenge without revealing whether
+    /// the account exists or is already verified.
+    #[napi]
+    pub async fn request_email_verification(
+        &self,
+        realm_id: String,
+        email: String,
+    ) -> Result<Option<NodeChallenge>> {
+        self.auth()
+            .request_email_verification(parse_realm(&realm_id)?, email)
+            .await
+            .map(|challenge| {
+                challenge.map(|value| NodeChallenge {
+                    recipient_email: value.recipient_email,
+                    token: value.token.expose_secret().to_owned(),
+                    expires_at: value.expires_at.to_rfc3339(),
+                })
+            })
+            .map_err(node_error)
+    }
+
+    /// Returns a verification challenge bound to the stored account address.
+    ///
+    /// `None` means nothing should be sent. Callers must not fall back to the request text.
+    #[napi]
+    pub async fn request_email_verification_delivery(
+        &self,
+        realm_id: String,
+        email: String,
+    ) -> Result<Option<NodeAccountEmailDelivery>> {
+        self.auth()
+            .request_email_verification(parse_realm(&realm_id)?, email)
+            .await
+            .map(|challenge| challenge.map(account_email_delivery))
+            .map_err(node_error)
+    }
+
     /// Consumes an email verification token.
     #[napi]
     pub async fn verify_email(&self, realm_id: String, token: String) -> Result<()> {
         self.auth()
             .verify_email(parse_realm(&realm_id)?, &SecretString::new(token))
             .await
+            .map_err(node_error)
+    }
+
+    /// Creates a passwordless code for a trusted email delivery layer.
+    #[napi]
+    pub async fn request_email_otp(
+        &self,
+        realm_id: String,
+        email: String,
+        network_hash: Option<String>,
+        device_hash: Option<String>,
+    ) -> Result<Option<NodeEmailOtpDelivery>> {
+        self.inner
+            .authentication()
+            .request_email_otp(RequestEmailOtpRequest {
+                realm_id: parse_realm(&realm_id)?,
+                email,
+                network_hash,
+                device_hash,
+            })
+            .await
+            .map(|outcome| {
+                outcome.delivery.map(|delivery| NodeEmailOtpDelivery {
+                    recipient_email: delivery.recipient_email,
+                    code: delivery.code.expose_secret().to_owned(),
+                    expires_at: delivery.expires_at.to_rfc3339(),
+                })
+            })
+            .map_err(node_error)
+    }
+
+    /// Returns an email code bound to the stored or newly accepted address.
+    ///
+    /// `None` means nothing should be sent.
+    #[napi]
+    pub async fn request_email_otp_delivery(
+        &self,
+        realm_id: String,
+        email: String,
+        network_hash: Option<String>,
+        device_hash: Option<String>,
+    ) -> Result<Option<NodeEmailOtpAccountDelivery>> {
+        self.inner
+            .authentication()
+            .request_email_otp(RequestEmailOtpRequest {
+                realm_id: parse_realm(&realm_id)?,
+                email,
+                network_hash,
+                device_hash,
+            })
+            .await
+            .map(|outcome| {
+                outcome
+                    .delivery
+                    .map(|delivery| NodeEmailOtpAccountDelivery {
+                        recipient_email: delivery.recipient_email,
+                        code: delivery.code.expose_secret().to_owned(),
+                        expires_at: delivery.expires_at.to_rfc3339(),
+                    })
+            })
+            .map_err(node_error)
+    }
+
+    /// Consumes a passwordless email code and returns opaque SDK session credentials.
+    #[napi]
+    pub async fn complete_email_otp(
+        &self,
+        realm_id: String,
+        email: String,
+        code: String,
+        remember_me: bool,
+        device: Option<NodeDeviceContext>,
+    ) -> Result<NodeAuthentication> {
+        self.inner
+            .authentication()
+            .complete_email_otp(CompleteEmailOtpRequest {
+                realm_id: parse_realm(&realm_id)?,
+                email,
+                code: SecretString::new(code),
+                remember_me,
+                device: device.map_or_else(DeviceContext::default, node_device),
+            })
+            .await
+            .map(authentication_result)
             .map_err(node_error)
     }
 
@@ -604,6 +1405,72 @@ impl NodeAuthService {
         login_result(result)
     }
 
+    /// Verifies a password and commits the grant or MFA challenge with one Flow revision.
+    #[napi(
+        ts_return_type = "Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>"
+    )]
+    #[allow(clippy::too_many_arguments)] // Preserve the existing positional N-API contract.
+    pub async fn login_in_flow(
+        &self,
+        realm_id: String,
+        email: String,
+        password: String,
+        remember_me: bool,
+        flow_id: String,
+        expected_revision: u32,
+        device: Option<NodeDeviceContext>,
+    ) -> Result<NodeLoginOutcome> {
+        let result = self
+            .auth()
+            .login_in_flow(
+                LoginRequest {
+                    realm_id: parse_realm(&realm_id)?,
+                    email,
+                    password: SecretString::new(password),
+                    remember_me,
+                    device: device.map_or_else(DeviceContext::default, node_device),
+                    trusted_device_token: None,
+                },
+                AuthFlowId::parse(&flow_id).map_err(node_error)?,
+                u64::from(expected_revision),
+            )
+            .await
+            .map_err(node_error)?;
+        login_result(result)
+    }
+
+    /// Commits a Flow-bound password attempt once and replays the same result for
+    /// a trusted server's retry key. Never accept the retry key from the browser.
+    #[napi(
+        ts_return_type = "Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>"
+    )]
+    pub async fn login_in_flow_idempotent(
+        &self,
+        request: NodeIdempotentPasswordFlowRequest,
+    ) -> Result<NodeLoginOutcome> {
+        let retry_key = SecretString::new(request.retry_key);
+        let result = self
+            .auth()
+            .login_in_flow_idempotent(
+                LoginRequest {
+                    realm_id: parse_realm(&request.realm_id)?,
+                    email: request.email,
+                    password: SecretString::new(request.password),
+                    remember_me: request.remember_me,
+                    device: request
+                        .device
+                        .map_or_else(DeviceContext::default, node_device),
+                    trusted_device_token: None,
+                },
+                AuthFlowId::parse(&request.flow_id).map_err(node_error)?,
+                u64::from(request.expected_revision),
+                &retry_key,
+            )
+            .await
+            .map_err(node_error)?;
+        login_result(result)
+    }
+
     /// Resolves claims produced by a trusted OAuth/OIDC adapter.
     ///
     /// Do not pass decoded-but-unverified JWT fields or browser-supplied
@@ -628,7 +1495,11 @@ impl NodeAuthService {
                     issuer: request.issuer,
                     subject: request.subject,
                     email: request.email,
-                    email_verified: request.email_verified,
+                    email_evidence: federated_email_evidence(
+                        request.email_verified,
+                        request.email_evidence,
+                    )
+                    .map_err(node_error)?,
                 },
             })
             .await
@@ -659,6 +1530,67 @@ impl NodeAuthService {
                 user_id: identity.user_id.to_string(),
                 provider_id: identity.provider_id,
                 issuer: identity.issuer,
+                revoked_at: None,
+            })
+            .map_err(node_error)
+    }
+
+    /// Lists the active external identities of the session's account.
+    #[napi]
+    pub async fn list_federated_identities(
+        &self,
+        realm_id: String,
+        access_token: String,
+    ) -> Result<Vec<NodeFederatedIdentity>> {
+        self.inner
+            .federation()
+            .list_identities(parse_realm(&realm_id)?, &SecretString::new(access_token))
+            .await
+            .map(|identities| {
+                identities
+                    .into_iter()
+                    .map(|identity| NodeFederatedIdentity {
+                        identity_id: identity.id.to_string(),
+                        provider_id: identity.provider_id,
+                        issuer: identity.issuer,
+                        subject: identity.subject,
+                        verified_email: identity.verified_email.as_str().to_owned(),
+                        created_at: identity.created_at.to_rfc3339(),
+                        last_used_at: identity.last_used_at.map(|time| time.to_rfc3339()),
+                    })
+                    .collect()
+            })
+            .map_err(node_error)
+    }
+
+    /// Revokes one external identity after the same fresh proof required to link it.
+    ///
+    /// Refuses when the identity is the account's last access method.
+    #[napi]
+    pub async fn unlink_federated_identity(
+        &self,
+        realm_id: String,
+        access_token: String,
+        issuer: String,
+        subject: String,
+        management: NodeAuthenticatorManagementProof,
+    ) -> Result<NodeFederatedIdentityLink> {
+        self.inner
+            .federation()
+            .unlink_identity(UnlinkFederatedIdentityRequest {
+                realm_id: parse_realm(&realm_id)?,
+                access_token: SecretString::new(access_token),
+                issuer,
+                subject,
+                proof: parse_authenticator_management(management)?,
+            })
+            .await
+            .map(|identity| NodeFederatedIdentityLink {
+                identity_id: identity.id.to_string(),
+                user_id: identity.user_id.to_string(),
+                provider_id: identity.provider_id,
+                issuer: identity.issuer,
+                revoked_at: identity.revoked_at.map(|time| time.to_rfc3339()),
             })
             .map_err(node_error)
     }
@@ -680,6 +1612,60 @@ impl NodeAuthService {
                 proof: parse_proof(&proof_kind, proof)?,
                 trust_device,
             })
+            .await
+            .map(authentication_result)
+            .map_err(node_error)
+    }
+
+    /// Consumes a Flow-bound second factor and commits its final session atomically.
+    #[napi]
+    #[allow(clippy::too_many_arguments)] // Preserve the existing positional N-API contract.
+    pub async fn complete_login_in_flow(
+        &self,
+        realm_id: String,
+        challenge_token: String,
+        proof_kind: String,
+        proof: String,
+        trust_device: bool,
+        flow_id: String,
+        expected_revision: u32,
+    ) -> Result<NodeAuthentication> {
+        self.auth()
+            .complete_login_in_flow(
+                CompleteLoginRequest {
+                    realm_id: parse_realm(&realm_id)?,
+                    challenge_token: SecretString::new(challenge_token),
+                    proof: parse_proof(&proof_kind, proof)?,
+                    trust_device,
+                },
+                AuthFlowId::parse(&flow_id).map_err(node_error)?,
+                u64::from(expected_revision),
+            )
+            .await
+            .map(authentication_result)
+            .map_err(node_error)
+    }
+
+    /// Commits a Flow-bound second factor once and replays its result for a
+    /// trusted server's retry key. Trusted-device enrollment is not supported.
+    #[napi]
+    pub async fn complete_login_in_flow_idempotent(
+        &self,
+        request: NodeIdempotentSecondFactorFlowRequest,
+    ) -> Result<NodeAuthentication> {
+        let retry_key = SecretString::new(request.retry_key);
+        self.auth()
+            .complete_login_in_flow_idempotent(
+                CompleteLoginRequest {
+                    realm_id: parse_realm(&request.realm_id)?,
+                    challenge_token: SecretString::new(request.challenge_token),
+                    proof: parse_proof(&request.proof_kind, request.proof)?,
+                    trust_device: false,
+                },
+                AuthFlowId::parse(&request.flow_id).map_err(node_error)?,
+                u64::from(request.expected_revision),
+                &retry_key,
+            )
             .await
             .map(authentication_result)
             .map_err(node_error)
@@ -994,6 +1980,105 @@ impl NodeAuthService {
             .map_err(node_error)
     }
 
+    /// Deletes one batch of rows no request can use any more: sessions
+    /// that ended more than `retentionSeconds` ago with their tokens, expired
+    /// tokens and challenges, and idle attempt counters. At most `limit` rows
+    /// per table; call again while the total is above zero. Run it from
+    /// trusted maintenance code.
+    #[napi]
+    pub async fn purge_expired(
+        &self,
+        retention_seconds: u32,
+        limit: u32,
+    ) -> Result<NodePurgeReport> {
+        let report = self
+            .auth()
+            .purge_expired(Duration::seconds(i64::from(retention_seconds)), limit)
+            .await
+            .map_err(node_error)?;
+        Ok(NodePurgeReport {
+            sessions: saturating_u32(report.sessions),
+            tokens: saturating_u32(report.tokens),
+            challenges: saturating_u32(report.challenges),
+            attempts: saturating_u32(report.attempts),
+        })
+    }
+
+    /// Leases up to `limit` (1 to 1000) undelivered outbox events to
+    /// `consumerId` for `leaseSeconds` (5 to 900). Deliver each one, then
+    /// call `acknowledgeEvent`; an event not acknowledged before its lease
+    /// ends is claimed again. Delivery is at least once. Run it from trusted
+    /// worker code.
+    #[napi]
+    pub async fn claim_events(
+        &self,
+        consumer_id: String,
+        limit: u32,
+        lease_seconds: u32,
+    ) -> Result<Vec<NodeClaimedEvent>> {
+        let claimed = self
+            .inner
+            .outbox()
+            .claim_events(sdk_auth_core::ClaimEventsRequest {
+                consumer_id,
+                limit,
+                lease_duration: Duration::seconds(i64::from(lease_seconds)),
+            })
+            .await
+            .map_err(node_error)?;
+        claimed
+            .into_iter()
+            .map(|item| {
+                let kind = serde_json::to_value(item.event.kind)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .ok_or_else(|| node_error(AuthError::storage_unavailable()))?;
+                Ok(NodeClaimedEvent {
+                    id: item.event.id.to_string(),
+                    claim_id: item.claim_id.to_string(),
+                    realm_id: item.event.realm_id.to_string(),
+                    user_id: item.event.user_id.to_string(),
+                    kind,
+                    payload: item.event.payload,
+                    created_at: item.event.created_at.to_rfc3339(),
+                    lease_expires_at: item.lease_expires_at.to_rfc3339(),
+                })
+            })
+            .collect()
+    }
+
+    /// Marks one claimed event as delivered. `false` when the lease already
+    /// ended or belongs to another claim; the event is then delivered again.
+    #[napi]
+    pub async fn acknowledge_event(&self, event_id: String, claim_id: String) -> Result<bool> {
+        let event_id = sdk_auth_types::EventId::parse(&event_id).map_err(node_error)?;
+        let claim_id = sdk_auth_types::OutboxClaimId::parse(&claim_id).map_err(node_error)?;
+        self.inner
+            .outbox()
+            .acknowledge_claim(event_id, claim_id)
+            .await
+            .map_err(node_error)
+    }
+
+    /// Gives back every undelivered event of one claim at once, for example
+    /// on shutdown. Returns how many were released.
+    #[napi]
+    pub async fn release_claim(&self, claim_id: String) -> Result<u32> {
+        let claim_id = sdk_auth_types::OutboxClaimId::parse(&claim_id).map_err(node_error)?;
+        self.inner
+            .outbox()
+            .release_claim(claim_id)
+            .await
+            .map(saturating_u32)
+            .map_err(node_error)
+    }
+
+    /// The shortest retention `purgeExpired` accepts, in seconds.
+    #[napi]
+    pub fn minimum_purge_retention_seconds(&self) -> i64 {
+        self.auth().minimum_purge_retention().num_seconds()
+    }
+
     /// Rotates a refresh token.
     #[napi]
     pub async fn refresh(
@@ -1031,12 +2116,372 @@ impl NodeAuthService {
         self.auth()
             .validate_access(parse_realm(&realm_id)?, &SecretString::new(access_token))
             .await
-            .map(|validated| NodeAccessValidation {
-                user_id: validated.user.id.to_string(),
-                email: validated.user.email.as_str().to_owned(),
-                assurance_level: assurance_name(validated.session.assurance().level).to_owned(),
-                session_expires_at: validated.session.expires_at.to_rfc3339(),
+            .map(|validated| {
+                let assurance = node_session_assurance(&validated.session);
+                NodeAccessValidation {
+                    user_id: validated.user.id.to_string(),
+                    email: validated.user.email.as_str().to_owned(),
+                    email_verified: validated.user.email_verified,
+                    assurance_level: assurance_name(validated.session.assurance().level).to_owned(),
+                    assurance_classification: assurance.classification,
+                    authentication_methods: assurance.methods,
+                    authenticated_at: assurance.authenticated_at,
+                    step_up_expires_at: assurance.step_up_expires_at,
+                    session_expires_at: validated.session.expires_at.to_rfc3339(),
+                }
             })
+            .map_err(node_error)
+    }
+
+    /// Returns verified account capabilities without credential material.
+    #[napi]
+    pub async fn account_security(
+        &self,
+        realm_id: String,
+        access_token: String,
+    ) -> Result<NodeAccountSecurity> {
+        let state = self
+            .auth()
+            .account_security(parse_realm(&realm_id)?, &SecretString::new(access_token))
+            .await
+            .map_err(node_error)?;
+        Ok(NodeAccountSecurity {
+            email_verified: state.email_verified,
+            has_password: state.has_password,
+            mfa_enabled: state.mfa_enabled,
+        })
+    }
+
+    /// Lists one page of active sessions owned by the current user.
+    #[napi]
+    pub async fn list_sessions(
+        &self,
+        realm_id: String,
+        access_token: String,
+        cursor: Option<String>,
+    ) -> Result<NodeSessionPage> {
+        let realm = parse_realm(&realm_id)?;
+        let access = SecretString::new(access_token);
+        let current = self
+            .auth()
+            .validate_access(realm, &access)
+            .await
+            .map_err(node_error)?
+            .session
+            .id;
+        let mut sessions = self
+            .auth()
+            .list_sessions(realm, &access)
+            .await
+            .map_err(node_error)?;
+        sessions.retain(|s| s.revoked_at.is_none() && s.expires_at > Utc::now());
+        sessions.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.as_uuid().cmp(&a.id.as_uuid()))
+        });
+        let start = match cursor {
+            Some(cursor) => {
+                let id = SessionId::parse(&cursor).map_err(node_error)?;
+                sessions
+                    .iter()
+                    .position(|s| s.id == id)
+                    .ok_or_else(invalid_input)?
+                    + 1
+            }
+            None => 0,
+        };
+        let more = sessions.len() > start + 32;
+        let page: Vec<_> = sessions
+            .into_iter()
+            .skip(start)
+            .take(32)
+            .map(|s| NodeSessionView {
+                id: s.id.to_string(),
+                current: s.id == current,
+                device_name: s.device.name,
+                created_at: s.created_at.to_rfc3339(),
+                last_seen_at: s.last_seen_at.to_rfc3339(),
+                expires_at: s.expires_at.to_rfc3339(),
+            })
+            .collect();
+        let next_cursor = if more {
+            page.last().map(|s| s.id.clone())
+        } else {
+            None
+        };
+        Ok(NodeSessionPage {
+            sessions: page,
+            next_cursor,
+        })
+    }
+
+    /// Revokes an owned session without revealing any other user's sessions.
+    #[napi]
+    pub async fn revoke_session(
+        &self,
+        realm_id: String,
+        access_token: String,
+        session_id: String,
+    ) -> Result<NodeSessionRevocation> {
+        let realm = parse_realm(&realm_id)?;
+        let access = SecretString::new(access_token);
+        let id = SessionId::parse(&session_id).map_err(node_error)?;
+        let current = self
+            .auth()
+            .validate_access(realm, &access)
+            .await
+            .map_err(node_error)?
+            .session
+            .id
+            == id;
+        let revoked = self
+            .auth()
+            .revoke_session(realm, &access, id)
+            .await
+            .map_err(node_error)?;
+        Ok(NodeSessionRevocation {
+            revoked,
+            current: revoked && current,
+        })
+    }
+
+    /// Changes a local password with fresh proof and revokes authentication state.
+    #[allow(clippy::too_many_arguments)]
+    #[napi]
+    pub async fn change_password(
+        &self,
+        realm_id: String,
+        access_token: String,
+        current_password: String,
+        new_password: String,
+        proof_kind: Option<String>,
+        second_factor: Option<String>,
+    ) -> Result<()> {
+        let second_factor = match (proof_kind, second_factor) {
+            (None, None) => None,
+            (Some(kind), Some(value)) => Some(parse_proof(&kind, value)?),
+            _ => return Err(invalid_input()),
+        };
+        self.auth()
+            .change_password(sdk_auth_core::ChangePasswordRequest {
+                realm_id: parse_realm(&realm_id)?,
+                access_token: SecretString::new(access_token),
+                current_password: SecretString::new(current_password),
+                new_password: SecretString::new(new_password),
+                second_factor,
+            })
+            .await
+            .map_err(node_error)
+    }
+
+    /// Revokes every session of the account, the current one included.
+    /// Returns how many were active.
+    #[napi]
+    pub async fn revoke_all_sessions(&self, realm_id: String, access_token: String) -> Result<u32> {
+        self.auth()
+            .revoke_all_sessions(parse_realm(&realm_id)?, &SecretString::new(access_token))
+            .await
+            .map(saturating_u32)
+            .map_err(node_error)
+    }
+
+    /// Revokes every other session of the account and keeps the current one.
+    /// Returns how many were active.
+    #[napi]
+    pub async fn revoke_other_sessions(
+        &self,
+        realm_id: String,
+        access_token: String,
+    ) -> Result<u32> {
+        self.auth()
+            .revoke_other_sessions(parse_realm(&realm_id)?, &SecretString::new(access_token))
+            .await
+            .map(saturating_u32)
+            .map_err(node_error)
+    }
+
+    /// Starts moving the account to a new address with fresh proof.
+    ///
+    /// Send the result to its `recipientEmail`. `null` means another account
+    /// uses the address: send nothing and answer as if it was sent.
+    #[napi]
+    pub async fn request_email_change(
+        &self,
+        realm_id: String,
+        access_token: String,
+        new_email: String,
+        management: NodeAuthenticatorManagementProof,
+    ) -> Result<Option<NodeAccountEmailDelivery>> {
+        self.auth()
+            .request_email_change(sdk_auth_core::RequestEmailChangeRequest {
+                realm_id: parse_realm(&realm_id)?,
+                access_token: SecretString::new(access_token),
+                new_email,
+                proof: parse_authenticator_management(management)?,
+            })
+            .await
+            .map(|delivery| delivery.map(account_email_delivery))
+            .map_err(node_error)
+    }
+
+    /// Completes an email change with the token sent to the new address.
+    /// Send `revert` to the previous address.
+    #[napi]
+    pub async fn confirm_email_change(
+        &self,
+        realm_id: String,
+        token: String,
+    ) -> Result<NodeEmailChangeConfirmation> {
+        self.auth()
+            .confirm_email_change(parse_realm(&realm_id)?, &SecretString::new(token))
+            .await
+            .map(|confirmed| NodeEmailChangeConfirmation {
+                user_id: confirmed.user.id.to_string(),
+                email: confirmed.user.email.as_str().to_owned(),
+                revert: account_email_delivery(confirmed.revert),
+            })
+            .map_err(node_error)
+    }
+
+    /// Undoes an email change with the link sent to the previous address and
+    /// revokes every session. Returns the restored address.
+    #[napi]
+    pub async fn revert_email_change(&self, realm_id: String, token: String) -> Result<String> {
+        self.auth()
+            .revert_email_change(parse_realm(&realm_id)?, &SecretString::new(token))
+            .await
+            .map(|user| user.email.as_str().to_owned())
+            .map_err(node_error)
+    }
+
+    /// Disables the account now and deletes it after the grace period.
+    /// Send `restore` to the account address.
+    #[napi]
+    pub async fn request_account_deletion(
+        &self,
+        realm_id: String,
+        access_token: String,
+        management: NodeAuthenticatorManagementProof,
+    ) -> Result<NodeScheduledAccountDeletion> {
+        self.auth()
+            .request_account_deletion(sdk_auth_core::AccountDeletionRequest {
+                realm_id: parse_realm(&realm_id)?,
+                access_token: SecretString::new(access_token),
+                proof: parse_authenticator_management(management)?,
+            })
+            .await
+            .map(|scheduled| NodeScheduledAccountDeletion {
+                delete_at: scheduled.delete_at.to_rfc3339(),
+                restore: account_email_delivery(scheduled.restore),
+            })
+            .map_err(node_error)
+    }
+
+    /// Undoes a scheduled deletion with the emailed restore token.
+    #[napi]
+    pub async fn restore_account(&self, realm_id: String, token: String) -> Result<()> {
+        self.auth()
+            .restore_account(parse_realm(&realm_id)?, &SecretString::new(token))
+            .await
+            .map_err(node_error)
+    }
+
+    /// Deletes up to `limit` (1 to 1000) accounts whose grace period ended.
+    /// Trusted maintenance code only.
+    #[napi]
+    pub async fn purge_deleted_accounts(&self, limit: u32) -> Result<u32> {
+        self.auth()
+            .purge_deleted_accounts(limit)
+            .await
+            .map_err(node_error)
+    }
+
+    /// Blocks an account and ends its sessions. Trusted administrative code only.
+    #[napi]
+    pub async fn disable_account(&self, realm_id: String, user_id: String) -> Result<bool> {
+        self.auth()
+            .disable_account(
+                parse_realm(&realm_id)?,
+                UserId::parse(&user_id).map_err(node_error)?,
+            )
+            .await
+            .map_err(node_error)
+    }
+
+    /// Lifts a block or cancels a deletion. Trusted administrative code only.
+    #[napi]
+    pub async fn enable_account(&self, realm_id: String, user_id: String) -> Result<bool> {
+        self.auth()
+            .enable_account(
+                parse_realm(&realm_id)?,
+                UserId::parse(&user_id).map_err(node_error)?,
+            )
+            .await
+            .map_err(node_error)
+    }
+
+    /// Reads whether an account is disabled or scheduled for deletion.
+    /// Trusted administrative code only.
+    #[napi]
+    pub async fn account_status(
+        &self,
+        realm_id: String,
+        user_id: String,
+    ) -> Result<Option<NodeAccountStatus>> {
+        self.auth()
+            .account_status(
+                parse_realm(&realm_id)?,
+                UserId::parse(&user_id).map_err(node_error)?,
+            )
+            .await
+            .map(|status| {
+                status.map(|status| NodeAccountStatus {
+                    disabled_at: status.disabled_at.map(|at| at.to_rfc3339()),
+                    deletion_scheduled_at: status.deletion_scheduled_at.map(|at| at.to_rfc3339()),
+                })
+            })
+            .map_err(node_error)
+    }
+
+    /// Everything the SDK stores about the signed-in account, as JSON, for
+    /// its owner. Requires fresh proof; never contains secrets or digests.
+    #[napi]
+    pub async fn export_account_data(
+        &self,
+        realm_id: String,
+        access_token: String,
+        management: NodeAuthenticatorManagementProof,
+    ) -> Result<String> {
+        let export = self
+            .inner
+            .export_account_data(
+                parse_realm(&realm_id)?,
+                &SecretString::new(access_token),
+                &parse_authenticator_management(management)?,
+            )
+            .await
+            .map_err(node_error)?;
+        serde_json::to_string(&export).map_err(|_| node_error(AuthError::storage_unavailable()))
+    }
+
+    /// Sets the first password of an account that has none, with fresh proof.
+    #[napi]
+    pub async fn set_password(
+        &self,
+        realm_id: String,
+        access_token: String,
+        new_password: String,
+        management: NodeAuthenticatorManagementProof,
+    ) -> Result<()> {
+        self.auth()
+            .set_password(sdk_auth_core::SetPasswordRequest {
+                realm_id: parse_realm(&realm_id)?,
+                access_token: SecretString::new(access_token),
+                new_password: SecretString::new(new_password),
+                proof: parse_authenticator_management(management)?,
+            })
+            .await
             .map_err(node_error)
     }
 
@@ -1061,10 +2506,27 @@ impl NodeAuthService {
             .await
             .map(|challenge| {
                 challenge.map(|value| NodeChallenge {
+                    recipient_email: value.recipient_email,
                     token: value.token.expose_secret().to_owned(),
                     expires_at: value.expires_at.to_rfc3339(),
                 })
             })
+            .map_err(node_error)
+    }
+
+    /// Returns a reset challenge bound to the stored account address.
+    ///
+    /// `None` means nothing should be sent.
+    #[napi]
+    pub async fn request_password_reset_delivery(
+        &self,
+        realm_id: String,
+        email: String,
+    ) -> Result<Option<NodeAccountEmailDelivery>> {
+        self.auth()
+            .request_password_reset(parse_realm(&realm_id)?, email)
+            .await
+            .map(|challenge| challenge.map(account_email_delivery))
             .map_err(node_error)
     }
 
@@ -1093,6 +2555,110 @@ impl NodeAuthService {
             .iam()
             .bootstrap_realm(admin_proof(admin)?)
             .await
+            .map_err(node_error)
+    }
+
+    /// Idempotently provisions one application's role, grants and principal assignment.
+    ///
+    /// The complete operation consumes one fresh human step-up proof and may be
+    /// retried with a new proof after an infrastructure interruption.
+    // The positional shape is already part of the generated JavaScript API.
+    // Keep it stable until the next breaking SDK version can introduce an options object.
+    #[allow(clippy::too_many_arguments)]
+    #[napi]
+    pub async fn reconcile_application_role(
+        &self,
+        admin: NodeIamAdminProof,
+        role_key: String,
+        name: String,
+        description: String,
+        permissions: Vec<NodeApplicationPermissionSpec>,
+        principal_kind: String,
+        principal_id: String,
+    ) -> Result<NodeReconciledApplicationRole> {
+        let permissions = permissions
+            .into_iter()
+            .map(|permission| {
+                Ok(ApplicationPermissionSpec {
+                    key: PermissionKey::parse(permission.key).map_err(node_error)?,
+                    description: permission.description,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.inner
+            .iam()
+            .reconcile_application_role(
+                admin_proof(admin)?,
+                ReconcileApplicationRole {
+                    role_key: RoleKey::parse(role_key).map_err(node_error)?,
+                    name,
+                    description,
+                    permissions,
+                    principals: vec![parse_principal(&principal_kind, &principal_id)?],
+                },
+            )
+            .await
+            .map(|value| NodeReconciledApplicationRole {
+                role: role_result(value.role),
+                permissions: value
+                    .permissions
+                    .into_iter()
+                    .map(permission_result)
+                    .collect(),
+            })
+            .map_err(node_error)
+    }
+
+    /// Reconciles one application role and assigns it to a bounded user batch
+    /// after consuming one fresh human step-up proof.
+    #[napi]
+    pub async fn reconcile_application_role_for_users(
+        &self,
+        admin: NodeIamAdminProof,
+        role_key: String,
+        name: String,
+        description: String,
+        permissions: Vec<NodeApplicationPermissionSpec>,
+        user_ids: Vec<String>,
+    ) -> Result<NodeReconciledApplicationRole> {
+        let permissions = permissions
+            .into_iter()
+            .map(|permission| {
+                Ok(ApplicationPermissionSpec {
+                    key: PermissionKey::parse(permission.key).map_err(node_error)?,
+                    description: permission.description,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let principals = user_ids
+            .into_iter()
+            .map(|user_id| {
+                UserId::parse(&user_id)
+                    .map(PrincipalId::User)
+                    .map_err(node_error)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.inner
+            .iam()
+            .reconcile_application_role(
+                admin_proof(admin)?,
+                ReconcileApplicationRole {
+                    role_key: RoleKey::parse(role_key).map_err(node_error)?,
+                    name,
+                    description,
+                    permissions,
+                    principals,
+                },
+            )
+            .await
+            .map(|value| NodeReconciledApplicationRole {
+                role: role_result(value.role),
+                permissions: value
+                    .permissions
+                    .into_iter()
+                    .map(permission_result)
+                    .collect(),
+            })
             .map_err(node_error)
     }
 
@@ -1420,31 +2986,68 @@ impl NodeAuthService {
     }
 }
 
-fn build_node_service<T>(
-    store: Arc<T>,
+/// Host-owned material already copied off JavaScript memory.
+struct NodeServiceInputs {
     active_key_id: String,
-    vault_keys: Vec<NodeVaultKey>,
+    vault_keys: Vec<OwnedNodeVaultKey>,
     webauthn_realms: Option<Vec<NodeWebAuthnRealmOptions>>,
     rate_limit_store: Option<Arc<dyn RateLimitStore>>,
+    email_otp: Option<OwnedNodeEmailOtpOptions>,
+    session_issued_after: Option<DateTime<Utc>>,
+}
+
+fn build_node_service<T>(
+    store: Arc<T>,
+    postgres_store: Option<Arc<PostgresAuthStore>>,
+    inputs: NodeServiceInputs,
 ) -> Result<NodeAuthService>
 where
-    T: SdkStore + PasskeyStore + 'static,
+    T: SdkStore + PasskeyStore + EmailOtpStore + 'static,
 {
+    let NodeServiceInputs {
+        active_key_id,
+        vault_keys,
+        webauthn_realms,
+        rate_limit_store,
+        email_otp,
+        session_issued_after,
+    } = inputs;
     let password_engine = Argon2PasswordEngine::recommended().map_err(node_error)?;
     let mut keys = Vec::with_capacity(vault_keys.len());
     for key in vault_keys {
-        keys.push(
-            VaultKey::new(key.key_id, SecretBytes::new(key.material.to_vec()))
-                .map_err(node_error)?,
-        );
+        keys.push(VaultKey::new(key.key_id, key.material).map_err(node_error)?);
     }
     let vault = XChaCha20Vault::new(active_key_id, keys).map_err(node_error)?;
+    let mut auth_config = AuthConfig {
+        session_issued_after,
+        ..AuthConfig::default()
+    };
+    let email_otp_engine = email_otp
+        .map(|options| {
+            auth_config.email_otp_mode = match options.mode.as_str() {
+                "existing_users_only" => EmailOtpMode::ExistingUsersOnly,
+                "sign_in_or_sign_up" => EmailOtpMode::SignInOrSignUp,
+                _ => return Err(invalid_input()),
+            };
+            Blake3EmailOtpEngine::new(options.pepper).map_err(node_error)
+        })
+        .transpose()?;
     let mut builder = SdkAuth::builder()
         .store(Arc::clone(&store))
+        .email_otp_store(store.clone())
         .password_engine(Arc::new(password_engine))
+        // napi runs async methods on a multi-thread Tokio runtime: hashing must
+        // not hold a worker other requests are queued on, and the bounded pool
+        // caps hash memory under a burst of logins.
+        .blocking_executor(Arc::new(
+            sdk_auth_crypto::TokioBlockingExecutor::recommended(),
+        ))
         .token_generator(Arc::new(OsTokenGenerator))
         .secret_vault(Arc::new(vault))
-        .auth_config(AuthConfig::default());
+        .auth_config(auth_config);
+    if let Some(engine) = email_otp_engine {
+        builder = builder.email_otp_engine(Arc::new(engine));
+    }
     if let Some(rate_limit_store) = rate_limit_store {
         builder = builder.rate_limit_store(rate_limit_store);
     }
@@ -1481,6 +3084,7 @@ where
     let service = builder.build().map_err(node_error)?;
     Ok(NodeAuthService {
         inner: Arc::new(service),
+        postgres_store,
     })
 }
 
@@ -1588,6 +3192,26 @@ fn parse_authenticator_management(
                 return Err(invalid_input());
             }
             Ok(AuthenticatorManagementProof::CurrentPasskeySession)
+        }
+        "current_mfa_session" => {
+            if value.password.is_some()
+                || value.second_factor_kind.is_some()
+                || value.second_factor.is_some()
+            {
+                return Err(invalid_input());
+            }
+            Ok(AuthenticatorManagementProof::CurrentMfaSession)
+        }
+        "recent_sign_in" => {
+            if value.password.is_some() {
+                return Err(invalid_input());
+            }
+            let second_factor = match (value.second_factor_kind, value.second_factor) {
+                (None, None) => None,
+                (Some(kind), Some(value)) => Some(parse_proof(&kind, value)?),
+                _ => return Err(invalid_input()),
+            };
+            Ok(AuthenticatorManagementProof::RecentSignIn { second_factor })
         }
         "password" => {
             let password = value.password.ok_or_else(invalid_input)?;
@@ -1711,6 +3335,7 @@ fn invalid_input() -> Error {
 
 fn authentication_result(result: sdk_auth_core::Authentication) -> NodeAuthentication {
     let assurance_level = assurance_name(result.session.assurance().level).to_owned();
+    let assurance = node_session_assurance(&result.session);
     let (trusted_device_id, trusted_device_token, trusted_device_expires_at) = result
         .trusted_device_grant
         .map_or((None, None, None), |grant| {
@@ -1724,6 +3349,10 @@ fn authentication_result(result: sdk_auth_core::Authentication) -> NodeAuthentic
         user_id: result.user.id.to_string(),
         email: result.user.email.as_str().to_owned(),
         assurance_level,
+        assurance_classification: assurance.classification,
+        authentication_methods: assurance.methods,
+        authenticated_at: assurance.authenticated_at,
+        step_up_expires_at: assurance.step_up_expires_at,
         session_id: result.session.id.to_string(),
         access_token: result.tokens.access_token.expose_secret().to_owned(),
         refresh_token: result.tokens.refresh_token.expose_secret().to_owned(),
@@ -1732,6 +3361,56 @@ fn authentication_result(result: sdk_auth_core::Authentication) -> NodeAuthentic
         trusted_device_id,
         trusted_device_token,
         trusted_device_expires_at,
+    }
+}
+
+struct NodeSessionAssuranceProjection {
+    classification: String,
+    methods: Vec<String>,
+    authenticated_at: String,
+    step_up_expires_at: Option<String>,
+}
+
+fn node_session_assurance(session: &Session) -> NodeSessionAssuranceProjection {
+    let assurance = session.session_assurance(Duration::minutes(5));
+    NodeSessionAssuranceProjection {
+        classification: assurance_classification_name(assurance.classification).to_owned(),
+        methods: assurance
+            .methods
+            .into_iter()
+            .map(|method| authentication_evidence_name(method).to_owned())
+            .collect(),
+        authenticated_at: assurance.authenticated_at.to_rfc3339(),
+        step_up_expires_at: assurance
+            .step_up_expires_at
+            .map(|expires_at| expires_at.to_rfc3339()),
+    }
+}
+
+const fn assurance_classification_name(value: AssuranceClassification) -> &'static str {
+    #[allow(unreachable_patterns)]
+    match value {
+        AssuranceClassification::UnclassifiedEmail => "unclassified_email",
+        AssuranceClassification::SingleFactor => "single_factor",
+        AssuranceClassification::MultiFactor => "multi_factor",
+        AssuranceClassification::PhishingResistant => "phishing_resistant",
+        // New upstream classifications must never be promoted to a stronger claim.
+        _ => "unclassified_email",
+    }
+}
+
+const fn authentication_evidence_name(value: AuthenticationEvidence) -> &'static str {
+    #[allow(unreachable_patterns)]
+    match value {
+        AuthenticationEvidence::EmailOtp => "email_otp",
+        AuthenticationEvidence::Password => "password",
+        AuthenticationEvidence::Totp => "totp",
+        AuthenticationEvidence::RecoveryCode => "recovery_code",
+        AuthenticationEvidence::TrustedDevice => "trusted_device",
+        AuthenticationEvidence::Passkey => "passkey",
+        AuthenticationEvidence::Federated => "federated",
+        // Preserve a known, low-assurance value until the public contract is extended.
+        _ => "email_otp",
     }
 }
 
@@ -1800,8 +3479,183 @@ fn passkey_result(passkey: Passkey) -> NodePasskey {
     }
 }
 
+const fn core_flow_intent(value: NodeAuthFlowIntent) -> AuthFlowIntent {
+    match value {
+        NodeAuthFlowIntent::SignIn => AuthFlowIntent::SignIn,
+        NodeAuthFlowIntent::SignUp => AuthFlowIntent::SignUp,
+        NodeAuthFlowIntent::Recover => AuthFlowIntent::Recover,
+        NodeAuthFlowIntent::LinkIdentity => AuthFlowIntent::LinkIdentity,
+        NodeAuthFlowIntent::Reauthenticate => AuthFlowIntent::Reauthenticate,
+        NodeAuthFlowIntent::StepUp => AuthFlowIntent::StepUp,
+    }
+}
+
+fn node_flow_intent(value: AuthFlowIntent) -> Result<NodeAuthFlowIntent> {
+    #[allow(unreachable_patterns)]
+    match value {
+        AuthFlowIntent::SignIn => Ok(NodeAuthFlowIntent::SignIn),
+        AuthFlowIntent::SignUp => Ok(NodeAuthFlowIntent::SignUp),
+        AuthFlowIntent::Recover => Ok(NodeAuthFlowIntent::Recover),
+        AuthFlowIntent::LinkIdentity => Ok(NodeAuthFlowIntent::LinkIdentity),
+        AuthFlowIntent::Reauthenticate => Ok(NodeAuthFlowIntent::Reauthenticate),
+        AuthFlowIntent::StepUp => Ok(NodeAuthFlowIntent::StepUp),
+        _ => Err(invalid_input()),
+    }
+}
+
+const fn core_flow_step_kind(value: NodeAuthFlowStepKind) -> AuthFlowStepKind {
+    match value {
+        NodeAuthFlowStepKind::Identify => AuthFlowStepKind::Identify,
+        NodeAuthFlowStepKind::VerifyPrimary => AuthFlowStepKind::VerifyPrimary,
+        NodeAuthFlowStepKind::VerifyEmail => AuthFlowStepKind::VerifyEmail,
+        NodeAuthFlowStepKind::VerifySecondFactor => AuthFlowStepKind::VerifySecondFactor,
+        NodeAuthFlowStepKind::LinkIdentity => AuthFlowStepKind::LinkIdentity,
+        NodeAuthFlowStepKind::CompleteProfile => AuthFlowStepKind::CompleteProfile,
+        NodeAuthFlowStepKind::SelectOrganization => AuthFlowStepKind::SelectOrganization,
+        NodeAuthFlowStepKind::AcceptTerms => AuthFlowStepKind::AcceptTerms,
+    }
+}
+
+fn core_primary_method(value: NodePrimaryAuthMethod) -> PrimaryAuthMethod {
+    match value {
+        NodePrimaryAuthMethod::Password => PrimaryAuthMethod::Password,
+        NodePrimaryAuthMethod::EmailOtp => PrimaryAuthMethod::EmailOtp,
+        NodePrimaryAuthMethod::Passkey => PrimaryAuthMethod::Passkey,
+        NodePrimaryAuthMethod::Federated { provider_id } => {
+            PrimaryAuthMethod::Federated { provider_id }
+        }
+    }
+}
+
+fn node_primary_method(value: PrimaryAuthMethod) -> Result<NodePrimaryAuthMethod> {
+    #[allow(unreachable_patterns)]
+    match value {
+        PrimaryAuthMethod::Password => Ok(NodePrimaryAuthMethod::Password),
+        PrimaryAuthMethod::EmailOtp => Ok(NodePrimaryAuthMethod::EmailOtp),
+        PrimaryAuthMethod::Passkey => Ok(NodePrimaryAuthMethod::Passkey),
+        PrimaryAuthMethod::Federated { provider_id } => {
+            Ok(NodePrimaryAuthMethod::Federated { provider_id })
+        }
+        _ => Err(invalid_input()),
+    }
+}
+
+const fn core_flow_second_factor(value: NodeFlowSecondFactorMethod) -> SecondFactorMethod {
+    match value {
+        NodeFlowSecondFactorMethod::Totp => SecondFactorMethod::Totp,
+        NodeFlowSecondFactorMethod::RecoveryCode => SecondFactorMethod::RecoveryCode,
+    }
+}
+
+fn node_flow_second_factor(value: SecondFactorMethod) -> Result<NodeFlowSecondFactorMethod> {
+    #[allow(unreachable_patterns)]
+    match value {
+        SecondFactorMethod::Totp => Ok(NodeFlowSecondFactorMethod::Totp),
+        SecondFactorMethod::RecoveryCode => Ok(NodeFlowSecondFactorMethod::RecoveryCode),
+        _ => Err(invalid_input()),
+    }
+}
+
+fn core_flow_step(value: NodeAuthFlowStep) -> Result<AuthFlowStep> {
+    Ok(match value {
+        NodeAuthFlowStep::Identify => AuthFlowStep::Identify,
+        NodeAuthFlowStep::VerifyPrimary { methods } => AuthFlowStep::VerifyPrimary {
+            methods: methods.into_iter().map(core_primary_method).collect(),
+        },
+        NodeAuthFlowStep::VerifyEmail => AuthFlowStep::VerifyEmail,
+        NodeAuthFlowStep::VerifySecondFactor { methods } => AuthFlowStep::VerifySecondFactor {
+            methods: methods.into_iter().map(core_flow_second_factor).collect(),
+        },
+        NodeAuthFlowStep::LinkIdentity { provider_id } => {
+            AuthFlowStep::LinkIdentity { provider_id }
+        }
+        NodeAuthFlowStep::CompleteProfile => AuthFlowStep::CompleteProfile,
+        NodeAuthFlowStep::SelectOrganization => AuthFlowStep::SelectOrganization,
+        NodeAuthFlowStep::AcceptTerms { policy_version } => {
+            AuthFlowStep::AcceptTerms { policy_version }
+        }
+    })
+}
+
+fn node_flow_step(value: AuthFlowStep) -> Result<NodeAuthFlowStep> {
+    #[allow(unreachable_patterns)]
+    match value {
+        AuthFlowStep::Identify => Ok(NodeAuthFlowStep::Identify),
+        AuthFlowStep::VerifyPrimary { methods } => Ok(NodeAuthFlowStep::VerifyPrimary {
+            methods: methods
+                .into_iter()
+                .map(node_primary_method)
+                .collect::<Result<Vec<_>>>()?,
+        }),
+        AuthFlowStep::VerifyEmail => Ok(NodeAuthFlowStep::VerifyEmail),
+        AuthFlowStep::VerifySecondFactor { methods } => Ok(NodeAuthFlowStep::VerifySecondFactor {
+            methods: methods
+                .into_iter()
+                .map(node_flow_second_factor)
+                .collect::<Result<Vec<_>>>()?,
+        }),
+        AuthFlowStep::LinkIdentity { provider_id } => {
+            Ok(NodeAuthFlowStep::LinkIdentity { provider_id })
+        }
+        AuthFlowStep::CompleteProfile => Ok(NodeAuthFlowStep::CompleteProfile),
+        AuthFlowStep::SelectOrganization => Ok(NodeAuthFlowStep::SelectOrganization),
+        AuthFlowStep::AcceptTerms { policy_version } => {
+            Ok(NodeAuthFlowStep::AcceptTerms { policy_version })
+        }
+        _ => Err(invalid_input()),
+    }
+}
+
+fn node_flow_status(value: AuthFlowStatus) -> Result<NodeAuthFlowStatus> {
+    #[allow(unreachable_patterns)]
+    match value {
+        AuthFlowStatus::Pending => Ok(NodeAuthFlowStatus::Pending),
+        AuthFlowStatus::Completed => Ok(NodeAuthFlowStatus::Completed),
+        AuthFlowStatus::Cancelled => Ok(NodeAuthFlowStatus::Cancelled),
+        _ => Err(invalid_input()),
+    }
+}
+
+fn node_auth_flow(value: AuthFlow) -> Result<NodeAuthFlow> {
+    let current_step = value
+        .current_step()
+        .cloned()
+        .map(node_flow_step)
+        .transpose()?;
+    let remaining_steps = value
+        .remaining_steps()
+        .iter()
+        .cloned()
+        .map(node_flow_step)
+        .collect::<Result<Vec<_>>>()?;
+    let revision = u32::try_from(value.revision()).map_err(|_| invalid_input())?;
+    let completed_steps = u32::try_from(value.completed_steps()).map_err(|_| invalid_input())?;
+
+    Ok(NodeAuthFlow {
+        id: value.id().to_string(),
+        realm_id: value.realm_id().to_string(),
+        intent: node_flow_intent(value.intent())?,
+        status: node_flow_status(value.status())?,
+        revision,
+        completed_steps,
+        current_step,
+        remaining_steps,
+        created_at: value.created_at().to_rfc3339(),
+        updated_at: value.updated_at().to_rfc3339(),
+        expires_at: value.expires_at().to_rfc3339(),
+    })
+}
+
 fn parse_realm(value: &str) -> Result<RealmId> {
     RealmId::parse(value).map_err(node_error)
+}
+
+fn account_email_delivery(value: sdk_auth_core::ChallengeDispatch) -> NodeAccountEmailDelivery {
+    NodeAccountEmailDelivery {
+        recipient_email: value.recipient_email,
+        token: value.token.expose_secret().to_owned(),
+        expires_at: value.expires_at.to_rfc3339(),
+    }
 }
 
 fn node_error(error: AuthError) -> Error {
@@ -1809,4 +3663,135 @@ fn node_error(error: AuthError) -> Error {
         Status::GenericFailure,
         format!("{}:{}", error.code().as_str(), error.message()),
     )
+}
+
+#[cfg(test)]
+mod auth_flow_binding_tests {
+    use super::*;
+    use sdk_auth_core::{AuthFlow, AuthFlowStatus};
+
+    fn flow_time() -> DateTime<Utc> {
+        DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000)
+    }
+
+    #[test]
+    fn provider_verified_email_cannot_be_raised_by_the_boolean() {
+        assert!(matches!(
+            federated_email_evidence(true, Some("provider_verified".to_owned())),
+            Ok(EmailEvidenceGrade::ProviderVerified)
+        ));
+        assert!(matches!(
+            federated_email_evidence(false, None),
+            Ok(EmailEvidenceGrade::Hint)
+        ));
+        assert!(federated_email_evidence(true, None).is_err());
+        assert!(federated_email_evidence(true, Some("verified".to_owned())).is_err());
+    }
+
+    #[test]
+    fn discriminated_flow_steps_round_trip_without_losing_provider_data() -> Result<()> {
+        let input = NodeAuthFlowStep::VerifyPrimary {
+            methods: vec![
+                NodePrimaryAuthMethod::Password,
+                NodePrimaryAuthMethod::Federated {
+                    provider_id: "google".to_owned(),
+                },
+            ],
+        };
+
+        let core = core_flow_step(input)?;
+        let output = node_flow_step(core)?;
+        assert!(matches!(
+            output,
+            NodeAuthFlowStep::VerifyPrimary { methods }
+                if matches!(methods.as_slice(), [
+                    NodePrimaryAuthMethod::Password,
+                    NodePrimaryAuthMethod::Federated { provider_id }
+                ] if provider_id == "google")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn flow_projection_contains_only_secret_free_resume_state() -> Result<()> {
+        let now = flow_time();
+        let flow = AuthFlow::new(
+            RealmId::new(),
+            AuthFlowIntent::SignIn,
+            vec![
+                AuthFlowStep::Identify,
+                AuthFlowStep::VerifySecondFactor {
+                    methods: vec![SecondFactorMethod::Totp],
+                },
+            ],
+            now,
+            now + Duration::minutes(5),
+        )
+        .map_err(node_error)?;
+
+        let projection = node_auth_flow(flow)?;
+        assert_eq!(projection.revision, 0);
+        assert_eq!(projection.completed_steps, 0);
+        assert_eq!(projection.status, NodeAuthFlowStatus::Pending);
+        assert!(matches!(
+            projection.current_step,
+            Some(NodeAuthFlowStep::Identify)
+        ));
+        assert_eq!(projection.remaining_steps.len(), 2);
+        assert_eq!(projection.created_at, now.to_rfc3339());
+        assert_eq!(
+            projection.expires_at,
+            (now + Duration::minutes(5)).to_rfc3339()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_federated_method_is_rejected_by_the_core_plan() -> Result<()> {
+        let now = flow_time();
+        let step = core_flow_step(NodeAuthFlowStep::VerifyPrimary {
+            methods: vec![NodePrimaryAuthMethod::Federated {
+                provider_id: "Google!".to_owned(),
+            }],
+        })?;
+        assert!(
+            AuthFlow::new(
+                RealmId::new(),
+                AuthFlowIntent::SignIn,
+                vec![step],
+                now,
+                now + Duration::minutes(5),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_flow_projection_omits_current_and_remaining_steps() -> Result<()> {
+        let now = flow_time();
+        let mut flow = AuthFlow::new(
+            RealmId::new(),
+            AuthFlowIntent::StepUp,
+            vec![AuthFlowStep::VerifyPrimary {
+                methods: vec![PrimaryAuthMethod::Passkey],
+            }],
+            now,
+            now + Duration::minutes(5),
+        )
+        .map_err(node_error)?;
+        flow.advance(
+            0,
+            AuthFlowStepKind::VerifyPrimary,
+            now + Duration::seconds(1),
+        )
+        .map_err(node_error)?;
+        assert_eq!(flow.status(), AuthFlowStatus::Completed);
+
+        let projection = node_auth_flow(flow)?;
+        assert_eq!(projection.status, NodeAuthFlowStatus::Completed);
+        assert!(projection.current_step.is_none());
+        assert!(projection.remaining_steps.is_empty());
+        Ok(())
+    }
 }

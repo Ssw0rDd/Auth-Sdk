@@ -17,7 +17,7 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone as _, Utc};
 use redis::{Script, aio::ConnectionManagerConfig};
-use sdk_auth_core::{AttemptDecision, LoginAttemptPolicy, RateLimitStore};
+use sdk_auth_core::{AttemptDecision, AttemptKey, LoginAttemptPolicy, RateLimitStore};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{RealmId, SecretBytes, SecretString};
 use url::Url;
@@ -56,6 +56,101 @@ if account > network then
     return account
 end
 return network
+"#;
+
+const RELEASE_NETWORK_SCRIPT: &str = r#"
+local blocked = tonumber(redis.call('GET', KEYS[2]))
+if blocked and blocked > tonumber(ARGV[1]) then
+    return 0
+end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', '(' .. ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], ARGV[1], ARGV[1])
+if redis.call('ZCARD', KEYS[1]) == 0 then
+    redis.call('DEL', KEYS[1])
+else
+    redis.call('PEXPIRE', KEYS[1], ARGV[3])
+end
+return 0
+"#;
+
+// KEYS: attempts/block pairs. ARGV: now_ms, member, then for each pair
+// cutoff_ms, max_failures, lockout_ms, ttl_ms, progressive ('1' or '0').
+// Nothing is recorded while any key is blocked.
+const RECORD_MANY_SCRIPT: &str = r#"
+local now = tonumber(ARGV[1])
+local member = ARGV[2]
+local pairs_count = #KEYS / 2
+local latest = 0
+for i = 1, pairs_count do
+    local blocked = tonumber(redis.call('GET', KEYS[2 * i]))
+    if blocked and blocked > now and blocked > latest then
+        latest = blocked
+    end
+end
+if latest > 0 then
+    return latest
+end
+for i = 1, pairs_count do
+    local attempts_key = KEYS[2 * i - 1]
+    local block_key = KEYS[2 * i]
+    local base = 2 + (i - 1) * 5
+    local cutoff = ARGV[base + 1]
+    local max_failures = tonumber(ARGV[base + 2])
+    local lockout = tonumber(ARGV[base + 3])
+    local ttl = ARGV[base + 4]
+    local progressive = ARGV[base + 5] == '1'
+    if redis.call('GET', block_key) then
+        redis.call('DEL', block_key)
+        if not progressive then
+            redis.call('DEL', attempts_key)
+        end
+    end
+    redis.call('ZREMRANGEBYSCORE', attempts_key, '-inf', '(' .. cutoff)
+    redis.call('ZADD', attempts_key, now, member)
+    redis.call('PEXPIRE', attempts_key, ttl)
+    local count = redis.call('ZCARD', attempts_key)
+    if count > max_failures then
+        local cooldown = lockout
+        if progressive then
+            local exponent = math.min(count - max_failures - 1, 30)
+            cooldown = math.min(lockout, 1000 * math.floor(2 ^ exponent))
+        end
+        local until_ms = now + cooldown
+        redis.call('SET', block_key, until_ms, 'PX', cooldown)
+        if not progressive then
+            redis.call('DEL', attempts_key)
+        end
+        -- A progressive key lets this attempt through; only the next waits.
+        if not progressive and until_ms > latest then
+            latest = until_ms
+        end
+    end
+end
+return latest
+"#;
+
+// KEYS: attempts/block pairs. ARGV: attempted_ms, then for each pair
+// cutoff_ms and ttl_ms. Removes one observation made at attempted_ms.
+const RELEASE_MANY_SCRIPT: &str = r#"
+local attempted = tonumber(ARGV[1])
+for i = 1, #KEYS / 2 do
+    local attempts_key = KEYS[2 * i - 1]
+    local blocked = tonumber(redis.call('GET', KEYS[2 * i]))
+    if not (blocked and blocked > attempted) then
+        local base = 1 + (i - 1) * 2
+        redis.call('ZREMRANGEBYSCORE', attempts_key, '-inf', '(' .. ARGV[base + 1])
+        local found = redis.call('ZRANGEBYSCORE', attempts_key, attempted, attempted, 'LIMIT', 0, 1)
+        if found[1] then
+            redis.call('ZREM', attempts_key, found[1])
+        end
+        if redis.call('ZCARD', attempts_key) == 0 then
+            redis.call('DEL', attempts_key)
+        else
+            redis.call('PEXPIRE', attempts_key, ARGV[base + 2])
+        end
+    end
+end
+return 0
 "#;
 
 /// Timeouts and key-space settings for the Redis adapter.
@@ -285,6 +380,140 @@ impl RateLimitStore for RedisRateLimitStore {
             .await
             .map(|_| ())
             .map_err(|_| AuthError::dependency_unavailable())
+    }
+
+    async fn release_network_attempt(
+        &self,
+        realm_id: RealmId,
+        network_hash: &str,
+        attempted_at: DateTime<Utc>,
+        policy: LoginAttemptPolicy,
+    ) -> Result<(), AuthError> {
+        if network_hash.is_empty() || network_hash.len() > 1_024 {
+            return Err(AuthError::invalid_input());
+        }
+        let window_ms = positive_milliseconds(policy.window)?;
+        let lockout_ms = positive_milliseconds(policy.lockout)?;
+        let now_ms = attempted_at.timestamp_millis();
+        let cutoff_ms = now_ms
+            .checked_sub(window_ms)
+            .ok_or_else(AuthError::invalid_input)?;
+        let ttl_ms = window_ms
+            .checked_add(lockout_ms)
+            .ok_or_else(AuthError::invalid_input)?;
+        let (attempts, block) = self.bucket_keys(realm_id, "network", network_hash)?;
+        let mut connection = self.inner.connection.clone();
+        Script::new(RELEASE_NETWORK_SCRIPT)
+            .key(attempts)
+            .key(block)
+            .arg(now_ms)
+            .arg(cutoff_ms)
+            .arg(ttl_ms)
+            .invoke_async::<i64>(&mut connection)
+            .await
+            .map(|_| ())
+            .map_err(|_| AuthError::dependency_unavailable())
+    }
+
+    async fn record_attempts(
+        &self,
+        realm_id: RealmId,
+        keys: &[AttemptKey<'_>],
+        now: DateTime<Utc>,
+    ) -> Result<AttemptDecision, AuthError> {
+        if keys.is_empty() {
+            return Ok(AttemptDecision::Allowed);
+        }
+        let now_ms = now.timestamp_millis();
+        let sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
+        let member = format!("{}:{sequence}", self.inner.instance_id);
+        let record = Script::new(RECORD_MANY_SCRIPT);
+        let mut script = record.prepare_invoke();
+        let mut arguments: Vec<String> = vec![now_ms.to_string(), member];
+        for key in keys {
+            let bounds = KeyBounds::new(key, now_ms)?;
+            let (attempts, block) = self.bucket_keys(realm_id, "account", key.subject)?;
+            script.key(attempts).key(block);
+            arguments.extend([
+                bounds.cutoff_ms.to_string(),
+                key.policy.max_failures.to_string(),
+                bounds.lockout_ms.to_string(),
+                bounds.ttl_ms.to_string(),
+                if key.policy.progressive { "1" } else { "0" }.to_owned(),
+            ]);
+        }
+        for argument in arguments {
+            script.arg(argument);
+        }
+        let mut connection = self.inner.connection.clone();
+        let blocked_until_ms: i64 = script
+            .invoke_async(&mut connection)
+            .await
+            .map_err(|_| AuthError::dependency_unavailable())?;
+        if blocked_until_ms == 0 {
+            Ok(AttemptDecision::Allowed)
+        } else {
+            Utc.timestamp_millis_opt(blocked_until_ms)
+                .single()
+                .map(AttemptDecision::BlockedUntil)
+                .ok_or_else(AuthError::dependency_unavailable)
+        }
+    }
+
+    async fn release_attempts(
+        &self,
+        realm_id: RealmId,
+        keys: &[AttemptKey<'_>],
+        attempted_at: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let attempted_ms = attempted_at.timestamp_millis();
+        let release = Script::new(RELEASE_MANY_SCRIPT);
+        let mut script = release.prepare_invoke();
+        script.arg(attempted_ms);
+        for key in keys {
+            let bounds = KeyBounds::new(key, attempted_ms)?;
+            let (attempts, block) = self.bucket_keys(realm_id, "account", key.subject)?;
+            script
+                .key(attempts)
+                .key(block)
+                .arg(bounds.cutoff_ms)
+                .arg(bounds.ttl_ms);
+        }
+        let mut connection = self.inner.connection.clone();
+        script
+            .invoke_async::<i64>(&mut connection)
+            .await
+            .map(|_| ())
+            .map_err(|_| AuthError::dependency_unavailable())
+    }
+}
+
+/// Millisecond bounds for one throttling key, validated before Redis sees them.
+struct KeyBounds {
+    cutoff_ms: i64,
+    lockout_ms: i64,
+    ttl_ms: i64,
+}
+
+impl KeyBounds {
+    fn new(key: &AttemptKey<'_>, now_ms: i64) -> Result<Self, AuthError> {
+        if key.policy.max_failures == 0 || key.subject.is_empty() || key.subject.len() > 1_024 {
+            return Err(AuthError::invalid_input());
+        }
+        let window_ms = positive_milliseconds(key.policy.window)?;
+        let lockout_ms = positive_milliseconds(key.policy.lockout)?;
+        Ok(Self {
+            cutoff_ms: now_ms
+                .checked_sub(window_ms)
+                .ok_or_else(AuthError::invalid_input)?,
+            lockout_ms,
+            ttl_ms: window_ms
+                .checked_add(lockout_ms)
+                .ok_or_else(AuthError::invalid_input)?,
+        })
     }
 }
 

@@ -1,10 +1,35 @@
 {
   "name": "@sdk-auth/bff",
-  "version": "0.7.0-alpha.1",
+  "version": "0.8.0",
   "description": "Framework-neutral backend-for-frontend primitives for SDK-Auth",
+  "keywords": [
+    "auth",
+    "authentication",
+    "bff",
+    "backend-for-frontend",
+    "session",
+    "csrf",
+    "oauth",
+    "passkeys",
+    "express",
+    "fastify",
+    "nextjs",
+    "hono"
+  ],
+  "homepage": "https://github.com/Ssw0rDd/Auth-Sdk#readme",
+  "bugs": {
+    "url": "https://github.com/Ssw0rDd/Auth-Sdk/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ssw0rDd/Auth-Sdk.git",
+    "directory": "packages/bff"
+  },
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "files": [
     "dist",
+    "openapi.yaml",
     "LICENSE-APACHE",
     "LICENSE-MIT"
   ],
@@ -20,20 +45,30 @@
     "./stores": {
       "types": "./dist/stores.d.ts",
       "import": "./dist/stores.js"
-    }
+    },
+    "./adapters": {
+      "types": "./dist/adapters.d.ts",
+      "import": "./dist/adapters.js"
+    },
+    "./openapi.yaml": "./openapi.yaml"
   },
   "scripts": {
-    "build": "vite build && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "build": "node ../../scripts/copy-bff-openapi.mjs && vite build && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "prepack": "npm run build",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
   "devDependencies": {
+    "@types/node": "22.20.1",
     "typescript": "7.0.2",
-    "vite": "8.2.1",
-    "vitest": "4.1.10"
+    "vite": "8.2.4",
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": ">=22"
   },
-  "license": "MIT OR Apache-2.0"
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

@@ -1,5 +1,37 @@
 # Quality gates
 
+## Instalação reproduzível do workspace JavaScript
+
+A raiz deste repositório é a única fronteira npm: `package.json` declara os
+pacotes browser/BFF/UI, pentest e ambos os bindings como workspaces. Usar npm
+11.16.0, fixado em `packageManager` e nos jobs de CI, e executar na raiz
+`npm ci --ignore-scripts`. `.npmrc` bloqueia scripts de instalação por padrão;
+builds/testes próprios são comandos explícitos, não hooks liberados em massa.
+O build BFF também deve ser explícito antes de `npm pack`, pois `prepack` fica
+bloqueado pela mesma política.
+
+Somente `/package-lock.json` é autoritativo. O antigo lock aninhado do binding
+foi preservado sem alteração de conteúdo em
+`crates/sdk-auth-node/package-lock.legacy.json`; é histórico, não uma segunda
+instalação suportada. O CI não reinstala dentro do binding e o Dependabot acompanha
+a raiz. Não usar `--workspaces=false` nem regenerar o lock legado. Consumidores
+externos usam o próprio gerenciador de pacotes e o próprio lockfile.
+
+A transição de 20/09/2026 atualiza somente Vitest e seus pacotes 4.1.10→4.1.11
+e o override js-yaml 4.3.1→4.3.2, sem modificar contratos ou dados. Antes de
+instalar, comparar o grafo; depois, verificar instalação congelada, testes,
+builds, auditoria e o binding realmente resolvido pelo consumidor. Rollback deve
+reverter apenas estes hunks e o lock correspondente, preservando mudanças
+anteriores no worktree; se restaurar o nome do lock legado, restaurar também a
+política de CI da revisão correspondente. Versões vulneráveis não devem voltar
+a ser publicadas. Nenhuma migração de banco é necessária.
+
+Referências: [semântica do lockfile npm](https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/),
+[advisory Vitest](https://github.com/vitest-dev/vitest/security/advisories/GHSA-82fw-gwwq-j7x9)
+e [advisory js-yaml](https://github.com/nodeca/js-yaml/security/advisories/GHSA-2883-xcg3-v3hh).
+
+## Critérios de liberação
+
 Cada módulo recebe notas de 0 a 10 em arquitetura, segurança, performance,
 escalabilidade, legibilidade, acoplamento, coesão, API pública, bugs, memória,
 `unsafe`, dívida técnica, complexidade, testes e documentação.
@@ -18,10 +50,25 @@ Pacotes TypeScript acrescentam typecheck estrito, testes BFF/browser/UI,
 pentest local, build minificado, `npm audit` e um gate que rejeita source maps ou
 secrets de teste nos diretórios publicados. BFF distribuído precisa provar
 `putIfAbsent`, `getAndDelete` e exclusão mútua por sessão entre processos.
+As buscas de segredos do workflow usam `grep` silencioso: achados e falhas de
+leitura interrompem o job sem escrever a linha encontrada no log. Isso é
+proteção da saída do CI, não uma auditoria exaustiva de segredos.
 
-O adapter `sdk-auth-webauthn` exige OpenSSL development/runtime libraries. Os
-jobs Windows, Linux e macOS configuram a dependência explicitamente. Fuzzing
-inclui respostas WebAuthn hostis contra estado válido server-side.
+O adapter `sdk-auth-webauthn` exige OpenSSL: as bibliotecas do sistema ou a
+feature `vendored-openssl`, que compila o OpenSSL do código-fonte e o liga
+estaticamente. Os jobs Windows, Linux e macOS configuram a dependência
+explicitamente. Fuzzing inclui respostas WebAuthn hostis contra estado válido
+server-side.
+
+Os pacotes nativos têm um gate de distribuição próprio, o workflow
+`release.yml`, que roda só em dry-run (ver [RELEASE.md](RELEASE.md)):
+
+- binários das 8 plataformas, com OpenSSL estático;
+- instalação a partir dos tarballs numa máquina de cada plataforma, com o
+  carregamento passando pelo loader e a checagem de versão ligada;
+- todo export declarado no `index.d.ts` presente no binário;
+- smoke tests contra os mesmos binários;
+- `cargo package --workspace`, checksums e SBOMs CycloneDX.
 
 Os adapters distribuídos possuem contratos executados com PostgreSQL 16, 17 e
 18 e Redis 7 e 8. Teste sem URL configurada compila e pula; somente o job
@@ -43,3 +90,450 @@ risco e não convertida em score inventado.
 Nota 10 em segurança não é usada como promessa de invulnerabilidade. O gate
 exige ausência de achados críticos/altos, riscos residuais documentados e
 controles verificáveis.
+
+O pacote `@sdk-auth/bff` prova no CI que o `openapi.yaml` incluído no tarball é
+byte-a-byte derivado de `docs/openapi/bff.yaml`, contém a mesma versão do package
+e resolve por `@sdk-auth/bff/openapi.yaml` após instalação em consumidor
+temporário. O consumidor deve servir esse contrato antes de qualquer wildcard
+de proxy.
+
+Imports legados acrescentam gates específicos: UUID preservado, conflito de email/UUID fail-closed, bcrypt ausente da interface, senha antiga rejeitada, verificação+reset obrigatórios e retry idempotente. Reconciliação em lote testa lista vazia, duplicatas, teto de 1.000 e duas principals com permissões exatas.
+
+## Evidência da integração GoLive — 2026-08-24
+
+- workspace Rust completo: `fmt`, Clippy com `-D warnings` e 132 execuções de
+  teste aprovadas;
+- WebAuthn: 1/1 teste release aprovado em Linux com OpenSSL;
+- TypeScript: BFF 39/39, browser 16/16, UI 14/14 e pentest 9/9;
+- Redis real: contrato SDK 1/1; PostgreSQL 18 real: migration, contrato completo
+  e contrato distribuído aprovados;
+- binding Node PostgreSQL: status do pool aberto, `close()` idempotente e status
+  final `closed=true`, `size=0` aprovados contra PostgreSQL real;
+- integração GoLive: 1.000/1.000 fluxos HTTP públicos e 1.000/1.000 operações
+  internas de refresh+authorize, ambos com zero falhas; pool máximo 16 recuperou
+  após o pico e fechou com tamanho zero;
+- imagem staging: SHA-256 dos três tarballs conferido, pacotes instalados em
+  `/app`, exports Node/BFF importados no runner `node` e digest local
+  `sha256:45db36504373a0d9a5b90e696266cf3ad9139fa1e12e264cec13a460d6013329`;
+  o smoke também confirmou `postgresPoolStatus()` e `close()`.
+
+Essa evidência aprova os gates executados, não concede status de produção. O
+digest local não é assinatura/provenance. A carga local não substitui soak no
+staging; OAuth/passkey ainda precisam de conformance em domínio, navegador,
+autenticador e provedores reais.
+
+## Baseline local de hot paths — 2026-08-25
+
+Criterion em Windows x86_64, duas execuções consecutivas após aquecimento:
+
+- `rbac_256_grants_128_scopes`: 1,034 µs;
+- `opaque_token_blake3_digest`: 108,72 ns;
+- `api_key_parse_and_digest`: 1,473 µs;
+- `password_policy`: 207 ns;
+- `password_hash_argon2id`: 31,95 ms;
+- `totp_hmac_sha1_window`: 2,715 µs;
+- `recovery_code_normalization`: 284,47 ns;
+- `xchacha20poly1305_open`: 2,464 µs.
+
+A repetição ficou dentro do noise threshold nos caminhos comparáveis; recovery
+code melhorou aproximadamente 3,5%. O primeiro comparativo RBAC usou um baseline
+local antigo e mostrou +68%, mas a repetição imediata foi +0,44%, demonstrando
+que aquele delta não pode ser atribuído ao código (o crate não tinha diff). Os
+valores são microbenchmarks, não throughput HTTP nem promessa de capacidade.
+
+O benchmark WebAuthn continua no runner Linux/OpenSSL; esta estação Windows não
+possui a biblioteca nativa e falhou no build antes de medir. Não instalar uma
+toolchain ad hoc só para converter ausência de ambiente em número não comparável.
+
+O gate local foi executado pelo seam HTTP público do BFF, com SDK real,
+PostgreSQL 18 e Redis 8 dedicados. O mix público foi 250 cadastro+verificação,
+350 senha/Argon2, 200 sessão, 100 autorizações negadas esperadas e 100 MFA TOTP:
+1.000/1.000, zero falhas, 147,17 fluxos/s, p50 146,60 ms, p95 259,08 ms e p99
+305,57 ms. O seam confiável executou outras 1.000 rotações de refresh + authorize
+em 100 usuários, também sem falha; refresh p95 34,39 ms e authorize p95 45,61
+ms. O relatório cross-repo tem SHA-256
+`68683C13EE8BA09ADCCD6D5667F691DEA097B78F7E9EE3B3877BB17D3A81818A`.
+
+O relatório é token-blind e não reivindica passkey. O próximo gate de escala é
+repetir a carga no staging dimensionado, com TLS, soak e métricas externas, além
+de executar passkey separadamente em navegador/autenticador reais. O teste de
+1.000 WebSockets permanece uma evidência independente.
+
+## Evidência de backup/restore GoLive — 2026-08-26
+
+PostgreSQL 18 real passou `pg_dump -Fc` e `pg_restore --exit-on-error` entre dois
+bancos isolados. Origem e cópia restaurada preservaram, antes de novo tráfego, 3
+usuários, 3 sessões, 3 access tokens, 3 refresh tokens, 9 eventos de auditoria e
+3 migrations. Na cópia, 3/3 logins e 3/3 validações de access token passaram; a
+migration v8 foi idempotente e o pool fechou em `size=0`.
+
+O dump sintético possui 141 entradas, 61.281 bytes e SHA-256
+`20AC8D83CB02686DD91378BCD96459E0448800994FDA5B14D2E370384AE90813`.
+Isso prova portabilidade e integridade funcional local, não RPO/RTO, PITR,
+retenção ou criptografia do serviço de backup de produção.
+
+## Linha de base do plano de endurecimento — 2026-12-06
+
+Medida com `cargo run --release -p sdk-auth --features portable-full --example
+load -- <store> 16 20`, em uma estação Windows de desenvolvimento. São 16
+tarefas concorrentes × 20 rodadas; cada rodada faz 10 `validate_access` e 1
+refresh, e uma rodada a cada 10 faz um login com Argon2. Serve para comparar
+antes e depois na mesma máquina, não como número de capacidade.
+
+| Store | Operação | n | p50 | p95 | p99 |
+|---|---|---:|---:|---:|---:|
+| Memory | `validate_access` | 3200 | 52,6 µs | 100,7 µs | 136,5 µs |
+| Memory | refresh | 320 | 59,2 µs | 114,9 µs | 378,4 µs |
+| Memory | login | 48 | 104,9 ms | 113,7 ms | 115,0 ms |
+| SQLite | `validate_access` | 3200 | 15,8 ms | 26,5 ms | 35,5 ms |
+| SQLite | refresh | 320 | 18,7 ms | 33,2 ms | 37,3 ms |
+| SQLite | login | 48 | 99,7 ms | 191,7 ms | 197,2 ms |
+
+Tempo total: Memory 445 ms; SQLite 4,35 s. O SQLite é cerca de 300 vezes mais
+lento que o Memory em `validate_access`, porque serializa tudo em uma conexão
+com `BEGIN IMMEDIATE` (alvo do item 2.4 do plano).
+
+PostgreSQL ficou sem medição local, porque não havia servidor descartável
+disponível. Pela leitura do código, um `validate_access` faz 7 idas ao banco, um
+refresh faz 11 e um login com senha faz 29. As metas da onda 2 são ≤ 2, ≤ 6 e
+≤ 12.
+
+## Linha de base da Fase A do plano v2 — 2026-12-07
+
+Medida com o binário release de `examples/load.rs` (features `sqlite,postgres,tokio`)
+contra o PostgreSQL 18 descartável do `docker-compose.test.yml` (porta 5433,
+`fsync=off`, tmpfs) e `pg_stat_statements`. 32 tarefas × 20 rodadas, mix `all`.
+Serve para comparar antes e depois na mesma máquina, não como capacidade.
+
+| Store | Operação | n | p50 | p95 | p99 |
+|---|---|---:|---:|---:|---:|
+| Memory | `validate_access` | 6400 | 3,2 µs | 29,4 µs | 81,7 µs |
+| Memory | refresh | 640 | 14,6 µs | 77,1 µs | 298,5 µs |
+| Memory | login | 64 | 220,5 ms | 295,6 ms | 314,8 ms |
+| SQLite | `validate_access` | 6400 | 39,2 ms | 74,2 ms | 95,6 ms |
+| SQLite | refresh | 640 | 41,9 ms | 75,4 ms | 89,4 ms |
+| SQLite | login | 64 | 162,4 ms | 261,9 ms | 275,1 ms |
+| PostgreSQL | `validate_access` | 6400 | 18,4 ms | 21,7 ms | 24,0 ms |
+| PostgreSQL | refresh | 640 | 23,0 ms | 27,1 ms | 30,3 ms |
+| PostgreSQL | login | 64 | 185,5 ms | 242,7 ms | 248,3 ms |
+
+Tempo total: Memory 1,02 s; SQLite 10,2 s; PostgreSQL 5,14 s.
+
+Statements por chamada no PostgreSQL, contados em `pg_stat_statements`
+(inclui `BEGIN` e `COMMIT`; mix isolado com 4 tarefas, descontado o setup):
+
+| Operação | Statements por chamada | Meta da Fase B |
+|---|---:|---:|
+| `validate_access` | 4,6 | ≤ 2 |
+| refresh | 10,6 | ≤ 6 |
+| login com senha | 24,2 | ≤ 12 |
+
+Para repetir: `load <store> <tarefas> <rodadas> <mix>`, com mix `all`,
+`validate`, `refresh`, `login` ou `setup`. No PostgreSQL local sem TLS, defina
+`SDK_AUTH_LOAD_INSECURE_LOCALHOST=1`.
+
+### Build e testes da Fase A
+
+- Com `debug = "line-tables-only"` e dependências sem debuginfo, os PDBs de
+  teste caíram de 150 MB para 25 MB (`full_contract`) e de cerca de 85 MB para
+  24 MB (`auth_contract`).
+- Os contratos de PostgreSQL e Redis rodam sem `#[ignore]`, um teste por
+  exercício e um banco descartável por teste. Com
+  `SDK_AUTH_REQUIRE_SERVICES=1`, a falta do serviço é falha.
+- A bateria local (core, testing, postgres, redis e migrate) passou inteira
+  contra os serviços reais: 31 testes de contrato no PostgreSQL, modelo
+  aleatório comparando memory, SQLite e PostgreSQL, corridas de rate limit com
+  32 tarefas e a corrida refresh × reset × "sair de todos".
+
+## Prova das Fases B a D do plano v2 — 2026-12-07
+
+Mesmo método e mesma máquina da linha de base da Fase A: binário release de
+`examples/load.rs`, PostgreSQL 18 descartável (porta 5433) com
+`pg_stat_statements` (`track=all`).
+
+### Statements por chamada no PostgreSQL
+
+Mix isolado com 4 tarefas × 20 rodadas, descontado o `setup` medido com o banco
+já migrado. A contagem inclui `BEGIN`, `COMMIT` e as checagens internas de chave
+estrangeira (`SELECT … FROM ONLY users … FOR KEY SHARE`), como na Fase A.
+
+| Operação | Fase A | Depois de B–D | Meta da Fase B |
+|---|---:|---:|---:|
+| `validate_access` | 4,6 | 1,0 | ≤ 2 ✅ |
+| refresh | 10,6 | 6,0 | ≤ 6 ✅ |
+| login com senha | 24,2 | 15,0 | ≤ 12 ❌ |
+
+O login ainda passa da meta pela métrica com checagens internas. Contando só o
+que o cliente envia, são cerca de 12 idas:
+
+- 2 transações (`BEGIN` e `COMMIT`);
+- limite de tentativas;
+- busca do usuário;
+- dica de TOTP;
+- lock do usuário com revisão;
+- checagem do fator;
+- inserção da sessão em CTE;
+- acerto das tentativas.
+
+As cerca de 3 checagens de FK por login vêm dos INSERTs.
+
+### Latência (32 tarefas × 20 rodadas, mix `all`)
+
+| Store | Operação | p50 Fase A | p50 agora | p99 agora |
+|---|---|---:|---:|---:|
+| PostgreSQL | `validate_access` | 18,4 ms | 4,77 ms | 8,62 ms |
+| PostgreSQL | refresh | 23,0 ms | 8,61 ms | 18,52 ms |
+| PostgreSQL | login | 185,5 ms | 174,3 ms | 206,3 ms |
+| SQLite | `validate_access` | 39,2 ms | 0,22 ms | 0,46 ms |
+| SQLite | refresh | 41,9 ms | 117,3 ms | 201,6 ms |
+| SQLite | login | 162,4 ms | 383,8 ms | 483,2 ms |
+| Memory | `validate_access` | 3,2 µs | 2,8 µs | 54,8 µs |
+
+Tempo total: PostgreSQL de 5,14 s para 2,05 s; SQLite de 10,2 s para 3,97 s;
+memory de 1,02 s para 0,87 s.
+
+No SQLite, a leitura deixou de passar pelo escritor e ficou cerca de 180 vezes
+mais rápida. Isso mudou o formato da carga: as 32 tarefas chegam juntas ao
+escritor único, e a fila de escrita cresceu. O refresh e o login pioraram em
+latência, embora o total tenha caído. É o limite esperado de um processo com
+um escritor: para escrita concorrente, use PostgreSQL. O login continua
+dominado pelo Argon2.
+
+### Testes
+
+- **Rust.** Os crates core, types, error, memory, SQLite, PostgreSQL, testing e
+  `sdk-auth` (`portable-full`) rodaram contra PostgreSQL 18 e Redis 8 reais, com
+  `SDK_AUTH_REQUIRE_SERVICES=1`, e passaram inteiros. Entre eles:
+  - `full_contract` do PostgreSQL: 42 testes;
+  - os contratos de conta, flow e IAM;
+  - os testes de webhook ponta a ponta, com receptor local, redirect, endereço
+    interno e dead-letter;
+  - os testes do `env` e o `http_status`.
+- **Clippy.** Passa com `-D warnings` nesses crates, e o `sdk-auth` também com
+  as features padrão, só `sqlite` e só `postgres,tokio`.
+- **npm.** Os resultados:
+
+  | Suíte | Testes |
+  |---|---:|
+  | BFF (inclui 6 dos adaptadores) | 129 |
+  | browser | 27 |
+  | UI | 77 |
+  | pentest | 15 |
+
+  O `bff:check` passa limpo.
+- **Fora do Windows local.** O binding Node (`sdk-auth-node`) depende do
+  OpenSSL pelo WebAuthn e só compila no CI. As funções novas de outbox no Node
+  ainda não foram compiladas.
+
+### Testes de corrida em hosts com muitos núcleos
+
+Com 24 núcleos, o libtest roda os 18 testes de `password_rehash_race` ao mesmo
+tempo. A partir de 12 simultâneos, alguns falhavam com `DependencyUnavailable`
+ou travavam.
+
+- **O que foi observado.** O PostgreSQL encerrava, por
+  `idle_in_transaction_session_timeout` (10 s), conexões paradas logo depois do
+  `BEGIN`. Não havia espera de lock no servidor. Com até 8 testes simultâneos,
+  os 18 passam sempre em cerca de 4 s. Em série, também passam.
+- **Causa raiz (confirmada em 2026-12-07).** O harness rodava o login atrasado
+  num runtime Tokio `current_thread` aninhado, dentro de `spawn_blocking`.
+  Quando o pool abria uma conexão nova durante esse login, a conexão ficava
+  presa ao reator do runtime aninhado. A pausa síncrona (`Condvar`) travava
+  esse runtime, e o outro lado do teste, ao pegar a mesma conexão do pool,
+  enviava o `BEGIN` sem nunca ler a resposta. Sob carga, a conexão devolvida
+  ao pool demora a voltar, e o pool abre conexões novas com mais frequência; por
+  isso o erro só aparecia com muitos testes simultâneos.
+- **Correção.** O login atrasado agora roda com `Handle::current().block_on`
+  numa thread de bloqueio, no runtime do próprio teste. O `race_slot()` foi
+  removido.
+- **Prova (A/B, 24 threads, sem limite de concorrência).** O harness antigo
+  falhou nas 3 rodadas (1 ou 2 testes por rodada, 31 s, estourando o timeout de
+  30 s do gate). O corrigido passou 10 de 10 rodadas dos dois binários
+  (`password_rehash_race` e `password_reset_mfa`), em cerca de 2 s e 4 s.
+
+### Medições da Fase 1.1 do plano v3 — 2026-12-07
+
+PostgreSQL 18 e Redis 8 do `docker-compose.test.yml`. Exemplo `load` em
+release, 32 tarefas × 20 rodadas, mix `all`. Statements por chamada contados
+com `pg_stat_statements` (4 × 20, banco já migrado, checagens de FK incluídas).
+
+| Store | Operação | Antes | Agora |
+|---|---|---:|---:|
+| PostgreSQL | statements por login | 15 | **12** (meta ≤ 12) |
+| PostgreSQL | login p50 | 174 ms | 130 ms |
+| PostgreSQL | refresh p50 | 8,6 ms | 8,9 ms |
+| SQLite | refresh p50 | 122 ms | 33 ms |
+| SQLite | login p50 | 336 ms | 200 ms |
+| SQLite | tempo total | 4,04 s | 1,87 s |
+
+- O `validate_access` do SQLite no mix subiu de 0,2 para 1,1 ms. Isolado,
+  continua em 0,38 ms; no mix, ele divide a CPU com os hashes, que agora rodam
+  em paralelo em todos os núcleos.
+- **Teste diferencial do throttling.** `exercise_attempts_match_reference`
+  roda 400 passos pseudoaleatórios (tentativas, releases e clears, com chaves
+  fixas, progressivas e com teto) no store e na implementação em memória, e
+  exige a mesma decisão em cada passo. Passa em memória, SQLite, PostgreSQL e
+  Redis (este com relógio em milissegundos inteiros, a granularidade dele).
+- **Group commit do SQLite.** Testes diretos: 300 escritas concorrentes em que
+  uma a cada três falha depois de gravar (só elas são desfeitas), e uma escrita
+  que entra em panic (é recusada, e o escritor segue atendendo).
+
+### Fase 1.2 do plano v3: senha e MFA no servidor Rust — 2026-12-08
+
+**`security/conformance`:** 74 casos, 37 por alvo. Dois novos por alvo:
+
+- 8 rotas sem sessão respondem `401`, e 11 corpos malformados `400`;
+- o ciclo de MFA com TOTP calculado em RFC 6238: cadastro, código errado e id
+  malformado, login com segundo fator, dispositivo confiável que pula o
+  fator, códigos de recuperação de uso único, troca de senha (fora da
+  política, sem segundo fator e certa) e MFA desligado.
+
+**Rust:**
+
+- `sdk-auth-axum`: 39 testes, 3 novos:
+  - o ciclo de senha e MFA pelo roteador;
+  - a prova de `/password/set`, que segue o parser do TS;
+  - limites do segundo fator.
+- `sdk-auth-server`: 30 testes, com `SDK_AUTH_TOTP_ISSUER` válido e
+  recusado.
+- `sdk-auth`: o teste do catálogo exige que o servidor leia
+  `SDK_AUTH_TOTP_ISSUER`.
+
+**TypeScript:** BFF com 130 testes, UI com 77, pentest com 15. O orçamento
+de bundle passa (UI `login` com 18,11 de 18,40 kB gzip).
+
+```bash
+cargo test -p sdk-auth-axum -p sdk-auth-server --all-features
+cargo build -p sdk-auth-server
+npm run conformance
+```
+
+### Fase 1.2 do plano v3: conformidade, sessões da conta e imagem — 2026-12-07
+
+**`security/conformance`:** 70 casos, 35 por alvo, contra o BFF TS (binding
+nativo e SQLite) e contra o binário `sdk-auth-server` (em memória):
+
+- CSRF, `Origin` e 13 mutações forjadas recusadas com `403` antes de
+  qualquer consulta;
+- 6 corpos inválidos com `400`;
+- capacidades honestas: 16 rotas opcionais sondadas, `404` quando desligadas;
+- cadastro, verificação, login, sessão, logout e remember-me;
+- anti-enumeração no cadastro, na verificação e no reset;
+- links de verificação e de reset de uso único;
+- sessões da conta: listar, paginar, revogar uma, as outras e todas;
+- nenhuma entrega forjada aceita pela caixa de correio.
+
+**Rust:**
+
+- `sdk-auth-axum`: 36 testes, 2 novos:
+  - o ciclo das sessões da conta;
+  - 8 leituras concorrentes renovando o access token sob o lease.
+- `sdk-auth-server`: 30 testes.
+
+**TypeScript:** BFF com 130 testes e pentest com 15.
+
+**Imagem Docker:**
+
+- `linux/amd64`: 57 MB, usuário `65532:65532`, sem avisos do linter;
+- `linux/arm64`: gerada por cross-compile, `--version` sob emulação.
+
+**Compose de exemplo** (`examples/server`):
+
+- saudável, com `/readyz` `200`;
+- login desconhecido `401` pelo PostgreSQL;
+- PostgreSQL e Redis sem resposta de fora do pod;
+- nenhuma chave nem a senha do banco nos logs.
+
+```bash
+cargo build -p sdk-auth-server
+npm run build:ci --workspace @sdk-auth/node
+npm run conformance:check
+npm run conformance
+docker buildx build --platform linux/amd64,linux/arm64 .
+```
+
+No CI, os jobs `conformance` e `server-image` rodam isso. O segundo só
+constrói a imagem, sem push, e sobe a amd64 até o health check passar.
+
+### Fase 1.2 do plano v3: `sdk-auth-server` — 2026-12-07
+
+Testes do crate (30):
+
+- **21 unitários:**
+  - configuração: padrões seguros, variável ausente nomeada, admin só em
+    loopback, valores malformados e rotação;
+  - fingerprint de rede: vetor do `networkHash` TS, `/64`, `X-Forwarded-For`
+    forjado ou curto e user agent limitado;
+  - `keygen`: tudo ou nada, sem sobrescrita, caminhos absolutos e linhas
+    condicionais comentadas;
+  - prontidão: cache, falha e timeout;
+  - CLI estrita.
+- **4 de entrega** contra um receptor local:
+  - assinatura verificada com `verify_webhook`;
+  - retry com o mesmo `webhook-id`;
+  - `4xx` sem retry e retries limitados;
+  - guard de produção recusando o loopback.
+- **4 de servidor real** em portas efêmeras:
+  - saúde, 404 e 405 em JSON e cabeçalhos de segurança;
+  - rotas montadas, e `Origin` estranho recusado antes do core;
+  - `401` pelo core;
+  - entrega liga cadastro e reset;
+  - admin vazio e desligamento.
+- **1 de catálogo:** o `keygen` cobre toda variável `random-32`.
+
+O teste `env_schema` do `sdk-auth` agora exige que o servidor leia exatamente
+as variáveis `server` do catálogo.
+
+Smoke do binário contra os serviços de teste:
+
+- banco novo `sdk_auth_server_smoke` na 5433 e Redis na 6380;
+- `migrate` duas vezes;
+- `/readyz` 200;
+- `401` pelo Postgres;
+- Redis inacessível impede a partida;
+- nenhuma chave nos logs JSON.
+
+```bash
+cargo test -p sdk-auth-server
+cargo test -p sdk-auth --test env_schema
+cargo clippy -p sdk-auth-server --all-targets -- -D warnings
+cargo clippy -p sdk-auth-server --all-targets --no-default-features --features sqlite -- -D warnings
+```
+
+### Fase 1.2 do plano v3: `sdk-auth-axum` — 2026-12-07
+
+Testes do crate:
+
+- 14 testes unitários: store, registros cifrados, cookies, CSRF, JSON e
+  bearer.
+- 15 testes de rota pelo roteador real contra o SDK em memória: login, logout,
+  CSRF e `Origin`, corpo estrito, piso de tempo, reset e refresh concorrente.
+  Dois deles repetem login e refresh concorrente sobre o Redis real.
+- 3 testes do contrato do `AtomicBlobStore`, em memória e no Redis.
+
+Provas por mutação: remover o lease do refresh faz o teste de leituras
+concorrentes falhar, tanto na memória com atraso de leitura quanto no Redis.
+
+```bash
+SDK_AUTH_TEST_REDIS_URL=redis://127.0.0.1:6380/0 SDK_AUTH_REQUIRE_SERVICES=1   cargo test -p sdk-auth-axum --features redis
+cargo clippy -p sdk-auth-axum --all-targets --features redis -- -D warnings
+```
+
+### Argon2 fora das threads async, com limite de concorrência
+
+A investigação acima mostrou que o core chamava o Argon2 de forma síncrona
+dentro dos casos de uso `async`. O `OffloadedPasswordEngine` (`block_in_place`)
+só ajudava em runtime `multi_thread` e não limitava quantos hashes rodavam ao
+mesmo tempo: cada login concorrente virava uma thread de bloqueio com ~19 MiB.
+
+- **Port novo.** `BlockingExecutor` (em `sdk-auth-crypto`, reexportado pelo
+  core). O `AuthService` passa hash, verificação e verificação falsa por ele.
+  Sem executor, o core continua neutro e roda inline.
+- **`TokioBlockingExecutor`.** Roda o job no pool de bloqueio do Tokio, com um
+  semáforo: no máximo uma vaga por CPU (mínimo 2). A espera pela vaga é
+  assíncrona, então um pico de logins fica na fila sem segurar thread nem
+  memória de hash. A vaga só é liberada quando o hash termina, mesmo que quem
+  pediu tenha desistido. Funciona também em runtime `current_thread`.
+- **Onde liga.** `AuthKit` (feature `tokio`, padrão ligado;
+  `max_concurrent_hashes(n)` ajusta o limite) e o binding Node. O
+  `OffloadedPasswordEngine` ficou obsoleto (`#[deprecated]`).

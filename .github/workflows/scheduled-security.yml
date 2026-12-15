@@ -13,18 +13,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: cargo install cargo-audit --locked
-      - run: cargo audit --deny warnings --ignore RUSTSEC-2023-0071
+      - run: cargo install cargo-deny --version 0.22.3 --locked
+      # Same policy as CI; deny.toml is the only exception list.
+      - run: cargo deny check
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24
+      - run: npm install --global --ignore-scripts npm@11.16.0
       - run: npm audit --audit-level=high
       - run: npm ci --ignore-scripts
       - run: npm run pentest
       - run: rustup toolchain install nightly --profile minimal
-      - run: cargo +nightly install cargo-fuzz --locked
-      - run: cargo +nightly fuzz run untrusted_validation -- -max_total_time=60
-      - run: cargo install cargo-cyclonedx --locked
+      - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      # Every target, longer than the per-push smoke run in ci.yml.
+      - run: cargo +nightly fuzz run untrusted_validation -- -max_total_time=300
+      - run: cargo +nightly fuzz run mfa_inputs -- -max_total_time=300
+      - run: cargo +nightly fuzz run iam_inputs -- -max_total_time=300
+      - run: cargo +nightly fuzz run webauthn_response -- -max_total_time=300
+      - run: cargo install cargo-cyclonedx --version 0.5.10 --locked
       - run: cargo cyclonedx --format json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

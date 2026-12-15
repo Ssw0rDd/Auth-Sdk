@@ -14,7 +14,7 @@
 
 Modular authentication SDK with a **Rust core** and adapters for Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API), WebAssembly, plus a **token-blind TypeScript BFF**, browser client, and Lit/React login UI.
 
-Stable private line: `0.6.0`. Active development: `0.7.0-alpha`. Crates remain `publish = false` until independent API and security review. TypeScript packages ship as workspace alphas and are **not** approved for production-critical use yet.
+Current line: `0.8.0`, one version for every crate and npm package (not published yet). Crates remain `publish = false` until independent API and security review. TypeScript packages ship as workspace alphas and are **not** approved for production-critical use yet.
 
 ## Why SDK-Auth
 
@@ -65,7 +65,34 @@ npm run bff:test && npm run browser:test && npm run ui:test
 
 Full walkthrough: **[Getting started](docs/GETTING_STARTED.md)** · env vars: **[Configuration](docs/CONFIGURATION.md)** · day-to-day: **[Local development](docs/LOCAL_DEVELOPMENT.md)**
 
-### Minimal Rust compose (in-memory)
+### Add to your Rust app (pick login methods with features)
+
+```toml
+[dependencies]
+sdk-auth = { git = "https://github.com/Ssw0rDd/Auth-Sdk", default-features = false,
+             features = ["postgres", "google", "github", "email-otp", "tokio"] }
+```
+
+```rust,ignore
+use sdk_auth::prelude::*;
+use sdk_auth::{keys, storage};
+
+let auth = AuthKit::builder()
+    .vault_key(keys::vault_key_from_env()?)          // SDK_AUTH_VAULT_KEY_B64
+    .store(storage::postgres(database_url).await?)
+    .google(client_id, client_secret, "https://app.example.com/auth/oauth/google/callback")
+    .build()
+    .await?;
+auth.methods(); // what the login page may offer
+```
+
+Features: `email-otp`, `passkey` (OpenSSL), `oauth`, `google`, `microsoft`,
+`github`, `apple`, `linkedin`, `social`, `memory`, `sqlite`, `postgres`,
+`redis`, `tokio`, `portable-full`, `full`. Password, logout, sessions,
+recovery, TOTP and IAM are always included. See
+[`crates/sdk-auth/README.md`](crates/sdk-auth/README.md).
+
+### Minimal Rust compose by hand (in-memory)
 
 ```rust,no_run
 use std::sync::Arc;

@@ -29,6 +29,10 @@ pub struct PostgresPoolConfig {
     pub lock_timeout: Duration,
     /// Maximum idle duration inside a transaction.
     pub idle_in_transaction_session_timeout: Duration,
+    /// Pings each connection before handing it out. Off by default: the ping
+    /// costs one round trip per query, and a dead connection already fails
+    /// its query with a retryable error and leaves the pool.
+    pub test_before_acquire: bool,
 }
 
 impl Default for PostgresPoolConfig {
@@ -43,6 +47,7 @@ impl Default for PostgresPoolConfig {
             statement_timeout: Duration::from_secs(5),
             lock_timeout: Duration::from_secs(2),
             idle_in_transaction_session_timeout: Duration::from_secs(10),
+            test_before_acquire: false,
         }
     }
 }
@@ -150,20 +155,15 @@ pub(crate) async fn connect_pool(config: &PostgresConfig) -> Result<PgPool, Auth
         .acquire_timeout(config.pool.acquire_timeout)
         .idle_timeout(Some(config.pool.idle_timeout))
         .max_lifetime(Some(config.pool.max_lifetime))
+        .test_before_acquire(config.pool.test_before_acquire)
         .after_connect(move |connection, _metadata| {
             let statement_timeout = statement_timeout.clone();
             let lock_timeout = lock_timeout.clone();
             let idle_transaction_timeout = idle_transaction_timeout.clone();
             Box::pin(async move {
-                sqlx::query("SELECT set_config('statement_timeout',$1,FALSE)")
+                sqlx::query("SELECT set_config('statement_timeout',$1,FALSE),set_config('lock_timeout',$2,FALSE),set_config('idle_in_transaction_session_timeout',$3,FALSE)")
                     .bind(statement_timeout)
-                    .execute(&mut *connection)
-                    .await?;
-                sqlx::query("SELECT set_config('lock_timeout',$1,FALSE)")
                     .bind(lock_timeout)
-                    .execute(&mut *connection)
-                    .await?;
-                sqlx::query("SELECT set_config('idle_in_transaction_session_timeout',$1,FALSE)")
                     .bind(idle_transaction_timeout)
                     .execute(&mut *connection)
                     .await?;

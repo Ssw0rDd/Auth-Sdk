@@ -6,18 +6,85 @@ export declare class NodeAuthService {
   constructor(options: NodeAuthOptions)
   /** Connects asynchronously to an explicitly migrated PostgreSQL database. */
   static connectPostgres(options: NodePostgresAuthOptions): Promise<NodeAuthService>
+  /** Returns non-secret PostgreSQL pool occupancy, or null for SQLite services. */
+  postgresPoolStatus(): NodePostgresPoolStatus | null
+  /** Gracefully closes the PostgreSQL pool. Safe to call more than once. */
+  close(): Promise<void>
+  /**
+   * Starts and persists one ordered, mechanism-neutral authentication flow.
+   *
+   * Steps contain presentation metadata only. Passwords, codes, provider
+   * tokens and WebAuthn ceremony state must stay in their dedicated paths.
+   */
+  startAuthFlow(realmId: string, intent: NodeAuthFlowIntent, steps: Array<NodeAuthFlowStep>): Promise<NodeAuthFlow>
+  /** Resumes a flow only from its owning realm. */
+  getAuthFlow(realmId: string, flowId: string): Promise<NodeAuthFlow | null>
+  /** Advances the current Flow step after its dedicated mechanism verified proof. */
+  advanceAuthFlow(realmId: string, flowId: string, expectedRevision: number, expectedStep: NodeAuthFlowStepKind): Promise<NodeAuthFlow>
+  /** Cancels one pending flow with compare-and-swap semantics. */
+  cancelAuthFlow(realmId: string, flowId: string, expectedRevision: number): Promise<NodeAuthFlow>
   /** Registers an account and returns a delivery-only verification token. */
-  register(realmId: string, email: string, password: string): Promise<NodeRegistration>
+  register(realmId: string, email: string, password: string, device?: NodeDeviceContext | undefined | null): Promise<NodeRegistration>
+  /** Stages an exact legacy UUID/email mapping without importing its password hash. */
+  importLegacyUser(request: NodeLegacyUserImportRequest): Promise<NodeLegacyUserImportResult>
+  /**
+   * Creates a replacement verification challenge without revealing whether
+   * the account exists or is already verified.
+   */
+  requestEmailVerification(realmId: string, email: string): Promise<NodeChallenge | null>
+  /**
+   * Returns a verification challenge bound to the stored account address.
+   *
+   * `None` means nothing should be sent. Callers must not fall back to the request text.
+   */
+  requestEmailVerificationDelivery(realmId: string, email: string): Promise<NodeAccountEmailDelivery | null>
   /** Consumes an email verification token. */
   verifyEmail(realmId: string, token: string): Promise<void>
+  /** Creates a passwordless code for a trusted email delivery layer. */
+  requestEmailOtp(realmId: string, email: string, networkHash?: string | undefined | null, deviceHash?: string | undefined | null): Promise<NodeEmailOtpDelivery | null>
+  /**
+   * Returns an email code bound to the stored or newly accepted address.
+   *
+   * `None` means nothing should be sent.
+   */
+  requestEmailOtpDelivery(realmId: string, email: string, networkHash?: string | undefined | null, deviceHash?: string | undefined | null): Promise<NodeEmailOtpAccountDelivery | null>
+  /** Consumes a passwordless email code and returns opaque SDK session credentials. */
+  completeEmailOtp(realmId: string, email: string, code: string, rememberMe: boolean, device?: NodeDeviceContext | undefined | null): Promise<NodeAuthentication>
   /** Verifies password and either authenticates or requests a second factor. */
   login(realmId: string, email: string, password: string, rememberMe: boolean, device?: NodeDeviceContext | undefined | null, trustedDeviceToken?: string | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
-  /** Resolves claims produced by a trusted OAuth/OIDC adapter. Do not pass decoded-but-unverified claims. */
+  /** Verifies a password and commits the grant or MFA challenge with one Flow revision. */
+  loginInFlow(realmId: string, email: string, password: string, rememberMe: boolean, flowId: string, expectedRevision: number, device?: NodeDeviceContext | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
+  /**
+   * Commits a Flow-bound password attempt once and replays the same result for
+   * a trusted server's retry key. Never accept the retry key from the browser.
+   */
+  loginInFlowIdempotent(request: NodeIdempotentPasswordFlowRequest): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
+  /**
+   * Resolves claims produced by a trusted OAuth/OIDC adapter.
+   *
+   * Do not pass decoded-but-unverified JWT fields or browser-supplied
+   * identity data to this method.
+   */
   beginVerifiedFederatedLogin(request: NodeVerifiedFederatedLoginRequest): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; linkUserId?: never; linkToken?: never; linkExpiresAt?: never } | { kind: 'link_required'; authentication?: never; linkUserId: string; linkToken: string; linkExpiresAt: string } | { kind: 'registration_required'; authentication?: never; linkUserId?: never; linkToken?: never; linkExpiresAt?: never }>
   /** Completes an email-candidate link only after fresh proof of the local account. */
   completeFederatedLink(realmId: string, accessToken: string, linkToken: string, management: NodeAuthenticatorManagementProof): Promise<NodeFederatedIdentityLink>
+  /** Lists the active external identities of the session's account. */
+  listFederatedIdentities(realmId: string, accessToken: string): Promise<Array<NodeFederatedIdentity>>
+  /**
+   * Revokes one external identity after the same fresh proof required to link it.
+   *
+   * Refuses when the identity is the account's last access method.
+   */
+  unlinkFederatedIdentity(realmId: string, accessToken: string, issuer: string, subject: string, management: NodeAuthenticatorManagementProof): Promise<NodeFederatedIdentityLink>
   /** Completes a pending login with TOTP or a recovery code. */
   completeLogin(realmId: string, challengeToken: string, proofKind: string, proof: string, trustDevice: boolean): Promise<NodeAuthentication>
+  /** Consumes a Flow-bound second factor and commits its final session atomically. */
+  completeLoginInFlow(realmId: string, challengeToken: string, proofKind: string, proof: string, trustDevice: boolean, flowId: string, expectedRevision: number): Promise<NodeAuthentication>
+  /**
+   * Commits a Flow-bound second factor once and replays its result for a
+   * trusted server's retry key. Trusted-device enrollment is not supported.
+   */
+  completeLoginInFlowIdempotent(request: NodeIdempotentSecondFactorFlowRequest): Promise<NodeAuthentication>
   /** Starts passkey registration after fresh authenticator-management proof. */
   beginPasskeyRegistration(realmId: string, accessToken: string, label: string, management: NodeAuthenticatorManagementProof): Promise<NodePasskeyChallenge>
   /** Completes passkey registration with browser response JSON. */
@@ -48,20 +115,122 @@ export declare class NodeAuthService {
   revokeTrustedDevice(realmId: string, accessToken: string, trustedDeviceId: string): Promise<boolean>
   /** Re-encrypts a bounded batch of TOTP factors with the active vault key. */
   rewrapMfaSecrets(realmId: string, limit: number): Promise<number>
+  /**
+   * Deletes one batch of rows no request can use any more: sessions
+   * that ended more than `retentionSeconds` ago with their tokens, expired
+   * tokens and challenges, and idle attempt counters. At most `limit` rows
+   * per table; call again while the total is above zero. Run it from
+   * trusted maintenance code.
+   */
+  purgeExpired(retentionSeconds: number, limit: number): Promise<NodePurgeReport>
+  /**
+   * Leases up to `limit` (1 to 1000) undelivered outbox events to
+   * `consumerId` for `leaseSeconds` (5 to 900). Deliver each one, then
+   * call `acknowledgeEvent`; an event not acknowledged before its lease
+   * ends is claimed again. Delivery is at least once.
+   */
+  claimEvents(consumerId: string, limit: number, leaseSeconds: number): Promise<Array<NodeClaimedEvent>>
+  /** Marks one claimed event as delivered; `false` when the lease already ended. */
+  acknowledgeEvent(eventId: string, claimId: string): Promise<boolean>
+  /** Gives back every undelivered event of one claim; returns how many. */
+  releaseClaim(claimId: string): Promise<number>
+  /** The shortest retention `purgeExpired` accepts, in seconds. */
+  minimumPurgeRetentionSeconds(): number
   /** Rotates a refresh token. */
   refresh(realmId: string, refreshToken: string): Promise<NodeAuthentication>
   /** Validates an access token and returns its user identifier. */
   validateAccess(realmId: string, accessToken: string): Promise<string>
   /** Validates an access token and returns allowlisted browser-session metadata. */
   inspectAccess(realmId: string, accessToken: string): Promise<NodeAccessValidation>
+  /** Returns verified account capabilities without credential material. */
+  accountSecurity(realmId: string, accessToken: string): Promise<NodeAccountSecurity>
+  /** Lists one page of active sessions owned by the current user. */
+  listSessions(realmId: string, accessToken: string, cursor?: string | undefined | null): Promise<NodeSessionPage>
+  /** Revokes an owned session without revealing any other user's sessions. */
+  revokeSession(realmId: string, accessToken: string, sessionId: string): Promise<NodeSessionRevocation>
+  /** Changes a local password with fresh proof and revokes authentication state. */
+  changePassword(realmId: string, accessToken: string, currentPassword: string, newPassword: string, proofKind?: string | undefined | null, secondFactor?: string | undefined | null): Promise<void>
+  /**
+   * Revokes every session of the account, the current one included.
+   * Returns how many were active.
+   */
+  revokeAllSessions(realmId: string, accessToken: string): Promise<number>
+  /**
+   * Revokes every other session of the account and keeps the current one.
+   * Returns how many were active.
+   */
+  revokeOtherSessions(realmId: string, accessToken: string): Promise<number>
+  /**
+   * Starts moving the account to a new address with fresh proof.
+   *
+   * Send the result to its `recipientEmail`. `null` means another account
+   * uses the address: send nothing and answer as if it was sent.
+   */
+  requestEmailChange(realmId: string, accessToken: string, newEmail: string, management: NodeAuthenticatorManagementProof): Promise<NodeAccountEmailDelivery | null>
+  /**
+   * Completes an email change with the token sent to the new address.
+   * Send `revert` to the previous address.
+   */
+  confirmEmailChange(realmId: string, token: string): Promise<NodeEmailChangeConfirmation>
+  /**
+   * Undoes an email change with the link sent to the previous address and
+   * revokes every session. Returns the restored address.
+   */
+  revertEmailChange(realmId: string, token: string): Promise<string>
+  /**
+   * Disables the account now and deletes it after the grace period.
+   * Send `restore` to the account address.
+   */
+  requestAccountDeletion(realmId: string, accessToken: string, management: NodeAuthenticatorManagementProof): Promise<NodeScheduledAccountDeletion>
+  /** Undoes a scheduled deletion with the emailed restore token. */
+  restoreAccount(realmId: string, token: string): Promise<void>
+  /**
+   * Deletes up to `limit` (1 to 1000) accounts whose grace period ended.
+   * Trusted maintenance code only.
+   */
+  purgeDeletedAccounts(limit: number): Promise<number>
+  /** Blocks an account and ends its sessions. Trusted administrative code only. */
+  disableAccount(realmId: string, userId: string): Promise<boolean>
+  /** Lifts a block or cancels a deletion. Trusted administrative code only. */
+  enableAccount(realmId: string, userId: string): Promise<boolean>
+  /**
+   * Reads whether an account is disabled or scheduled for deletion.
+   * Trusted administrative code only.
+   */
+  accountStatus(realmId: string, userId: string): Promise<NodeAccountStatus | null>
+  /**
+   * Everything the SDK stores about the signed-in account, as JSON, for
+   * its owner. Requires fresh proof; never contains secrets or digests.
+   */
+  exportAccountData(realmId: string, accessToken: string, management: NodeAuthenticatorManagementProof): Promise<string>
+  /** Sets the first password of an account that has none, with fresh proof. */
+  setPassword(realmId: string, accessToken: string, newPassword: string, management: NodeAuthenticatorManagementProof): Promise<void>
   /** Revokes the session associated with an access token. */
   logout(realmId: string, accessToken: string): Promise<void>
   /** Creates a reset challenge for a trusted email delivery layer. */
   requestPasswordReset(realmId: string, email: string): Promise<NodeChallenge | null>
+  /**
+   * Returns a reset challenge bound to the stored account address.
+   *
+   * `None` means nothing should be sent.
+   */
+  requestPasswordResetDelivery(realmId: string, email: string): Promise<NodeAccountEmailDelivery | null>
   /** Replaces a password and revokes sessions and trusted-device grants. */
   resetPassword(realmId: string, resetToken: string, newPassword: string): Promise<void>
   /** Performs one-time IAM bootstrap with fresh password and MFA proof. */
   bootstrapIam(admin: NodeIamAdminProof): Promise<void>
+  /**
+   * Idempotently provisions one application's role, grants and principal assignment.
+   *
+   * The complete operation consumes one fresh human step-up proof and may be
+   * retried with a new proof after an infrastructure interruption.
+   */
+  reconcileApplicationRole(admin: NodeIamAdminProof, roleKey: string, name: string, description: string, permissions: Array<NodeApplicationPermissionSpec>, principalKind: string, principalId: string): Promise<NodeReconciledApplicationRole>
+  /**
+   * Reconciles one application role and assigns it to a bounded user batch
+   * after consuming one fresh human step-up proof.
+   */
+  reconcileApplicationRoleForUsers(admin: NodeIamAdminProof, roleKey: string, name: string, description: string, permissions: Array<NodeApplicationPermissionSpec>, userIds: Array<string>): Promise<NodeReconciledApplicationRole>
   /** Registers a canonical permission in the realm catalog. */
   registerPermission(admin: NodeIamAdminProof, key: string, description: string): Promise<NodePermission>
   /** Lists the registered permission catalog after administrative step-up. */
@@ -96,12 +265,79 @@ export declare class NodeAuthService {
   authorize(realmId: string, credentialKind: string, credential: string, permission: string): Promise<NodeAuthorizationGrant>
 }
 
-
 /** Applies explicit PostgreSQL migrations without starting an auth service. */
 export declare function migratePostgres(databaseUrl: string, allowInsecureLocalhost?: boolean | undefined | null): Promise<NodeMigrationReport>
 
 /** Applies all pending SQLite migrations. Call before constructing the service. */
 export declare function migrateSqlite(sqlitePath: string): NodeMigrationReport
+
+/** Allowlisted public session metadata resolved from an access token. */
+export interface NodeAccessValidation {
+  /** Authenticated user identifier. */
+  userId: string
+  /** Validated primary email. */
+  email: string
+  /** Primary email verification asserted by the SDK, never by the browser. */
+  emailVerified: boolean
+  /** Conservative `aal1`, `aal2`, or `aal3` session assurance. */
+  assuranceLevel: string
+  /** Policy-neutral classification that does not mislabel email OTP as NIST AAL. */
+  assuranceClassification: string
+  /** Ordered authentication evidence established by the ceremony. */
+  authenticationMethods: Array<string>
+  /** Time at which the session authentication ceremony completed. */
+  authenticatedAt: string
+  /** End of the default five-minute fresh-proof window, when applicable. */
+  stepUpExpiresAt?: string
+  /** Absolute server-side session expiration. */
+  sessionExpiresAt: string
+}
+
+/** Verification or reset material bound to the account address. */
+/** Disabled and deletion state of an account. */
+export interface NodeAccountStatus {
+  /** When the account was disabled, in RFC 3339 format. */
+  disabledAt?: string
+  /** When a self-service deletion becomes final, in RFC 3339 format. */
+  deletionScheduledAt?: string
+}
+
+/** A scheduled self-service deletion. */
+export interface NodeScheduledAccountDeletion {
+  /** When the account is deleted for good, in RFC 3339 format. */
+  deleteAt: string
+  /** Send this to the account address: it restores the account until `deleteAt`. */
+  restore: NodeAccountEmailDelivery
+}
+
+/** A confirmed email change. Every session of the account was revoked. */
+export interface NodeEmailChangeConfirmation {
+  /** Account identifier. */
+  userId: string
+  /** The new, verified address. */
+  email: string
+  /** Send this to the previous address: it undoes the change. */
+  revert: NodeAccountEmailDelivery
+}
+
+export interface NodeAccountEmailDelivery {
+  /** Stored account address. Do not replace this with the request text. */
+  recipientEmail: string
+  /** One-time bearer secret. */
+  token: string
+  /** Expiration in RFC 3339 format. */
+  expiresAt: string
+}
+
+/** Secret-free account security capabilities. */
+export interface NodeAccountSecurity {
+  /** Whether the primary email has been verified. */
+  emailVerified: boolean
+  /** Whether a local password exists. */
+  hasPassword: boolean
+  /** Whether an active TOTP factor exists. */
+  mfaEnabled: boolean
+}
 
 /** Public API-key metadata without bearer material. */
 export interface NodeApiKey {
@@ -131,6 +367,14 @@ export interface NodeApiKeyGrant {
   credential: string
 }
 
+/** One application permission requested during role reconciliation. */
+export interface NodeApplicationPermissionSpec {
+  /** Immutable canonical `resource:action` key. */
+  key: string
+  /** Human-readable catalog description used on first creation. */
+  description: string
+}
+
 /** Successful authentication or refresh result. */
 export interface NodeAuthentication {
   /** Authenticated user identifier. */
@@ -139,6 +383,14 @@ export interface NodeAuthentication {
   email: string
   /** Conservative `aal1`, `aal2`, or `aal3` session assurance. */
   assuranceLevel: string
+  /** Policy-neutral classification that does not mislabel email OTP as NIST AAL. */
+  assuranceClassification: string
+  /** Ordered authentication evidence established by the ceremony. */
+  authenticationMethods: Array<string>
+  /** Time at which the session authentication ceremony completed. */
+  authenticatedAt: string
+  /** End of the default five-minute fresh-proof window, when applicable. */
+  stepUpExpiresAt?: string
   /** Active session identifier. */
   sessionId: string
   /** Short-lived access bearer token. */
@@ -157,60 +409,13 @@ export interface NodeAuthentication {
   trustedDeviceExpiresAt?: string
 }
 
-/** Allowlisted public session metadata resolved from an access token. */
-export interface NodeAccessValidation {
-  /** Authenticated user identifier. */
-  userId: string
-  /** Validated primary email. */
-  email: string
-  /** Conservative `aal1`, `aal2`, or `aal3` session assurance. */
-  assuranceLevel: string
-  /** Absolute server-side session expiration. */
-  sessionExpiresAt: string
-}
-
-/** Public metadata returned after an explicit federated-identity link. */
-export interface NodeFederatedIdentityLink {
-  /** SDK identity-link identifier. */
-  identityId: string
-  /** Stable SDK user identifier. */
-  userId: string
-  /** Provider configuration key. */
-  providerId: string
-  /** Exact verified issuer. */
-  issuer: string
-}
-
-/** Discriminated result after a trusted provider adapter verified OAuth/OIDC. */
-export interface NodeFederatedLoginOutcome {
-  /** `authenticated`, `link_required`, or `registration_required`. */
-  kind: string
-  /** Present only when a browser session can be established immediately. */
-  authentication?: NodeAuthentication
-  /** Existing user that must prove account control before linking. */
-  linkUserId?: string
-  /** Single-use account-link bearer retained by the trusted BFF. */
-  linkToken?: string
-  /** Account-link expiration in RFC 3339 format. */
-  linkExpiresAt?: string
-}
-
-/** Trusted claims and browser context for one federated-login resolution. */
-export interface NodeVerifiedFederatedLoginRequest {
-  realmId: string
-  providerId: string
-  issuer: string
-  subject: string
-  email?: string
-  emailVerified: boolean
-  rememberMe: boolean
-  device?: NodeDeviceContext
-}
-
-
 /** Fresh proof for passkey registration or revocation. */
 export interface NodeAuthenticatorManagementProof {
-  /** `current_passkey_session` or `password`. */
+  /**
+   * `current_passkey_session`, `current_mfa_session`, `recent_sign_in`
+   * (account without a password, signed in within the management window)
+   * or `password`.
+   */
   kind: string
   /** Current password when `kind` is `password`. */
   password?: string
@@ -218,6 +423,93 @@ export interface NodeAuthenticatorManagementProof {
   secondFactorKind?: string
   /** Current second-factor value. */
   secondFactor?: string
+}
+
+/** Public secret-free projection of one resumable authentication flow. */
+export interface NodeAuthFlow {
+  /** Stable flow identifier. */
+  id: string
+  /** Owning realm identifier. */
+  realmId: string
+  /** User-visible flow intent. */
+  intent: NodeAuthFlowIntent
+  /** Pending or terminal lifecycle. */
+  status: NodeAuthFlowStatus
+  /** Optimistic concurrency revision. */
+  revision: number
+  /** Number of ordered requirements already completed. */
+  completedSteps: number
+  /** Current requirement; absent for terminal flows. */
+  currentStep?: NodeAuthFlowStep
+  /** Current and subsequent requirements; empty for terminal flows. */
+  remainingSteps: Array<NodeAuthFlowStep>
+  /** Creation time in RFC 3339 format. */
+  createdAt: string
+  /** Last successful transition time in RFC 3339 format. */
+  updatedAt: string
+  /** Absolute expiration time in RFC 3339 format. */
+  expiresAt: string
+}
+
+/** Intent that owns one resumable authentication flow. */
+export declare const enum NodeAuthFlowIntent {
+  /** Authenticate an existing account. */
+  SignIn = 'sign_in',
+  /** Create and verify a new account. */
+  SignUp = 'sign_up',
+  /** Recover access to an existing account. */
+  Recover = 'recover',
+  /** Attach an external identity to an authenticated account. */
+  LinkIdentity = 'link_identity',
+  /** Establish fresh proof for account management. */
+  Reauthenticate = 'reauthenticate',
+  /** Increase assurance before a protected operation. */
+  StepUp = 'step_up'
+}
+
+/** Lifecycle of a resumable authentication flow. */
+export declare const enum NodeAuthFlowStatus {
+  /** A current step remains to be completed. */
+  Pending = 'pending',
+  /** Every required step completed exactly once. */
+  Completed = 'completed',
+  /** The caller explicitly abandoned the flow. */
+  Cancelled = 'cancelled'
+}
+
+/** Ordered, secret-free authentication requirement. */
+export type NodeAuthFlowStep =
+  | { kind: 'identify' }
+  | { kind: 'verify_primary', /** Allowed methods selected by host policy. */
+methods: Array<NodePrimaryAuthMethod> }
+| { kind: 'verify_email' }
+| { kind: 'verify_second_factor', /** Allowed second-factor methods. */
+methods: Array<NodeFlowSecondFactorMethod> }
+| { kind: 'link_identity', /** Stable provider registry identifier. */
+providerId: string }
+| { kind: 'complete_profile' }
+| { kind: 'select_organization' }
+| { kind: 'accept_terms', /** Host-defined immutable policy version. */
+policyVersion: string }
+
+/** Stable discriminant used for compare-and-advance operations. */
+export declare const enum NodeAuthFlowStepKind {
+  /** Collect an account identifier. */
+  Identify = 'identify',
+  /** Verify one primary strategy. */
+  VerifyPrimary = 'verify_primary',
+  /** Verify control of an email address. */
+  VerifyEmail = 'verify_email',
+  /** Verify one configured second factor. */
+  VerifySecondFactor = 'verify_second_factor',
+  /** Prove and attach an external identity. */
+  LinkIdentity = 'link_identity',
+  /** Collect application-required profile fields. */
+  CompleteProfile = 'complete_profile',
+  /** Select an active organization context. */
+  SelectOrganization = 'select_organization',
+  /** Accept an immutable policy version. */
+  AcceptTerms = 'accept_terms'
 }
 
 /** Constructor options for the server-side authentication service. */
@@ -230,6 +522,10 @@ export interface NodeAuthOptions {
   vaultKeys: Array<NodeVaultKey>
   /** Optional exact-origin WebAuthn relying parties, one per SDK realm. */
   webauthnRealms?: Array<NodeWebAuthnRealmOptions>
+  /** Optional passwordless email-code policy and private pepper. */
+  emailOtp?: NodeEmailOtpOptions
+  /** RFC 3339 instant kept outside the database. Sessions created earlier are rejected. */
+  sessionIssuedAfter?: string
 }
 
 /** Successful authorization result. */
@@ -248,6 +544,8 @@ export interface NodeAuthorizationGrant {
 
 /** One-time challenge returned to a trusted delivery layer. */
 export interface NodeChallenge {
+  /** Stored account address. Deliver only here. */
+  recipientEmail: string
   /** One-time bearer secret. */
   token: string
   /** Expiration in RFC 3339 format. */
@@ -264,6 +562,88 @@ export interface NodeDeviceContext {
   userAgent?: string
 }
 
+/** Email code bound to the account address, or the accepted signup address. */
+export interface NodeEmailOtpAccountDelivery {
+  /** Address that must receive the code. */
+  recipientEmail: string
+  /** Exactly eight decimal digits. */
+  code: string
+  /** Expiration in RFC 3339 format. */
+  expiresAt: string
+}
+
+/** Email code returned only to the trusted delivery layer. */
+export interface NodeEmailOtpDelivery {
+  /** Address that must receive the code. Never replace it with the request text. */
+  recipientEmail: string
+  /** Exactly eight decimal digits. Never send this value to the browser response. */
+  code: string
+  /** Challenge expiration in RFC 3339 format. */
+  expiresAt: string
+}
+
+/** Passwordless email-code configuration for a trusted Node.js host. */
+export interface NodeEmailOtpOptions {
+  /** `existing_users_only` or `sign_in_or_sign_up`. */
+  mode: string
+  /** Dedicated 32-byte secret used only to digest email codes. */
+  pepper: Uint8Array
+}
+
+/** One active external identity owned by the authenticated account. */
+export interface NodeFederatedIdentity {
+  /** SDK identity-link identifier. */
+  identityId: string
+  /** Provider configuration key. */
+  providerId: string
+  /** Exact external authority. */
+  issuer: string
+  /** Durable external subject needed to unlink. */
+  subject: string
+  /** Provider-verified email observed when the link was created. */
+  verifiedEmail: string
+  /** Link creation time in RFC 3339 format. */
+  createdAt: string
+  /** Most recent provider authentication in RFC 3339 format, when recorded. */
+  lastUsedAt?: string
+}
+
+/** Public metadata returned after an explicit federated-identity link. */
+export interface NodeFederatedIdentityLink {
+  /** SDK identity-link identifier. */
+  identityId: string
+  /** Stable SDK user identifier. */
+  userId: string
+  /** Provider configuration key. */
+  providerId: string
+  /** Exact verified issuer. */
+  issuer: string
+  /** Revocation time in RFC 3339 format, when this call revoked the identity. */
+  revokedAt?: string
+}
+
+/** Discriminated result after a trusted provider adapter verified OAuth/OIDC. */
+export interface NodeFederatedLoginOutcome {
+  /** `authenticated`, `link_required`, or `registration_required`. */
+  kind: string
+  /** Present only when a browser session can be established immediately. */
+  authentication?: NodeAuthentication
+  /** Existing user that must prove account control before linking. */
+  linkUserId?: string
+  /** Single-use account-link bearer retained by the trusted BFF. */
+  linkToken?: string
+  /** Account-link expiration in RFC 3339 format. */
+  linkExpiresAt?: string
+}
+
+/** One second-factor strategy offered by a Flow step. */
+export declare const enum NodeFlowSecondFactorMethod {
+  /** Time-based one-time password. */
+  Totp = 'totp',
+  /** Single-use recovery code. */
+  RecoveryCode = 'recovery_code'
+}
+
 /** Fresh human proof required for one IAM mutation. */
 export interface NodeIamAdminProof {
   /** Realm being administered. */
@@ -276,6 +656,66 @@ export interface NodeIamAdminProof {
   proofKind: string
   /** Current second-factor proof. */
   secondFactor: string
+}
+
+/** Server-only password operation bound to a Flow revision and retry key. */
+export interface NodeIdempotentPasswordFlowRequest {
+  /** Realm that owns the Flow and account. */
+  realmId: string
+  /** Account email submitted to password verification. */
+  email: string
+  /** Plaintext password used only for this verification. */
+  password: string
+  /** Whether to request a longer-lived refresh session. */
+  rememberMe: boolean
+  /** Existing sign-in Flow identifier. */
+  flowId: string
+  /** Revision observed before this password step. */
+  expectedRevision: number
+  /** Generate and retain on the trusted host; never take this from the browser. */
+  retryKey: string
+  /** Optional trusted-host device summary. */
+  device?: NodeDeviceContext
+}
+
+/** Server-only second-factor operation bound to a Flow revision and retry key. */
+export interface NodeIdempotentSecondFactorFlowRequest {
+  /** Realm that owns the Flow and account. */
+  realmId: string
+  /** Opaque challenge returned by the password step. */
+  challengeToken: string
+  /** `totp` or `recovery_code`. */
+  proofKind: string
+  /** User-provided second-factor proof. */
+  proof: string
+  /** Existing sign-in Flow identifier. */
+  flowId: string
+  /** Revision observed before this second-factor step. */
+  expectedRevision: number
+  /** Generate and retain on the trusted host; never take this from the browser. */
+  retryKey: string
+}
+
+/** UUID-preserving legacy identity accepted only by an offline trusted host. */
+export interface NodeLegacyUserImportRequest {
+  /** Realm receiving the identity. */
+  realmId: string
+  /** Stable legacy UUID. */
+  userId: string
+  /** Operator-reviewed primary email mapping. */
+  email: string
+  /** Original RFC 3339 account creation timestamp. */
+  createdAt: string
+}
+
+/** Idempotent result of staging one legacy identity. */
+export interface NodeLegacyUserImportResult {
+  /** `imported` or `already_present`. */
+  status: string
+  /** Stable preserved user identifier. */
+  userId: string
+  /** Validated primary email. */
+  email: string
 }
 
 /** Discriminated result of the password phase. */
@@ -356,6 +796,68 @@ export interface NodePostgresAuthOptions {
   webauthnRealms?: Array<NodeWebAuthnRealmOptions>
   /** Optional dedicated Redis rate limiter. PostgreSQL is used when absent. */
   redisRateLimit?: NodeRedisRateLimitOptions
+  /** Optional passwordless email-code policy and private pepper. */
+  emailOtp?: NodeEmailOtpOptions
+  /** RFC 3339 instant kept outside the database. Sessions created earlier are rejected. */
+  sessionIssuedAfter?: string
+}
+
+/** Non-secret PostgreSQL pool occupancy exposed for readiness and load gates. */
+export interface NodePostgresPoolStatus {
+  /** Current total number of open connections. */
+  size: number
+  /** Current number of idle connections. */
+  idle: number
+  /** Configured upper bound. */
+  max: number
+  /** Whether graceful shutdown has closed the pool. */
+  closed: boolean
+}
+
+/** Rows removed by one `purgeExpired` call. */
+export interface NodePurgeReport {
+  /** Sessions that expired or were revoked, with their tokens. */
+  sessions: number
+  /** Expired tokens of sessions that remain. */
+  tokens: number
+  /** Expired verification, reset, OTP, MFA and passkey challenges. */
+  challenges: number
+  /** Idle login attempt counters. */
+  attempts: number
+}
+
+/** One outbox event leased by `claimEvents`. */
+export interface NodeClaimedEvent {
+  /** Event id; receivers deduplicate on it. */
+  id: string
+  /** Lease to pass to `acknowledgeEvent` and `releaseClaim`. */
+  claimId: string
+  realmId: string
+  userId: string
+  /** Snake-case kind, such as `login_succeeded`. */
+  kind: string
+  /** Secret-free JSON payload. */
+  payload: string
+  /** RFC 3339 creation time. */
+  createdAt: string
+  /** RFC 3339 instant after which another consumer may claim the event. */
+  leaseExpiresAt: string
+}
+
+/** One primary strategy offered by a secret-free Flow step. */
+export type NodePrimaryAuthMethod =
+  | { kind: 'password' }
+  | { kind: 'email_otp' }
+  | { kind: 'passkey' }
+  | { kind: 'federated', /** Stable provider registry identifier. */
+providerId: string }
+
+/** Existing or newly created application role and permission definitions. */
+export interface NodeReconciledApplicationRole {
+  /** Stable application role. */
+  role: NodeRole
+  /** Stable permission definitions in request order. */
+  permissions: Array<NodePermission>
 }
 
 /** Dedicated distributed throttling options for the Node composition root. */
@@ -410,6 +912,38 @@ export interface NodeServiceAccount {
   enabled: boolean
 }
 
+/** Bounded page of active sessions. */
+export interface NodeSessionPage {
+  /** At most 32 owned sessions. */
+  sessions: Array<NodeSessionView>
+  /** Last session ID when another page exists. */
+  nextCursor?: string
+}
+
+/** Revocation result; `current` is derived server-side. */
+export interface NodeSessionRevocation {
+  /** Whether an owned session was revoked. */
+  revoked: boolean
+  /** Whether the caller's own session was revoked. */
+  current: boolean
+}
+
+/** Owned active session metadata. No bearer or network fingerprint is exposed. */
+export interface NodeSessionView {
+  /** Non-secret session identifier, usable only by its authenticated owner. */
+  id: string
+  /** Whether this is the requesting session. */
+  current: boolean
+  /** Host-supplied device label, when available. */
+  deviceName?: string
+  /** Session creation time. */
+  createdAt: string
+  /** Most recent activity time. */
+  lastSeenAt: string
+  /** Absolute session expiry. */
+  expiresAt: string
+}
+
 /** Result of activating or replacing TOTP. */
 export interface NodeTotpActivation {
   /** Single-display recovery codes. */
@@ -456,6 +990,37 @@ export interface NodeVaultKey {
   keyId: string
   /** Exactly 32 bytes of key material. */
   material: Uint8Array
+}
+
+/** Trusted claims and browser context for one federated-login resolution. */
+export interface NodeVerifiedFederatedLoginRequest {
+  /** Realm in which the provider is configured. */
+  realmId: string
+  /** Stable provider configuration key. */
+  providerId: string
+  /** Exact issuer verified by the provider adapter. */
+  issuer: string
+  /** Durable provider subject. */
+  subject: string
+  /** Optional provider email attribute. */
+  email?: string
+  /**
+   * Compatibility flag. It cannot make an address authoritative.
+   *
+   * `true` without `email_evidence` is rejected. `false` without a grade
+   * stays a hint and cannot register or link.
+   */
+  emailVerified: boolean
+  /**
+   * Adapter grade: `hint`, `provider_verified`, or `authoritative`.
+   *
+   * When present, this grade wins. The boolean cannot raise it.
+   */
+  emailEvidence?: string
+  /** Whether the resulting SDK session uses extended lifetime. */
+  rememberMe: boolean
+  /** Bounded device metadata for the resulting SDK session. */
+  device?: NodeDeviceContext
 }
 
 /** Exact-origin WebAuthn relying-party configuration for one SDK realm. */

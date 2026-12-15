@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sdk_auth_core::{AuditStore, ClaimEventsRequest, ClaimedEvent, EventStore, LeasedEventStore};
 use sdk_auth_error::AuthError;
-use sdk_auth_types::{AuditRecord, AuthEvent, EventId, OutboxClaimId, RealmId};
+use sdk_auth_types::{AuditRecord, AuthEvent, EventId, OutboxClaimId, RealmId, UserId};
 
 use crate::{PostgresAuthStore, mapping};
 
@@ -131,6 +131,30 @@ impl AuditStore for PostgresAuthStore {
             .await
             .map_err(mapping::storage)?
         };
+        rows.iter().map(mapping::stored_audit).collect()
+    }
+
+    async fn list_user_audit_records(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+        before: Option<DateTime<Utc>>,
+        limit: u32,
+    ) -> Result<Vec<AuditRecord>, AuthError> {
+        if limit == 0 || limit > 1_000 {
+            return Err(AuthError::invalid_input());
+        }
+        // Two index scans (subject, actor) merged; see audit_log_*_idx in v14.
+        let rows = sqlx::query(
+            "SELECT id,realm_id,actor_kind,actor_user_id,subject_user_id,kind,outcome,metadata,occurred_at,outbox_event_id FROM audit_log WHERE realm_id=$1 AND (subject_user_id=$2 OR actor_user_id=$2) AND ($3::timestamptz IS NULL OR occurred_at<$3) ORDER BY occurred_at DESC,id DESC LIMIT $4",
+        )
+        .bind(realm_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(before)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(mapping::storage)?;
         rows.iter().map(mapping::stored_audit).collect()
     }
 }

@@ -1,0 +1,183 @@
+# sdk-auth-server
+
+A standalone SDK-Auth server, configured entirely from the environment. It
+serves the token-blind browser routes of
+[`docs/openapi/bff.yaml`](../../docs/openapi/bff.yaml), the same contract as
+the TypeScript `@sdk-auth/bff`, so an app in any language can use SDK-Auth
+behind its reverse proxy without writing Rust. The browser talks to it with
+`@sdk-auth/browser` exactly as it would to the TypeScript BFF.
+
+```sh
+cargo install --locked --git https://github.com/Ssw0rDd/Auth-Sdk sdk-auth-server
+```
+
+The crates are not on crates.io yet; pin a `--tag` or `--rev` in production.
+
+## Quick start
+
+```sh
+# 1. Keys: one file per key; prints the *_FILE lines, never a key.
+sdk-auth-server keygen --out ./keys > sdk-auth.env
+
+# 2. The rest of the configuration.
+cat >> sdk-auth.env <<'EOF'
+SDK_AUTH_PUBLIC_ORIGIN=https://app.example.com
+SDK_AUTH_POSTGRES_URL_FILE=/run/secrets/postgres_url
+EOF
+
+# 3. Schema, then the server.
+set -a; . ./sdk-auth.env; set +a
+sdk-auth-server migrate
+sdk-auth-server serve
+```
+
+`keygen` also prints a fresh `SDK_AUTH_REALM_ID`. Keep it for the life of the
+deployment: every account belongs to that realm. Keys that need another
+setting (the Redis privacy key, the delivery webhook secret) are written too,
+but their lines come commented out with what they need.
+
+## Docker
+
+```sh
+# From the repository root; no registry image is published yet.
+docker buildx build --platform linux/amd64,linux/arm64 -t sdk-auth-server .
+```
+
+The image runs the server and nothing else:
+
+- **Base:** distroless (glibc and CA roots; no shell, no package manager).
+- **User:** `65532`, unprivileged. It works with a read-only root filesystem.
+- **Defaults:** listens on `0.0.0.0:8080`, admin listener `off`, JSON logs.
+- **Health check:** `sdk-auth-server health`, no curl in the image.
+- **Keys:** the volume `/var/lib/sdk-auth` is writable by that user, for
+  `keygen --out /var/lib/sdk-auth/keys`. Mount it read-only to serve.
+
+[`examples/server`](../../examples/server/README.md) runs it with PostgreSQL
+and Redis under Docker Compose.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `serve` | Validates the configuration, connects the store and Redis, then listens. Stops on `SIGTERM` or Ctrl-C, giving requests in flight 20 s. |
+| `migrate` | Applies the store's schema migrations and exits. Run it before deploying a new version. Idempotent. |
+| `keygen --out <dir>` | Writes fresh keys to `<dir>` (directory `0700`, files `0600` on Unix). Refuses to overwrite: one existing file stops it before anything is written. |
+| `health` | Exits `0` when the local server answers `GET /readyz` with `200`. For container health checks, no curl needed. |
+
+Exit codes: `0` success, `1` failure (the message names the variable at fault,
+never its value), `2` usage error.
+
+## What it serves
+
+**Public listener** (`SDK_AUTH_LISTEN_ADDR`, default `127.0.0.1:8080`; use
+`0.0.0.0:8080` in a container):
+
+- the browser routes under `SDK_AUTH_BASE_PATH` (default `/auth`), described
+  in the [`sdk-auth-axum` README](../sdk-auth-axum/README.md#browser-routes);
+- `GET /healthz`: the process answers;
+- `GET /readyz`: the store and Redis answer. Checked at most once a second,
+  so the endpoint cannot be used to load the database.
+
+**Administration listener** (`SDK_AUTH_ADMIN_ADDR`, default `127.0.0.1:8081`,
+or `off`): loopback addresses only, refused otherwise. It answers `404` until
+the admin API lands.
+
+Every response carries `Cache-Control: no-store`, a `default-src 'none'` CSP,
+`X-Frame-Options: DENY`, `nosniff`, `no-referrer` and same-origin CORP.
+Errors are `{"error": code}`. A request runs at most 30 s.
+
+Terminate TLS in front of the server (reverse proxy or load balancer) and
+forward only the public origin to it.
+
+## Configuration
+
+Every variable is in [`docs/config/env.schema.json`](../../docs/config/env.schema.json).
+Any secret can come from a file instead: `NAME_FILE=/path`.
+
+**Required**
+
+| Variable | Meaning |
+|---|---|
+| `SDK_AUTH_PUBLIC_ORIGIN` | exact origin of the app (`https://app.example.com`) |
+| `SDK_AUTH_REALM_ID` | UUID of the realm the routes serve |
+| `SDK_AUTH_VAULT_KEY_B64` | core vault key |
+| `SDK_AUTH_BFF_KEY_B64` | seals browser sessions and pending challenges |
+| `SDK_AUTH_BFF_INDEX_KEY_B64` | turns cookie values into storage keys |
+| `SDK_AUTH_POSTGRES_URL` or `SDK_AUTH_SQLITE_PATH` | the store (`SDK_AUTH_STORE=memory` only to try it out) |
+
+**Recommended**
+
+| Variable | Meaning |
+|---|---|
+| `SDK_AUTH_REDIS_URL` + `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | shared rate limits and browser state: required for more than one replica |
+| `SDK_AUTH_NETWORK_HASH_KEY_B64` | lets the password lock tell networks apart (below) |
+| `SDK_AUTH_TRUSTED_PROXY_HOPS` | number of proxies in front that append to `X-Forwarded-For` |
+| `SDK_AUTH_DELIVERY_WEBHOOK_URL` + `SDK_AUTH_DELIVERY_WEBHOOK_SECRET` | turns on sign-up, email verification and password reset |
+
+**Optional:** `SDK_AUTH_BASE_PATH`, `SDK_AUTH_TOTP_ISSUER` (the name
+authenticator apps show, default the origin's host), `SDK_AUTH_BFF_KEY_ID`,
+`SDK_AUTH_RETIRED_BFF_KEY_B64` and `SDK_AUTH_RETIRED_BFF_KEY_ID` (rotation),
+`SDK_AUTH_LOG` (`error`, `warn`, `info`, `debug`, `off`), `SDK_AUTH_LOG_JSON`,
+and `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` (an `http://localhost`
+origin, development only).
+
+Without `SDK_AUTH_REDIS_URL`, browser state lives in the process (bounded to
+100 000 records): run a single replica. With it, an unreachable Redis stops
+the server from starting and makes `/readyz` fail; a failed read is never
+taken as "signed out".
+
+### Client address
+
+With `SDK_AUTH_NETWORK_HASH_KEY_B64`, each request carries a keyed
+fingerprint of the client network, `base64url(HMAC-SHA256(key, address))`
+(the same as `networkHash` in `@sdk-auth/bff`), so no address is stored. IPv6
+addresses count by `/64`.
+
+The address is the TCP peer, or with `SDK_AUTH_TRUSTED_PROXY_HOPS=n` the n-th
+`X-Forwarded-For` entry from the right: the one your outermost proxy
+appended. Entries further left are typed by the client and never used. Never
+set it higher than the real number of proxies: the client could then choose
+its own address. When the header is missing or too short, no fingerprint is
+sent and the lock covers the whole account (it fails closed).
+
+### Delivery webhook
+
+Sign-up, email verification and password reset send a link. The server posts
+it to `SDK_AUTH_DELIVERY_WEBHOOK_URL`, and your mailer builds and sends the
+email. The request follows [Standard Webhooks](https://www.standardwebhooks.com)
+(`webhook-id`, `webhook-timestamp`, `webhook-signature`): verify it with any of
+its libraries and the `whsec_` secret before trusting the body.
+
+```json
+{
+  "type": "email_verification",
+  "recipient": "ada@example.com",
+  "token": "…",
+  "expires_at": "2026-12-07T12:00:00.000Z"
+}
+```
+
+- **`type`:** `email_verification` or `password_reset`.
+- **`token`:** a single-use bearer secret. Put it in the link and never log it.
+- **Delivery:** the URL must be `https` at a public address. Redirects and
+  proxies are never followed.
+- **Retries:** two, after 2 s and 10 s, on network errors, `408`, `429` and
+  `5xx`, all with the same `webhook-id`.
+- **What the browser sees:** it gets the same answer whether or not the
+  account exists. The link is sent in the background.
+
+Without the webhook these routes answer `404`, and `GET /auth/capabilities`
+reports them off. For a mail catcher on your machine,
+`SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST=1` accepts an
+`http://127.0.0.1` or `http://[::1]` URL. It never opens any other host:
+development only.
+
+## Logs
+
+The server logs to stderr, one line per request: method, route template,
+status and duration. A line never carries a query string, header, cookie,
+token, address or body. `SDK_AUTH_LOG_JSON=1` writes JSON lines.
+
+## License
+
+Apache-2.0 OR MIT.

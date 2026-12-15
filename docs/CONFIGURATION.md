@@ -9,6 +9,12 @@ cp .env.example .env
 
 ## Variable reference
 
+The machine-readable list is [`config/env.schema.json`](config/env.schema.json):
+format, whether a value is a secret, whether it accepts `NAME_FILE`, when it is
+required and whether a tool may generate it. A test fails when the code or
+`.env.example` drift from it, so tools (the MCP server, `create-sdk-auth`)
+can trust it.
+
 ### Public origin
 
 | Variable | Purpose |
@@ -25,6 +31,17 @@ real integration tests expect HTTPS.
 | `SDK_AUTH_POSTGRES_URL` | Primary multi-instance store. Prefer secrets outside the process argv. |
 | `SDK_AUTH_REDIS_URL` | Optional distributed rate limit / BFF atomic blob backend. |
 | `SDK_AUTH_SQLITE_PATH` | Optional single-process SQLite file path for local development. |
+| `SDK_AUTH_STORE` | `postgres`, `sqlite` or `memory`. Optional: inferred from the variable above that is set. `memory` is never inferred. |
+| `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext PostgreSQL to a loopback address (local development). |
+| `SDK_AUTH_POSTGRES_MAX_CONNECTIONS` | Pool size (default 16, at most 1024). |
+| `SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext Redis to a loopback address. |
+
+`AuthKit::from_env()` (Rust) reads every variable of this page that the
+Rust SDK uses, connects the store and returns a ready kit;
+`AuthKitBuilder::from_env()` returns the builder, so you can still add providers
+and policies. Each secret (`*_URL`, `*_B64`) can come from a file instead: set
+`NAME_FILE` to its path (Docker and Kubernetes secrets). Setting both `NAME` and
+`NAME_FILE` is an error, as is setting the Redis URL without its privacy key.
 
 PostgreSQL TLS uses **verify-full** by default. Plaintext is only for explicit
 loopback scenarios. Migrate **before** app replicas open the store.
@@ -40,10 +57,11 @@ cargo run -p sdk-auth-migrate -- sqlite-to-postgres --sqlite auth.db --allow-ins
 
 | Variable | Purpose |
 |----------|---------|
-| `SDK_AUTH_TEST_POSTGRES_URL` | Used by Postgres contract tests when present. |
-| `SDK_AUTH_TEST_REDIS_URL` | Used by Redis contract tests when present. |
+| `SDK_AUTH_TEST_POSTGRES_URL` | Postgres contract tests. Locally `postgres://sdk_auth:sdk_auth_test@127.0.0.1:5433/sdk_auth` from `docker-compose.test.yml`. |
+| `SDK_AUTH_TEST_REDIS_URL` | Redis contract tests. Locally `redis://127.0.0.1:6380/0`. |
+| `SDK_AUTH_REQUIRE_SERVICES` | `1` turns a missing test URL into a failure instead of a skip. CI and `scripts/test-services` set it. |
 
-If unset, those integration tests skip. CI sets them via service containers.
+Without `SDK_AUTH_REQUIRE_SERVICES=1`, unset URLs skip those tests.
 
 ### OAuth / OIDC (server only)
 
@@ -53,12 +71,16 @@ If unset, those integration tests skip. CI sets them via service containers.
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | GitHub OAuth |
 | `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET` | Microsoft personal or Entra |
 | `MICROSOFT_TENANT_ID` | Optional tenant (`consumers`, `organizations`, or GUID) |
+| `APPLE_CLIENT_ID` / `APPLE_CLIENT_SECRET` | Sign in with Apple; secret is a short-lived host-signed JWT |
+| `LINKEDIN_CLIENT_ID` / `LINKEDIN_CLIENT_SECRET` | LinkedIn OpenID Connect |
 
 Rules:
 
 - Callback URL must match the provider console **and** BFF redirect **exactly**.
 - Secrets must **never** be `VITE_*`, embedded in UI packages, or logged.
 - Prefer Authorization Code + PKCE S256, state, nonce (as implemented by adapters).
+- Apple callbacks use `form_post`; configure an HTTPS BFF origin so its short-lived
+  flow cookie can use `SameSite=None; Secure` only for that provider.
 
 Example wiring: [integrations/node-typescript.md](integrations/node-typescript.md).
 
@@ -76,26 +98,193 @@ openssl rand -base64 32
 | `SDK_AUTH_VAULT_KEY_ID` | Active vault key id (e.g. `auth-v1`). |
 | `SDK_AUTH_BFF_KEY_B64` | AES-256-GCM key for encrypted BFF stores. |
 | `SDK_AUTH_BFF_KEY_ID` | Active BFF keyring id (e.g. `bff-2026-08`). |
+| `SDK_AUTH_BFF_INDEX_KEY_B64` | `indexKey` of `createEncryptedBffStores`: HMAC that turns cookie values and OAuth state into storage keys. Not rotated with the BFF keys; changing it signs every browser out once. |
+| `SDK_AUTH_NETWORK_HASH_KEY_B64` | Key for `networkHash(address, key)` in the BFF `device` hook, so raw client addresses are never stored. |
 | `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | Keys BLAKE3 fingerprints so rate-limit keys are not plain PII. |
+| `SDK_AUTH_EMAIL_OTP_KEY_B64` | Dedicated keyed-digest pepper for eight-digit email OTP values. (Older docs called it `SDK_AUTH_EMAIL_OTP_PEPPER_B64`; the SDK always read `SDK_AUTH_EMAIL_OTP_KEY_B64`.) |
+| `SDK_AUTH_RETIRED_VAULT_KEY_B64` / `SDK_AUTH_RETIRED_VAULT_KEY_ID` | Previous vault key, kept until `rewrap_mfa_secrets` finishes. |
 
 Critical constraints:
 
-- **Vault key ≠ BFF key ≠ Redis privacy key** — rotate independently.
+- **Vault key ≠ BFF key ≠ BFF index key ≠ network-hash key ≠ Redis privacy key ≠ email-OTP pepper** — one random key per purpose, rotated independently.
 - Never persist raw key material in SQLite, Postgres rows, or Redis values.
 - Load from a secret manager in production; prefer ephemeral env injection.
 - Version key ids so you can rotate without locking existing sealed data.
+
+### Standalone server (`sdk-auth-server`)
+
+`sdk-auth-server` reads the store, vault and Redis variables above plus these.
+`sdk-auth-server keygen --out <dir>` writes every key to its own file and
+prints the `*_FILE` lines, an alternative to `openssl rand`. The
+[crate README](../crates/sdk-auth-server/README.md) covers the commands.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_REALM_ID` | Required. UUID of the realm the browser routes serve; keep it for the life of the deployment. |
+| `SDK_AUTH_LISTEN_ADDR` | Public listener, default `127.0.0.1:8080` (`0.0.0.0:8080` in containers). |
+| `SDK_AUTH_ADMIN_ADDR` | Administration listener, loopback only, default `127.0.0.1:8081`, or `off`. |
+| `SDK_AUTH_BASE_PATH` | Mount point of the browser routes, default `/auth`. |
+| `SDK_AUTH_TOTP_ISSUER` | Name authenticator apps show next to the TOTP codes, 1 to 80 characters. Default: the host of `SDK_AUTH_PUBLIC_ORIGIN`. |
+| `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://localhost` origin (development). |
+| `SDK_AUTH_TRUSTED_PROXY_HOPS` | `0`–`8`: proxies in front that append to `X-Forwarded-For`. The client address is that many entries from the right; `0` uses the TCP peer. |
+| `SDK_AUTH_DELIVERY_WEBHOOK_URL` / `SDK_AUTH_DELIVERY_WEBHOOK_SECRET` | Signed (Standard Webhooks) receiver of verification and reset links. Without it, sign-up, verification and reset answer `404`. |
+| `SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://127.0.0.1` or `http://[::1]` receiver (local mail catcher). Development only. |
+| `SDK_AUTH_RETIRED_BFF_KEY_B64` / `SDK_AUTH_RETIRED_BFF_KEY_ID` | Previous record key while rotating `SDK_AUTH_BFF_KEY_B64`. |
+| `SDK_AUTH_LOG` / `SDK_AUTH_LOG_JSON` | Log level (`error`, `warn`, `info`, `debug`, `off`) and JSON lines. |
+
+In the server, `SDK_AUTH_BFF_KEY_B64` and `SDK_AUTH_BFF_INDEX_KEY_B64` are
+required, `SDK_AUTH_BFF_KEY_ID` defaults to `bff-v1`, and records are sealed
+with XChaCha20-Poly1305. The server and the TypeScript BFF do not share
+stored browser state.
+
+## Password hashing (Rust, non-env)
+
+With the `tokio` feature (on in the default `AuthKit`), Argon2 runs on Tokio's
+blocking pool, at most one hash per CPU at a time (minimum 2). Each hash holds
+~19 MiB, so the cap bounds hashing memory under a burst of logins; extra
+logins wait in a queue without holding a thread.
+
+- `AuthKitBuilder::max_concurrent_hashes(n)` changes the cap.
+- `AuthKitBuilder::offload_hashing(false)` hashes inline on the calling task.
+- When you build `SdkAuth` yourself, call
+  `.blocking_executor(Arc::new(TokioBlockingExecutor::recommended()))`.
 
 ## BFF runtime (non-env)
 
 Configured in host code when calling `createAuthBff` / store factories:
 
 - `publicOrigin` — same rules as `SDK_AUTH_PUBLIC_ORIGIN`
+- `passkeyRpId` — RP ID durável; use explicitamente quando for um domínio pai
+- `device(request)` — callback do host que fornece `networkHash` (use o helper
+  `networkHash(endereço, chave)`, HMAC-SHA256) e user-agent limitado. Vale para
+  login por senha, código por e-mail e passkey. Sem ele, o bloqueio por senha
+  cobre a conta inteira. O BFF nunca confia diretamente em `X-Forwarded-For`.
+  `passkeyDevice` continua aceito como alias depreciado.
+- `genericResponseFloorMs` (padrão 250) — duração mínima das respostas
+  genéricas de cadastro, reenvio de verificação, reset e pedido de código, para
+  o tempo não revelar se a conta existe. `0` desliga.
 - Encrypted stores via `createEncryptedBffStores` + atomic KV (`putIfAbsent`,
-  `getAndDelete`, `runExclusive` across replicas — use official Redis adapter)
+  `getAndDelete`, `runExclusive` across replicas — use official Redis adapter).
+  Exige `indexKey` (32 bytes, diferente das chaves de cifra): as chaves no KV
+  são `prefixo:tipo:HMAC(indexKey, id)`, nunca o valor do cookie.
+- `createPasswordResetCode` exige `indexKey` (o digest do código é HMAC) e um
+  store selado de `createEncryptedBffStores`; `allowUnsealedStore: true` só em
+  testes ou loopback.
 - OAuth provider map with exact redirect URIs
 - Host-owned email delivery for registration/verify (never return raw tokens to the browser)
+- Optional `emailOtp` backend through `createNodeEmailOtpBackend`. Os adaptadores
+  Node disparam a entrega em segundo plano; falhas vão para `onDeliveryError`
+  (padrão: `console.error` sem o endereço)
+- `sessionIssuedAfter` (native `NodeAuthService` / `connectPostgres` option, RFC 3339):
+  sessions created before this instant are rejected on access validation and on
+  refresh, even when the database still marks them active. Keep the value
+  **outside** the database backup and set it to the restore time after restoring
+  an older dump; without it, a restore reactivates sessions revoked after the dump.
+- Account management exposes `GET /identities` and `POST /identities/unlink`
+  when the backend implements `listFederatedIdentities` / `unlinkFederatedIdentity`.
+  Unlink requires the same fresh proof as linking and answers `409
+  last_access_method` instead of removing the account's last way in.
+
+- `humanVerification` — verificação humana (Turnstile, hCaptcha ou outro
+  `HumanVerifier`) em cadastro, login por senha (inclusive `/flow/password`),
+  pedido de código por e-mail e pedido de reset. Use `turnstileVerifier({ secret })`
+  ou `hcaptchaVerifier({ secret })`: eles conferem `success`, o hostname da
+  `publicOrigin` e, no Turnstile, a `action` (`register`, `login`, `email_otp`,
+  `password_reset`).
+  - `require`: `after_rate_limit` (padrão) só pede a verificação a uma rede que
+    tomou 429 num desses endpoints nos últimos `rememberSeconds` (padrão 900);
+    `always` pede sempre. Sem o hook `device`, todas as redes contam como uma.
+  - `onUnavailable`: `fail_closed` (padrão, responde 503) ou `fail_open`.
+  - `memory`: com várias réplicas, passe uma memória compartilhada (Redis/KV);
+    o padrão é por processo, limitado a 10 000 redes.
+  - O browser manda o token em `x-human-verification`. Sem token válido, o BFF
+    responde `403 human_verification_required` com a `action`. Com a opção
+    `humanVerification` do `BrowserAuthClient`, o cliente chama o seu widget e
+    repete o pedido uma vez. Pedidos que falham na checagem de CSRF não chegam
+    ao provedor.
+- `passwordBreach` — recusa senhas vazadas com `400 password_compromised` no
+  cadastro, troca, criação e redefinição de senha. `hibpBreachChecker()` usa a
+  API de faixas do Have I Been Pwned com padding: só os 5 primeiros caracteres
+  hex do SHA-1 saem do servidor. `onUnavailable`: `allow` (padrão) ou
+  `reject` (503).
+- `/capabilities` informa `humanVerification` (`always`, `after_rate_limit` ou
+  `null`) e `passwordBreachCheck`.
 
 In-memory BFF stores are for **single process / tests only**.
+
+O início de login passkey é anti-enumeração: contas ausentes recebem uma
+cerimônia decoy com o mesmo contrato público, e `allowCredentials` é omitido
+para não expor quantidade ou tamanho variável dos IDs. O autenticador usa a
+descoberta da credencial residente para o RP. O host deve manter um bucket HTTP
+separado por IP/rede. Não contabilize discovery anônimo no lockout global da conta.
+
+## Limites de tentativa (`AuthConfig`, Rust)
+
+Cada limite é um `LoginAttemptPolicy` (`max_failures`, `window`, `lockout`,
+`progressive`). Ao montar a config, parta de `AuthConfig::default()`.
+
+| Campo | Chave | Padrão | Efeito |
+|---|---|---|---|
+| `login_attempts` | conta + rede | 5 / 15 min | Bloqueio duro de 15 min |
+| `network_attempts` | rede | 20 / 15 min | Bloqueio duro de 15 min |
+| `account_attempts` | conta | 50 / 15 min, progressivo | Atraso de 1 s, 2 s, 4 s… até 15 min; dispositivo confiável ignora |
+| `second_factor_attempts` | conta, entre desafios | 10 / 1 h | TOTP e recovery code bloqueados por 15 min |
+| `delivery_attempts` | endereço de e-mail | 5 / 1 h | Cadastro, reenvio de verificação, reset e e-mail de vínculo federado |
+| `signup_network_attempts` | rede | 30 / 1 h | Contas novas por rede, no cadastro por senha e no primeiro login federado |
+
+## Sessões (`AuthConfig`, Rust)
+
+| Campo | Padrão | Efeito |
+|---|---|---|
+| `session_idle_timeout` | `None` | Encerra a sessão sem uso por esse tempo. O access token é recusado e o refresh devolve `TokenExpired`. Deve ser ao menos 2 × `session_touch_interval` |
+| `session_touch_interval` | 60 s | Intervalo mínimo entre duas gravações de `last_seen_at`. Uma rajada de requisições grava uma vez |
+| `refresh_reuse_grace` | `None` | Janela (até 60 s) em que o cliente pode repetir um refresh cuja resposta se perdeu. Só vale se o token emitido no lugar nunca foi usado, e esse token é aposentado. Fora dela, o segundo uso é reuso e revoga a sessão |
+
+### Ciclo de vida da conta
+
+| Campo | Padrão | Faixa | Efeito |
+|---|---|---|---|
+| `account_deletion_grace` | 14 dias | 0 a 365 dias | Tempo entre o pedido de exclusão e a exclusão definitiva. A conta fica desabilitada nesse intervalo; o link de restauração desfaz o pedido. |
+| `email_change_ttl` | 1 hora | 5 min a 24 h | Validade da confirmação enviada ao endereço novo. |
+| `email_change_revert_ttl` | 7 dias | 1 h a 30 dias | Validade do link de desfazer enviado ao endereço antigo. |
+
+A exclusão definitiva roda em `AuthService::purge_deleted_accounts(limit)` (ou
+`identity().purge_deleted(limit)`), num processo de manutenção. Ela apaga a
+conta e tudo que depende dela e limpa os metadados de auditoria e o payload do
+outbox da conta. As linhas de auditoria ficam, sem dados pessoais.
+
+### Limpeza
+
+`AuthService::purge_expired(retention, limit)` apaga sessões encerradas há mais
+de `retention`, com seus tokens, além de tokens e desafios vencidos e
+contadores de tentativa ociosos. Remove até `limit` linhas por tabela por
+chamada; chame de novo enquanto o relatório não vier vazio.
+`minimum_purge_retention()` dá a retenção mínima aceita: a maior janela de
+tentativa mais o bloqueio, nunca menos de 1 hora. Rode a limpeza num processo
+de manutenção, com relógio confiável.
+
+Com a feature `tokio`, `AuthKit::spawn_maintenance(every, retention)` roda a
+limpeza a cada `every`, em lotes de 1000 linhas por tabela, até uma passada não
+remover nada. Erros esperam a próxima passada. Soltar o `MaintenanceHandle`
+para a tarefa. No Node: `service.purgeExpired(retentionSeconds, limit)` e
+`service.minimumPurgeRetentionSeconds()`. Com várias réplicas, uma basta.
+
+### SQLite
+
+`SqliteAuthStore::open` abre um escritor e 4 conexões só de leitura. As
+leituras do hot path (access token, login, TOTP) vão para os leitores; toda
+escrita passa pelo escritor. `open_with(path, SqliteOptions { readers,
+durability })` ajusta isso. `SqliteDurability::Normal` usa `synchronous=NORMAL`:
+com WAL o arquivo não corrompe, mas commits feitos logo antes de uma queda de
+energia podem se perder. O padrão continua `Full`.
+
+No PostgreSQL, `PostgresPoolConfig::test_before_acquire` vem desligado. O ping
+custava uma ida ao banco por consulta. Uma conexão morta falha a própria
+consulta com erro de nova tentativa e sai do pool.
+
+Sem `DeviceContext::network_hash`, a chave "conta + rede" vira uma chave por
+conta. Por isso o host deve informar a rede (no BFF, pelo hook `device`). Um
+`rate_limit_store` Redis compartilha os contadores entre réplicas.
 
 ## WebAuthn
 
@@ -103,6 +292,12 @@ Configured on the native service (not typically file-based env):
 
 - `rpId` is durable — changing it invalidates credentials
 - `origins` is an exact allow-list (HTTPS or Android key-hash forms)
+- registration requires a discoverable credential (`residentKey=required`) and
+  rejects a completion unless `credProps.rk=true`
+- `credProps.rk` is client-reported and unsigned; it is a compatibility check,
+  not cryptographic attestation. Security still depends on exact RP/origin,
+  user verification, server-side ceremony state and the required registration
+  options. Never relabel a legacy credential in the database.
 - OpenSSL required for the official `sdk-auth-webauthn` adapter
 
 ## What must never reach the browser

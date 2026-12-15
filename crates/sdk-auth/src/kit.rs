@@ -1,0 +1,819 @@
+//! Opinionated composition root with secure defaults.
+
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+
+use sdk_auth_core::{
+    AuthConfig, AuthorizationConfig, Clock, EmailOtpMode, EmailOtpStore, FederationConfig,
+    PasskeyStore, RateLimitStore, SdkAuth, SdkAuthBuilder, SdkStore, SecondFactorMethod,
+};
+use sdk_auth_crypto::{
+    Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, SoftwareCryptoProvider,
+    VaultKey, XChaCha20Vault,
+};
+use sdk_auth_error::{AuthError, ErrorCode};
+#[cfg(feature = "email-otp")]
+use sdk_auth_types::SecretBytes;
+#[cfg(any(
+    feature = "google",
+    feature = "microsoft",
+    feature = "github",
+    feature = "apple",
+    feature = "linkedin"
+))]
+use sdk_auth_types::SecretString;
+use serde::Serialize;
+
+/// Primary sign-in method a deployment accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "kind", content = "provider", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LoginMethod {
+    /// Email address and password.
+    Password,
+    /// Passwordless eight-digit code delivered by email.
+    EmailOtp,
+    /// WebAuthn passkey with mandatory user verification.
+    Passkey,
+    /// External OAuth 2.0 / OpenID Connect provider, by provider key.
+    Provider(String),
+}
+
+/// Secret-free description of what this deployment can do.
+///
+/// Serve it to the login page so it renders only the buttons that work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct EnabledMethods {
+    /// Primary sign-in methods, in display order.
+    pub primary: Vec<LoginMethod>,
+    /// Second factors that can complete an MFA challenge.
+    pub second_factors: Vec<SecondFactorMethod>,
+    /// Whether a first email code may create an account.
+    pub email_otp_sign_up: bool,
+}
+
+impl EnabledMethods {
+    /// Whether one primary method is enabled.
+    #[must_use]
+    pub fn allows(&self, method: &LoginMethod) -> bool {
+        self.primary.contains(method)
+    }
+
+    /// Enabled external provider keys, in registration order.
+    pub fn providers(&self) -> impl Iterator<Item = &str> {
+        self.primary.iter().filter_map(|method| match method {
+            LoginMethod::Provider(id) => Some(id.as_str()),
+            _ => None,
+        })
+    }
+}
+
+/// A composed SDK plus the provider registry and method summary.
+///
+/// Dereferences to [`SdkAuth`], so `auth.identity()`, `auth.authentication()`,
+/// `auth.sessions()` and the other façades work directly.
+pub struct AuthKit {
+    sdk: SdkAuth,
+    methods: EnabledMethods,
+    health: Vec<HealthProbe>,
+    #[cfg(feature = "oauth")]
+    providers: sdk_auth_oauth::ProviderRegistry,
+}
+
+impl AuthKit {
+    /// Starts a builder with secure defaults.
+    pub fn builder() -> AuthKitBuilder {
+        AuthKitBuilder::default()
+    }
+
+    /// Readiness: runs every registered probe, in order, and returns the
+    /// first failure. `from_env` registers the PostgreSQL pool and Redis;
+    /// add others with [`AuthKitBuilder::health_probe`]. A kit without
+    /// probes (memory, SQLite) is always ready. Liveness needs no call.
+    pub async fn health_check(&self) -> Result<(), AuthError> {
+        for probe in &self.health {
+            probe().await?;
+        }
+        Ok(())
+    }
+
+    /// The composed capability façades.
+    #[must_use]
+    pub const fn sdk(&self) -> &SdkAuth {
+        &self.sdk
+    }
+
+    /// Consumes the kit and returns the composed SDK.
+    #[must_use]
+    pub fn into_sdk(self) -> SdkAuth {
+        self.sdk
+    }
+
+    /// Enabled primary methods and second factors.
+    #[must_use]
+    pub const fn methods(&self) -> &EnabledMethods {
+        &self.methods
+    }
+
+    /// Discovered and validated external providers.
+    #[cfg(feature = "oauth")]
+    #[must_use]
+    pub const fn providers(&self) -> &sdk_auth_oauth::ProviderRegistry {
+        &self.providers
+    }
+
+    /// Adapter for one provider key, used by the server-side callback handler.
+    #[cfg(feature = "oauth")]
+    #[must_use]
+    pub fn provider(&self, id: &str) -> Option<&dyn sdk_auth_oauth::ProviderAdapter> {
+        self.providers.adapter(id)
+    }
+}
+
+/// Background purge started by [`AuthKit::spawn_maintenance`]. Dropping it
+/// stops the task.
+#[cfg(feature = "tokio")]
+#[derive(Debug)]
+pub struct MaintenanceHandle {
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "tokio")]
+impl MaintenanceHandle {
+    /// Stops the task. A batch in flight is cancelled at its next await;
+    /// each batch commits on its own, so nothing is left half done.
+    pub fn stop(self) {
+        drop(self);
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl Drop for MaintenanceHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl AuthKit {
+    /// Runs [`SessionService::purge_expired`](sdk_auth_core::SessionService::purge_expired)
+    /// every `every`, in batches of 1000 rows per table, until a pass
+    /// removes nothing (at most 100 batches per pass). Errors wait for the
+    /// next pass. With several replicas, one is enough; two only share the work.
+    ///
+    /// Fails with `InvalidInput` outside a Tokio runtime, for a zero
+    /// interval, or for a retention below `minimum_purge_retention()`.
+    pub fn spawn_maintenance(
+        &self,
+        every: std::time::Duration,
+        retention: chrono::Duration,
+    ) -> Result<MaintenanceHandle, AuthError> {
+        let sessions = self.sdk.sessions().clone();
+        if every.is_zero() || retention < sessions.minimum_purge_retention() {
+            return Err(AuthError::invalid_input());
+        }
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| AuthError::invalid_input())?;
+        let task = runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                for _ in 0..100 {
+                    match sessions.purge_expired(retention, 1_000).await {
+                        Ok(report) if report.total() > 0 => tokio::task::yield_now().await,
+                        _ => break,
+                    }
+                }
+            }
+        });
+        Ok(MaintenanceHandle { task })
+    }
+}
+
+#[cfg(feature = "webhooks")]
+impl AuthKit {
+    /// Delivers outbox events to the configured endpoints in the background:
+    /// a pass every `every`, repeated right away while passes make progress
+    /// (at most 100 in a row). Several replicas may each run one; outbox
+    /// leases keep every event with one of them at a time.
+    ///
+    /// Fails with `InvalidInput` outside a Tokio runtime or for a zero interval.
+    pub fn spawn_webhooks(
+        &self,
+        config: crate::webhook::WebhookConfig,
+        every: std::time::Duration,
+    ) -> Result<MaintenanceHandle, AuthError> {
+        if every.is_zero() {
+            return Err(AuthError::invalid_input());
+        }
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| AuthError::invalid_input())?;
+        let dispatcher = crate::webhook::WebhookDispatcher::new(self.sdk.outbox().clone(), config);
+        let task = runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                for _ in 0..100 {
+                    match dispatcher.dispatch_once().await {
+                        Ok(report) if report.delivered + report.dead_lettered > 0 => {
+                            tokio::task::yield_now().await;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        });
+        Ok(MaintenanceHandle { task })
+    }
+}
+
+impl Deref for AuthKit {
+    type Target = SdkAuth;
+
+    fn deref(&self) -> &SdkAuth {
+        &self.sdk
+    }
+}
+
+impl fmt::Debug for AuthKit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthKit")
+            .field("methods", &self.methods)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Microsoft account audience accepted by the `microsoft` profile.
+#[cfg(feature = "microsoft")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MicrosoftAudience {
+    /// Personal accounts only (Outlook, Hotmail, Xbox, Skype).
+    Consumers,
+    /// Any work or school (Entra ID) tenant, never personal accounts.
+    Organizations,
+    /// Every Entra tenant and personal accounts. Opt in deliberately.
+    Common,
+    /// Exactly one Entra tenant, by tenant ID.
+    Tenant(String),
+}
+
+#[cfg(feature = "oauth")]
+enum PendingProvider {
+    Oidc(Box<sdk_auth_oauth::OidcProviderConfig>),
+    #[cfg(feature = "github")]
+    GitHub(sdk_auth_oauth::GitHubProviderConfig),
+    Custom(
+        sdk_auth_oauth::ProviderDescriptor,
+        Arc<dyn sdk_auth_oauth::ProviderAdapter>,
+    ),
+}
+
+type ApplyStore = Box<dyn FnOnce(SdkAuthBuilder) -> SdkAuthBuilder + Send>;
+
+struct StoreParts {
+    apply: ApplyStore,
+    email_otp: Option<Arc<dyn EmailOtpStore>>,
+    passkey: Option<Arc<dyn PasskeyStore>>,
+}
+
+/// Readiness check registered with [`AuthKitBuilder::health_probe`].
+pub type HealthProbe = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AuthError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Builder for [`AuthKit`].
+///
+/// Required: one vault key ([`Self::vault_key`] or [`Self::ephemeral_dev_keys`])
+/// and one store ([`Self::store`]). Everything else has a secure default.
+#[must_use]
+#[derive(Default)]
+pub struct AuthKitBuilder {
+    store: Option<StoreParts>,
+    active_vault_key: Option<VaultKey>,
+    retired_vault_keys: Vec<VaultKey>,
+    dev_keys: bool,
+    argon2: Option<Argon2Settings>,
+    password_engine: Option<Arc<dyn PasswordEngine>>,
+    auth_config: AuthConfig,
+    federation_config: Option<FederationConfig>,
+    authorization_config: Option<AuthorizationConfig>,
+    rate_limit_store: Option<Arc<dyn RateLimitStore>>,
+    email_otp_store: Option<Arc<dyn EmailOtpStore>>,
+    passkey_store: Option<Arc<dyn PasskeyStore>>,
+    clock: Option<Arc<dyn Clock>>,
+    deferred_error: Option<AuthError>,
+    health: Vec<HealthProbe>,
+    #[cfg(feature = "email-otp")]
+    email_otp_mode: Option<EmailOtpMode>,
+    #[cfg(feature = "email-otp")]
+    email_otp_key: Option<SecretBytes>,
+    #[cfg(feature = "passkey")]
+    passkey_realms: Vec<sdk_auth_webauthn::WebAuthnRealmConfig>,
+    #[cfg(feature = "oauth")]
+    providers: Vec<PendingProvider>,
+    #[cfg(feature = "tokio")]
+    inline_hashing: bool,
+    #[cfg(feature = "tokio")]
+    max_concurrent_hashes: Option<std::num::NonZeroUsize>,
+}
+
+impl AuthKitBuilder {
+    // ----- keys -----------------------------------------------------------
+
+    /// Sets the active vault key that seals MFA seeds and idempotency receipts.
+    pub fn vault_key(mut self, key: VaultKey) -> Self {
+        self.active_vault_key = Some(key);
+        self
+    }
+
+    /// Adds an older key that may still open existing ciphertexts during rotation.
+    ///
+    /// Remove it only after `mfa().rewrap_mfa_secrets` has moved every
+    /// ciphertext to the active key.
+    pub fn retired_vault_key(mut self, key: VaultKey) -> Self {
+        self.retired_vault_keys.push(key);
+        self
+    }
+
+    /// Generates random keys for every key that was not supplied.
+    ///
+    /// **Development and tests only.** Secrets sealed with these keys cannot be
+    /// opened after the process restarts.
+    pub fn ephemeral_dev_keys(mut self) -> Self {
+        self.dev_keys = true;
+        self
+    }
+
+    /// Adds a readiness probe run by [`AuthKit::health_check`], for a store
+    /// or dependency the kit cannot reach through its ports.
+    pub fn health_probe(mut self, probe: HealthProbe) -> Self {
+        self.health.push(probe);
+        self
+    }
+
+    // ----- storage --------------------------------------------------------
+
+    /// Uses one built-in store (memory, SQLite or PostgreSQL) for every port,
+    /// including email-OTP and passkey persistence.
+    pub fn store<T>(mut self, store: Arc<T>) -> Self
+    where
+        T: SdkStore + EmailOtpStore + PasskeyStore + 'static,
+    {
+        let email_otp: Arc<dyn EmailOtpStore> = store.clone();
+        let passkey: Arc<dyn PasskeyStore> = store.clone();
+        self.store = Some(StoreParts {
+            apply: Box::new(move |builder| builder.store(store)),
+            email_otp: Some(email_otp),
+            passkey: Some(passkey),
+        });
+        self
+    }
+
+    /// Uses a third-party store that implements only the mandatory ports.
+    ///
+    /// Email OTP and passkeys then need [`Self::email_otp_store`] and
+    /// [`Self::passkey_store`].
+    pub fn custom_store<T>(mut self, store: Arc<T>) -> Self
+    where
+        T: SdkStore + 'static,
+    {
+        self.store = Some(StoreParts {
+            apply: Box::new(move |builder| builder.store(store)),
+            email_otp: None,
+            passkey: None,
+        });
+        self
+    }
+
+    /// Overrides email-OTP persistence.
+    pub fn email_otp_store(mut self, store: Arc<dyn EmailOtpStore>) -> Self {
+        self.email_otp_store = Some(store);
+        self
+    }
+
+    /// Overrides passkey persistence.
+    pub fn passkey_store(mut self, store: Arc<dyn PasskeyStore>) -> Self {
+        self.passkey_store = Some(store);
+        self
+    }
+
+    /// Uses a dedicated, shared rate limiter (for example Redis) for login throttling.
+    pub fn rate_limit_store(mut self, store: Arc<dyn RateLimitStore>) -> Self {
+        self.rate_limit_store = Some(store);
+        self
+    }
+
+    // ----- policy ---------------------------------------------------------
+
+    /// Replaces the whole authentication policy.
+    pub fn auth_config(mut self, config: AuthConfig) -> Self {
+        self.auth_config = config;
+        self
+    }
+
+    /// Adjusts the default policy in place.
+    ///
+    /// ```no_run
+    /// # use sdk_auth::prelude::*;
+    /// let builder = AuthKit::builder().configure(|policy| {
+    ///     policy.session_ttl = sdk_auth::chrono::Duration::days(1);
+    ///     policy.require_verified_email = true;
+    /// });
+    /// ```
+    pub fn configure(mut self, adjust: impl FnOnce(&mut AuthConfig)) -> Self {
+        adjust(&mut self.auth_config);
+        self
+    }
+
+    /// Federated registration and account-link policy.
+    pub fn federation_config(mut self, config: FederationConfig) -> Self {
+        self.federation_config = Some(config);
+        self
+    }
+
+    /// API-key and IAM policy.
+    pub fn authorization_config(mut self, config: AuthorizationConfig) -> Self {
+        self.authorization_config = Some(config);
+        self
+    }
+
+    /// Custom Argon2id cost. Values below the OWASP minimum are rejected.
+    pub fn argon2(mut self, settings: Argon2Settings) -> Self {
+        self.argon2 = Some(settings);
+        self
+    }
+
+    /// Replaces the password engine entirely (for example an HSM-backed one).
+    pub fn password_engine(mut self, engine: Arc<dyn PasswordEngine>) -> Self {
+        self.password_engine = Some(engine);
+        self
+    }
+
+    /// Deterministic clock for tests.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Enables or disables moving Argon2 off Tokio worker threads (default on).
+    #[cfg(feature = "tokio")]
+    pub fn offload_hashing(mut self, enabled: bool) -> Self {
+        self.inline_hashing = !enabled;
+        self
+    }
+
+    /// Caps concurrent Argon2 calls (default: one per CPU, at least two).
+    /// Each call holds ~19 MiB, so the cap bounds hashing memory; extra
+    /// logins wait without holding a thread.
+    #[cfg(feature = "tokio")]
+    pub fn max_concurrent_hashes(mut self, limit: std::num::NonZeroUsize) -> Self {
+        self.max_concurrent_hashes = Some(limit);
+        self
+    }
+
+    // ----- login methods --------------------------------------------------
+
+    /// Enables passwordless email codes.
+    ///
+    /// [`EmailOtpMode::ExistingUsersOnly`] signs in existing accounts only;
+    /// [`EmailOtpMode::SignInOrSignUp`] also creates accounts.
+    #[cfg(feature = "email-otp")]
+    pub fn email_otp(mut self, mode: EmailOtpMode) -> Self {
+        self.email_otp_mode = Some(mode);
+        self
+    }
+
+    /// Dedicated 32-byte pepper for email codes. Keep it apart from the vault key.
+    #[cfg(feature = "email-otp")]
+    pub fn email_otp_key(mut self, key: SecretBytes) -> Self {
+        self.email_otp_key = Some(key);
+        self
+    }
+
+    /// Adds one WebAuthn relying party (one per realm).
+    #[cfg(feature = "passkey")]
+    pub fn passkey_realm(mut self, config: sdk_auth_webauthn::WebAuthnRealmConfig) -> Self {
+        self.passkey_realms.push(config);
+        self
+    }
+
+    /// Adds "Sign in with Google" (OpenID Connect).
+    #[cfg(feature = "google")]
+    pub fn google(
+        self,
+        client_id: impl Into<String>,
+        client_secret: SecretString,
+        redirect_uri: impl Into<String>,
+    ) -> Self {
+        let config =
+            sdk_auth_oauth::OidcProviderConfig::google(client_id, client_secret, redirect_uri);
+        self.push_oidc(config)
+    }
+
+    /// Adds "Sign in with Microsoft" for the chosen audience.
+    #[cfg(feature = "microsoft")]
+    pub fn microsoft(
+        self,
+        audience: MicrosoftAudience,
+        client_id: impl Into<String>,
+        client_secret: SecretString,
+        redirect_uri: impl Into<String>,
+    ) -> Self {
+        use sdk_auth_oauth::OidcProviderConfig as Config;
+        let config = match audience {
+            MicrosoftAudience::Consumers => {
+                Config::microsoft_consumers(client_id, client_secret, redirect_uri)
+            }
+            MicrosoftAudience::Organizations => {
+                Config::microsoft_organizations(client_id, client_secret, redirect_uri)
+            }
+            MicrosoftAudience::Common => {
+                Config::microsoft_common(client_id, client_secret, redirect_uri)
+            }
+            MicrosoftAudience::Tenant(tenant) => {
+                Config::microsoft_tenant(&tenant, client_id, client_secret, redirect_uri)
+            }
+        };
+        self.push_oidc(config)
+    }
+
+    /// Adds "Sign in with GitHub" (OAuth App, minimal `read:user user:email` scopes).
+    ///
+    /// GitHub requires a `User-Agent`; use your application name.
+    #[cfg(feature = "github")]
+    pub fn github(
+        mut self,
+        client_id: impl Into<String>,
+        client_secret: SecretString,
+        redirect_uri: impl Into<String>,
+        user_agent: impl Into<String>,
+    ) -> Self {
+        match sdk_auth_oauth::GitHubProviderConfig::new(
+            client_id,
+            client_secret,
+            redirect_uri,
+            user_agent,
+        ) {
+            Ok(config) => self.providers.push(PendingProvider::GitHub(config)),
+            Err(error) => self.defer(error),
+        }
+        self
+    }
+
+    /// Adds "Sign in with Apple".
+    ///
+    /// `client_secret` is the ES256 JWT that Apple requires, generated and
+    /// rotated by the host from its Apple private key.
+    #[cfg(feature = "apple")]
+    pub fn apple(
+        self,
+        client_id: impl Into<String>,
+        client_secret_jwt: SecretString,
+        redirect_uri: impl Into<String>,
+    ) -> Self {
+        let config =
+            sdk_auth_oauth::OidcProviderConfig::apple(client_id, client_secret_jwt, redirect_uri);
+        self.push_oidc(config)
+    }
+
+    /// Adds "Sign in with LinkedIn" (OpenID Connect).
+    #[cfg(feature = "linkedin")]
+    pub fn linkedin(
+        self,
+        client_id: impl Into<String>,
+        client_secret: SecretString,
+        redirect_uri: impl Into<String>,
+    ) -> Self {
+        let config =
+            sdk_auth_oauth::OidcProviderConfig::linkedin(client_id, client_secret, redirect_uri);
+        self.push_oidc(config)
+    }
+
+    /// Adds any OpenID Connect issuer (Keycloak, Okta, Auth0, Zitadel,
+    /// Authentik, GitLab, a corporate IdP, ...).
+    #[cfg(feature = "oauth")]
+    pub fn oidc(mut self, config: sdk_auth_oauth::OidcProviderConfig) -> Self {
+        self.providers.push(PendingProvider::Oidc(Box::new(config)));
+        self
+    }
+
+    /// Adds a host-implemented provider adapter.
+    #[cfg(feature = "oauth")]
+    pub fn provider(
+        mut self,
+        descriptor: sdk_auth_oauth::ProviderDescriptor,
+        adapter: Arc<dyn sdk_auth_oauth::ProviderAdapter>,
+    ) -> Self {
+        self.providers
+            .push(PendingProvider::Custom(descriptor, adapter));
+        self
+    }
+
+    #[cfg(any(
+        feature = "google",
+        feature = "microsoft",
+        feature = "apple",
+        feature = "linkedin"
+    ))]
+    fn push_oidc(mut self, config: Result<sdk_auth_oauth::OidcProviderConfig, AuthError>) -> Self {
+        match config {
+            Ok(config) => self.providers.push(PendingProvider::Oidc(Box::new(config))),
+            Err(error) => self.defer(error),
+        }
+        self
+    }
+
+    #[cfg(any(
+        feature = "google",
+        feature = "microsoft",
+        feature = "github",
+        feature = "apple",
+        feature = "linkedin"
+    ))]
+    fn defer(&mut self, error: AuthError) {
+        if self.deferred_error.is_none() {
+            self.deferred_error = Some(error);
+        }
+    }
+
+    // ----- build ----------------------------------------------------------
+
+    /// Validates the configuration, discovers OIDC providers and composes the SDK.
+    ///
+    /// Provider discovery performs network requests; every other step is local.
+    pub async fn build(self) -> Result<AuthKit, AuthError> {
+        if let Some(error) = self.deferred_error {
+            return Err(error);
+        }
+        let store = self
+            .store
+            .ok_or_else(|| misconfigured("a store is required"))?;
+        let active_key = match (self.active_vault_key, self.dev_keys) {
+            (Some(key), _) => key,
+            (None, true) => crate::keys::ephemeral_vault_key()?,
+            (None, false) => return Err(misconfigured("a vault key is required")),
+        };
+        let active_key_id = active_key.id().to_owned();
+        let mut keys = Vec::with_capacity(1 + self.retired_vault_keys.len());
+        keys.push(active_key);
+        keys.extend(self.retired_vault_keys);
+        let vault = XChaCha20Vault::new(active_key_id, keys)?;
+
+        let password_engine: Arc<dyn PasswordEngine> = match self.password_engine {
+            Some(engine) => engine,
+            None => Arc::new(match self.argon2 {
+                Some(settings) => Argon2PasswordEngine::new(settings)?,
+                None => Argon2PasswordEngine::recommended()?,
+            }),
+        };
+        let crypto = SoftwareCryptoProvider::new(
+            password_engine,
+            Arc::new(OsTokenGenerator),
+            Arc::new(vault),
+        );
+
+        #[cfg_attr(not(feature = "email-otp"), allow(unused_mut))]
+        let mut auth_config = self.auth_config;
+        #[cfg(feature = "email-otp")]
+        if let Some(mode) = self.email_otp_mode {
+            auth_config.email_otp_mode = mode;
+        }
+        let email_otp_mode = auth_config.email_otp_mode;
+        let email_otp_store = self.email_otp_store.or(store.email_otp);
+        let passkey_store = self.passkey_store.or(store.passkey);
+
+        let mut builder = (store.apply)(SdkAuth::builder())
+            .crypto_provider(Arc::new(crypto))
+            .auth_config(auth_config);
+        if let Some(rate_limit_store) = self.rate_limit_store {
+            builder = builder.rate_limit_store(rate_limit_store);
+        }
+        if let Some(config) = self.federation_config {
+            builder = builder.federation_config(config);
+        }
+        if let Some(config) = self.authorization_config {
+            builder = builder.authorization_config(config);
+        }
+        if let Some(clock) = self.clock {
+            builder = builder.clock(clock);
+        }
+        #[cfg(feature = "tokio")]
+        if !self.inline_hashing {
+            let executor = match self.max_concurrent_hashes {
+                Some(limit) => sdk_auth_crypto::TokioBlockingExecutor::new(limit),
+                None => sdk_auth_crypto::TokioBlockingExecutor::recommended(),
+            };
+            builder = builder.blocking_executor(Arc::new(executor));
+        }
+
+        if email_otp_mode != EmailOtpMode::Disabled {
+            #[cfg(feature = "email-otp")]
+            {
+                let key = match (self.email_otp_key, self.dev_keys) {
+                    (Some(key), _) => key,
+                    (None, true) => crate::keys::random_secret(),
+                    (None, false) => return Err(misconfigured("email OTP requires a 32-byte key")),
+                };
+                let otp_store = email_otp_store
+                    .ok_or_else(|| misconfigured("the store cannot persist email codes"))?;
+                builder = builder
+                    .email_otp_engine(Arc::new(sdk_auth_crypto::Blake3EmailOtpEngine::new(key)?))
+                    .email_otp_store(otp_store);
+            }
+            #[cfg(not(feature = "email-otp"))]
+            {
+                let _ = email_otp_store;
+                return Err(misconfigured(
+                    "email OTP is configured but the `email-otp` feature is disabled",
+                ));
+            }
+        }
+
+        #[cfg(feature = "passkey")]
+        let passkeys_enabled = if self.passkey_realms.is_empty() {
+            false
+        } else {
+            let store =
+                passkey_store.ok_or_else(|| misconfigured("the store cannot persist passkeys"))?;
+            let engine = sdk_auth_webauthn::WebAuthnRegistry::new(self.passkey_realms)?;
+            builder = builder
+                .passkey_store(store)
+                .webauthn_engine(Arc::new(engine));
+            true
+        };
+        #[cfg(not(feature = "passkey"))]
+        let passkeys_enabled = {
+            let _ = passkey_store;
+            false
+        };
+
+        #[cfg(feature = "oauth")]
+        let providers = register_providers(self.providers).await?;
+
+        let sdk = builder.build()?;
+
+        let mut primary = vec![LoginMethod::Password];
+        if email_otp_mode != EmailOtpMode::Disabled {
+            primary.push(LoginMethod::EmailOtp);
+        }
+        if passkeys_enabled {
+            primary.push(LoginMethod::Passkey);
+        }
+        #[cfg(feature = "oauth")]
+        primary.extend(
+            providers
+                .descriptors()
+                .map(|descriptor| LoginMethod::Provider(descriptor.id().as_str().to_owned())),
+        );
+        Ok(AuthKit {
+            sdk,
+            health: self.health,
+            methods: EnabledMethods {
+                primary,
+                second_factors: vec![SecondFactorMethod::Totp, SecondFactorMethod::RecoveryCode],
+                email_otp_sign_up: email_otp_mode == EmailOtpMode::SignInOrSignUp,
+            },
+            #[cfg(feature = "oauth")]
+            providers,
+        })
+    }
+}
+
+#[cfg(feature = "oauth")]
+async fn register_providers(
+    pending: Vec<PendingProvider>,
+) -> Result<sdk_auth_oauth::ProviderRegistry, AuthError> {
+    let mut registry = sdk_auth_oauth::ProviderRegistry::new();
+    for provider in pending {
+        match provider {
+            PendingProvider::Oidc(config) => {
+                let descriptor = config.descriptor().clone();
+                let adapter = sdk_auth_oauth::OidcProvider::discover(*config).await?;
+                registry.register(descriptor, Arc::new(adapter))?;
+            }
+            #[cfg(feature = "github")]
+            PendingProvider::GitHub(config) => {
+                let descriptor =
+                    sdk_auth_oauth::built_in_provider(sdk_auth_oauth::BuiltInProvider::GitHub);
+                let adapter = sdk_auth_oauth::GitHubProvider::new(config)?;
+                registry.register(descriptor, Arc::new(adapter))?;
+            }
+            PendingProvider::Custom(descriptor, adapter) => {
+                registry.register(descriptor, adapter)?;
+            }
+        }
+    }
+    Ok(registry)
+}
+
+fn misconfigured(message: &'static str) -> AuthError {
+    AuthError::new(ErrorCode::Misconfigured, message, false)
+}
