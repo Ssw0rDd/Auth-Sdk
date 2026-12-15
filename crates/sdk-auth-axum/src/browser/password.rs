@@ -1,13 +1,15 @@
 //! `POST /password` and `POST /mfa/complete`.
 
+use std::sync::Arc;
+
 use axum::extract::{Request, State as Extract};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
 use sdk_auth::types::SecretString;
 use sdk_auth::{
-    AuthError, CompleteLoginRequest, ErrorCode, LoginOutcome, LoginRequest, SecondFactorMethod,
-    SecondFactorProof,
+    AuthError, ChallengeDispatch, CompleteLoginRequest, ErrorCode, LoginOutcome, LoginRequest,
+    SecondFactorMethod, SecondFactorProof,
 };
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -18,7 +20,7 @@ use super::session::install;
 use super::{
     Failure, LEASE, Shared, State, failure, invalid_request, request_rejected, unavailable,
 };
-use crate::delivery::DeliveryKind;
+use crate::delivery::{Delivery, DeliveryKind};
 use crate::response::{busy, empty, json, problem, rate_limited};
 
 /// A password check that still needs a second factor.
@@ -66,40 +68,49 @@ fn authentication_failed() -> Response {
 
 /// `403 password_change_required`, with no cookie: the password was right
 /// but is known to be breached. When the host delivers mail, a reset link
-/// goes out through the reset path, under its limits; a refusal there is
-/// logged (a throttled one at debug, once per sign-in of whoever knows the
-/// password) and does not change the answer.
+/// goes out through the reset path, under its limits.
 async fn password_change_required(state: &State, email: &str) -> Response {
     if let Some(delivery) = &state.config.delivery {
-        match state
+        let issued = state
             .kit
             .recovery()
             .request_password_reset(state.config.realm_id, email.to_owned())
-            .await
-        {
-            Ok(Some(challenge)) => {
-                super::registration::send(delivery, DeliveryKind::PasswordReset, &challenge);
-            }
-            Ok(None) => {}
-            // Throttled: a link went out recently. Anything else is the
-            // store or the limiter failing.
-            Err(error) if error.code() == ErrorCode::RateLimited => tracing::debug!(
-                code = error.code().as_str(),
-                "no reset link for a password that must change: the reset path is throttled"
-            ),
-            Err(error) => tracing::warn!(
-                code = error.code().as_str(),
-                "no reset link for a password that must change: the reset path refused"
-            ),
-        }
+            .await;
+        send_reset_link(delivery, issued);
     }
-    problem(StatusCode::FORBIDDEN, "password_change_required")
+    super::password_change_required()
 }
 
-fn login_failure(error: &AuthError) -> Response {
+/// Sends the reset link the reset path `issued`, if any. A refusal there is
+/// logged (a throttled one at debug, once per attempt of whoever knows the
+/// password) and does not change the answer.
+fn send_reset_link(
+    delivery: &Arc<dyn Delivery>,
+    issued: Result<Option<ChallengeDispatch>, AuthError>,
+) {
+    match issued {
+        Ok(Some(challenge)) => {
+            super::registration::send(delivery, DeliveryKind::PasswordReset, &challenge);
+        }
+        Ok(None) => {}
+        // Throttled: a link went out recently. Anything else is the store or
+        // the limiter failing.
+        Err(error) if error.code() == ErrorCode::RateLimited => tracing::debug!(
+            code = error.code().as_str(),
+            "no reset link for a password that must change: the reset path is throttled"
+        ),
+        Err(error) => tracing::warn!(
+            code = error.code().as_str(),
+            "no reset link for a password that must change: the reset path refused"
+        ),
+    }
+}
+
+pub(super) fn login_failure(error: &AuthError) -> Response {
     match failure(error) {
         Failure::RateLimited => rate_limited(1),
         Failure::Rejected => authentication_failed(),
+        Failure::PasswordChangeRequired => super::password_change_required(),
         Failure::Busy => busy(),
         Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
     }
@@ -371,6 +382,32 @@ pub(super) async fn complete_second_factor(
     };
     let authentication = match state.kit.authentication().complete_login(request).await {
         Ok(authentication) => authentication,
+        // The password was found breached after it was typed. Still under
+        // the lease and before the record goes, since the challenge token is
+        // in it: the core issues the reset link to the account's address,
+        // which this record never holds. Then the sign-in ends, with no
+        // session.
+        Err(error) if error.code() == ErrorCode::PasswordChangeRequired => {
+            if let Some(delivery) = &state.config.delivery {
+                let issued = state
+                    .kit
+                    .recovery()
+                    .request_password_reset_for_challenge(
+                        state.config.realm_id,
+                        &SecretString::new(pending.challenge_token.as_str()),
+                    )
+                    .await;
+                send_reset_link(delivery, issued);
+            }
+            if state.pending.delete(&pending_id).await.is_err() {
+                tracing::debug!("pending challenge record left to expire");
+            }
+            let mut response = super::password_change_required();
+            state.clear_pending_cookie(&mut response);
+            return response;
+        }
+        // Marks that cannot be read are a 503 that keeps the record and its
+        // cookie, so the same challenge can be tried again.
         Err(error) => return login_failure(&error),
     };
     // The core already consumed the challenge; the record only expires.

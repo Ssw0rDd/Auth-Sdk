@@ -2,7 +2,9 @@
 //! found breached gets `403 password_change_required` and a reset link on
 //! the next correct sign-in, or, under `flag`, a session that says the
 //! password must change. Under `require_change` the finding also ends the
-//! sessions the account has open.
+//! sessions the account has open, a marked password proves nothing on the
+//! account routes, and a second factor typed after the finding gets a reset
+//! link instead of a session.
 
 mod support;
 
@@ -14,16 +16,21 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::Router;
 use axum::http::StatusCode;
+use sdk_auth::chrono::{DateTime, TimeDelta, Utc};
 use sdk_auth::crypto::VaultKey;
 use sdk_auth::types::{RealmId, SecretBytes};
 use sdk_auth::{
-    AuthKit, BreachCheckMode, BreachUnavailable, CompromisedPasswordPolicy, PasswordBreachChecker,
+    AuthError, AuthKit, BreachCheckMode, BreachMark, BreachMarkKey, BreachMarks, BreachUnavailable,
+    CompromisedPasswordPolicy, PasswordBreachChecker,
 };
 use sdk_auth_axum::{
     AtomicBlobStore, BffKeys, BrowserConfig, DeliveryKind, MemoryBlobStore, browser,
 };
 use serde_json::{Value, json};
-use support::{Browser, NEW_PASSWORD, ORIGIN, PASSWORD, Setup, TestResult, harness_with};
+use support::{
+    Browser, Harness, NEW_PASSWORD, ORIGIN, PASSWORD, Setup, TestResult, enroll_totp, harness_with,
+    totp_at,
+};
 use tokio::sync::Notify;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use zeroize::Zeroizing;
@@ -415,5 +422,405 @@ async fn a_router_without_a_delivery_warns_under_require_change() -> TestResult 
     })
     .await?;
     assert_eq!(logged.lines(WARNING).len(), 1);
+    Ok(())
+}
+
+/// Sign-in breach marks the test sets by hand: every key reads the mark set,
+/// or fails while `down`. The kit's own lookups are not kept, so one running
+/// in the background never changes what the test set.
+#[derive(Default)]
+struct Fixed {
+    mark: Mutex<Option<BreachMark>>,
+    down: AtomicBool,
+    /// Reads still answered before every read fails, when set.
+    reads_left: Mutex<Option<usize>>,
+}
+
+impl Fixed {
+    fn set(&self, mark: BreachMark) {
+        if let Ok(mut current) = self.mark.lock() {
+            *current = Some(mark);
+        }
+    }
+
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    /// Answers `reads` more reads, then fails every one.
+    fn fail_after(&self, reads: usize) {
+        if let Ok(mut left) = self.reads_left.lock() {
+            *left = Some(reads);
+        }
+    }
+
+    /// Whether this read fails because the reads left ran out.
+    fn spent(&self) -> bool {
+        self.reads_left
+            .lock()
+            .is_ok_and(|mut left| match left.as_mut() {
+                Some(0) => true,
+                Some(reads) => {
+                    *reads -= 1;
+                    false
+                }
+                None => false,
+            })
+    }
+}
+
+#[async_trait]
+impl BreachMarks for Fixed {
+    async fn get(
+        &self,
+        _key: BreachMarkKey,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<BreachMark>, AuthError> {
+        if self.spent() || self.down.load(Ordering::SeqCst) {
+            return Err(AuthError::dependency_unavailable());
+        }
+        Ok(self.mark.lock().ok().and_then(|mark| *mark))
+    }
+
+    async fn put(
+        &self,
+        _key: BreachMarkKey,
+        _mark: BreachMark,
+        _now: DateTime<Utc>,
+        _ttl: TimeDelta,
+    ) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+/// A kit under `require_change` whose marks the test sets, with `EMAIL`
+/// registered; the source lists nothing.
+async fn marked(marks: &Arc<Fixed>) -> TestResult<Harness> {
+    let harness = harness_with(Setup {
+        breach: Some((
+            Arc::new(Switch::default()),
+            CompromisedPasswordPolicy::RequireChange,
+        )),
+        marks: Some(Arc::clone(marks) as _),
+        ..Setup::default()
+    })
+    .await?;
+    harness.account(EMAIL).await?;
+    Ok(harness)
+}
+
+/// A browser past the password step, holding a pending challenge.
+async fn challenged(harness: &Harness) -> TestResult<Browser> {
+    let mut browser = Browser::ready(harness).await?;
+    let reply = browser
+        .post(&harness.app, "/password", &sign_in(PASSWORD))
+        .await?;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{:?}", reply.body);
+    assert!(browser.has("pending"));
+    Ok(browser)
+}
+
+fn password_change_required() -> Value {
+    json!({ "error": "password_change_required" })
+}
+
+/// A marked password cannot replace itself from the browser: `403`, the
+/// session stays, and no link goes out (the sign-in is where one is sent).
+/// A wrong current password is still a `401`.
+#[tokio::test]
+async fn a_marked_password_cannot_change_itself_from_the_browser() -> TestResult {
+    let marks = Arc::new(Fixed::default());
+    let harness = marked(&marks).await?;
+    let mut browser = harness.signed_in(EMAIL).await?;
+    marks.set(BreachMark::Compromised);
+
+    let refused = browser
+        .post(
+            &harness.app,
+            "/password/change",
+            &json!({ "currentPassword": PASSWORD, "newPassword": NEW_PASSWORD }),
+        )
+        .await?;
+    assert_eq!(
+        (refused.status, &refused.body),
+        (StatusCode::FORBIDDEN, &password_change_required())
+    );
+    assert!(refused.set_cookie(&browser.name("session")).is_none());
+    assert!(browser.authenticated(&harness.app).await?);
+    assert!(harness.no_message().await?);
+
+    let wrong = browser
+        .post(
+            &harness.app,
+            "/password/change",
+            &json!({ "currentPassword": "not the password at all 9", "newPassword": NEW_PASSWORD }),
+        )
+        .await?;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+/// The MFA routes that take the password answer the same `403`: none ends
+/// the session, none sends a link.
+#[tokio::test]
+async fn management_routes_answer_password_change_required() -> TestResult {
+    let marks = Arc::new(Fixed::default());
+    let harness = marked(&marks).await?;
+    let mut browser = harness.signed_in(EMAIL).await?;
+    let (secret, codes) = enroll_totp(&harness, &mut browser, false).await?;
+    marks.set(BreachMark::Compromised);
+    let code = totp_at(&secret, 1)?;
+    let recovery = codes.first().ok_or("no recovery code")?;
+
+    for (route, body) in [
+        (
+            "/mfa/totp/enrollment/start",
+            json!({ "password": PASSWORD }),
+        ),
+        (
+            "/mfa/totp/replacement/start",
+            json!({ "password": PASSWORD, "method": "totp", "proof": code }),
+        ),
+        (
+            "/mfa/recovery-codes/regenerate",
+            json!({ "password": PASSWORD, "method": "recovery_code", "proof": recovery }),
+        ),
+        (
+            "/mfa/disable",
+            json!({ "password": PASSWORD, "method": "totp", "proof": code }),
+        ),
+    ] {
+        let refused = browser.post(&harness.app, route, &body).await?;
+        assert_eq!(
+            (refused.status, &refused.body),
+            (StatusCode::FORBIDDEN, &password_change_required()),
+            "{route}"
+        );
+        assert!(
+            refused.set_cookie(&browser.name("session")).is_none(),
+            "{route}"
+        );
+    }
+    assert!(browser.authenticated(&harness.app).await?);
+    assert!(harness.no_message().await?);
+    Ok(())
+}
+
+/// Marks that cannot be read are the retryable outage they are: `503
+/// temporarily_unavailable`, and the session stays.
+#[tokio::test]
+async fn unreadable_marks_answer_temporarily_unavailable_on_management_routes() -> TestResult {
+    let marks = Arc::new(Fixed::default());
+    let harness = marked(&marks).await?;
+    let mut browser = harness.signed_in(EMAIL).await?;
+    let (secret, _) = enroll_totp(&harness, &mut browser, false).await?;
+    marks.set_down(true);
+
+    for (route, body) in [
+        (
+            "/password/change",
+            json!({ "currentPassword": PASSWORD, "newPassword": NEW_PASSWORD }),
+        ),
+        (
+            "/mfa/totp/replacement/start",
+            json!({ "password": PASSWORD, "method": "totp", "proof": totp_at(&secret, 1)? }),
+        ),
+    ] {
+        let reply = browser.post(&harness.app, route, &body).await?;
+        assert_eq!(
+            (reply.status, reply.error()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("temporarily_unavailable")
+            ),
+            "{route}"
+        );
+        assert!(
+            reply.set_cookie(&browser.name("session")).is_none(),
+            "{route}"
+        );
+    }
+    marks.set_down(false);
+    assert!(browser.authenticated(&harness.app).await?);
+    Ok(())
+}
+
+/// The password was found breached between the sign-in and its second
+/// factor. The code gets `403` with no session, the pending challenge goes,
+/// and a reset link goes to the account's address, which the browser state
+/// never held; the link replaces the password.
+#[tokio::test]
+async fn a_second_factor_after_the_finding_gets_a_reset_link_instead_of_a_session() -> TestResult {
+    let marks = Arc::new(Fixed::default());
+    let harness = marked(&marks).await?;
+    let mut owner = harness.signed_in(EMAIL).await?;
+    let (secret, _) = enroll_totp(&harness, &mut owner, false).await?;
+    let mut browser = challenged(&harness).await?;
+    marks.set(BreachMark::Compromised);
+
+    let refused = browser
+        .post(
+            &harness.app,
+            "/mfa/complete",
+            &json!({ "method": "totp", "proof": totp_at(&secret, 1)? }),
+        )
+        .await?;
+    assert_eq!(
+        (refused.status, &refused.body),
+        (StatusCode::FORBIDDEN, &password_change_required())
+    );
+    assert!(refused.set_cookie(&browser.name("session")).is_none());
+    assert!(refused.clears(&browser.name("pending")));
+    assert!(!browser.has("pending"));
+    assert!(!browser.authenticated(&harness.app).await?);
+    let (kind, recipient, token) = harness.next_message().await?;
+    assert_eq!(
+        (kind, recipient.as_str()),
+        (DeliveryKind::PasswordReset, EMAIL)
+    );
+    assert!(harness.no_message().await?);
+
+    let reset = browser
+        .post(
+            &harness.app,
+            "/password/reset/complete",
+            &json!({ "token": token, "newPassword": NEW_PASSWORD }),
+        )
+        .await?;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT, "{:?}", reset.body);
+    Ok(())
+}
+
+/// Marks that cannot be read make the second factor a `503` that keeps the
+/// pending challenge and its cookie; once they answer, the same code
+/// completes the sign-in.
+#[tokio::test]
+async fn a_second_factor_with_unreadable_marks_keeps_the_pending_challenge() -> TestResult {
+    let marks = Arc::new(Fixed::default());
+    let harness = marked(&marks).await?;
+    let mut owner = harness.signed_in(EMAIL).await?;
+    let (secret, _) = enroll_totp(&harness, &mut owner, false).await?;
+    let mut browser = challenged(&harness).await?;
+    let code = totp_at(&secret, 1)?;
+    let body = json!({ "method": "totp", "proof": code });
+    marks.set_down(true);
+
+    let unavailable = browser.post(&harness.app, "/mfa/complete", &body).await?;
+    assert_eq!(
+        (unavailable.status, unavailable.error()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("temporarily_unavailable")
+        )
+    );
+    assert!(!unavailable.clears(&browser.name("pending")));
+    assert!(browser.has("pending"));
+    assert!(harness.no_message().await?);
+
+    marks.set_down(false);
+    let completed = browser.post(&harness.app, "/mfa/complete", &body).await?;
+    assert_eq!(
+        completed.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        completed.body
+    );
+    assert!(completed.set_cookie(&browser.name("session")).is_some());
+    assert!(browser.authenticated(&harness.app).await?);
+    Ok(())
+}
+
+/// The second factor is refused by its mark, and the marks fail before the
+/// reset link is issued: the answer is the same `403` with no session, the
+/// pending challenge still goes, no link is sent, and the refusal is logged.
+#[tokio::test]
+async fn a_refused_second_factor_whose_link_cannot_be_issued_sends_nothing() -> TestResult {
+    let (logged, _logging) = capture(tracing::Level::WARN);
+    let marks = Arc::new(Fixed::default());
+    let harness = marked(&marks).await?;
+    let mut owner = harness.signed_in(EMAIL).await?;
+    let (secret, _) = enroll_totp(&harness, &mut owner, false).await?;
+    let mut browser = challenged(&harness).await?;
+    marks.set(BreachMark::Compromised);
+    // The second factor reads the mark; the read for the reset link fails.
+    marks.fail_after(1);
+
+    let refused = browser
+        .post(
+            &harness.app,
+            "/mfa/complete",
+            &json!({ "method": "totp", "proof": totp_at(&secret, 1)? }),
+        )
+        .await?;
+    assert_eq!(
+        (refused.status, &refused.body),
+        (StatusCode::FORBIDDEN, &password_change_required())
+    );
+    assert!(refused.set_cookie(&browser.name("session")).is_none());
+    assert!(refused.clears(&browser.name("pending")));
+    assert!(harness.no_message().await?);
+    assert_eq!(
+        logged
+            .lines("no reset link for a password that must change")
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+/// The finding lands while the second-factor prompt is open: it consumes the
+/// pending challenge along with the sessions, so the code gets the `401` of
+/// any spent challenge, with no session and no link. The next correct
+/// sign-in gets the `403` and the link.
+#[tokio::test]
+async fn a_finding_during_the_second_factor_prompt_fails_the_prompt() -> TestResult {
+    let source = Arc::new(Switch::default());
+    let harness = harness_with(Setup {
+        breach: Some((
+            Arc::clone(&source) as _,
+            CompromisedPasswordPolicy::RequireChange,
+        )),
+        ..Setup::default()
+    })
+    .await?;
+    harness.account(EMAIL).await?;
+    source.set(true);
+    // The lookup the first sign-in queues is held until the prompt is open;
+    // the sign-ins after it find it queued and add none.
+    source.hold();
+    let mut owner = harness.signed_in(EMAIL).await?;
+    let (secret, _) = enroll_totp(&harness, &mut owner, false).await?;
+    let mut browser = challenged(&harness).await?;
+    source.release();
+    assert!(revoked_within_two_seconds(&harness.app, &mut owner).await?);
+
+    let refused = browser
+        .post(
+            &harness.app,
+            "/mfa/complete",
+            &json!({ "method": "totp", "proof": totp_at(&secret, 1)? }),
+        )
+        .await?;
+    assert_eq!(
+        (refused.status, refused.error()),
+        (StatusCode::UNAUTHORIZED, Some("authentication_failed"))
+    );
+    assert!(refused.set_cookie(&browser.name("session")).is_none());
+    assert!(!browser.authenticated(&harness.app).await?);
+    assert!(harness.no_message().await?);
+
+    let mut next = Browser::ready(&harness).await?;
+    let again = next
+        .post(&harness.app, "/password", &sign_in(PASSWORD))
+        .await?;
+    assert_eq!(
+        (again.status, &again.body),
+        (StatusCode::FORBIDDEN, &password_change_required())
+    );
+    let (kind, recipient, _) = harness.next_message().await?;
+    assert_eq!(
+        (kind, recipient.as_str()),
+        (DeliveryKind::PasswordReset, EMAIL)
+    );
     Ok(())
 }

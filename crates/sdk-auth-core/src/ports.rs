@@ -1018,6 +1018,9 @@ pub enum MfaChallengeLookup {
         challenge: Box<StoredMfaLoginChallenge>,
         /// Current encrypted factor.
         factor: Box<StoredTotpFactor>,
+        /// Password revision the challenge was issued for. A challenge is
+        /// active only while it is the account's current one.
+        password_revision: u64,
     },
     /// Challenge is unknown or no factor remains active.
     Invalid,
@@ -1025,6 +1028,32 @@ pub enum MfaChallengeLookup {
     Expired,
     /// Challenge exceeded its attempt limit.
     RateLimited,
+}
+
+/// The login stage's finding under `require_change`: the access a breached
+/// password opened ends. See [`SessionStore::revoke_compromised_password_access`].
+#[derive(Debug, Clone)]
+pub struct RevokeCompromisedPasswordAccess {
+    /// Realm of the account.
+    pub realm_id: RealmId,
+    /// Account whose password was found breached.
+    pub user_id: UserId,
+    /// Password revision that was looked up. Nothing ends when the account's
+    /// revision is another one: the access then belongs to a newer password.
+    pub revision: u64,
+    /// Revocation time.
+    pub now: DateTime<Utc>,
+    /// `SessionsRevoked` record, written only when a session was revoked.
+    pub audit: AuditRecord,
+}
+
+/// What [`SessionStore::revoke_compromised_password_access`] ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RevokedAccess {
+    /// Sessions revoked.
+    pub sessions: u64,
+    /// Pending second-factor sign-in challenges consumed.
+    pub challenges: u64,
 }
 
 /// Proof already cryptographically checked by the core.
@@ -1594,6 +1623,20 @@ pub trait SessionStore: Send + Sync {
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<u64, AuthError>;
+    /// Ends what a password found breached opened, in one transaction that
+    /// follows the lock order of `docs/adr/0019-lock-order.md`: locks the
+    /// account, and only while its password revision is still
+    /// `command.revision`, revokes every active session and consumes every
+    /// pending second-factor sign-in challenge of the account. `command.audit`
+    /// is written only when a session was revoked. A changed revision or a
+    /// missing account changes nothing and returns zeroes.
+    ///
+    /// There is no default: the revision check and both writes must share
+    /// one transaction, or a sign-in could slip between them.
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError>;
     /// Lists sessions owned by a user.
     async fn list_sessions(
         &self,

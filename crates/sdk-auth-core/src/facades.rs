@@ -476,6 +476,19 @@ impl RecoveryService {
         self.service.request_password_reset(realm_id, email).await
     }
 
+    /// A reset link for a pending second-factor sign-in refused because its
+    /// password was found breached after it was typed. See
+    /// [`AuthService::request_password_reset_for_challenge`](crate::AuthService::request_password_reset_for_challenge).
+    pub async fn request_password_reset_for_challenge(
+        &self,
+        realm_id: RealmId,
+        challenge_token: &SecretString,
+    ) -> Result<Option<ChallengeDispatch>, AuthError> {
+        self.service
+            .request_password_reset_for_challenge(realm_id, challenge_token)
+            .await
+    }
+
     /// Consumes a password-reset token and revokes authentication state.
     pub async fn reset_password(&self, request: ResetPasswordRequest) -> Result<(), AuthError> {
         self.service.reset_password(request).await

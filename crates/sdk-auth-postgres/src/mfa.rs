@@ -240,12 +240,17 @@ impl MfaStore for PostgresAuthStore {
         digest: TokenDigest,
         now: DateTime<Utc>,
     ) -> Result<MfaChallengeLookup, AuthError> {
-        let row = sqlx::query("SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision FROM mfa_login_challenges c WHERE realm_id=$1 AND digest=$2 AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)")
+        let row = sqlx::query("SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision,password_revision FROM mfa_login_challenges c WHERE realm_id=$1 AND digest=$2 AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)")
             .bind(realm_id.as_uuid()).bind(digest.as_bytes().as_slice())
             .fetch_optional(&self.pool).await.map_err(mapping::storage)?;
         let Some(row) = row else {
             return Ok(MfaChallengeLookup::Invalid);
         };
+        let password_revision = u64::try_from(
+            row.try_get::<i64, _>("password_revision")
+                .map_err(mapping::storage)?,
+        )
+        .map_err(|_| AuthError::storage_unavailable())?;
         let stored = stored_mfa_challenge(&row, realm_id, digest)?;
         if stored.consumed_at.is_some() {
             return Ok(MfaChallengeLookup::Invalid);
@@ -264,6 +269,7 @@ impl MfaStore for PostgresAuthStore {
         Ok(MfaChallengeLookup::Active {
             challenge: Box::new(challenge),
             factor: Box::new(factor),
+            password_revision,
         })
     }
 

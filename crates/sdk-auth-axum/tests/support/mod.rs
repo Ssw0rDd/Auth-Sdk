@@ -18,8 +18,8 @@ use sdk_auth::chrono::{DateTime, Utc};
 use sdk_auth::crypto::VaultKey;
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::{
-    AuthConfig, AuthError, AuthKit, BreachCheckMode, CompromisedPasswordPolicy, LoginOutcome,
-    LoginRequest, PasswordBreachChecker, RegisterRequest,
+    AuthConfig, AuthError, AuthKit, BreachCheckMode, BreachMarks, CompromisedPasswordPolicy,
+    LoginOutcome, LoginRequest, PasswordBreachChecker, RegisterRequest,
 };
 use sdk_auth_axum::{
     AtomicBlobStore, BffKeys, BrowserConfig, Delivery, DeliveryKind, Lease, MemoryBlobStore,
@@ -164,6 +164,9 @@ pub struct Setup {
     /// A breach source, in `api` mode, and the sign-in policy; none by
     /// default.
     pub breach: Option<(Arc<dyn PasswordBreachChecker>, CompromisedPasswordPolicy)>,
+    /// Where the sign-in breach marks are kept, with a `breach`; the kit's
+    /// own store in memory by default.
+    pub marks: Option<Arc<dyn BreachMarks>>,
 }
 
 impl Default for Setup {
@@ -177,6 +180,7 @@ impl Default for Setup {
             auth: |_| {},
             browser: |config| Ok(config.generic_response_floor(Duration::ZERO)),
             breach: None,
+            marks: None,
         }
     }
 }
@@ -206,6 +210,10 @@ pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
             .breach_check(source, BreachCheckMode::Api)
             .compromised_password(policy),
         None => builder.breach_check_off(),
+    };
+    let builder = match setup.marks {
+        Some(marks) => builder.breach_marks(marks),
+        None => builder,
     };
     let kit = Arc::new(builder.build().await?);
     let realm = RealmId::new();

@@ -2,6 +2,76 @@
 
 Todas as mudanças relevantes são registradas neste arquivo.
 
+## [0.11.0] - Unreleased
+
+A password known to be breached no longer proves anything, and a second factor
+no longer opens a session for one. Breaking changes are accepted in the 0.x
+line when they close a gap; each one below has upgrade steps in
+[docs/MIGRATION-0.11.md](docs/MIGRATION-0.11.md), and the decision is
+[ADR 0023](docs/adr/0023-a-leaked-password-proves-nothing.md).
+
+### Breaking
+
+- Rust, under `SDK_AUTH_COMPROMISED_PASSWORD=require_change` (the default): a
+  password marked breached is refused wherever the current password is asked
+  for again (changing the password, starting or replacing TOTP, regenerating
+  recovery codes, turning MFA off, deleting the account, changing its address,
+  exporting its data, adding or removing a passkey, linking or unlinking a
+  provider, and the step-up of every IAM operation) with
+  `403 password_change_required` (`PASSWORD_CHANGE_REQUIRED`), before the
+  second factor is checked. A recent sign-in with that password and a second
+  factor is refused the same way where it stands in for the password. Only the
+  reset replaces the password: a client that sent a user with
+  `passwordChangeRequired: true` to `/password/change` must send them to
+  `/password/reset/request`. The refusal ends no session and sends no link.
+  Marks that cannot be read answer these operations with the retryable
+  `503 temporarily_unavailable`. Under `flag` and `off` a breached password
+  still proves, as in 0.10.
+- `/mfa/complete` can answer `403 password_change_required` when the password
+  the challenge followed was found breached after it was typed: no session, the
+  browser's pending sign-in ends, and a reset link goes to the account's
+  address when the host delivers mail. The second factor and the challenge in
+  the core are not spent. Marks that cannot be read answer `503` and keep the
+  pending challenge, so the same prompt can be tried again.
+- Custom stores: `MfaChallengeLookup::Active` has a new field,
+  `password_revision`, and `SessionStore` a new required method,
+  `revoke_compromised_password_access`, with no default. The memory, SQLite and
+  PostgreSQL stores implement both.
+
+### Added
+
+- `RecoveryService::request_password_reset_for_challenge` (and the same method
+  on `AuthService`): the reset link for a pending second-factor sign-in whose
+  password was found breached, under the reset limits. It answers `None` unless
+  the policy is `require_change` and the challenge's password is marked
+  breached, so it never starts a reset on its own.
+- `RevokeCompromisedPasswordAccess` and `RevokedAccess`, the command and the
+  result of `SessionStore::revoke_compromised_password_access`.
+
+### Changed
+
+- Giving the current password again (the operations above) queues the breach
+  lookup when the password has no mark, through the sign-in's queue and under
+  its limits, under `flag` and `require_change`. That is one more mark read per
+  re-authentication; under `require_change`, completing a second factor reads
+  one mark, and a recent sign-in with a second factor used as proof reads the
+  account and one mark.
+
+### Security
+
+- A second factor completed after the password was found breached opens no
+  session: the core reads the mark of the challenge's password before checking
+  the proof, so a TOTP code or a recovery code is not spent. In 0.10 the
+  session of an account with TOTP survived the finding, and only the next
+  sign-in was refused.
+- The finding ends the account's pending second-factor sign-ins along with its
+  sessions, in one store transaction that first checks the password is still
+  the one looked up. Before, the revision was read and the sessions revoked in
+  separate steps. A prompt open at that moment fails, and the next sign-in gets
+  the `403` with the link.
+- `sdk-auth-axum`: `PASSWORD_CHANGE_REQUIRED` from an account or MFA route or
+  from `/mfa/complete` is a `403`, never a `503`.
+
 ## [0.10.0] - Unreleased (not published)
 
 The password policy answer in the Rust core and the TypeScript packages,

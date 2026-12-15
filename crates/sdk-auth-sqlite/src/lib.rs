@@ -32,12 +32,12 @@ use sdk_auth_core::{
     OneTimeOutcome, PasskeyAuthenticationOutcome, PasskeyCeremonyKind, PasskeyCeremonyLookup,
     PasskeyRegistrationOutcome, PasskeyStore, PendingFederatedLink, PendingPasskeyCeremony,
     PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
-    RegisterFederatedUser, RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck,
-    SessionStore, SetInitialPassword, StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt,
-    StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
-    UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
-    UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
-    refreshed_last_seen_at, within_refresh_reuse_grace,
+    RegisterFederatedUser, RevokeCompromisedPasswordAccess, RevokedAccess, RotateApiKey,
+    RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword,
+    StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge,
+    StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome, UnitOfWorkCapabilities,
+    UnitOfWorkStore, UnlinkFederatedIdentity, UnlinkFederatedIdentityResolution,
+    VerifiedManagementProof, VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 use sdk_auth_crypto::{AeadAlgorithm, KeyedFingerprint, SealedSecret, TokenDigest};
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -2153,6 +2153,38 @@ impl SessionStore for SqliteAuthStore {
         }).await
     }
 
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError> {
+        self.run(move |connection| {
+            let RevokeCompromisedPasswordAccess { realm_id, user_id, revision, now, audit } = command;
+            let transaction = immediate(connection)?;
+            if read_password_revision(&transaction, realm_id, user_id)? != Some(revision) {
+                return Ok(RevokedAccess::default());
+            }
+            let realm = realm_id.to_string();
+            let user = user_id.to_string();
+            let sessions = transaction.execute(
+                "UPDATE sessions SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+                params![ts(now), realm, user],
+            ).map_err(storage)?;
+            let challenges = transaction.execute(
+                "UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+                params![ts(now), realm, user],
+            ).map_err(storage)?;
+            if sessions > 0 {
+                insert_audit(&transaction, &audit)?;
+            }
+            transaction.commit().map_err(storage)?;
+            Ok(RevokedAccess {
+                sessions: u64::try_from(sessions).map_err(|_| AuthError::storage_unavailable())?,
+                challenges: u64::try_from(challenges)
+                    .map_err(|_| AuthError::storage_unavailable())?,
+            })
+        }).await
+    }
+
     async fn list_sessions(
         &self,
         realm_id: RealmId,
@@ -3053,13 +3085,17 @@ impl MfaStore for SqliteAuthStore {
         self.run(move |connection| {
             let nested = connection
                 .query_row(
-                    "SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision FROM mfa_login_challenges c WHERE realm_id=? AND digest=? AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)",
+                    "SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision,password_revision FROM mfa_login_challenges c WHERE realm_id=? AND digest=? AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)",
                     params![realm_id.to_string(), digest.as_bytes().as_slice()],
-                    |row| stored_mfa_challenge(row, realm_id, digest),
+                    |row| {
+                        let password_revision = row.get::<_, u64>(12)?;
+                        Ok(stored_mfa_challenge(row, realm_id, digest)?
+                            .map(|stored| (stored, password_revision)))
+                    },
                 )
                 .optional()
                 .map_err(storage)?;
-            let Some(stored) = nested.transpose()? else {
+            let Some((stored, password_revision)) = nested.transpose()? else {
                 return Ok(MfaChallengeLookup::Invalid);
             };
             if stored.consumed_at.is_some() {
@@ -3086,6 +3122,7 @@ impl MfaStore for SqliteAuthStore {
             Ok(MfaChallengeLookup::Active {
                 challenge: Box::new(challenge),
                 factor: Box::new(factor),
+                password_revision,
             })
         })
         .await

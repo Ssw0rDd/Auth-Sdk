@@ -474,6 +474,9 @@ enum Failure {
     InvalidInput,
     /// Credentials, token or state rejected.
     Rejected,
+    /// The right password, known to be breached under `require_change`: it
+    /// proves nothing until a reset replaces it. `403`, never a `503`.
+    PasswordChangeRequired,
     /// A bounded pool stayed full: `503` with `Retry-After`.
     Busy,
     /// The decision could not be made: `503`.
@@ -488,6 +491,7 @@ fn failure(error: &AuthError) -> Failure {
         ErrorCode::RateLimited => Failure::RateLimited,
         ErrorCode::InvalidInput => Failure::InvalidInput,
         ErrorCode::PoolExhausted => Failure::Busy,
+        ErrorCode::PasswordChangeRequired => Failure::PasswordChangeRequired,
         _ if error.is_breach_check_unavailable() => Failure::SourceDown,
         _ if rejected(error) => Failure::Rejected,
         _ => Failure::Unavailable,
@@ -500,6 +504,11 @@ fn unavailable() -> Response {
 
 fn request_rejected() -> Response {
     problem(StatusCode::FORBIDDEN, "request_rejected")
+}
+
+/// `403 password_change_required`: only a reset replaces the password.
+fn password_change_required() -> Response {
+    problem(StatusCode::FORBIDDEN, "password_change_required")
 }
 
 fn invalid_request() -> Response {
@@ -645,5 +654,36 @@ mod failure_tests {
             )),
             Failure::InvalidInput
         ));
+    }
+
+    /// A right password known to be breached is a policy answer, not an
+    /// outage: the account routes and the second factor say
+    /// `password_change_required`, never `temporarily_unavailable`.
+    #[tokio::test]
+    async fn password_change_required_is_a_403_not_a_503() -> Result<(), axum::Error> {
+        use http_body_util::BodyExt as _;
+
+        let required = AuthError::password_change_required();
+        assert!(matches!(
+            failure(&required),
+            Failure::PasswordChangeRequired
+        ));
+        assert!(!rejected(&required));
+        for response in [
+            account::answer(&required),
+            password::login_failure(&required),
+        ] {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = response.into_body().collect().await?.to_bytes();
+            assert_eq!(body.as_ref(), br#"{"error":"password_change_required"}"#);
+        }
+        // Marks that cannot be read stay a retryable outage.
+        for response in [
+            account::answer(&AuthError::dependency_unavailable()),
+            password::login_failure(&AuthError::dependency_unavailable()),
+        ] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(())
     }
 }

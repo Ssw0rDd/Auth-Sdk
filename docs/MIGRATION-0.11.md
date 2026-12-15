@@ -1,0 +1,171 @@
+# Migração 0.10 → 0.11
+
+A série 0.x aceita quebras quando elas fecham uma falha. Cada item diz o que
+muda, quem é afetado e o que fazer. Este arquivo cresce com a 0.11.
+
+## Senha vazada não serve de prova (Rust)
+
+**O que muda.** Vale com `SDK_AUTH_COMPROMISED_PASSWORD=require_change`, o
+padrão, no core, no `sdk-auth-axum` e no `sdk-auth-server`. A senha marcada
+como vazada deixa de servir de prova. Toda operação que pede a senha atual de
+novo responde `403 {"error":"password_change_required"}`
+(`PASSWORD_CHANGE_REQUIRED` no core) quando a senha está certa e marcada:
+
+- troca de senha (`change_password`);
+- início e troca do TOTP, geração de novos códigos de recuperação e
+  desligamento do MFA;
+- pedido de exclusão da conta, troca de e-mail e exportação dos dados;
+- registro e revogação de passkey;
+- vínculo e desvínculo de provedor;
+- o step-up de todas as operações do IAM e a autorização de leitor do audit
+  log.
+
+Nas rotas do navegador, isso vale para `/password/change`,
+`/mfa/totp/enrollment/start`, `/mfa/totp/replacement/start`,
+`/mfa/recovery-codes/regenerate` e `/mfa/disable`.
+
+- Uma sessão recente de senha mais segundo fator, usada no lugar da senha
+  (`AuthenticatorManagementProof::CurrentMfaSession`, ou `current_mfa_session`
+  no corpo da rota), é recusada do mesmo jeito quando a senha dela está
+  marcada. A sessão recente de passkey não muda.
+- O `403` sai antes do segundo fator: o código TOTP ou de recuperação não é
+  gasto.
+- A recusa não tem efeito colateral. A sessão continua, nenhum link é mandado,
+  nada vai para o audit log e a tentativa não conta como falha.
+- Só o reset troca a senha. Uma sessão aberta com uma senha vazada nunca a
+  troca. O motivo e as alternativas descartadas estão na ADR 0023
+  ([adr/0023-a-leaked-password-proves-nothing.md](adr/0023-a-leaked-password-proves-nothing.md)).
+- Uma senha errada continua `401` e não lê a marca.
+- Marcas ilegíveis (Redis das marcas fora do ar, ou um `BreachMarks` próprio que
+  devolve erro) recusam essas operações com `503 temporarily_unavailable`
+  (`DEPENDENCY_UNAVAILABLE` no core, retentável), inclusive o step-up do IAM.
+- Em `flag`, nada disso muda: a senha vazada continua servindo de prova, e a
+  troca dentro da sessão funciona. Em `off` não há marca.
+
+**Quem é afetado e o que fazer.**
+
+- **Quem mandava o usuário com `passwordChangeRequired: true` para
+  `/password/change`:** em `require_change` essa troca agora responde `403`.
+  Mande-o para `/password/reset/request`. O `403` dessas rotas não traz link:
+  o cliente inicia o reset.
+- **Telas de conta e de MFA:** trate `password_change_required` nessas rotas
+  (o código já existe no `@sdk-auth/browser`). Mostre o caminho do reset, não
+  "senha errada".
+- **Rotas próprias do host** (passkeys, exportação, troca de e-mail, exclusão,
+  federação, IAM): `AuthError::http_status()` já dá `403` para
+  `PASSWORD_CHANGE_REQUIRED`. Quem mapeia o erro à mão deve tratar o código.
+- **Operadores do IAM com senha vazada:** o step-up passa a recusar. O
+  operador redefine a senha antes de administrar.
+- **Para manter o comportamento antigo:** `SDK_AUTH_COMPROMISED_PASSWORD=flag`.
+  A senha vazada volta a servir de prova, mas o login com ela também passa a
+  seguir, com `/session` trazendo `user.passwordChangeRequired: true`. Não há
+  chave só para as operações.
+
+## O segundo fator relê a marca (Rust)
+
+**O que muda.**
+
+- Em `require_change`, o core lê a marca da senha que o desafio seguiu antes de
+  verificar o segundo fator (`complete_login` e `/mfa/complete`).
+- Com a senha marcada, a conclusão responde `403 password_change_required` e
+  não cria sessão. O TOTP e o código de recuperação não são gastos.
+- No core, o desafio não é consumido: ele fica até o reset consumi-lo ou até
+  expirar.
+- No navegador, a resposta apaga o registro pendente e limpa o cookie dele.
+  Com `delivery`, um link de redefinição vai para o endereço da conta, sob os
+  limites do reset.
+- Marcas ilegíveis dão `503`, e o desafio e o cookie continuam, para a mesma
+  tela tentar de novo.
+- Em `flag`, a conclusão não lê a marca: a sessão abre, e `/session` traz
+  `passwordChangeRequired`.
+- A descoberta agora também acaba os desafios de segundo fator pendentes da
+  conta, junto com as sessões. Um prompt aberto nesse momento falha com
+  `401 authentication_failed` (`SECOND_FACTOR_INVALID` no core), sem link, e o
+  login seguinte recebe o `403` com o link.
+- Na 0.10, a sessão que um segundo fator concluía depois da descoberta
+  sobrevivia até o login seguinte. Isso acabou.
+
+**Quem é afetado e o que fazer.**
+
+- **Tela do segundo fator:** trate `403 password_change_required`. Diga que um
+  link de redefinição foi enviado e volte ao login. O `401` continua como hoje.
+- **Host que monta o segundo fator em código e manda os próprios e-mails:**
+  ao receber `PASSWORD_CHANGE_REQUIRED` de `complete_login`, chame
+  `kit.recovery().request_password_reset_for_challenge(realm_id, &challenge_token)`
+  antes de descartar o token do desafio. Se vier um `ChallengeDispatch`, entregue-o
+  como o do reset. O método devolve `None` fora desse caso: política diferente
+  de `require_change`, senha sem marca ou desafio inválido.
+- **`browser::router` sem `delivery` em `require_change`:** nenhum caminho
+  manda link, nem o login, nem o segundo fator, nem as rotas da conta. Configure
+  a entrega ou use `flag`.
+- **Para manter o comportamento antigo:** `SDK_AUTH_COMPROMISED_PASSWORD=flag`.
+  O segundo fator volta a concluir sem ler a marca, e a descoberta não revoga
+  sessões nem acaba desafios. Como na primeira seção, `flag` também deixa o
+  login com a senha vazada seguir.
+
+## A reautenticação enfileira a consulta (Rust)
+
+**O que muda.**
+
+- Em `require_change` e em `flag`, a senha certa numa das operações da primeira
+  seção enfileira a consulta de vazamento quando ainda não há marca, como o
+  login.
+- A fila é a mesma do login, com a mesma deduplicação e o mesmo teto (1024).
+  `BreachMetrics::dropped` conta o que não coube.
+- Em `require_change`, uma senha achada vazada assim revoga as sessões da conta,
+  inclusive a atual.
+
+**Quem é afetado e o que fazer.** Conte as leituras novas na carga do store e
+do Redis das marcas:
+
+- uma leitura de marca por reautenticação, também em `flag`;
+- em `require_change`, uma leitura por segundo fator concluído;
+- em `require_change`, uma leitura de conta e uma de marca quando a prova é a
+  sessão recente com segundo fator.
+
+`SDK_AUTH_COMPROMISED_PASSWORD=off` tira todas.
+
+**Para manter o comportamento antigo:** não há chave só para a
+reautenticação. `SDK_AUTH_COMPROMISED_PASSWORD=off` desliga a consulta depois
+do login inteira, inclusive a do login.
+
+## Store próprio: revisão no desafio e revogação numa transação
+
+**O que muda.** Duas mudanças de port, sem implementação padrão. Os stores de
+memória, SQLite e PostgreSQL já as têm.
+
+- `MfaChallengeLookup::Active` ganhou o campo `password_revision: u64`: a
+  revisão da senha para a qual o desafio foi emitido, a mesma que
+  `complete_mfa_login` confere.
+- `SessionStore` ganhou o método obrigatório
+  `revoke_compromised_password_access(RevokeCompromisedPasswordAccess)`, que
+  devolve `RevokedAccess { sessions, challenges }`. O worker da descoberta
+  chama só ele, e não mais `revoke_all_sessions`.
+
+**Quem é afetado e o que fazer.** Quem implementa `AuthStore` por conta
+própria:
+
+- **`load_mfa_login_challenge`:** devolva a revisão que o desafio já grava. Um
+  `match` com `MfaChallengeLookup::Active { challenge, factor }` precisa de
+  `..` ou do campo novo.
+- **`revoke_compromised_password_access`:** faça numa transação só, na ordem
+  de locks de `docs/adr/0019-lock-order.md`:
+  1. trave a conta;
+  2. se ela não existe, ou se a revisão atual da senha não é
+     `command.revision`, devolva `RevokedAccess::default()` sem escrever nada;
+  3. senão, revogue todas as sessões ativas da conta e consuma todos os
+     desafios de segundo fator do login ainda pendentes;
+  4. grave `command.audit` só quando uma sessão foi revogada.
+
+  A conferência da revisão e as duas escritas precisam da mesma transação: um
+  login no meio delas deixaria uma sessão viva ou revogaria a de uma senha nova.
+  O módulo `sdk_auth_testing::contracts::auth` traz os contratos
+  (`exercise_revoke_compromised_password_access` e
+  `exercise_compromised_access_with_a_stale_revision`).
+- **`disable_account` e `delete_account`:** continuem consumindo os desafios de
+  segundo fator pendentes da conta, como o contrato desses métodos já pede. O
+  segundo fator lê a marca sem conferir o estado da conta e conta com isso:
+  sem esse consumo, o desafio de uma conta desativada responderia `403` ou
+  `503` pela marca, em vez de ser recusado como inválido.
+- **Para manter o comportamento antigo:** não há. Revogar só as sessões, fora
+  de transação, era o que a 0.10 fazia, e é a falha que esta versão fecha.

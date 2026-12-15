@@ -249,16 +249,46 @@ mark is kept 400 days and only a new password (set, change, reset) ends it.
 
 Because the lookup is not on the sign-in path, the sign-in that queues it still
 opens a session. Under `require_change`, the finding then revokes every session
-the account has open, and the next correct sign-in is refused. A session the
-finding races with is not revoked: one that a second factor completes after the
-lookup answered (the common case for an account with TOTP), or one whose commit
-lands after it. The next sign-in is refused all the same, and `/session` of
-such a session carries `user.passwordChangeRequired: true`. Under `flag`
-sessions are never revoked.
+the account has open and ends its pending second-factor sign-ins, in one
+transaction that first checks the password is still the one looked up, and the
+next correct sign-in is refused. A second-factor prompt that was open when the
+password was found breached therefore fails (`401 authentication_failed` from
+the browser routes, `SECOND_FACTOR_INVALID` in the core), and the next sign-in
+gets the `403` with the reset link. A second factor completed once the password
+is marked, before the finding ended its challenge, answers
+`403 password_change_required` with no session; the browser routes then send the
+reset link to the account's address when a delivery is configured. The one
+session the finding still races with is that of a sign-in without a second
+factor whose commit lands after it: the next sign-in is refused all the same,
+and `/session` of such a session carries `user.passwordChangeRequired: true`.
+Under `flag` no session is revoked and no second factor is refused.
+
+**A breached password proves nothing.** Under `require_change`, a password
+marked breached is refused wherever the account's current password is asked
+for again: changing the password, starting or replacing TOTP, regenerating
+recovery codes, turning MFA off, deleting the account, changing its address,
+exporting its data, adding or removing a passkey, linking or unlinking a
+provider, and the step-up of every IAM operation. In the browser routes that is
+`/password/change`, `/mfa/totp/enrollment/start`, `/mfa/totp/replacement/start`,
+`/mfa/recovery-codes/regenerate` and `/mfa/disable`. They answer
+`403 {"error":"password_change_required"}` (`PASSWORD_CHANGE_REQUIRED` in the
+core) before the second factor is checked, so a TOTP code or a recovery code is
+not spent. Where a recent sign-in with that password and a second factor stands
+in for the password, it is refused the same way. Only the reset replaces the
+password: a stolen password and a live session would otherwise be enough to
+take the account by changing its password or its address. The refusal ends no
+session, sends no email, writes no audit record and is not a failed attempt;
+the client starts the reset (`/password/reset/request`). A wrong password is
+still `401` and reads no mark. Marks that cannot be read refuse these
+operations with the retryable `503 temporarily_unavailable` under
+`require_change`. Under `flag` a breached password still proves, so the user can
+change it from the session. Under both, a correct password given again queues
+its lookup when it has no mark, through the sign-in's queue and under the same
+limits.
 
 | Variable | Purpose |
 |----------|---------|
-| `SDK_AUTH_COMPROMISED_PASSWORD` | `require_change` (default), `flag` or `off`, case-sensitive. `require_change`: once the password is found breached, the next correct sign-in answers `403 {"error":"password_change_required"}` with no session, and a reset link goes out through the reset path, under its limits. `flag`: the sign-in goes on and `/session` carries `user.passwordChangeRequired: true`. `off`: no lookup after a sign-in; new passwords are still looked up. |
+| `SDK_AUTH_COMPROMISED_PASSWORD` | `require_change` (default), `flag` or `off`, case-sensitive. `require_change`: once the password is found breached, the next correct sign-in answers `403 {"error":"password_change_required"}` with no session, and a reset link goes out through the reset path, under its limits; the password no longer proves the account where it is asked for again (password change, MFA and account management, IAM step-up), which answers the same `403` without a link. `flag`: the sign-in goes on, the password still proves, and `/session` carries `user.passwordChangeRequired: true`. Under both, giving the password again also queues its lookup. `off`: no lookup after a sign-in; new passwords are still looked up. |
 | `SDK_AUTH_BREACH_RECHECK_DAYS` | Days a clean mark is trusted before the password is looked up again: 1 to 90, default 30. A breached mark does not expire with it. |
 
 A policy other than `off` with `SDK_AUTH_BREACH_CHECK=off`, or without the
@@ -322,8 +352,11 @@ session with that password.
 (a lookup by address and one mark read, in Redis one round trip), for every
 session, whether or not anyone is marked. A page that polls it adds that to
 the load of the store and of Redis, so count it on a busy deployment; the sign-in path
-itself pays one mark read. Setting `SDK_AUTH_COMPROMISED_PASSWORD=off` removes
-both. In code: `AuthKitBuilder::compromised_password`, `breach_recheck_after` and
+itself pays one mark read. Giving the current password again pays one mark read
+too, under `flag` as well; under `require_change` only, completing a second
+factor pays one, and a recent sign-in with a second factor used as proof pays an
+account lookup and one mark read. Setting `SDK_AUTH_COMPROMISED_PASSWORD=off`
+removes all of them. In code: `AuthKitBuilder::compromised_password`, `breach_recheck_after` and
 `breach_marks`; `sdk_auth::env::compromised_password(env)` reads the policy
 the way `from_env` does. The Node binding has no breach source: its
 `compromisedPassword` accepts only `off`, and `require_change` or `flag`

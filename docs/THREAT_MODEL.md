@@ -1,5 +1,89 @@
 # Modelo de ameaças
 
+## Atualização 2026-12-15 — 0.11 (senha vazada não serve de prova)
+
+Vale para o kit Rust (core, `sdk-auth-axum`, `sdk-auth-server`) com
+`SDK_AUTH_COMPROMISED_PASSWORD=require_change`, o padrão. Configuração em
+`CONFIGURATION.md` ("Breached password after a sign-in"), passos de
+atualização em `MIGRATION-0.11.md` e a decisão na ADR 0023
+(`adr/0023-a-leaked-password-proves-nothing.md`).
+
+- **Ameaça.** Quem tem a senha vazada e uma sessão viva da vítima toma a conta
+  sem passar pelo reset: troca a senha ou o e-mail, desliga o MFA, registra uma
+  passkey ou vincula um provedor. A sessão pode ser a que o login abriu antes
+  da consulta, ou a que um segundo fator concluiu depois dela. Essas operações
+  pedem a senha atual de novo, e a senha vazada era justamente essa prova.
+- **Controles.**
+  - Senha marcada como vazada não serve de prova. Toda operação que pede a
+    senha atual de novo responde `403 password_change_required` quando a senha
+    está certa e marcada:
+    - troca de senha;
+    - início e troca do TOTP, códigos de recuperação, desligar o MFA;
+    - exclusão da conta, troca de e-mail, exportação dos dados;
+    - passkeys, vínculo e desvínculo de provedor;
+    - o step-up de todas as operações do IAM.
+
+    Só o reset troca a senha, e o link dele vai para o endereço da conta, que
+    quem só tem a senha não controla.
+  - Uma sessão recente de senha mais segundo fator, aceita no lugar da senha,
+    é recusada do mesmo jeito quando a senha dela está marcada.
+  - Ordem: senha certa, depois a marca, depois o segundo fator. Senha errada
+    segue `401` sem ler a marca, então o `403` não vira oráculo para quem não
+    sabe a senha. O `403` sai antes do segundo fator, então o código TOTP ou de
+    recuperação não é gasto.
+  - A recusa não tem efeito colateral: não revoga sessão, não manda e-mail, não
+    grava auditoria e não conta como falha. Se revogasse, quem sabe a senha
+    derrubaria as sessões da vítima a cada tentativa. Se mandasse link, cada
+    tentativa gastaria o orçamento de reset da vítima, sem que o link servisse
+    a quem tentou.
+  - O segundo fator relê a marca da senha do desafio antes de verificar a
+    prova. Concluído depois da descoberta, ele não cria sessão e responde
+    `403`. O desafio no core não é consumido e fica até o reset ou a expiração.
+    As rotas do navegador apagam o registro pendente e o cookie dele, e mandam
+    o link de redefinição para o endereço da conta. Quem busca o endereço é o
+    core: o registro do navegador não o guarda.
+  - A descoberta revoga as sessões e consome os desafios de segundo fator
+    pendentes da conta numa transação só. Ela trava a conta e confere a revisão
+    da senha antes de escrever, na ordem de locks da ADR 0019. Uma troca de
+    senha entre a consulta e a revogação preserva as sessões e os desafios
+    novos.
+  - A reautenticação com uma senha sem marca enfileira a consulta, na mesma
+    fila e com os mesmos tetos do login.
+- **Janela que sobra.**
+  - O commit de um login sem segundo fator que chega depois da revogação: essa
+    sessão sobrevive, o login seguinte é recusado e o `/session` dela traz
+    `passwordChangeRequired`.
+  - A marca perdida, como na 0.10.
+  - Um prompt de segundo fator aberto quando a senha é achada falha com `401`,
+    porque a revogação já consumiu o desafio, e não manda link. O link sai no
+    login seguinte, junto com o `403`.
+- **Limites aceitos.**
+  - Em `require_change`, marcas ilegíveis (Redis das marcas fora do ar, ou um
+    `BreachMarks` próprio que devolve erro) recusam com `503` a gestão da conta,
+    o MFA, o segundo fator do login e o step-up do IAM, além do login. A
+    alternativa seria aceitar uma senha que pode estar marcada.
+  - Em `flag`, a senha vazada continua servindo de prova, de propósito: é o
+    modo em que a aplicação pede a troca dentro da sessão.
+  - O `403` do segundo fator gasta o orçamento de reset da vítima, como o
+    `403` do login. No navegador, sai no máximo um link por registro pendente,
+    porque a recusa apaga o registro. Um host que chama
+    `request_password_reset_for_challenge` direto com o mesmo token fica só
+    sob o orçamento de reset (5 por hora por endereço).
+  - Um `browser::router` sem `delivery` em `require_change` não manda link em
+    nenhum caminho. Nesse caso, use `flag`.
+- **Prova.**
+  - `sdk-auth-testing/tests/reauth_breach.rs`: cada família de prova, senha
+    errada sem leitura de marca, recusa sem efeito colateral, `flag`, marcas
+    ilegíveis, fila e tetos, segundo fator depois da descoberta, desafio
+    consumido, revisão velha.
+  - `sdk-auth-testing/tests/auth_contract.rs`: revogação e consumo numa
+    transação e revisão velha, na memória e no SQLite. Os mesmos contratos
+    estão em `sdk-auth-postgres/tests/full_contract.rs`, que roda no job
+    `distributed` do CI, contra o PostgreSQL 16, 17 e 18.
+  - `sdk-auth-axum/tests/browser_breach.rs`: `403` nas rotas de conta e de MFA,
+    `503` com marcas ilegíveis, link no `/mfa/complete`, desafio mantido no
+    `503`, e o `401` sem link do prompt aberto na hora da descoberta.
+
 ## Atualização 2026-12-13 — 0.10 (senha vazada descoberta depois do login)
 
 Com a checagem de vazamento ligada, o login com a senha certa também consulta a
@@ -42,10 +126,11 @@ Configuração em `CONFIGURATION.md` ("Breached password after a sign-in").
     que omite o digest. O digest fica em memória (`Zeroizing`) até a tarefa
     pegar.
 - **Janela que sobra.** O login que enfileira a consulta abre sessão. A
-  revogação alcança as sessões abertas quando a marca chega, não a que um
-  segundo fator conclui depois (contas com TOTP) nem a de um commit que chega
-  depois. O login seguinte é recusado, e o `/session` dessas sessões traz
-  `passwordChangeRequired`. Uma marca perdida (reinício com marcas em memória,
+  revogação alcança as sessões abertas quando a marca chega, não a de um
+  commit que chega depois. O login seguinte é recusado, e o `/session` dessas
+  sessões traz `passwordChangeRequired`. Na 0.10, a revogação também não
+  alcançava a sessão que um segundo fator concluía depois (contas com TOTP); a
+  0.11 fechou essa janela (veja acima). Uma marca perdida (reinício com marcas em memória,
   `FLUSHDB`, despejo no Redis, réplicas sem Redis) devolve um login livre por
   conta até a próxima consulta; o Redis das marcas precisa de `noeviction`.
 - **Limites aceitos.**
@@ -61,9 +146,6 @@ Configuração em `CONFIGURATION.md` ("Breached password after a sign-in").
     expirar (o login seguinte já é recusado). O contador
     `revocations_failed` é o aviso.
 - **Para a 0.11.**
-  - Em conta com segundo fator, a sessão do primeiro login sobrevive à
-    revogação: reconsultar a marca ao concluir o segundo fator (uma leitura
-    fora do caminho do login) e responder o mesmo `403`.
   - No BFF TypeScript com backend próprio, o `403` espera o envio do link de
     redefinição, sem piso de tempo e sem log (a rota `/password/reset/request`
     usa o piso). Só ocorre depois da senha certa, então não é oráculo, mas um

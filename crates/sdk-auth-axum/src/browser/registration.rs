@@ -88,7 +88,10 @@ pub(super) async fn register(Extract(state): Extract<Shared>, request: Request) 
             Failure::InvalidInput => return invalid_input(&error),
             Failure::Busy => return state.floored(started, busy()).await,
             Failure::SourceDown => return state.floored(started, breach_unavailable()).await,
-            Failure::Unavailable => return state.floored(started, unavailable()).await,
+            // No proof of a password here: kept as the outage it was.
+            Failure::Unavailable | Failure::PasswordChangeRequired => {
+                return state.floored(started, unavailable()).await;
+            }
             // An address already registered answers like a new account.
             Failure::Rejected => {}
         },
@@ -129,7 +132,10 @@ pub(super) async fn request_verification(
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
             Failure::Busy => return state.floored(started, busy()).await,
-            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => {
+            Failure::InvalidInput
+            | Failure::Unavailable
+            | Failure::SourceDown
+            | Failure::PasswordChangeRequired => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -164,7 +170,10 @@ pub(super) async fn verify_email(Extract(state): Extract<Shared>, request: Reque
             Failure::RateLimited => rate_limited(1),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "verification_failed"),
             Failure::Busy => busy(),
-            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
+            Failure::InvalidInput
+            | Failure::Unavailable
+            | Failure::SourceDown
+            | Failure::PasswordChangeRequired => unavailable(),
         },
     }
 }
@@ -198,7 +207,10 @@ pub(super) async fn request_reset(Extract(state): Extract<Shared>, request: Requ
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
             Failure::Busy => return state.floored(started, busy()).await,
-            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => {
+            Failure::InvalidInput
+            | Failure::Unavailable
+            | Failure::SourceDown
+            | Failure::PasswordChangeRequired => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -242,7 +254,8 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "reset_failed"),
             Failure::Busy => busy(),
             Failure::SourceDown => breach_unavailable(),
-            Failure::Unavailable => unavailable(),
+            // The reset is the way out; it never answers this.
+            Failure::Unavailable | Failure::PasswordChangeRequired => unavailable(),
         };
     }
     let mut response = empty(StatusCode::NO_CONTENT);

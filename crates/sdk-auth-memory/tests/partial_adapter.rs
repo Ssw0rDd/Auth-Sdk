@@ -21,9 +21,10 @@ use sdk_auth_core::{
     LoginRequest, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore,
     OneTimeChallenge, OneTimeOutcome, PasswordBreachChecker, PasswordLoginCommit,
     PasswordLoginGrant, PasswordLoginGuard, PendingTotpEnrollment, RateLimitStore, RefreshRotation,
-    RegisterRequest, RequestEmailChangeRequest, RotateRefresh, RotateTrustedLogin, SessionCheck,
-    SessionStore, SetPasswordRequest, StoredMfaLoginChallenge, StoredPasswordUser,
-    StoredTotpFactor, StoredUser, TrustedLoginOutcome, VerifiedManagementProof,
+    RegisterRequest, RequestEmailChangeRequest, RevokeCompromisedPasswordAccess, RevokedAccess,
+    RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore, SetPasswordRequest,
+    StoredMfaLoginChallenge, StoredPasswordUser, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
+    VerifiedManagementProof,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, TokenDigest, VaultKey,
@@ -42,7 +43,7 @@ const EMAIL: &str = "partial-adapter@example.com";
 
 /// What a test makes of the ports the adapter forwards: whether `account_status`
 /// (optional, failing closed by default) is forwarded, how many of the next
-/// revocations of an account's sessions fail, and how many were asked for.
+/// revocations a breach finding asks for fail, and how many were asked for.
 #[derive(Default)]
 struct Switches {
     account_status: AtomicBool,
@@ -194,6 +195,15 @@ impl<const LOGIN: bool> SessionStore for Partial<LOGIN> {
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<u64, AuthError> {
+        SessionStore::revoke_all_sessions(&*self.0, realm_id, user_id, keep, now, audit).await
+    }
+
+    /// What a finding of the login stage asks for: counted, and refused as
+    /// many times as the test plans.
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError> {
         self.1.revocations.fetch_add(1, Ordering::SeqCst);
         // Takes one planned failure when any is left (no `fetch_update`:
         // nightly deprecates it for `try_update`, which the MSRV lacks).
@@ -211,7 +221,7 @@ impl<const LOGIN: bool> SessionStore for Partial<LOGIN> {
         if refused {
             return Err(AuthError::storage_unavailable());
         }
-        SessionStore::revoke_all_sessions(&*self.0, realm_id, user_id, keep, now, audit).await
+        SessionStore::revoke_compromised_password_access(&*self.0, command).await
     }
 
     async fn list_sessions(

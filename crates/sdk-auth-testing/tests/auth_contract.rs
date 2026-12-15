@@ -13,7 +13,8 @@ use sdk_auth_core::{
     ConfirmTotpEnrollmentRequest, EmailOtpLookup, EmailOtpMode, EmailOtpStore,
     ImportLegacyUserRequest, LegacyUserImportOutcome, LoginOutcome, LoginRequest, ManageMfaRequest,
     MfaManagementProof, RefreshRequest, RegisterRequest, RequestEmailOtpRequest,
-    ResetPasswordRequest, RevokeTrustedDeviceRequest, SecondFactorProof,
+    ResetPasswordRequest, RevokeCompromisedPasswordAccess, RevokeTrustedDeviceRequest,
+    RevokedAccess, SecondFactorProof,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Blake3EmailOtpEngine, EmailOtpCodeEngine, OsTokenGenerator, TokenDigest,
@@ -24,7 +25,8 @@ use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_sqlite::{SqliteAuthStore, SqliteMigrator};
 use sdk_auth_testing::ManualClock;
 use sdk_auth_types::{
-    AuthenticationMethod, DeviceContext, RealmId, SecretBytes, SecretString, UserId,
+    AuditRecord, AuthEventKind, AuthenticationMethod, DeviceContext, RealmId, SecretBytes,
+    SecretString, UserId,
 };
 #[path = "support/totp.rs"]
 mod totp_support;
@@ -1864,6 +1866,277 @@ async fn memory_reset_erases_pending_mfa_enrollment() -> Result<(), AuthError> {
 #[tokio::test]
 async fn sqlite_reset_erases_pending_mfa_enrollment() -> Result<(), AuthError> {
     exercise_reset_closes_pending_mfa(Arc::new(SqliteAuthStore::in_memory()?), true).await
+}
+
+const BREACHED_LOGIN: &str = r#"{"stage":"login","reason":"password_compromised"}"#;
+
+/// `user@example.com` signed in with its password and enrolled in TOTP: the
+/// session and the factor's seed.
+async fn totp_account(
+    service: &AuthService,
+    clock: &ManualClock,
+    realm: RealmId,
+) -> Result<(sdk_auth_core::Authentication, String), AuthError> {
+    let session = register_verify_login(service, realm).await?;
+    let enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id: realm,
+            access_token: SecretString::new(session.tokens.access_token.expose_secret()),
+            password: SecretString::new("correct horse battery staple"),
+            issuer: "Example".to_owned(),
+        })
+        .await?;
+    let seed = enrollment.base32_secret.expose_secret().to_owned();
+    service
+        .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+            realm_id: realm,
+            access_token: SecretString::new(session.tokens.access_token.expose_secret()),
+            enrollment_id: enrollment.id,
+            code: next_totp(clock, &seed)?,
+            trust_current_device: false,
+        })
+        .await?;
+    Ok((session, seed))
+}
+
+/// A code for the next TOTP time step.
+fn next_totp(clock: &ManualClock, seed: &str) -> Result<SecretString, AuthError> {
+    clock.advance(Duration::seconds(30))?;
+    Ok(SecretString::new(test_totp(seed, clock.now().timestamp())?))
+}
+
+fn user_login(realm: RealmId, password: &str) -> LoginRequest {
+    LoginRequest {
+        realm_id: realm,
+        email: "user@example.com".to_owned(),
+        password: SecretString::new(password),
+        remember_me: false,
+        trusted_device_token: None,
+        device: DeviceContext::default(),
+    }
+}
+
+fn totp_completion(
+    realm: RealmId,
+    challenge: &sdk_auth_core::MfaLoginChallenge,
+    code: SecretString,
+) -> CompleteLoginRequest {
+    CompleteLoginRequest {
+        realm_id: realm,
+        challenge_token: SecretString::new(challenge.token.expose_secret()),
+        proof: SecondFactorProof::Totp(code),
+        trust_device: false,
+    }
+}
+
+/// What the login stage asks for when it finds `user`'s password at
+/// `revision` breached under `require_change`.
+fn compromised_access(
+    realm: RealmId,
+    user: UserId,
+    revision: u64,
+    now: chrono::DateTime<Utc>,
+) -> RevokeCompromisedPasswordAccess {
+    let mut audit =
+        AuditRecord::succeeded_system_action(realm, user, AuthEventKind::SessionsRevoked, now)
+            .published();
+    BREACHED_LOGIN.clone_into(&mut audit.metadata_json);
+    RevokeCompromisedPasswordAccess {
+        realm_id: realm,
+        user_id: user,
+        revision,
+        now,
+        audit,
+    }
+}
+
+async fn breached_login_events(store: &dyn AuthStore, user: UserId) -> Result<usize, AuthError> {
+    Ok(store
+        .pending_events(1_000)
+        .await?
+        .iter()
+        .filter(|event| {
+            event.kind == AuthEventKind::SessionsRevoked
+                && event.user_id == user
+                && event.payload == BREACHED_LOGIN
+        })
+        .count())
+}
+
+/// A finding at the account's current revision ends every session of the
+/// account and consumes its pending second-factor challenges, in one step,
+/// with one audit record; the same call again finds nothing left. Other
+/// accounts are untouched.
+pub async fn exercise_revoke_compromised_password_access(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let service = service_with_clock(Arc::clone(&store), Arc::clone(&clock))?;
+    let realm = RealmId::new();
+    let password = "correct horse battery staple";
+    let (session, seed) = totp_account(&service, &clock, realm).await?;
+    // A new sign-in replaces the account's pending challenge: complete one
+    // first, then leave the next pending.
+    let first = second_factor(service.login(user_login(realm, password)).await?)?;
+    let second = service
+        .complete_login(totp_completion(realm, &first, next_totp(&clock, &seed)?))
+        .await?;
+    let pending = second_factor(service.login(user_login(realm, password)).await?)?;
+    let other_realm = RealmId::new();
+    let other = register_verify_login(&service, other_realm).await?;
+    let revision = store
+        .find_password_user_by_email(realm, "user@example.com")
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?
+        .revision;
+    let user = session.user.id;
+
+    let revoked = store
+        .revoke_compromised_password_access(compromised_access(realm, user, revision, clock.now()))
+        .await?;
+    assert_eq!(
+        revoked,
+        RevokedAccess {
+            sessions: 2,
+            challenges: 1,
+        }
+    );
+    for ended in [&session, &second] {
+        assert!(
+            service
+                .validate_access(
+                    realm,
+                    &SecretString::new(ended.tokens.access_token.expose_secret())
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        error_code(
+            service
+                .complete_login(totp_completion(realm, &pending, next_totp(&clock, &seed)?))
+                .await
+        ),
+        Some(ErrorCode::SecondFactorInvalid)
+    );
+    assert!(
+        service
+            .validate_access(
+                other_realm,
+                &SecretString::new(other.tokens.access_token.expose_secret())
+            )
+            .await
+            .is_ok()
+    );
+    assert_eq!(breached_login_events(store.as_ref(), user).await?, 1);
+
+    // Nothing left: no record either.
+    assert_eq!(
+        store
+            .revoke_compromised_password_access(compromised_access(
+                realm,
+                user,
+                revision,
+                clock.now()
+            ))
+            .await?,
+        RevokedAccess::default()
+    );
+    assert_eq!(breached_login_events(store.as_ref(), user).await?, 1);
+    Ok(())
+}
+
+/// A finding about a revision that is no longer current, or an account that
+/// does not exist, revokes nothing: the new password's sessions and pending
+/// challenges stay, and nothing is recorded.
+pub async fn exercise_compromised_access_with_a_stale_revision(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let service = service_with_clock(Arc::clone(&store), Arc::clone(&clock))?;
+    let realm = RealmId::new();
+    let new = "a different strong password after account recovery";
+    let (session, seed) = totp_account(&service, &clock, realm).await?;
+    let user = session.user.id;
+    let stale = store
+        .find_password_user_by_email(realm, "user@example.com")
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?
+        .revision;
+    let reset = service
+        .request_password_reset(realm, "user@example.com".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    service
+        .reset_password(ResetPasswordRequest {
+            realm_id: realm,
+            reset_token: SecretString::new(reset.token.expose_secret()),
+            new_password: SecretString::new(new),
+            device: Default::default(),
+        })
+        .await?;
+    let first = second_factor(service.login(user_login(realm, new)).await?)?;
+    let current = service
+        .complete_login(totp_completion(realm, &first, next_totp(&clock, &seed)?))
+        .await?;
+    let pending = second_factor(service.login(user_login(realm, new)).await?)?;
+    let revision = store
+        .find_password_user_by_email(realm, "user@example.com")
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?
+        .revision;
+    assert_ne!(revision, stale);
+
+    for (user_id, revision) in [(user, stale), (UserId::new(), revision)] {
+        assert_eq!(
+            store
+                .revoke_compromised_password_access(compromised_access(
+                    realm,
+                    user_id,
+                    revision,
+                    clock.now()
+                ))
+                .await?,
+            RevokedAccess::default()
+        );
+    }
+    assert!(
+        service
+            .validate_access(
+                realm,
+                &SecretString::new(current.tokens.access_token.expose_secret())
+            )
+            .await
+            .is_ok()
+    );
+    service
+        .complete_login(totp_completion(realm, &pending, next_totp(&clock, &seed)?))
+        .await?;
+    assert_eq!(breached_login_events(store.as_ref(), user).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_revoking_a_compromised_password_ends_sessions_and_pending_challenges()
+-> Result<(), AuthError> {
+    exercise_revoke_compromised_password_access(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_revoking_a_compromised_password_ends_sessions_and_pending_challenges()
+-> Result<(), AuthError> {
+    exercise_revoke_compromised_password_access(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+#[tokio::test]
+async fn memory_a_stale_revision_revokes_nothing() -> Result<(), AuthError> {
+    exercise_compromised_access_with_a_stale_revision(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_a_stale_revision_revokes_nothing() -> Result<(), AuthError> {
+    exercise_compromised_access_with_a_stale_revision(Arc::new(SqliteAuthStore::in_memory()?)).await
 }
 
 async fn exercise_password_change(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {

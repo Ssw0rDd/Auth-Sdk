@@ -28,12 +28,13 @@ use sdk_auth_core::{
     MutateAuthFlow, OneTimeChallenge, OneTimeOutcome, PasskeyAuthenticationOutcome,
     PasskeyCeremonyKind, PasskeyCeremonyLookup, PasskeyRegistrationOutcome, PasskeyStore,
     PendingFederatedLink, PendingPasskeyCeremony, PendingTotpEnrollment, PurgeExpired, PurgeReport,
-    RateLimitStore, RefreshRotation, RegisterFederatedUser, RotateApiKey, RotateRefresh,
-    RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword, StoredApiKey,
-    StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasskey,
-    StoredTotpFactor, StoredUser, TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore,
-    UnlinkFederatedIdentity, UnlinkFederatedIdentityResolution, VerifiedManagementProof,
-    VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
+    RateLimitStore, RefreshRotation, RegisterFederatedUser, RevokeCompromisedPasswordAccess,
+    RevokedAccess, RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
+    SetInitialPassword, StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt,
+    StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
+    UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
+    UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
+    refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -1583,6 +1584,48 @@ impl SessionStore for MemoryAuthStore {
         Ok(count)
     }
 
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError> {
+        let RevokeCompromisedPasswordAccess {
+            realm_id,
+            user_id,
+            revision,
+            now,
+            audit,
+        } = command;
+        let mut state = self.state.lock().await;
+        if !state.user_emails.contains_key(&(realm_id, user_id))
+            || password_revision(&state, realm_id, user_id) != revision
+        {
+            return Ok(RevokedAccess::default());
+        }
+        let mut revoked = RevokedAccess::default();
+        for ((session_realm, _), record) in &mut state.sessions {
+            if *session_realm == realm_id
+                && record.session.user_id == user_id
+                && record.session.revoked_at.is_none()
+            {
+                record.session.revoked_at = Some(now);
+                revoked.sessions += 1;
+            }
+        }
+        for ((challenge_realm, _), record) in &mut state.mfa_login_challenges {
+            if *challenge_realm == realm_id
+                && record.challenge.user_id == user_id
+                && record.consumed_at.is_none()
+            {
+                record.consumed_at = Some(now);
+                revoked.challenges += 1;
+            }
+        }
+        if revoked.sessions > 0 {
+            state.record_audit(audit);
+        }
+        Ok(revoked)
+    }
+
     async fn list_sessions(
         &self,
         realm_id: RealmId,
@@ -2471,6 +2514,7 @@ impl MfaStore for MemoryAuthStore {
         Ok(MfaChallengeLookup::Active {
             challenge: Box::new(record.challenge.clone()),
             factor: Box::new(factor),
+            password_revision: record.password_revision,
         })
     }
 

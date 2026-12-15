@@ -79,6 +79,12 @@ contract_tests! {
     session_revocation_race => |store, database| {
         auth_contract::exercise_session_revocation_race(shared(store))
     };
+    revoking_a_compromised_password_ends_sessions_and_pending_challenges => |store, database| {
+        auth_contract::exercise_revoke_compromised_password_access(shared(store))
+    };
+    a_stale_revision_revokes_nothing => |store, database| {
+        auth_contract::exercise_compromised_access_with_a_stale_revision(shared(store))
+    };
     session_idle_timeout => |store, database| {
         session_contract::exercise_session_idle_timeout(shared(store))
     };

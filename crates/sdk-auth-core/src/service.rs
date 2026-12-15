@@ -20,7 +20,9 @@ use sdk_auth_types::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::breach::{BreachGuard, BreachMetrics, LoginBreachCheck, LoginBreachWorker, LoginStage};
+use crate::breach::{
+    BreachGuard, BreachMetrics, LoginBreachCheck, LoginBreachWorker, LoginStage, ProofStage,
+};
 use crate::flow::{FlowOperation, warn_if_clock_behind};
 use crate::signals::{
     LoginFailureMethod, LoginFailureReason, NoSecuritySignals, RateLimitScope, SecondFactorKind,
@@ -1133,7 +1135,9 @@ impl AuthService {
             // sign-in of an active account, not of a disabled one. A store
             // that cannot say fails the sign-in: going on would open a
             // session with a password that may be breached.
-            let verdict = stage.must_change(key, &request.password, now).await;
+            let verdict = stage
+                .must_change(ProofStage::Login, key, &request.password, now)
+                .await;
             if !matches!(verdict, Ok(false)) {
                 let status = self
                     .store
@@ -1576,12 +1580,16 @@ impl AuthService {
         }
         let now = self.clock.now();
         let challenge_digest = digest_token_text(&request.challenge_token);
-        let (challenge, factor) = match self
+        let (challenge, factor, password_revision) = match self
             .store
             .load_mfa_login_challenge(request.realm_id, challenge_digest, now)
             .await?
         {
-            MfaChallengeLookup::Active { challenge, factor } => (challenge, factor),
+            MfaChallengeLookup::Active {
+                challenge,
+                factor,
+                password_revision,
+            } => (challenge, factor, password_revision),
             MfaChallengeLookup::Invalid => return Err(second_factor_invalid()),
             MfaChallengeLookup::Expired => return Err(token_expired("MFA challenge expired")),
             MfaChallengeLookup::RateLimited => return Err(rate_limited()),
@@ -1608,6 +1616,31 @@ impl AuthService {
             AttemptDecision::BlockedUntil(_)
         ) {
             return Err(rate_limited());
+        }
+        // The password behind the challenge may have been found breached
+        // since it was typed. Under `require_change` that ends the sign-in
+        // here, before the proof is checked: no code, counter or challenge
+        // is spent. The attempt was counted by `record_keys` above, which
+        // bounds retries, but it is not a second-factor failure: no
+        // `record_mfa_failure` and no failure signal. Only whoever knew the
+        // password reaches this, and a new sign-in tells them the same.
+        // Nothing is queued: there is no password here, and the sign-in
+        // queued it.
+        //
+        // The account's status is not read here, unlike the sign-in: a
+        // disabled or deleted account has no active challenge, since
+        // disabling and deleting consume them in the store (the
+        // `disable_account` and `delete_account` contracts), so the lookup
+        // above already answered `Invalid` and no mark is read for it.
+        if let Some(stage) = &self.login_breach {
+            let key = BreachMarkKey {
+                realm_id: request.realm_id,
+                user_id: challenge.user_id,
+                revision: password_revision,
+            };
+            if stage.refuses(ProofStage::SecondFactor, key, now).await? {
+                return Err(AuthError::password_change_required());
+            }
         }
         let (verified_proof, method, recovery_used) = match request.proof {
             SecondFactorProof::Totp(code) => {
@@ -2865,17 +2898,84 @@ impl AuthService {
         else {
             return Ok(None);
         };
-        let recipient_email = stored.user.email.as_str().to_owned();
+        self.issue_password_reset(realm_id, &stored).await.map(Some)
+    }
+
+    /// A reset link for the account behind a pending second-factor sign-in
+    /// whose password was found breached after it was typed, for the host to
+    /// send instead of a session. The address is read from the account, so
+    /// the browser's sign-in state never holds it.
+    ///
+    /// `None`, issuing nothing, unless the challenge is active, the policy is
+    /// `require_change` and its password is marked compromised: this never
+    /// sends a reset link for any other reason. The link spends the same
+    /// per-address budget as any other reset request. The challenge is not
+    /// consumed; the reset closes it.
+    ///
+    /// # Errors
+    ///
+    /// `RATE_LIMITED` past the address's reset budget, and
+    /// `DEPENDENCY_UNAVAILABLE` when the marks cannot be read.
+    #[tracing::instrument(name = "sdk_auth.request_password_reset_for_challenge", skip_all)]
+    pub async fn request_password_reset_for_challenge(
+        &self,
+        realm_id: RealmId,
+        challenge_token: &SecretString,
+    ) -> Result<Option<ChallengeDispatch>, AuthError> {
+        let Some(stage) = &self.login_breach else {
+            return Ok(None);
+        };
+        if challenge_token.is_empty() {
+            return Ok(None);
+        }
+        let now = self.clock.now();
+        let MfaChallengeLookup::Active {
+            challenge,
+            password_revision,
+            ..
+        } = self
+            .store
+            .load_mfa_login_challenge(realm_id, digest_token_text(challenge_token), now)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let key = BreachMarkKey {
+            realm_id,
+            user_id: challenge.user_id,
+            revision: password_revision,
+        };
+        if !stage.refuses(ProofStage::SecondFactor, key, now).await? {
+            return Ok(None);
+        }
+        let Some(stored) = self
+            .store
+            .find_user_by_id(realm_id, challenge.user_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.throttle_delivery(realm_id, "reset", stored.user.email.normalized())
+            .await?;
+        self.issue_password_reset(realm_id, &stored).await.map(Some)
+    }
+
+    /// Issues a reset challenge to the account's stored address. The caller
+    /// spends the delivery budget first.
+    async fn issue_password_reset(
+        &self,
+        realm_id: RealmId,
+        stored: &crate::StoredUser,
+    ) -> Result<ChallengeDispatch, AuthError> {
         self.issue_challenge(
             realm_id,
             stored.user.id,
             ChallengeKind::PasswordReset,
             self.config.password_reset_ttl,
             AuthEventKind::PasswordResetRequested,
-            recipient_email,
+            stored.user.email.as_str().to_owned(),
         )
         .await
-        .map(Some)
     }
 
     /// Checks fresh owner proof and reads the account, its sessions and its
@@ -3158,12 +3258,16 @@ impl AuthService {
             subject: &subject,
             policy: self.config.login_attempts,
         }];
+        // The hash and its revision come from one read, as at the sign-in:
+        // the revision names the password the breach marks are about.
         let stored = self
             .store
-            .find_user_by_id(realm_id, validated.user.id)
+            .find_password_user_by_email(realm_id, validated.user.email.normalized())
             .await?
+            .filter(|stored| stored.stored.user.id == validated.user.id)
             .ok_or_else(AuthError::invalid_credentials)?;
-        let Some(password_hash) = stored.password_hash else {
+        let revision = stored.revision;
+        let Some(password_hash) = stored.stored.password_hash else {
             let checked = self.fake_verify_password(password).await;
             self.unless_hashing_busy(realm_id, &keys, now, checked)
                 .await?;
@@ -3178,7 +3282,64 @@ impl AuthService {
         }
         self.clear_attempts(validated.user.realm_id, &subject)
             .await?;
+        // A right password that is marked compromised proves nothing under
+        // `require_change`: whoever holds it and a live session could take
+        // the account by changing its password or its address. Only a reset
+        // replaces it. The refusal changes nothing: no session ends, no mail
+        // goes out, and the second factor that follows is not spent. Without
+        // a mark the password is queued for a lookup, as at the sign-in.
+        if let Some(stage) = &self.login_breach {
+            let key = BreachMarkKey {
+                realm_id,
+                user_id: validated.user.id,
+                revision,
+            };
+            if stage
+                .must_change(ProofStage::Reauth, key, password, now)
+                .await?
+            {
+                return Err(AuthError::password_change_required());
+            }
+        }
         Ok(password_hash)
+    }
+
+    /// Under `require_change`: refuses a session opened with the account's
+    /// password and a second factor once that password is marked
+    /// compromised. A session proves nothing more than the password it came
+    /// from.
+    async fn refuse_compromised_session(
+        &self,
+        validated: &AccessValidation,
+    ) -> Result<(), AuthError> {
+        let Some(stage) = &self.login_breach else {
+            return Ok(());
+        };
+        if stage.policy != crate::CompromisedPasswordPolicy::RequireChange {
+            return Ok(());
+        }
+        let realm_id = validated.user.realm_id;
+        let stored = self
+            .store
+            .find_password_user_by_email(realm_id, validated.user.email.normalized())
+            .await?
+            .filter(|stored| stored.stored.user.id == validated.user.id)
+            .ok_or_else(AuthError::invalid_credentials)?;
+        if stored.stored.password_hash.is_none() {
+            return Ok(());
+        }
+        let key = BreachMarkKey {
+            realm_id,
+            user_id: validated.user.id,
+            revision: stored.revision,
+        };
+        if stage
+            .refuses(ProofStage::Reauth, key, self.clock.now())
+            .await?
+        {
+            return Err(AuthError::password_change_required());
+        }
+        Ok(())
     }
 
     async fn verify_management_proof(
@@ -3364,7 +3525,7 @@ impl AuthService {
                         false,
                     ));
                 }
-                Ok(())
+                self.refuse_compromised_session(validated).await
             }
             crate::AuthenticatorManagementProof::RecentSignIn { second_factor } => {
                 let now = self.clock.now();
