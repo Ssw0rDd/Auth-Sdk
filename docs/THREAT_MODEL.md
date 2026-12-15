@@ -17,7 +17,7 @@ atualização em `MIGRATION-0.11.md` e a decisão na ADR 0023
   - Senha marcada como vazada não serve de prova. Toda operação que pede a
     senha atual de novo responde `403 password_change_required` quando a senha
     está certa e marcada:
-    - troca de senha;
+    - troca de senha, e definição de senha numa conta que já tem uma;
     - início e troca do TOTP, códigos de recuperação, desligar o MFA;
     - exclusão da conta, troca de e-mail, exportação dos dados;
     - passkeys, vínculo e desvínculo de provedor;

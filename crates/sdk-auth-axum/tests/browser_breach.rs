@@ -560,8 +560,9 @@ async fn a_marked_password_cannot_change_itself_from_the_browser() -> TestResult
     Ok(())
 }
 
-/// The MFA routes that take the password answer the same `403`: none ends
-/// the session, none sends a link.
+/// The MFA routes that take the password, and `/password/set` with a password
+/// proof on an account that has one, answer the same `403`: none ends the
+/// session, none sends a link.
 #[tokio::test]
 async fn management_routes_answer_password_change_required() -> TestResult {
     let marks = Arc::new(Fixed::default());
@@ -588,6 +589,18 @@ async fn management_routes_answer_password_change_required() -> TestResult {
         (
             "/mfa/disable",
             json!({ "password": PASSWORD, "method": "totp", "proof": code }),
+        ),
+        (
+            "/password/set",
+            json!({
+                "newPassword": NEW_PASSWORD,
+                "proof": {
+                    "kind": "password",
+                    "password": PASSWORD,
+                    "secondFactorMethod": "totp",
+                    "secondFactor": code,
+                },
+            }),
         ),
     ] {
         let refused = browser.post(&harness.app, route, &body).await?;
@@ -738,6 +751,10 @@ async fn a_refused_second_factor_whose_link_cannot_be_issued_sends_nothing() -> 
     let (logged, _logging) = capture(tracing::Level::WARN);
     let marks = Arc::new(Fixed::default());
     let harness = marked(&marks).await?;
+    // A mark from the start: no sign-in or proof below queues a lookup, so the
+    // kit's background worker reads no mark and cannot spend the read counted
+    // below, whatever the scheduler does.
+    marks.set(BreachMark::Clean);
     let mut owner = harness.signed_in(EMAIL).await?;
     let (secret, _) = enroll_totp(&harness, &mut owner, false).await?;
     let mut browser = challenged(&harness).await?;

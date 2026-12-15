@@ -12,6 +12,9 @@ novo responde `403 {"error":"password_change_required"}`
 (`PASSWORD_CHANGE_REQUIRED` no core) quando a senha está certa e marcada:
 
 - troca de senha (`change_password`);
+- definição de senha (`set_password`) numa conta que já tem senha, com a prova
+  `Password` ou `CurrentMfaSession`: a prova é conferida antes e recusa com
+  `403`, sem chegar ao conflito de conta com senha;
 - início e troca do TOTP, geração de novos códigos de recuperação e
   desligamento do MFA;
 - pedido de exclusão da conta, troca de e-mail e exportação dos dados;
@@ -22,11 +25,13 @@ novo responde `403 {"error":"password_change_required"}`
 
 Nas rotas do navegador, isso vale para `/password/change`,
 `/mfa/totp/enrollment/start`, `/mfa/totp/replacement/start`,
-`/mfa/recovery-codes/regenerate` e `/mfa/disable`.
+`/mfa/recovery-codes/regenerate`, `/mfa/disable` e `/password/set` (este
+quando a conta já tem senha e a prova é `password` ou `current_mfa_session`).
 
 - Uma sessão recente de senha mais segundo fator, usada no lugar da senha
-  (`AuthenticatorManagementProof::CurrentMfaSession`, ou `current_mfa_session`
-  no corpo da rota), é recusada do mesmo jeito quando a senha dela está
+  (`AuthenticatorManagementProof::CurrentMfaSession` no core, ou
+  `{"kind":"current_mfa_session"}` na prova do `/password/set` do
+  `sdk-auth-axum`), é recusada do mesmo jeito quando a senha dela está
   marcada. A sessão recente de passkey não muda.
 - O `403` sai antes do segundo fator: o código TOTP ou de recuperação não é
   gasto.

@@ -14,7 +14,8 @@ line when they close a gap; each one below has upgrade steps in
 
 - Rust, under `SDK_AUTH_COMPROMISED_PASSWORD=require_change` (the default): a
   password marked breached is refused wherever the current password is asked
-  for again (changing the password, starting or replacing TOTP, regenerating
+  for again (changing the password, setting one on an account that already has
+  one, starting or replacing TOTP, regenerating
   recovery codes, turning MFA off, deleting the account, changing its address,
   exporting its data, adding or removing a passkey, linking or unlinking a
   provider, and the step-up of every IAM operation) with

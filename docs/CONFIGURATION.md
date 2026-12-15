@@ -270,7 +270,10 @@ recovery codes, turning MFA off, deleting the account, changing its address,
 exporting its data, adding or removing a passkey, linking or unlinking a
 provider, and the step-up of every IAM operation. In the browser routes that is
 `/password/change`, `/mfa/totp/enrollment/start`, `/mfa/totp/replacement/start`,
-`/mfa/recovery-codes/regenerate` and `/mfa/disable`. They answer
+`/mfa/recovery-codes/regenerate` and `/mfa/disable`, plus `/password/set` on an
+account that already has a password, with a `password` or
+`current_mfa_session` proof (the proof is checked before the
+"already has a password" conflict). They answer
 `403 {"error":"password_change_required"}` (`PASSWORD_CHANGE_REQUIRED` in the
 core) before the second factor is checked, so a TOTP code or a recovery code is
 not spent. Where a recent sign-in with that password and a second factor stands

@@ -335,7 +335,7 @@ paths:
         '204': { description: Password set. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
