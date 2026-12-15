@@ -775,3 +775,23 @@ Três cuidados, todos aprendidos nesta rodada:
 ### Rodada semanal (T128)
 
 `.github/workflows/mutants.yml` roda o cargo-mutants 27.1.0 aos domingos (e por `workflow_dispatch`), nunca em pull request, em três jobs: `sdk-auth-validation`, `sdk-auth-crypto` e `sdk-auth-core` (este com `--test-package sdk-auth-testing`), sempre com `--timeout 300` e o target padrão, e só nas funções de segurança do filtro `--re` de cada job. `scripts/mutants-gate.mjs` lê o `outcomes.json` e falha o job quando pegos / (pegos + perdidos + timeout) fica abaixo de 80%; mutantes que não compilam ficam fora da conta. O `mutants.out/` de cada job (com o `outcomes.json`) sobe como artefato `mutants-<crate>`, mesmo com falha. O workflow nunca rodou no GitHub Actions: foi validado só por actionlint e pelo gate sobre um `outcomes.json` real.
+
+## Advisórias de dependências: o que é checado onde
+
+Uma advisória nova pode sair em qualquer dia, sem mudança no repositório.
+`deny.toml` é a única lista de exceções (RISK-001, RISK-003): `cargo deny`, o
+`cargo audit` do lock e o `cargo audit bin` leem a mesma lista.
+
+| Quando | Onde | O que verifica |
+|---|---|---|
+| Todo push e PR | `ci.yml`, job `security` | `cargo deny check`: advisórias, crates retiradas (yanked), licenças e fontes |
+| Todo push e PR | `ci.yml`, job `server-image` | `cargo audit bin` no binário que a imagem leva (a lista que o cargo-auditable embute), Trivy na imagem e SBOM do Syft |
+| Todo dia, 04:11 UTC | `advisories.yml` | `cargo deny check`, `cargo audit` no `Cargo.lock` e `npm audit`, contra bancos novos. Se falhar, abre (ou comenta em) uma issue com o rótulo `advisory` |
+| Toda segunda | `scheduled-security.yml` | `cargo deny check`, `npm audit`, fuzzing longo e SBOMs |
+| Na release | `release.yml` | binários nativos feitos com cargo-auditable (a lista vai dentro do `.node`) e `SHA256SUMS` de cada artefato |
+
+Quando uma checagem falha: atualizar o lock (`cargo update -p <crate>`
+costuma bastar) ou, só para uma exceção revisada, acrescentar o ID em
+`deny.toml` com o raciocínio e a data de revisão. Localmente:
+`cargo deny check`, `cargo audit --deny warnings` e
+`scripts/ci/audit-bin.sh <binário>` (precisa de cargo-audit 0.23.0).

@@ -1,0 +1,50 @@
+# The dev container, layered on ../docker-compose.test.yml (PostgreSQL and
+# Redis with the same digests, throwaway credentials and settings as the test
+# services). Needs Docker Compose 2.24 or later (`!override`). Paths here are
+# relative to the repository root: Compose resolves them against the directory
+# of the first file, ../docker-compose.test.yml.
+#
+# The dev container joins PostgreSQL's network namespace, and Redis does too,
+# so both answer on 127.0.0.1 inside it. The SDK accepts plaintext database
+# connections only to loopback, which is why they are not reached by service
+# name. The host ports stay 5433 (PostgreSQL) and 6380 (Redis), as in
+# scripts/test-services.sh; set SDK_AUTH_DEV_POSTGRES_PORT and
+# SDK_AUTH_DEV_REDIS_PORT when those are taken, for example by the test
+# services started from a terminal.
+services:
+  postgres:
+    ports: !override
+      - "127.0.0.1:${SDK_AUTH_DEV_POSTGRES_PORT:-5433}:5432"
+      - "127.0.0.1:${SDK_AUTH_DEV_REDIS_PORT:-6380}:6379"
+
+  redis:
+    network_mode: "service:postgres"
+    ports: !reset []
+
+  dev:
+    build:
+      context: .devcontainer
+      dockerfile: Dockerfile
+    image: sdk-auth-devcontainer:local
+    network_mode: "service:postgres"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["sleep", "infinity"]
+    init: true
+    volumes:
+      - .:/workspaces/sdk-auth:cached
+      - cargo-home:/home/dev/.cargo
+      - cargo-target:/home/dev/target
+    environment:
+      # TEST ONLY: the throwaway credentials of docker-compose.test.yml, on the
+      # loopback of the shared network namespace. Never use them elsewhere.
+      SDK_AUTH_TEST_POSTGRES_URL: postgres://sdk_auth:sdk_auth_test@127.0.0.1:5432/sdk_auth
+      SDK_AUTH_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      SDK_AUTH_REQUIRE_SERVICES: "1"
+
+volumes:
+  cargo-home:
+  cargo-target:
