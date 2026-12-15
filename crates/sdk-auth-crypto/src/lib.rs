@@ -1,4 +1,5 @@
 //! Cryptographic primitives with opinionated safe defaults.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod executor;
 #[cfg(feature = "tokio")]
@@ -648,6 +649,73 @@ impl Default for Argon2Settings {
     }
 }
 
+/// The Argon2id configurations the OWASP Password Storage Cheat Sheet lists as
+/// equivalent: minimum memory in KiB and minimum iterations, from the cheapest
+/// in CPU to the cheapest in memory. The first three are the ones the OWASP
+/// ASVS 5.0 appendix C approves; the last two are not in that appendix.
+const ARGON2_EQUIVALENCE: [(u32, u32); 5] = [
+    (47_104, 1),
+    (19_456, 2),
+    (12_288, 3),
+    (9_216, 4),
+    (7_168, 5),
+];
+/// Ceilings against a typing mistake (a byte count for KiB) and self-inflicted
+/// denial of service: 1 GiB, ten passes, eight lanes.
+const ARGON2_MAX_MEMORY_KIB: u32 = 1_048_576;
+const ARGON2_MAX_ITERATIONS: u32 = 10;
+const ARGON2_MAX_PARALLELISM: u32 = 8;
+
+/// Ceilings on the cost a *stored* hash may declare, read before it is verified.
+/// Far above what [`Argon2Settings::validate`] accepts, because deployments from
+/// before the table could hold t above 10; they only stop a tampered hash from
+/// allocating terabytes or looping for hours at login.
+const STORED_MAX_MEMORY_KIB: u32 = 4 * 1_048_576;
+const STORED_MAX_ITERATIONS: u32 = 64;
+const STORED_MAX_PARALLELISM: u32 = 64;
+
+impl Argon2Settings {
+    /// Checks the parameters against the OWASP equivalence table.
+    ///
+    /// Accepted when some row has `memory_kib` and `iterations` at least as large
+    /// as its pair, `parallelism` is between 1 and 8, memory is at most 1 GiB and
+    /// iterations at most 10. The degree of parallelism does not count toward the
+    /// floor. There is no clamp and no fallback to the default.
+    ///
+    /// # Errors
+    ///
+    /// `Misconfigured` when the parameters are below the table or above a ceiling.
+    pub fn validate(&self) -> Result<(), AuthError> {
+        let on_table = ARGON2_EQUIVALENCE
+            .iter()
+            .any(|&(memory, passes)| self.memory_kib >= memory && self.iterations >= passes);
+        if !on_table
+            || self.memory_kib > ARGON2_MAX_MEMORY_KIB
+            || self.iterations > ARGON2_MAX_ITERATIONS
+            || self.parallelism == 0
+            || self.parallelism > ARGON2_MAX_PARALLELISM
+        {
+            return Err(AuthError::new(
+                sdk_auth_error::ErrorCode::Misconfigured,
+                "argon2id parameters are outside the OWASP equivalence table",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the parameters also meet one of the three configurations of the
+    /// OWASP ASVS 5.0 appendix C (requirement 11.4.2). The two cheapest-in-memory
+    /// rows of the equivalence table do not, and a host that runs them should say so.
+    #[must_use]
+    pub fn meets_asvs_appendix_c(&self) -> bool {
+        ARGON2_EQUIVALENCE
+            .iter()
+            .take(3)
+            .any(|&(memory, passes)| self.memory_kib >= memory && self.iterations >= passes)
+    }
+}
+
 /// Argon2id password engine with a precomputed dummy credential.
 pub struct Argon2PasswordEngine {
     settings: Argon2Settings,
@@ -660,15 +728,10 @@ impl Argon2PasswordEngine {
         Self::new(Argon2Settings::default())
     }
 
-    /// Creates an engine after enforcing minimum safe parameters.
+    /// Creates an engine after checking the parameters with
+    /// [`Argon2Settings::validate`].
     pub fn new(settings: Argon2Settings) -> Result<Self, AuthError> {
-        if settings.memory_kib < 19_456 || settings.iterations < 2 || settings.parallelism == 0 {
-            return Err(AuthError::new(
-                sdk_auth_error::ErrorCode::Misconfigured,
-                "argon2id parameters are below the supported security floor",
-                false,
-            ));
-        }
+        settings.validate()?;
         let mut engine = Self {
             settings,
             dummy_hash: String::new(),
@@ -705,6 +768,29 @@ impl PasswordEngine for Argon2PasswordEngine {
 
     fn verify(&self, password: &SecretString, encoded: &str) -> Result<bool, AuthError> {
         let parsed = PasswordHash::new(encoded).map_err(|_| AuthError::crypto_failure())?;
+        let beyond = |name: &str, ceiling: u32| {
+            parsed
+                .params
+                .get_decimal(name)
+                .is_some_and(|stored| stored > ceiling)
+        };
+        if beyond("m", STORED_MAX_MEMORY_KIB)
+            || beyond("t", STORED_MAX_ITERATIONS)
+            || beyond("p", STORED_MAX_PARALLELISM)
+            || Params::try_from(&parsed).is_err()
+        {
+            // A tampered or corrupt record (a cost beyond the ceiling, or one Argon2
+            // itself refuses: t or p of zero, m below 8p, a number past u32): answer
+            // as for a wrong password, on the same time path as an unknown account
+            // (a verify against the dummy).
+            tracing::warn!(
+                "a stored password hash declares an Argon2 cost Argon2 will not run; treated as a wrong password"
+            );
+            if !std::ptr::eq(encoded, self.dummy_hash.as_str()) {
+                let _verified = self.verify(password, &self.dummy_hash)?;
+            }
+            return Ok(false);
+        }
         Ok(self
             .argon2()?
             .verify_password(password.expose_secret().as_bytes(), &parsed)
@@ -1022,6 +1108,53 @@ mod tests {
         })?;
         assert!(stronger.needs_rehash(&encoded));
 
+        Ok(())
+    }
+
+    /// A stored hash may declare any cost up to a ceiling far above the table, but
+    /// not beyond it: a tampered record must not hang or exhaust the login.
+    #[test]
+    fn a_stored_hash_beyond_the_ceiling_is_a_wrong_password() -> Result<(), AuthError> {
+        let engine = Argon2PasswordEngine::recommended()?;
+        let password = SecretString::new("a sufficiently long password");
+        let encoded = engine.hash(&password)?;
+        assert!(engine.verify(&password, &encoded)?);
+        for (from, to) in [
+            ("t=2", "t=4294967295"),
+            ("t=2", "t=65"),
+            ("m=19456", "m=4294967295"),
+            ("m=19456", "m=4194305"),
+            ("p=1", "p=65"),
+            ("p=1", "p=536870912"),
+            // What Argon2 itself will not run: zero passes or lanes, memory
+            // below 8 per lane, a number past u32.
+            ("t=2", "t=0"),
+            ("p=1", "p=0"),
+            ("m=19456", "m=7"),
+            ("m=19456", "m=99999999999"),
+        ] {
+            let tampered = encoded.replacen(from, to, 1);
+            assert_ne!(tampered, encoded, "{to}");
+            assert!(!engine.verify(&password, &tampered)?, "{to}");
+        }
+        // The ceilings themselves still verify (`>` and not `>=`): t=64 and p=64
+        // are cheap enough to run at the table's smallest memory. Memory at the
+        // ceiling (4 GiB) is not, so its edge is not run here.
+        for (memory_kib, iterations, parallelism) in [(7_168, 64, 1), (7_168, 5, 64)] {
+            let params = Params::new(memory_kib, iterations, parallelism, None)
+                .map_err(|_| AuthError::crypto_failure())?;
+            let hash = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password(
+                    password.expose_secret().as_bytes(),
+                    &SaltString::generate(&mut OsRng),
+                )
+                .map_err(|_| AuthError::crypto_failure())?
+                .to_string();
+            assert!(
+                engine.verify(&password, &hash)?,
+                "m={memory_kib} t={iterations} p={parallelism}"
+            );
+        }
         Ok(())
     }
 

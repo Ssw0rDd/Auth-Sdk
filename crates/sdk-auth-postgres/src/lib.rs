@@ -2,6 +2,7 @@
 //!
 //! Schema migration is always explicit. [`PostgresAuthStore::connect`] refuses
 //! missing, incompatible, or partially imported schemas.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod clock_probe;
 mod config;

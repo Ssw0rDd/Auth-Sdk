@@ -1639,6 +1639,187 @@ pub trait ChallengeStore: Send + Sync {
         now: DateTime<Utc>,
         event: AuthEvent,
     ) -> Result<OneTimeOutcome, AuthError>;
+    /// Reads, without consuming it, the user a live password-reset token
+    /// belongs to: `None` when the token is unknown, used or expired at
+    /// `now`.
+    ///
+    /// The core checks the new password against that account's email before
+    /// [`Self::reset_password`], so a refused password leaves the token
+    /// usable. It authorizes nothing: the reset validates the token again.
+    async fn find_password_reset_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError>;
+}
+
+/// The refusal of [`AuditStore::append_audit`]'s default: a store that
+/// writes audit records only inside the request that caused them.
+const APPEND_AUDIT_UNSUPPORTED: &str = "the store does not append audit records on their own";
+
+pub(crate) const fn append_audit_unsupported() -> AuthError {
+    AuthError::new(
+        sdk_auth_error::ErrorCode::Misconfigured,
+        APPEND_AUDIT_UNSUPPORTED,
+        false,
+    )
+}
+
+/// Whether `error` is [`AuditStore::append_audit`]'s default refusal.
+pub(crate) fn is_append_audit_unsupported(error: &AuthError) -> bool {
+    *error == append_audit_unsupported()
+}
+
+/// Why a breach source gave no answer. The SDK logs the reason with the
+/// outage warning; it names no host, URL or underlying error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BreachUnavailable {
+    /// The source's name did not resolve.
+    Dns,
+    /// The name resolved to an address the SDK refuses to reach.
+    AddressRefused,
+    /// No connection, or one that broke before the answer ended.
+    Connect,
+    /// An answer whose status was not `200`.
+    Status,
+    /// An answer out of shape: too large, empty or with a malformed line.
+    Shape,
+    /// No answer within the lookup's time.
+    Timeout,
+}
+
+impl BreachUnavailable {
+    /// `dns`, `address_refused`, `connect`, `status`, `shape` or `timeout`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::AddressRefused => "address_refused",
+            Self::Connect => "connect",
+            Self::Status => "status",
+            Self::Shape => "shape",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+/// Looks a new password up in a corpus of breached passwords.
+///
+/// It receives the SHA-1 of the password exactly as received, never the
+/// password. The core calls it after every local rule passed and before the
+/// password reaches the hashing queue, on sign-up, set, change and reset.
+#[async_trait]
+pub trait PasswordBreachChecker: Send + Sync {
+    /// Whether the corpus reports the password whose SHA-1 is `sha1`.
+    async fn check(&self, sha1: &zeroize::Zeroizing<[u8; 20]>) -> Result<bool, BreachUnavailable>;
+
+    /// The host the lookups go to, for the startup log: a host name or
+    /// address, never a URL with a path or credentials. `None` for a source
+    /// that is not a remote host.
+    fn source_host(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// What a password mutation does when the breach source cannot answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BreachCheckMode {
+    /// Accept the password. The outage is logged once per window and
+    /// counted.
+    #[default]
+    Api,
+    /// Refuse with the retryable `DEPENDENCY_UNAVAILABLE`.
+    Strict,
+}
+
+impl BreachCheckMode {
+    /// `api` or `strict`, as `SDK_AUTH_BREACH_CHECK` names it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Strict => "strict",
+        }
+    }
+}
+
+/// Breach lookups one process runs at once. Past it the source is not asked:
+/// [`BreachCheckMode::Api`] accepts the password as during an outage, and
+/// [`BreachCheckMode::Strict`] refuses the request as busy (`POOL_EXHAUSTED`,
+/// retryable). Either way the answer reaches everyone who asks while the
+/// places are taken, not only whoever took them: `api` lets their breached
+/// passwords through unchecked, and `strict` refuses them all. So no network
+/// or account may take more than [`BREACH_LOOKUPS_PER_HOLDER`] of them.
+pub const BREACH_LOOKUPS_IN_FLIGHT: usize = 32;
+
+/// Breach lookups one holder runs at once, out of
+/// [`BREACH_LOOKUPS_IN_FLIGHT`]. The holder is the request's network
+/// fingerprint on sign-up and reset, and the account on change and set. Past
+/// it that holder's request is `RATE_LIMITED`, in either mode, and the source
+/// is not asked. A sign-up or reset without a network fingerprint has only
+/// the shared ceiling.
+pub const BREACH_LOOKUPS_PER_HOLDER: usize = 4;
+
+/// Breach lookups since the service was built, by outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BreachCheckCounts {
+    /// The source answered and the password is not in it.
+    pub clean: u64,
+    /// The source reports the password.
+    pub breached: u64,
+    /// The source could not answer.
+    pub unavailable: u64,
+    /// Not looked up: [`BREACH_LOOKUPS_IN_FLIGHT`] were already running. A
+    /// holder past [`BREACH_LOOKUPS_PER_HOLDER`] is rate limited instead, and
+    /// not counted here.
+    pub busy: u64,
+}
+
+/// What a breach lookup said about an account's password after a correct
+/// sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreachMark {
+    /// The source does not report the password.
+    Clean,
+    /// The source reports the password: it must be replaced.
+    Compromised,
+}
+
+/// The password a [`BreachMark`] is about: one account's password at one
+/// revision. A new password (set, change, reset) has a new revision, so its
+/// marks start empty; a rehash keeps the revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BreachMarkKey {
+    /// Realm of the account.
+    pub realm_id: RealmId,
+    /// The account.
+    pub user_id: UserId,
+    /// [`StoredPasswordUser::revision`] of the password that was looked up.
+    pub revision: u64,
+}
+
+/// Where the login stage keeps what it learned about each password, so a
+/// password is looked up once per revision and recheck period, not at every
+/// sign-in. Never holds a password or a hash.
+#[async_trait]
+pub trait BreachMarks: Send + Sync {
+    /// The mark of `key`, if one is kept and has not expired at `now`.
+    async fn get(
+        &self,
+        key: BreachMarkKey,
+        now: DateTime<Utc>,
+    ) -> Result<Option<BreachMark>, AuthError>;
+
+    /// Keeps `mark` for `key` until `now + ttl`.
+    async fn put(
+        &self,
+        key: BreachMarkKey,
+        mark: BreachMark,
+        now: DateTime<Utc>,
+        ttl: Duration,
+    ) -> Result<(), AuthError>;
 }
 
 /// Authentication attempt throttling operations.
@@ -1807,6 +1988,16 @@ pub trait AuditStore: Send + Sync {
         _limit: u32,
     ) -> Result<Vec<AuditRecord>, AuthError> {
         Err(AuthError::storage_unavailable())
+    }
+
+    /// Writes one record and, for a [published](AuditRecord::published) one,
+    /// its outbox event, in one transaction of its own. For what the SDK
+    /// learns after the request that caused it, such as a breached password
+    /// found after a sign-in. A store without it refuses with
+    /// `MISCONFIGURED`, and the SDK only logs, once per process, that such
+    /// findings go unrecorded.
+    async fn append_audit(&self, _audit: AuditRecord) -> Result<(), AuthError> {
+        Err(append_audit_unsupported())
     }
 }
 

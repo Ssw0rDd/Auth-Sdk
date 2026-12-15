@@ -8,6 +8,7 @@ export default defineConfig({
         node: 'src/node.ts',
         stores: 'src/stores.ts',
         adapters: 'src/adapters.ts',
+        env: 'src/env.ts',
       },
       formats: ['es'],
     },

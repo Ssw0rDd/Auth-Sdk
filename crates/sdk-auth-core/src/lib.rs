@@ -2,8 +2,10 @@
 //!
 //! Hosts provide storage and cryptographic adapters. The core owns validation,
 //! state transitions, token rotation, realm isolation, and security events.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod blocking;
+mod breach;
 mod config;
 mod export;
 mod facades;
@@ -15,9 +17,17 @@ mod model;
 mod ports;
 mod sdk;
 mod service;
+mod signals;
 mod webauthn;
 
-pub use config::{AuthConfig, EmailOtpMode, LoginAttemptPolicy};
+pub use breach::{
+    BreachMetrics, COMPROMISED_MARK_DAYS, CompromisedPasswordPolicy, LOGIN_BREACH_QUEUE,
+    LoginBreachCheck, LoginBreachWorker, MEMORY_BREACH_MARKS, MemoryBreachMarks, REVOKE_ATTEMPTS,
+    RevokePause,
+};
+pub use config::{
+    AuthConfig, EmailOtpMode, LoginAttemptPolicy, SessionOverrides, SessionPreset, SessionTimes,
+};
 pub use export::{
     AccountDataExport, EXPORT_AUDIT_LIMIT, ExportedAccount, ExportedAuditRecord, ExportedDevice,
     ExportedIdentity, ExportedPasskey, ExportedSession,
@@ -56,19 +66,22 @@ pub use model::{
     ResetPasswordRequest, RevokeTrustedDeviceRequest, ScheduledAccountDeletion, SecondFactorMethod,
     SecondFactorProof, SetPasswordRequest, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
 };
+pub use ports::BREACH_LOOKUPS_IN_FLIGHT;
+pub use ports::BREACH_LOOKUPS_PER_HOLDER;
 pub use ports::{
     AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuditStore, AuthFlowMutation,
-    AuthFlowStore, AuthStore, ChallengeStore, ChangePassword, ClaimEventsRequest, ClaimedEvent,
-    Clock, CompleteEmailChange, CompleteEmailOtp, CompleteMfaLogin, CreateSession,
+    AuthFlowStore, AuthStore, BreachCheckCounts, BreachCheckMode, BreachMark, BreachMarkKey,
+    BreachMarks, BreachUnavailable, ChallengeStore, ChangePassword, ClaimEventsRequest,
+    ClaimedEvent, Clock, CompleteEmailChange, CompleteEmailOtp, CompleteMfaLogin, CreateSession,
     CreateTrustedDevice, CreateUser, DeleteAccount, DisableAccount, EmailChangeChallenge,
     EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore,
     EnableAccount, EventStore, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
     FlowBoundPasswordLogin, FlowReceiptGrant, FlowReceiptOperation, IdentityStore,
     LeasedEventStore, MAX_CLOCK_SKEW, MfaChallengeLookup, MfaCompletionOutcome,
     MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge,
-    OneTimeOutcome, PasswordLoginCommit, PasswordLoginGrant, PasswordLoginGuard,
-    PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
-    RehashPassword, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
+    OneTimeOutcome, PasswordBreachChecker, PasswordLoginCommit, PasswordLoginGrant,
+    PasswordLoginGuard, PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore,
+    RefreshRotation, RehashPassword, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
     SetInitialPassword, StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge,
     StoredPasswordUser, StoredTotpFactor, StoredUser, SystemClock, TrustedLoginOutcome,
     UnitOfWorkCapabilities, UnitOfWorkStore, VerifiedManagementProof, VerifiedMfaProof,
@@ -77,6 +90,10 @@ pub use ports::{
 pub use sdk::{SdkAuth, SdkAuthBuilder, SdkStore};
 pub use sdk_auth_crypto::{BlockingExecutor, BlockingFuture, BlockingJob};
 pub use service::{AuthService, AuthServiceBuilder};
+pub use signals::{
+    AtomicSecurityCounters, LoginFailureMethod, LoginFailureReason, NoSecuritySignals,
+    RateLimitScope, SecondFactorKind, SecurityCounter, SecuritySignal, SecuritySignals,
+};
 pub use webauthn::{
     AuthenticatorManagementProof, BeginPasskeyLoginRequest, BeginPasskeyRegistrationRequest,
     CompletePasskeyAuthentication, CompletePasskeyRegistration, FinishPasskeyLoginRequest,

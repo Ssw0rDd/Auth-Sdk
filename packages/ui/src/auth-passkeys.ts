@@ -2,6 +2,10 @@ import { LitElement, css, html, nothing, type PropertyValues, type TemplateResul
 
 import type { UnlinkProof } from './auth-identities.js'
 import { LocaleController, formatDate, msg } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** One passkey as the BFF exposes it. The credential itself never leaves the authenticator. */
 export interface PasskeyView {
@@ -143,9 +147,9 @@ export class SdkAuthPasskeys extends LitElement {
     if (this.proofMode === 'session') {
       return html`<p class="status">${msg('common.sessionProof')}</p>`
     }
-    return html`<div class="field">
-        <label for="password">${msg('common.currentPassword')}</label>
-        <input
+    return html`<div class="field" part="field">
+        <label part="label" for="password">${msg('common.currentPassword')}</label>
+        <input part="input"
           id="password"
           name="password"
           type="password"
@@ -156,14 +160,14 @@ export class SdkAuthPasskeys extends LitElement {
         />
       </div>
       ${this.requireSecondFactor
-        ? html`<div class="field">
-            <label for="secondFactor">${msg('common.secondFactor.label')}</label>
+        ? html`<div class="field" part="field">
+            <label part="label" for="secondFactor">${msg('common.secondFactor.label')}</label>
             <div class="second-factor">
-              <select name="secondFactorMethod" aria-label=${msg('common.secondFactor.type')} ?disabled=${this.busy}>
+              <select part="input" name="secondFactorMethod" aria-label=${msg('common.secondFactor.type')} ?disabled=${this.busy}>
                 <option value="totp">${msg('common.secondFactor.totp')}</option>
                 <option value="recovery_code">${msg('common.secondFactor.recoveryCode')}</option>
               </select>
-              <input
+              <input part="input"
                 id="secondFactor"
                 name="secondFactor"
                 type="text"
@@ -188,13 +192,13 @@ export class SdkAuthPasskeys extends LitElement {
         : pending.kind === 'revoke'
           ? msg('passkeys.remove.label', { label })
           : msg('passkeys.rename.label', { label })
-    return html`<form @submit=${this.submit} novalidate aria-labelledby="passkey-form-heading">
+    return html`<form part="form" @submit=${this.submit} novalidate aria-labelledby="passkey-form-heading">
       <h3 id="passkey-form-heading">${title}</h3>
       ${pending.kind === 'revoke'
         ? nothing
-        : html`<div class="field">
-            <label for="label">${msg('passkeys.name')}</label>
-            <input
+        : html`<div class="field" part="field">
+            <label part="label" for="label">${msg('passkeys.name')}</label>
+            <input part="input"
               id="label"
               name="label"
               type="text"
@@ -207,9 +211,9 @@ export class SdkAuthPasskeys extends LitElement {
           </div>`}
       ${pending.kind === 'rename' ? nothing : this.renderProofFields()}
       ${this.error
-        ? html`<p id="passkeys-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+        ? html`<p id="passkeys-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
         : html`<p class="status" aria-live="polite">${this.busy ? msg('common.processing') : ''}</p>`}
-      <button class="submit" type="submit" ?disabled=${this.busy}>
+      <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}>
         <span>
           ${pending.kind === 'register'
             ? msg(this.busy ? 'passkeys.register.busy' : 'passkeys.register.submit')
@@ -224,10 +228,10 @@ export class SdkAuthPasskeys extends LitElement {
   protected render(): TemplateResult {
     const full = this.passkeys.length >= this.maxPasskeys
     return html`
-      <section class="passkeys" aria-busy=${String(this.busy)} aria-labelledby="passkeys-heading">
+      <section class="passkeys" part="container" aria-busy=${String(this.busy)} aria-labelledby="passkeys-heading">
         <div class="edge" aria-hidden="true"></div>
         <header><span class="index">${msg('passkeys.index')}</span></header>
-        <h2 id="passkeys-heading">${this.heading}</h2>
+        <h2 part="heading" id="passkeys-heading">${this.heading}</h2>
         <p class="lede">${msg('passkeys.lede')}</p>
         ${this.passkeys.length === 0
           ? html`<p class="empty">${msg('passkeys.empty')}</p>`
@@ -245,7 +249,7 @@ export class SdkAuthPasskeys extends LitElement {
                     })}</span>
                   </div>
                   <div class="actions">
-                    <button
+                    <button part="button-secondary"
                       type="button"
                       class="action"
                       aria-label=${msg('passkeys.rename.label', { label: passkey.label })}
@@ -254,7 +258,7 @@ export class SdkAuthPasskeys extends LitElement {
                     >
                       ${msg('passkeys.rename')}
                     </button>
-                    <button
+                    <button part="button-secondary"
                       type="button"
                       class="action danger"
                       aria-label=${msg('passkeys.remove.label', { label: passkey.label })}
@@ -267,7 +271,7 @@ export class SdkAuthPasskeys extends LitElement {
                 </li>`,
               )}
             </ul>`}
-        <button
+        <button part="button-secondary"
           type="button"
           class="add"
           aria-pressed=${String(this.pending?.kind === 'register')}
@@ -280,28 +284,19 @@ export class SdkAuthPasskeys extends LitElement {
         </button>
         ${this.renderForm()}
         ${!this.pending && this.error
-          ? html`<p id="passkeys-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+          ? html`<p id="passkeys-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
           : nothing}
       </section>
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       --_ease: var(--ska-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -436,7 +431,7 @@ export class SdkAuthPasskeys extends LitElement {
     .submit {
       min-height: 2.75rem;
       padding: 0 1rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: transparent;
       color: var(--_bone);
@@ -462,7 +457,7 @@ export class SdkAuthPasskeys extends LitElement {
       width: 100%;
       margin-top: 0.75rem;
       background: linear-gradient(135deg, var(--_flare), var(--_ember));
-      color: #140406;
+      color: var(--_on-ember);
       font-weight: 700;
     }
 
@@ -492,7 +487,7 @@ export class SdkAuthPasskeys extends LitElement {
     select {
       min-height: 2.75rem;
       padding: 0 0.85rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: var(--_void);
       color: var(--_bone);
@@ -561,7 +556,7 @@ export class SdkAuthPasskeys extends LitElement {
         transition: none !important;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-passkeys')) {

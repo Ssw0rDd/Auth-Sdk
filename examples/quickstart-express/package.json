@@ -1,0 +1,12 @@
+{
+  "name": "quickstart-express",
+  "private": true,
+  "type": "module",
+  "description": "A sign-up, sign-in and sign-out page on Express in three files.",
+  "scripts": {
+    "start": "node --env-file=.env server.mjs"
+  },
+  "dependencies": {
+    "express": "5.2.1"
+  }
+}

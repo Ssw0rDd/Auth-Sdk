@@ -8,6 +8,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
+use sdk_auth::PasswordRejectedReason;
 use serde::Serialize;
 
 const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
@@ -79,6 +80,28 @@ pub fn problem(status: StatusCode, code: &'static str) -> Response {
     json(status, &Problem { error: code })
 }
 
+#[derive(Serialize)]
+struct PasswordRejected {
+    error: &'static str,
+    reason: PasswordRejectedReason,
+}
+
+/// `400 {"error":"password_rejected","reason":...}`, byte for byte the
+/// TypeScript BFF's. Only the closed reason leaves. For one release a
+/// compromised password keeps the `password_compromised` code, with the
+/// reason added.
+pub(crate) fn password_rejected(reason: PasswordRejectedReason) -> Response {
+    let error = match reason {
+        PasswordRejectedReason::Compromised => "password_compromised",
+        PasswordRejectedReason::TooShort
+        | PasswordRejectedReason::TooLong
+        | PasswordRejectedReason::Pattern
+        | PasswordRejectedReason::TooCommon
+        | PasswordRejectedReason::Context => "password_rejected",
+    };
+    json(StatusCode::BAD_REQUEST, &PasswordRejected { error, reason })
+}
+
 /// `429 rate_limited` with `Retry-After`.
 pub(crate) fn rate_limited(retry_after_seconds: u64) -> Response {
     let mut response = problem(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
@@ -100,6 +123,17 @@ pub(crate) fn busy() -> Response {
     response
 }
 
+/// `503 temporarily_unavailable` with `Retry-After: 5`, for a new password
+/// the breach source could not look up while the check is `strict`. The
+/// TypeScript BFF sends the same answer.
+pub(crate) fn breach_unavailable() -> Response {
+    let mut response = problem(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    response
+}
+
 /// `405 method_not_allowed` with `Allow`.
 pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
     let mut response = problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
@@ -107,4 +141,35 @@ pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
         .headers_mut()
         .insert(ALLOW, HeaderValue::from_static(allow));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_password_refusal_is_the_bff_body_byte_for_byte() -> Result<(), axum::Error> {
+        for reason in PasswordRejectedReason::ALL {
+            let response = password_rejected(reason);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response.headers().get(CONTENT_TYPE),
+                Some(&HeaderValue::from_static("application/json; charset=utf-8"))
+            );
+            let body = response.into_body().collect().await?.to_bytes();
+            // `JSON.stringify({ error, reason })` in `packages/bff/src/core.ts`.
+            let error = if reason == PasswordRejectedReason::Compromised {
+                "password_compromised"
+            } else {
+                "password_rejected"
+            };
+            assert_eq!(
+                body.as_ref(),
+                format!(r#"{{"error":"{error}","reason":"{reason}"}}"#).as_bytes()
+            );
+        }
+        Ok(())
+    }
 }

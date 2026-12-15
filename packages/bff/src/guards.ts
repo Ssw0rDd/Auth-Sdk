@@ -168,6 +168,67 @@ export function hibpBreachChecker(options: HibpOptions = {}): PasswordBreachChec
   }
 }
 
+/**
+ * What one process lets the breach source see, so the BFF is no open proxy to
+ * it. Per network and hour: 20 lookups (any result, counted when they start)
+ * and 5 refusals as breached. In flight: 4 per network and 32 in all, so one
+ * network cannot hold every place. A fifth at once from one network is its own
+ * excess: it waits (`wait` 1, a 429), whatever the policy. `busy` means only that
+ * the 32 are taken. Networks that cannot be told apart share one entry with no
+ * hourly limit and no limit of 4: only the 32 apply to them. Nothing is cached: a
+ * cache would answer faster for a password someone else tried.
+ */
+export interface BreachBudget {
+  /**
+   * Asks for a lookup. `wait` is the seconds until this network may look up
+   * again (0 when it may); `busy` means the process has no place free. Otherwise call `done`
+   * once the lookup ends, with whether the password was refused as breached.
+   * An unknown network has no hourly limit, only the places in flight.
+   */
+  enter(network: string | undefined): { wait: number; busy: boolean; done(refused: boolean): void }
+}
+
+function breachBudget(): BreachBudget {
+  const nets = new Map<string, { lookups: number; refusals: number; flying: number; until: number }>()
+  let flying = 0
+  const none = () => {}
+  return {
+    enter(network) {
+      const now = Date.now()
+      const key = network ?? ''
+      let net = nets.get(key)
+      // An expired entry leaves the map first: renewed in place it would keep its old place in the order.
+      if (net !== undefined && net.until <= now) { nets.delete(key); net = undefined }
+      if (net === undefined) {
+        // Bounded: the oldest entry makes room.
+        if (nets.size >= 10_000) nets.delete(nets.keys().next().value as string)
+        net = { lookups: 0, refusals: 0, flying: 0, until: now + 3_600_000 }
+        nets.set(key, net)
+      }
+      if (key !== '' && (net.refusals >= 5 || net.lookups >= 20)) {
+        return { wait: Math.ceil((net.until - now) / 1000), busy: false, done: none }
+      }
+      // More than four at once from one network is that network's own excess: a limit, whatever the policy.
+      if (key !== '' && net.flying >= 4) return { wait: 1, busy: false, done: none }
+      // The process is full: the policy for a source that is down decides.
+      if (flying >= 32) return { wait: 0, busy: true, done: none }
+      const taken = net
+      taken.flying += 1
+      taken.lookups += 1
+      flying += 1
+      return {
+        wait: 0,
+        busy: false,
+        done(refused) {
+          taken.flying -= 1
+          flying -= 1
+          if (refused) taken.refusals += 1
+        },
+      }
+    },
+  }
+}
+
 /** Normalized guard settings, resolved once per BFF. */
 export interface ResolvedGuards {
   human?: {
@@ -177,7 +238,7 @@ export interface ResolvedGuards {
     rememberSeconds: number
     memory: HumanChallengeMemory
   }
-  breach?: { checker: PasswordBreachChecker; onUnavailable: 'allow' | 'reject' }
+  breach?: { checker: PasswordBreachChecker; onUnavailable: 'allow' | 'reject'; budget: BreachBudget }
 }
 
 export function resolveGuards(
@@ -199,7 +260,7 @@ export function resolveGuards(
     }
   }
   if (breach !== undefined) {
-    resolved.breach = { checker: breach.checker, onUnavailable: breach.onUnavailable ?? 'allow' }
+    resolved.breach = { checker: breach.checker, onUnavailable: breach.onUnavailable ?? 'allow', budget: breachBudget() }
   }
   return resolved
 }
@@ -209,7 +270,7 @@ export function resolveGuards(
  * (provider down, or its code failed to load): `unavailable` if the policy
  * fails closed, `open` if it fails open.
  */
-export type HumanGateOutcome = 'pass' | 'required' | 'unavailable' | 'open'
+export type HumanGateOutcome = 'pass' | 'required' | 'failed' | 'unavailable' | 'open'
 
 export async function humanGate(
   guards: ResolvedGuards,
@@ -223,7 +284,7 @@ export async function humanGate(
   try {
     if (human.require === 'after_rate_limit' && !(await human.memory.has(networkKey))) return 'pass'
     if (token === null || token.length < 1 || token.length > MAX_TOKEN_LENGTH) return 'required'
-    return (await human.verifier.verify({ token, action, hostname })) ? 'pass' : 'required'
+    return (await human.verifier.verify({ token, action, hostname })) ? 'pass' : 'failed'
   } catch {
     return human.onUnavailable === 'fail_open' ? 'open' : 'unavailable'
   }
@@ -252,9 +313,14 @@ export async function passwordBreachCheck(
 ): Promise<'ok' | 'breached' | 'unavailable' | 'open'> {
   const breach = guards.breach
   if (breach === undefined) return 'ok'
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    return (await breach.checker.isBreached(password)) ? 'breached' : 'ok'
+    // A checker that never answers must not keep its place for ever: after 5 s it counts as down.
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(reject, 5_000) })
+    return (await Promise.race([breach.checker.isBreached(password), late])) ? 'breached' : 'ok'
   } catch {
     return breach.onUnavailable === 'reject' ? 'unavailable' : 'open'
+  } finally {
+    clearTimeout(timer)
   }
 }

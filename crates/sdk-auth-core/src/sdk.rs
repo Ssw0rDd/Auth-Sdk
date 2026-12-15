@@ -11,10 +11,11 @@ use sdk_auth_error::{AuthError, ErrorCode};
 use crate::{
     AuditService, AuditStore, AuthConfig, AuthFlowService, AuthFlowStore, AuthService, AuthStore,
     AuthenticationService, AuthenticatorService, AuthorizationConfig, AuthorizationService,
-    BlockingExecutor, Clock, EmailOtpStore, FederationConfig, FederationService, FederationStore,
-    IamService, IamStore, IdentityService, LeasedEventStore, OutboxService, PasskeyService,
-    PasskeyStore, RateLimitStore, RecoveryService, SessionService, SystemClock,
-    UnitOfWorkCapabilities, UnitOfWorkStore, WebAuthnEngine,
+    BlockingExecutor, BreachCheckMode, Clock, EmailOtpStore, FederationConfig, FederationService,
+    FederationStore, IamService, IamStore, IdentityService, LeasedEventStore, LoginBreachCheck,
+    OutboxService, PasskeyService, PasskeyStore, PasswordBreachChecker, RateLimitStore,
+    RecoveryService, SecuritySignals, SessionService, SystemClock, UnitOfWorkCapabilities,
+    UnitOfWorkStore, WebAuthnEngine,
 };
 
 /// Composite adapter implemented by production and test storage crates.
@@ -228,9 +229,20 @@ pub struct SdkAuthBuilder {
     authorization_config: Option<AuthorizationConfig>,
     passkey_store: Option<Arc<dyn PasskeyStore>>,
     webauthn_engine: Option<Arc<dyn WebAuthnEngine>>,
+    breach: Option<(Arc<dyn PasswordBreachChecker>, BreachCheckMode)>,
+    login_breach: Option<LoginBreachCheck>,
+    signals: Option<Arc<dyn SecuritySignals>>,
 }
 
 impl SdkAuthBuilder {
+    /// Sends attack signals to `signals`; see
+    /// [`AuthServiceBuilder::security_signals`](crate::AuthServiceBuilder::security_signals).
+    #[must_use]
+    pub fn security_signals(mut self, signals: Arc<dyn SecuritySignals>) -> Self {
+        self.signals = Some(signals);
+        self
+    }
+
     /// Supplies one adapter implementing both authentication and IAM ports.
     #[must_use]
     pub fn store<T>(mut self, store: Arc<T>) -> Self
@@ -287,6 +299,28 @@ impl SdkAuthBuilder {
     #[must_use]
     pub fn blocking_executor(mut self, executor: Arc<dyn BlockingExecutor>) -> Self {
         self.blocking = Some(executor);
+        self
+    }
+
+    /// Looks every new password up in `checker`; see
+    /// [`AuthServiceBuilder::password_breach_checker`](crate::AuthServiceBuilder::password_breach_checker).
+    #[must_use]
+    pub fn password_breach_checker(
+        mut self,
+        checker: Arc<dyn PasswordBreachChecker>,
+        mode: BreachCheckMode,
+    ) -> Self {
+        self.breach = Some((checker, mode));
+        self
+    }
+
+    /// Also screens passwords after a correct sign-in; see
+    /// [`AuthServiceBuilder::login_breach_check`](crate::AuthServiceBuilder::login_breach_check).
+    /// A breached password found this way is recorded in this SDK's audit
+    /// store unless `check` names another.
+    #[must_use]
+    pub fn login_breach_check(mut self, check: LoginBreachCheck) -> Self {
+        self.login_breach = Some(check);
         self
     }
 
@@ -437,6 +471,20 @@ impl SdkAuthBuilder {
         }
         if let Some(store) = self.email_otp_store {
             authentication_builder = authentication_builder.email_otp_store(store);
+        }
+        if let Some((checker, mode)) = self.breach {
+            authentication_builder = authentication_builder.password_breach_checker(checker, mode);
+        }
+        if let Some(check) = self.login_breach {
+            let check = if check.has_audit_store() {
+                check
+            } else {
+                check.audit_store(Arc::clone(&audit_store))
+            };
+            authentication_builder = authentication_builder.login_breach_check(check);
+        }
+        if let Some(signals) = self.signals {
+            authentication_builder = authentication_builder.security_signals(signals);
         }
         let legacy_authentication = Arc::new(authentication_builder.build()?);
         let federation = FederationService::with_clock(

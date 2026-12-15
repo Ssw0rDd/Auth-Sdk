@@ -1,4 +1,5 @@
 //! Domain types with invalid states excluded at construction boundaries.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::fmt;
 
@@ -647,6 +648,10 @@ pub enum AuthEventKind {
     /// A sign-in from a device the account has not used before (same user
     /// agent and network). Not emitted for the first sign-in of an account.
     NewDeviceSignIn,
+    /// The account's current password was found in a breach source after a
+    /// correct sign-in. The payload names the stage (`{"stage":"login"}`),
+    /// never the password or its hash.
+    PasswordCompromised,
 }
 
 /// Durable event persisted atomically with authentication state.

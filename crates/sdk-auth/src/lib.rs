@@ -29,6 +29,7 @@
 //! | `postgres` | multi-instance store | PostgreSQL 16–18 |
 //! | `redis` | distributed login rate limiting | Redis 7/8 |
 //! | `tokio` | Argon2 off the async worker threads | multi-thread runtimes |
+//! | `breach-check` *(default)* | new passwords looked up in HIBP Pwned Passwords | Rustls HTTP client; [`AuthKitBuilder::breach_check_off`] turns it off |
 //! | `portable-full` | everything that needs no native library | |
 //! | `full` | `portable-full` + `passkey` | |
 //!
@@ -51,9 +52,12 @@
 //! (`identity()`, `authentication()`, `sessions()`, `recovery()`, `mfa()`,
 //! `federation()`, `passkeys()`, `iam()`, `authorization()`) is available on
 //! it directly.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod kit;
 
+#[cfg(feature = "breach-check")]
+pub mod breach;
 pub mod env;
 pub mod keys;
 pub mod storage;
@@ -73,7 +77,7 @@ pub use sdk_auth_crypto::TokioBlockingExecutor;
 
 // The capability façades and request models are the primary public API.
 pub use sdk_auth_core::*;
-pub use sdk_auth_error::{AuthError, ErrorCode};
+pub use sdk_auth_error::{AuthError, ErrorCode, PasswordRejectedReason};
 pub use sdk_auth_types::{
     AssuranceLevel, AuditRecord, AuthEvent, AuthEventKind, AuthenticationMethod, DeviceContext,
     EmailAddress, OpaqueToken, RealmId, SecretBytes, SecretString, Session, SessionId, TokenPair,

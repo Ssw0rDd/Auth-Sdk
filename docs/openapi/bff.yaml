@@ -2,6 +2,9 @@ openapi: 3.1.0
 info:
   title: SDK-Auth browser BFF
   version: 0.9.0
+  license:
+    name: MIT OR Apache-2.0
+    identifier: MIT OR Apache-2.0
   description: >-
     Same-origin token-blind browser contract. SDK access/refresh tokens,
     provider tokens and pending challenge bearers never appear in this API.
@@ -11,6 +14,7 @@ paths:
   /account/security:
     get:
       operationId: accountSecurity
+      summary: Read the security state of the account
       security: [{ browserSession: [] }]
       responses:
         '200':
@@ -25,6 +29,7 @@ paths:
   /sessions:
     get:
       operationId: listAccountSessions
+      summary: List the account sessions
       security: [{ browserSession: [] }]
       parameters:
         - in: query
@@ -54,6 +59,7 @@ paths:
   /sessions/revoke:
     post:
       operationId: revokeAccountSession
+      summary: Revoke one account session
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -66,16 +72,20 @@ paths:
               properties:
                 id: { type: string, format: uuid }
       responses:
-        '204': { description: Owned session revoked. Clears browser cookie only if the native service confirms it was the current session. }
+        '204':
+          description: Owned session revoked. Clears browser cookie only if the native service confirms it was the current session.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
         '403': { $ref: '#/components/responses/RequestRejected' }
-        '404': { description: Capability absent, session unknown or not owned by caller. }
+        '404': { description: 'Capability absent, session unknown or not owned by caller.' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /sessions/revoke-others:
     post:
       operationId: revokeOtherAccountSessions
+      summary: Revoke every other session
       description: Ends every other session of the account and keeps this browser signed in. The body is ignored.
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       responses:
@@ -97,10 +107,14 @@ paths:
   /logout/all:
     post:
       operationId: logoutEverywhere
+      summary: Sign out on every device
       description: Ends every session of the account, this one included, and clears the browser cookie. The body is ignored.
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       responses:
-        '204': { description: Every session revoked; browser cookie cleared. }
+        '204':
+          description: Every session revoked; browser cookie cleared.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '404': { description: Capability absent. }
@@ -109,6 +123,7 @@ paths:
   /account/email/change:
     post:
       operationId: requestEmailChange
+      summary: Request an email change
       description: >-
         Sends a confirmation link to the new address. Answers 204 also when the
         address belongs to another account, after the same minimum time, and
@@ -136,6 +151,7 @@ paths:
   /account/email/confirm:
     post:
       operationId: confirmEmailChange
+      summary: Confirm an email change
       description: Moves the account to the new address with the token from the confirmation link. Every session of the account ends; this browser cookie is cleared.
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
@@ -149,7 +165,10 @@ paths:
               properties:
                 token: { type: string, minLength: 32, maxLength: 512 }
       responses:
-        '204': { description: Address changed; the previous address receives an undo link. }
+        '204':
+          description: Address changed; the previous address receives an undo link.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { description: 'email_change_failed: invalid, expired or used token, or the address was taken meanwhile.' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '404': { description: Capability absent. }
@@ -158,6 +177,7 @@ paths:
   /account/email/revert:
     post:
       operationId: revertEmailChange
+      summary: Revert an email change
       description: Moves the account back with the token sent to the previous address. Every session and trusted device of the account ends.
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
@@ -171,7 +191,10 @@ paths:
               properties:
                 token: { type: string, minLength: 32, maxLength: 512 }
       responses:
-        '204': { description: Address restored. }
+        '204':
+          description: Address restored.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { description: 'email_change_failed: invalid, expired or used token.' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '404': { description: Capability absent. }
@@ -180,6 +203,7 @@ paths:
   /account/delete:
     post:
       operationId: requestAccountDeletion
+      summary: Request account deletion
       description: >-
         Disables the account now, ends every session and schedules the final
         deletion. The account address receives a restore link valid until
@@ -197,6 +221,8 @@ paths:
                 proof: { $ref: '#/components/schemas/FederatedLinkProof' }
       responses:
         '200':
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
           description: Deletion scheduled; browser cookie cleared.
           content:
             application/json:
@@ -215,6 +241,7 @@ paths:
   /account/restore:
     post:
       operationId: restoreAccount
+      summary: Restore a deleted account
       description: Cancels a scheduled deletion with the token from the restore link. It never lifts a block set by an administrator.
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
@@ -237,6 +264,7 @@ paths:
   /account/export:
     post:
       operationId: exportAccountData
+      summary: Export the account data
       description: >-
         Everything the SDK stores about the account (format_version 1): account,
         sessions, trusted devices, linked identities, passkeys and the most recent
@@ -262,6 +290,24 @@ paths:
                 required: [format_version, generated_at, account, sessions, trusted_devices, federated_identities, passkeys, audit, audit_truncated]
                 properties:
                   format_version: { const: 1 }
+                  generated_at: { type: string, format: date-time }
+                  account:
+                    type: object
+                    required: [id, email, email_verified, has_password, mfa_enabled, created_at, updated_at]
+                    properties:
+                      id: { type: string }
+                      email: { type: string }
+                      email_verified: { type: boolean }
+                      has_password: { type: boolean }
+                      mfa_enabled: { type: boolean }
+                      created_at: { type: string, format: date-time }
+                      updated_at: { type: string, format: date-time }
+                  sessions: { type: array, items: { type: object } }
+                  trusted_devices: { type: array, items: { type: object } }
+                  federated_identities: { type: array, items: { type: object } }
+                  passkeys: { type: array, items: { type: object } }
+                  audit: { type: array, maxItems: 500, items: { type: object } }
+                  audit_truncated: { type: boolean }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
         '403': { $ref: '#/components/responses/RequestRejected' }
@@ -271,6 +317,7 @@ paths:
   /password/set:
     post:
       operationId: setInitialPassword
+      summary: Set the first password
       description: Sets the first password of an account that has none, such as one created by social sign-in. Use proof kind recent_sign_in.
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
@@ -295,6 +342,7 @@ paths:
   /password/change:
     post:
       operationId: changePassword
+      summary: Change the password
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -314,6 +362,8 @@ paths:
                 proof: { type: string, minLength: 1, maxLength: 512, writeOnly: true }
       responses:
         '204':
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
           description: >-
             Current password and fresh second factor (when enabled) verified.
             Password replaced conditionally, active sessions and trusted devices
@@ -328,6 +378,8 @@ paths:
   /csrf:
     get:
       operationId: issueCsrf
+      summary: Issue a CSRF token
+      security: []
       responses:
         '200':
           description: In-memory CSRF value paired with a non-HttpOnly cookie.
@@ -338,9 +390,11 @@ paths:
                 required: [csrfToken]
                 properties:
                   csrfToken: { type: string, minLength: 32, maxLength: 512 }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
   /password:
     post:
       operationId: passwordLogin
+      summary: Sign in with a password
       security: [{ csrfCookie: [], csrfHeader: [] }]
       parameters:
         - $ref: '#/components/parameters/HumanVerification'
@@ -365,12 +419,26 @@ paths:
               schema: { $ref: '#/components/schemas/SecondFactorRequired' }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403':
+          description: >-
+            Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check
+            is needed (human_verification_required, with the action to render). Or the password was
+            right but is known to be breached (password_change_required): no cookie is set, and a
+            reset link is sent through the password reset path, under its limits, when the host
+            delivers mail. A wrong password stays 401. With the Rust server and its default policy
+            (require_change), the check runs after the sign-in that finds the password: that
+            sign-in opens a session, the lookup then ends the sessions the account has open, and
+            the next correct sign-in answers this 403. Where the policy only flags, the sign-in
+            goes on and /session says passwordChangeRequired.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /email-otp/request:
     post:
       operationId: requestEmailOtp
+      summary: Request an email sign-in code
       security: [{ csrfCookie: [], csrfHeader: [] }]
       parameters:
         - $ref: '#/components/parameters/HumanVerification'
@@ -397,6 +465,7 @@ paths:
   /email-otp/complete:
     post:
       operationId: completeEmailOtp
+      summary: Sign in with an email code
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -421,6 +490,7 @@ paths:
   /password/reset/request:
     post:
       operationId: requestPasswordReset
+      summary: Request a password reset link
       security: [{ csrfCookie: [], csrfHeader: [] }]
       parameters:
         - $ref: '#/components/parameters/HumanVerification'
@@ -444,6 +514,7 @@ paths:
   /password/reset/complete:
     post:
       operationId: completePasswordReset
+      summary: Reset the password with a link token
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -457,15 +528,94 @@ paths:
                 token: { type: string, minLength: 32, maxLength: 512 }
                 newPassword: { type: string, minLength: 1, maxLength: 4096 }
       responses:
-        '204': { description: Password changed and the one-time reset token consumed. }
+        '204':
+          description: Password changed and the one-time reset token consumed.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
         '404': { description: Password-reset backend not configured. }
+  /password/reset/code/request:
+    post:
+      operationId: requestPasswordResetCode
+      summary: Request a password reset code
+      description: >-
+        Starts a reset by an eight-digit code. The code goes to the address through the host's delivery,
+        never in a response. The answer is the same whether or not the address has an account, and a
+        selector cookie binds the redemption to this browser. Served by the TypeScript BFF; the Rust
+        server does not serve it yet (Phase 4).
+      security: [{ csrfCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, maxLength: 320 }
+      responses:
+        '204':
+          description: Accepted. Sets the HttpOnly `__Host-ska-reset-code` selector cookie (about ten minutes), also for an unknown address.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '404': { description: Password-reset-by-code backend not configured. }
+  /password/reset/code/complete:
+    post:
+      operationId: completePasswordResetCode
+      summary: Reset the password with a code
+      description: >-
+        Redeems the code with the selector cookie and sets the new password. Whatever a wrong, expired
+        or absent code (or selector) can observe depends only on the password and the host's words, or
+        is `reset_failed`. In order: syntax (`invalid_request`); the password rules that need no
+        account (`password_rejected` with a `reason`); the breach check (`password_compromised`); the
+        code (`reset_failed`, and each wrong code spends one of five attempts, after which the record
+        is gone); then the account rules, where a refusal (`password_rejected`, or the
+        `password_compromised` alias) keeps the code usable for another password. Served by the
+        TypeScript BFF; the Rust server does not serve it yet (Phase 4).
+      security: [{ csrfCookie: [], csrfHeader: [], resetCodeCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, newPassword]
+              properties:
+                code: { type: string, pattern: '^[0-9]{8}$' }
+                newPassword: { type: string, minLength: 1, maxLength: 4096 }
+      responses:
+        '204':
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
+          description: >-
+            Password changed and the code consumed. Clears the selector cookie and, on this browser,
+            the browser session and any half-finished sign-in.
+        '400':
+          description: >-
+            `invalid_request` (malformed body, selector cookie missing or malformed, code not eight
+            digits, password empty or over 4096); `password_rejected` with a `reason`;
+            `password_compromised` with reason `compromised` (alias, kept for one release); or
+            `reset_failed` for a wrong, unknown or expired code.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '404': { description: Password-reset-by-code backend not configured. }
   /mfa/complete:
     post:
       operationId: completeSecondFactor
+      summary: Complete the second factor
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -490,6 +640,7 @@ paths:
   /mfa/totp/enrollment/start:
     post:
       operationId: startTotpEnrollment
+      summary: Start TOTP enrollment
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -517,6 +668,7 @@ paths:
   /mfa/totp/replacement/start:
     post:
       operationId: startTotpReplacement
+      summary: Start TOTP replacement
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -539,6 +691,7 @@ paths:
   /mfa/totp/confirm:
     post:
       operationId: confirmTotpEnrollment
+      summary: Confirm TOTP enrollment
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -568,6 +721,7 @@ paths:
   /mfa/recovery-codes/regenerate:
     post:
       operationId: regenerateRecoveryCodes
+      summary: Regenerate the recovery codes
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -590,6 +744,7 @@ paths:
   /mfa/disable:
     post:
       operationId: disableMfa
+      summary: Turn off MFA
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -597,7 +752,10 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/StrongMfaProof' }
       responses:
-        '204': { description: MFA disabled; all browser/backend sessions and trusted grants revoked. }
+        '204':
+          description: MFA disabled; all browser/backend sessions and trusted grants revoked.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
         '403': { $ref: '#/components/responses/RequestRejected' }
@@ -606,6 +764,7 @@ paths:
   /mfa/trusted-devices:
     get:
       operationId: listTrustedDevices
+      summary: List the trusted devices
       security: [{ browserSession: [] }]
       responses:
         '200':
@@ -627,6 +786,7 @@ paths:
   /mfa/trusted-devices/revoke:
     post:
       operationId: revokeTrustedDevice
+      summary: Revoke a trusted device
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -644,6 +804,7 @@ paths:
   /passkey/login/start:
     post:
       operationId: startPasskeyLogin
+      summary: Start a passkey sign-in
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -681,6 +842,7 @@ paths:
   /passkey/login/complete:
     post:
       operationId: completePasskeyLogin
+      summary: Complete a passkey sign-in
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -704,6 +866,7 @@ paths:
   /passkey/register/start:
     post:
       operationId: startPasskeyRegistration
+      summary: Start a passkey registration
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -737,6 +900,7 @@ paths:
   /passkey/register/complete:
     post:
       operationId: completePasskeyRegistration
+      summary: Complete a passkey registration
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -769,6 +933,7 @@ paths:
   /passkeys:
     get:
       operationId: listPasskeys
+      summary: List the passkeys
       security: [{ browserSession: [] }]
       responses:
         '200':
@@ -790,6 +955,7 @@ paths:
   /passkeys/rename:
     post:
       operationId: renamePasskey
+      summary: Rename a passkey
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -813,6 +979,7 @@ paths:
   /passkeys/revoke:
     post:
       operationId: revokePasskey
+      summary: Revoke a passkey
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -836,6 +1003,8 @@ paths:
   /capabilities:
     get:
       operationId: capabilities
+      summary: Describe what this installation serves
+      security: []
       description: >-
         Public, account-independent description of what this installation exposes.
         Only provider names and mechanism flags; never secrets or per-user state.
@@ -880,9 +1049,11 @@ paths:
                     description: When sign-up, sign-in, email-code and reset requests need a human check; null when never.
                     enum: [always, after_rate_limit, null]
                   passwordBreachCheck: { type: boolean }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
   /identities:
     get:
       operationId: listFederatedIdentities
+      summary: List the linked identities
       security: [{ browserSession: [] }]
       responses:
         '200':
@@ -914,6 +1085,7 @@ paths:
   /identities/unlink:
     post:
       operationId: unlinkFederatedIdentity
+      summary: Unlink an external identity
       security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -939,6 +1111,7 @@ paths:
   /oauth/{provider}/start:
     post:
       operationId: startOAuth
+      summary: Start an OAuth sign-in
       security: [{ csrfCookie: [], csrfHeader: [] }]
       parameters:
         - in: path
@@ -971,6 +1144,8 @@ paths:
   /oauth/{provider}/callback:
     get:
       operationId: completeOAuth
+      summary: Finish an OAuth sign-in (query callback)
+      security: [{ oauthFlowCookie: [] }]
       parameters:
         - in: path
           name: provider
@@ -992,6 +1167,8 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
     post:
       operationId: completeOAuthFormPost
+      summary: Finish an OAuth sign-in (form_post callback)
+      security: [{ oauthFlowCookie: [] }]
       description: Callback mode used only by provider profiles that declare `form_post`, such as Apple.
       parameters:
         - in: path
@@ -1017,6 +1194,7 @@ paths:
   /link/complete:
     post:
       operationId: completeFederatedLink
+      summary: Link a pending external identity
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -1034,6 +1212,8 @@ paths:
   /flow:
     get:
       operationId: getAuthFlow
+      summary: Read the current sign-in Flow
+      security: [{}, { authFlowCookie: [] }]
       description: >-
         Returns the secret-free Flow bound by a random HttpOnly auth-flow cookie
         selector and a short-lived server-side record. The public Flow ID alone
@@ -1052,6 +1232,7 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
     post:
       operationId: startAuthFlow
+      summary: Start a sign-in Flow
       description: >-
         Starts a host-planned Flow. Browser input contains only an intent;
         steps are selected by trusted host policy. Account-bound intents are
@@ -1081,6 +1262,7 @@ paths:
   /flow/password:
     post:
       operationId: submitAuthFlowPassword
+      summary: Submit the Flow password step
       description: >-
         Submits password proof only for the server-owned sign-in Flow at its
         verify_primary step. The browser never sends a Flow ID, revision or
@@ -1119,6 +1301,7 @@ paths:
   /flow/mfa:
     post:
       operationId: submitAuthFlowSecondFactor
+      summary: Submit the Flow second-factor step
       description: >-
         Completes a server-held Flow challenge using TOTP or a recovery code.
         The challenge token and retry key never enter the browser. Trusted-device
@@ -1147,6 +1330,7 @@ paths:
   /flow/cancel:
     post:
       operationId: cancelPendingFlow
+      summary: Cancel the pending Flow
       security: [{ csrfCookie: [], csrfHeader: [] }]
       responses:
         '204': { description: Bound Core Flow cancelled and legacy pending MFA/link/passkey state removed. }
@@ -1155,24 +1339,66 @@ paths:
   /session:
     get:
       operationId: getBrowserSession
+      summary: Read the browser session
+      security: [{}, { browserSession: [] }]
       responses:
         '200':
           description: Allowlisted public session projection.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/BrowserSession' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /account-pair:
+    get:
+      operationId: getAccountPair
+      summary: Read the paired second account
+      description: >-
+        Whether this account is paired with another one of the same person at a different
+        provider, and whether a new pairing may start now (`canLink`: a recent sign-in is
+        required). Served only when the host configures `accountPairs`.
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: The pairing state.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [provider, canLink]
+                properties:
+                  provider: { type: [string, 'null'], description: 'Name of the provider of the paired account, or null when none.' }
+                  canLink: { type: boolean }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '404': { description: Account pairing not configured. }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      operationId: unlinkAccountPair
+      summary: Remove the pairing
+      security: [{ browserSession: [], csrfCookie: [], csrfHeader: [] }]
+      responses:
+        '204': { description: The pairing is removed. }
+        '401': { $ref: '#/components/responses/AuthenticationRequired' }
+        '403': { $ref: '#/components/responses/RequestRejected' }
+        '404': { description: Account pairing not configured. }
         '503': { $ref: '#/components/responses/Unavailable' }
   /logout:
     post:
       operationId: logout
+      summary: Sign out of this browser
       security: [{ csrfCookie: [], csrfHeader: [] }]
       responses:
-        '204': { description: Local browser session cleared; backend revocation attempted. }
+        '204':
+          description: Local browser session cleared; backend revocation attempted.
+          headers:
+            Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /register:
     post:
       operationId: registerAccount
+      summary: Register an account
       security: [{ csrfCookie: [], csrfHeader: [] }]
       parameters:
         - $ref: '#/components/parameters/HumanVerification'
@@ -1200,6 +1426,7 @@ paths:
   /email/verification/request:
     post:
       operationId: requestEmailVerification
+      summary: Request an email verification
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -1224,6 +1451,7 @@ paths:
   /email/verify:
     post:
       operationId: verifyEmail
+      summary: Verify an email address
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -1237,7 +1465,7 @@ paths:
                 token: { type: string, minLength: 32, maxLength: 512 }
       responses:
         '204': { description: Email verified. }
-        '400': { description: Token invalid, expired, or already used. }
+        '400': { description: 'Invalid request (invalid_request), or the token is invalid, expired or already used (verification_failed).' }
         '403': { $ref: '#/components/responses/RequestRejected' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -1252,6 +1480,14 @@ components:
       type: apiKey
       in: cookie
       name: __Host-ska-session
+    resetCodeCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-ska-reset-code
+    oauthFlowCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-ska-flow
     csrfCookie:
       type: apiKey
       in: cookie
@@ -1454,6 +1690,15 @@ components:
                 assurance:
                   $ref: '#/components/schemas/SessionAssurance'
                 expiresAt: { type: string, format: date-time }
+                passwordChangeRequired:
+                  const: true
+                  description: >-
+                    Present only when true: the account's password was found breached after a
+                    sign-in and must be replaced. With the Rust server it shows where the policy
+                    only flags, and on a session the finding raced with under require_change (a
+                    second factor completed after the lookup answered, or a slow commit): that
+                    session is not ended, and the next sign-in is refused. Missing never means
+                    the password was checked.
     SessionAssurance:
       type: object
       additionalProperties: false
@@ -1477,10 +1722,24 @@ components:
         error:
           type: string
           description: Clients branch on this code; unknown future codes must be treated as a generic failure.
-          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_compromised, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_change_required, password_compromised, password_rejected, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+        reason:
+          description: >-
+            Only with password_rejected, and with password_compromised (always compromised) for one
+            release: which rule refused the new password. One reason per response, in this order of
+            precedence. Nothing else about the password or the account is sent. Unknown future values
+            must be treated as a generic failure.
+          enum: [too_short, too_long, pattern, too_common, context, compromised]
         action:
           description: Only with human_verification_required; the widget action to render.
           enum: [register, login, email_otp, password_reset]
+  headers:
+    ClearSiteData:
+      description: >-
+        `"storage"` by default (local storage, session storage, IndexedDB and service workers of
+        the origin); the host may add `"cookies"` or `"cache"` or turn it off. Sent only on a
+        response that ended this browser's session, never on a 401, a 403 or `GET /session`.
+      schema: { type: string, example: '"storage"' }
   parameters:
     HumanVerification:
       in: header
@@ -1493,7 +1752,7 @@ components:
       schema: { type: string, minLength: 1, maxLength: 4096 }
   responses:
     InvalidRequest:
-      description: Invalid request without internal detail (invalid_request), or password_compromised when the breach check refuses a new password.
+      description: Invalid request without internal detail (invalid_request), password_rejected (with a reason) when the password policy refuses a new password, or password_compromised (with reason compromised, kept for one release as an alias of password_rejected) when the breach check refuses it.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }
@@ -1526,7 +1785,11 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }
     Unavailable:
-      description: A required datastore, provider, delivery service, or SDK dependency is unavailable.
+      description: >-
+        A required datastore, provider, delivery service, or SDK dependency is unavailable. The
+        Rust server also answers it (temporarily_unavailable, retry) to a sign-in under
+        require_change when the marks of the breached-password check cannot be read: with the
+        marks out of reach, a breached password cannot be told from a clean one.
       headers:
         Retry-After:
           description: Sent only when the SDK core is busy (POOL_EXHAUSTED, a full password-hashing queue or connection pool), with the value 1. Other 503 answers omit it.

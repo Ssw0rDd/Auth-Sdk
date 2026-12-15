@@ -217,6 +217,14 @@ $env:NAPI_RS_NATIVE_LIBRARY_PATH = 'C:\path\to\sdk-auth-node.win32-x64-msvc.node
 node app.mjs
 ```
 
+### Building the login page
+
+The curl session below is the whole contract. To build the page itself, with
+`@sdk-auth/browser` or plain `fetch`, see
+**[Your own login page](guides/your-own-login-page.md)**: sign-up, verification,
+second factor, passkey, reset, sign-out, errors and accessible forms. The
+ready-made `@sdk-auth/ui` screens are an optional extra.
+
 ### Testing without a front end
 
 With the server running, `curl` can do the whole sign-up and sign-in. Every
@@ -260,6 +268,11 @@ origin only logs a warning. The refusal reads a brand on the store: a host
 wrapper around a memory store loses it, and can copy it with
 `Object.defineProperty(wrapper, Symbol.for('@sdk-auth/bff.in-memory-store'), { value: true })`.
 
+With `SDK_AUTH_*` variables in the environment (the same ones
+`sdk-auth-server` reads), `createSdkAuthFromEnv` from `@sdk-auth/bff/env` does
+the wiring above for you; see the
+[`@sdk-auth/bff` README](../packages/bff/README.md#from-the-environment).
+
 TypeScript: the type declarations work with `nodenext` and `bundler` module
 resolution. Since TypeScript 6, `@types` packages are no longer loaded by
 default, so list `"types": ["node"]`: `@sdk-auth/bff/adapters` uses the
@@ -285,6 +298,7 @@ backup; see [CONFIGURATION.md](CONFIGURATION.md).
 ## Next steps
 
 - Wire production secrets and OAuth callbacks → [CONFIGURATION.md](CONFIGURATION.md)
+- Run the server in production → [examples/production](../examples/production/README.md) (Docker Compose, Caddy, PostgreSQL and Redis over TLS, Docker secrets) and [examples/kubernetes](../examples/kubernetes/README.md) (kustomize, restricted Pod Security, NetworkPolicy)
 - Upgrading from 0.8 → [MIGRATION-0.9.md](MIGRATION-0.9.md); from 0.7 → [MIGRATION-0.8.md](MIGRATION-0.8.md); older notes in [MIGRATION-0.7.md](MIGRATION-0.7.md)
 - Threat model and security policy → [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](../SECURITY.md)
 - Contribute and run quality gates → [CONTRIBUTING.md](../CONTRIBUTING.md)

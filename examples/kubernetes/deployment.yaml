@@ -1,0 +1,117 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sdk-auth
+  labels:
+    app.kubernetes.io/name: sdk-auth
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sdk-auth
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sdk-auth
+    spec:
+      serviceAccountName: sdk-auth
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # Spread the replicas over nodes, then zones.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: sdk-auth
+      containers:
+        - name: sdk-auth
+          image: sdk-auth-server
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: sdk-auth-config
+          env:
+            - { name: SDK_AUTH_VAULT_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_VAULT_KEY_B64 }
+            - { name: SDK_AUTH_BFF_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_BFF_KEY_B64 }
+            - { name: SDK_AUTH_BFF_INDEX_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_BFF_INDEX_KEY_B64 }
+            - { name: SDK_AUTH_NETWORK_HASH_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_NETWORK_HASH_KEY_B64 }
+            - { name: SDK_AUTH_REDIS_PRIVACY_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64 }
+            - { name: SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE, value: /run/secrets/SDK_AUTH_DELIVERY_WEBHOOK_SECRET }
+            # postgres://user:pass@host/db?sslmode=verify-full&sslrootcert=/run/secrets/ca.pem
+            - { name: SDK_AUTH_POSTGRES_URL_FILE, value: /run/secrets/postgres_url }
+            # rediss://:pass@host:6379/0
+            - { name: SDK_AUTH_REDIS_URL_FILE, value: /run/secrets/redis_url }
+            - { name: SDK_AUTH_DELIVERY_WEBHOOK_URL_FILE, value: /run/secrets/webhook_url }
+            # The private CA of PostgreSQL and Redis. Remove with public CAs.
+            - { name: SSL_CERT_FILE, value: /run/secrets/ca.pem }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            # Memory: ~25 MiB idle + 4 hashes x ~20 MiB = ~105 MiB peak (measured
+            # 101 MiB); 256Mi leaves 2.5x. Change the limit with the hash count
+            # (README.md, "Memory").
+            limits:
+              cpu: "2"
+              memory: 256Mi
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          volumeMounts:
+            - { name: secrets, mountPath: /run/secrets, readOnly: true }
+      volumes:
+        - name: secrets
+          secret:
+            secretName: sdk-auth-secrets
+            defaultMode: 0440
+            # Only what the server needs: not the owner role's URL, which
+            # only the migration Job mounts.
+            items:
+              - { key: SDK_AUTH_VAULT_KEY_B64, path: SDK_AUTH_VAULT_KEY_B64 }
+              - { key: SDK_AUTH_BFF_KEY_B64, path: SDK_AUTH_BFF_KEY_B64 }
+              - { key: SDK_AUTH_BFF_INDEX_KEY_B64, path: SDK_AUTH_BFF_INDEX_KEY_B64 }
+              - { key: SDK_AUTH_NETWORK_HASH_KEY_B64, path: SDK_AUTH_NETWORK_HASH_KEY_B64 }
+              - { key: SDK_AUTH_REDIS_PRIVACY_KEY_B64, path: SDK_AUTH_REDIS_PRIVACY_KEY_B64 }
+              - { key: SDK_AUTH_DELIVERY_WEBHOOK_SECRET, path: SDK_AUTH_DELIVERY_WEBHOOK_SECRET }
+              - { key: postgres_url, path: postgres_url }
+              - { key: redis_url, path: redis_url }
+              - { key: webhook_url, path: webhook_url }
+              - { key: ca.pem, path: ca.pem }

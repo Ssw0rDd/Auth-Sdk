@@ -1,6 +1,7 @@
 import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
 import { LocaleController, msg, type SdkAuthMessageKey } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
 
 export type ChallengeMethod = 'totp' | 'recovery_code'
 
@@ -76,7 +77,7 @@ export class SdkAuthChallenge extends LitElement {
   protected render(): TemplateResult {
     const recovery = this.selectedMethod === 'recovery_code'
     return html`
-      <section class="challenge" aria-busy=${String(this.busy)} aria-labelledby="challenge-heading">
+      <section class="challenge" part="container" aria-busy=${String(this.busy)} aria-labelledby="challenge-heading">
         <div class="glow" aria-hidden="true"></div>
         <div class="edge" aria-hidden="true"></div>
         <div class="mesh" aria-hidden="true"></div>
@@ -84,13 +85,13 @@ export class SdkAuthChallenge extends LitElement {
           <span class="index">${msg('common.step', { step: '02' })}</span>
           <span class="signal"><i></i> ${msg('common.verifiedChannel')}</span>
         </header>
-        <h2 id="challenge-heading">${this.heading}</h2>
+        <h2 part="heading" id="challenge-heading">${this.heading}</h2>
         <p class="lede">${msg('challenge.lede')}</p>
 
         ${this.methods.length > 1
           ? html`<div class="methods" role="radiogroup" aria-label=${msg('challenge.methods')}>
               ${this.methods.map(
-                (method) => html`<button
+                (method) => html`<button part="button-secondary"
                   type="button"
                   role="radio"
                   aria-checked=${String(method === this.selectedMethod)}
@@ -106,10 +107,10 @@ export class SdkAuthChallenge extends LitElement {
             </div>`
           : nothing}
 
-        <form @submit=${this.submit} novalidate>
-          <div class="field">
-            <label for="proof">${msg(labels[this.selectedMethod])}</label>
-            <input
+        <form part="form" @submit=${this.submit} novalidate>
+          <div class="field" part="field">
+            <label part="label" for="proof">${msg(labels[this.selectedMethod])}</label>
+            <input part="input"
               id="proof"
               name="proof"
               type="text"
@@ -124,17 +125,17 @@ export class SdkAuthChallenge extends LitElement {
             />
           </div>
           ${this.showTrustDevice
-            ? html`<label class="trust">
-                <input name="trustDevice" type="checkbox" ?disabled=${this.busy} />
+            ? html`<label part="label" class="trust">
+                <input part="checkbox" name="trustDevice" type="checkbox" ?disabled=${this.busy} />
                 <span>${msg('common.trustDevice')}</span>
               </label>`
             : nothing}
           ${this.error
-            ? html`<p id="challenge-error" class="error" role="alert" tabindex="-1">
+            ? html`<p id="challenge-error" class="error" part="error" role="alert" tabindex="-1">
                 <span aria-hidden="true">!</span>${this.error}
               </p>`
             : html`<p class="status" aria-live="polite">${this.busy ? msg('common.verifying.status') : ''}</p>`}
-          <button class="submit" type="submit" ?disabled=${this.busy}>
+          <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}>
             <span>${this.busy ? msg('common.verifying.button') : msg('challenge.submit')}</span>
             <span class="submit-key" aria-hidden="true">→</span>
           </button>
@@ -146,24 +147,13 @@ export class SdkAuthChallenge extends LitElement {
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_void-lift: var(--ska-void-lift, #0b0d11);
-      --_iron: var(--ska-iron, #12151b);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       --_ease: var(--ska-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -294,7 +284,7 @@ export class SdkAuthChallenge extends LitElement {
       letter-spacing: -0.06em;
       line-height: 0.88;
       text-wrap: balance;
-      background: linear-gradient(180deg, #fff8f4 18%, color-mix(in srgb, var(--_bone) 88%, var(--_flare)));
+      background: linear-gradient(180deg, color-mix(in srgb, var(--_bone) 94%, #fff8f4) 18%, color-mix(in srgb, var(--_bone) 88%, var(--_flare)));
       -webkit-background-clip: text;
       background-clip: text;
       color: transparent;
@@ -317,7 +307,7 @@ export class SdkAuthChallenge extends LitElement {
 
     .methods button {
       min-height: 2.75rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 28%, transparent);
+      border: 1px solid var(--_control);
       border-radius: var(--ska-radius-sm, 0.55rem);
       background: color-mix(in srgb, var(--_void-lift) 70%, transparent);
       color: var(--_ash);
@@ -361,7 +351,7 @@ export class SdkAuthChallenge extends LitElement {
     input[type='text'] {
       width: 100%;
       min-height: 3.85rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 30%, transparent);
+      border: 1px solid var(--_control);
       border-radius: var(--ska-radius-sm, 0.55rem);
       outline: 0;
       padding: 0 1.1rem;
@@ -464,7 +454,7 @@ export class SdkAuthChallenge extends LitElement {
         color-mix(in srgb, var(--_flare) 55%, var(--_ember)),
         var(--_ember)
       );
-      color: #0a0506;
+      color: var(--_on-ember);
       cursor: pointer;
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
       font-size: 0.92rem;
@@ -595,7 +585,7 @@ export class SdkAuthChallenge extends LitElement {
         display: none;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-challenge')) {

@@ -16,8 +16,10 @@ export type FetchHandler = (request: Request) => Promise<Response>
 
 /**
  * Request header that carries the client address computed by
- * {@link toNodeHandler}. Any value the client sent under this name is
- * discarded first, so the `device` hook may trust it.
+ * {@link toNodeHandler}. That adapter discards any value the client sent
+ * under this name first; {@link nextRouteHandlers} and {@link honoHandler}
+ * do the same. A handler called with a raw Fetch `Request` has no such
+ * guarantee: a `device` hook must not trust the header there.
  */
 export const CLIENT_ADDRESS_HEADER = 'x-sdk-auth-client-address'
 
@@ -172,11 +174,28 @@ function send(response: ServerResponse, status: number, body: Record<string, str
  * Set `export const runtime = 'nodejs'` when the backend uses the native binding.
  */
 export function nextRouteHandlers(handler: FetchHandler): Record<'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS', FetchHandler> {
-  const route: FetchHandler = (request) => handler(request)
+  const route: FetchHandler = (request) => handler(withoutClientAddress(request))
   return { GET: route, HEAD: route, POST: route, PUT: route, PATCH: route, DELETE: route, OPTIONS: route }
 }
 
 /** Hono: `app.all('/auth/*', honoHandler(bff))`. */
 export function honoHandler(handler: FetchHandler): (context: { req: { raw: Request } }) => Promise<Response> {
-  return (context) => handler(context.req.raw)
+  return (context) => handler(withoutClientAddress(context.req.raw))
+}
+
+const ORIGINAL = new WeakMap<Request, Request>()
+
+/** The request the host handed to the adapter, before the client's address header was dropped. */
+export function originalRequest(request: Request): Request {
+  return ORIGINAL.get(request) ?? request
+}
+
+/** The client address header is ours to set; whatever arrived under that name came from the client. */
+function withoutClientAddress(request: Request): Request {
+  if (!request.headers.has(CLIENT_ADDRESS_HEADER)) return request
+  const headers = new Headers(request.headers)
+  headers.delete(CLIENT_ADDRESS_HEADER)
+  const clean = new Request(request, { headers })
+  ORIGINAL.set(clean, request)
+  return clean
 }

@@ -1,0 +1,4 @@
+/secrets/
+/.env
+/.dev-certs.*/
+/.init-secrets.*/

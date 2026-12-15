@@ -165,6 +165,7 @@ async fn the_client_network_comes_from_the_trusted_proxy_hop_only() -> TestResul
     let realm = config.realm_id;
     let kit = Arc::new(
         AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .build()

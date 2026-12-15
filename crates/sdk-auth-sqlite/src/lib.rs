@@ -1,4 +1,5 @@
 //! SQLite authentication adapter with transactional security transitions.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{
     path::Path,
@@ -2303,6 +2304,31 @@ impl ChallengeStore for SqliteAuthStore {
             Ok(OneTimeOutcome::Consumed(user_id))
         }).await
     }
+
+    async fn find_password_reset_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        self.read(move |connection| {
+            Ok(
+                match challenge_outcome(
+                    connection,
+                    realm_id,
+                    digest,
+                    ChallengeKind::PasswordReset,
+                    now,
+                )? {
+                    OneTimeOutcome::Consumed(user_id) => Some(user_id),
+                    OneTimeOutcome::Invalid | OneTimeOutcome::Expired | OneTimeOutcome::Reused => {
+                        None
+                    }
+                },
+            )
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -2782,6 +2808,15 @@ impl AuditStore for SqliteAuthStore {
                 records.push(row.map_err(storage)??);
             }
             Ok(records)
+        })
+        .await
+    }
+
+    async fn append_audit(&self, audit: AuditRecord) -> Result<(), AuthError> {
+        self.run(move |connection| {
+            let transaction = immediate(connection)?;
+            insert_audit(&transaction, &audit)?;
+            transaction.commit().map_err(storage)
         })
         .await
     }
@@ -6557,6 +6592,7 @@ fn event_name(kind: AuthEventKind) -> Result<&'static str, AuthError> {
         AuthEventKind::EmailChangeReverted => "email_change_reverted",
         AuthEventKind::PasswordSet => "password_set",
         AuthEventKind::NewDeviceSignIn => "new_device_sign_in",
+        AuthEventKind::PasswordCompromised => "password_compromised",
         _ => return Err(AuthError::storage_unavailable()),
     })
 }
@@ -6602,6 +6638,7 @@ fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> {
         "email_change_reverted" => Ok(AuthEventKind::EmailChangeReverted),
         "password_set" => Ok(AuthEventKind::PasswordSet),
         "new_device_sign_in" => Ok(AuthEventKind::NewDeviceSignIn),
+        "password_compromised" => Ok(AuthEventKind::PasswordCompromised),
         _ => Err(AuthError::storage_unavailable()),
     }
 }

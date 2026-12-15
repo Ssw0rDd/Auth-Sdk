@@ -53,7 +53,10 @@ pub struct BrowserConfig {
     delivery: Option<Arc<dyn Delivery>>,
     totp_issuer: String,
     hsts: Option<HeaderValue>,
+    clear_site_data: Option<HeaderValue>,
 }
+
+pub use sdk_auth::env::ClearSiteData;
 
 /// Longest `Strict-Transport-Security` max-age accepted: two years.
 pub const MAX_HSTS_MAX_AGE_SECONDS: u32 = 63_072_000;
@@ -110,6 +113,7 @@ impl BrowserConfig {
             hsts: hsts_allowed
                 .then(|| hsts_value(DEFAULT_HSTS_MAX_AGE_SECONDS, false))
                 .flatten(),
+            clear_site_data: clear_site_data_value(&[ClearSiteData::Storage]),
         })
     }
 
@@ -207,12 +211,47 @@ impl BrowserConfig {
         Ok(self)
     }
 
+    /// What `Clear-Site-Data` asks the browser to remove when a request ends this
+    /// browser's session (`/logout`, `/logout/all`, revoking the current
+    /// session, a password change or reset, MFA off). Default `[Storage]`; an
+    /// empty list turns the header off. Each kind is quoted, in the order given.
+    ///
+    /// With `Cookies`, the same response must not set a cookie: the browser
+    /// would clear it too. The routes here only ever send clearing cookies.
+    #[must_use]
+    pub fn clear_site_data(mut self, kinds: &[ClearSiteData]) -> Self {
+        self.clear_site_data = clear_site_data_value(kinds);
+        self
+    }
+
     /// The `Strict-Transport-Security` value the browser routes send, if any,
     /// for a host that serves other routes next to them.
     #[must_use]
     pub fn strict_transport_security(&self) -> Option<&HeaderValue> {
         self.hsts.as_ref()
     }
+
+    /// The name authenticator apps show for this site's TOTP codes: the one
+    /// set with [`Self::totp_issuer`], else the host of the public origin.
+    #[must_use]
+    pub fn totp_issuer_name(&self) -> &str {
+        &self.totp_issuer
+    }
+}
+
+/// `"storage", "cookies"`: the kinds quoted, repeated ones once, or `None`
+/// for an empty list.
+fn clear_site_data_value(kinds: &[ClearSiteData]) -> Option<HeaderValue> {
+    let mut seen: Vec<&str> = Vec::new();
+    for kind in kinds {
+        if !seen.contains(&kind.token()) {
+            seen.push(kind.token());
+        }
+    }
+    if seen.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&seen.join(", ")).ok()
 }
 
 /// `max-age=N[; includeSubDomains]`, or `None` for zero.
@@ -292,6 +331,14 @@ pub fn router(
     let keys = Arc::new(keys);
     let base_path = config.base_path.clone();
     let hsts = config.hsts.clone();
+    if config.delivery.is_none()
+        && kit.authentication().compromised_password()
+            == sdk_auth::CompromisedPasswordPolicy::RequireChange
+    {
+        tracing::warn!(
+            "a breached password found after a sign-in answers password_change_required, but without a delivery no reset link is sent; set a delivery or use the flag policy"
+        );
+    }
     let state: Shared = Arc::new(State {
         kit,
         cookies: CookieNames::new(config.secure),
@@ -431,6 +478,9 @@ enum Failure {
     Busy,
     /// The decision could not be made: `503`.
     Unavailable,
+    /// The breach source could not look a new password up and the check is
+    /// `strict`: `503` with `Retry-After: 5`.
+    SourceDown,
 }
 
 fn failure(error: &AuthError) -> Failure {
@@ -438,6 +488,7 @@ fn failure(error: &AuthError) -> Failure {
         ErrorCode::RateLimited => Failure::RateLimited,
         ErrorCode::InvalidInput => Failure::InvalidInput,
         ErrorCode::PoolExhausted => Failure::Busy,
+        _ if error.is_breach_check_unavailable() => Failure::SourceDown,
         _ if rejected(error) => Failure::Rejected,
         _ => Failure::Unavailable,
     }
@@ -453,6 +504,15 @@ fn request_rejected() -> Response {
 
 fn invalid_request() -> Response {
     problem(StatusCode::BAD_REQUEST, "invalid_request")
+}
+
+/// `400 password_rejected` with the reason when the core refused a new
+/// password, else `400 invalid_request`, as the TypeScript BFF's
+/// `invalidInput` answers.
+fn invalid_input(error: &AuthError) -> Response {
+    error
+        .password_rejected_reason()
+        .map_or_else(invalid_request, crate::response::password_rejected)
 }
 
 impl State {
@@ -565,5 +625,25 @@ mod failure_tests {
         );
         assert!(matches!(failure(&behind), Failure::Unavailable));
         assert!(!rejected(&behind));
+    }
+
+    /// Only the breach source's outage asks the browser to come back in
+    /// five seconds; a breached password is a policy refusal.
+    #[test]
+    fn a_breach_source_outage_is_its_own_failure() {
+        assert!(matches!(
+            failure(&AuthError::breach_check_unavailable()),
+            Failure::SourceDown
+        ));
+        assert!(matches!(
+            failure(&AuthError::dependency_unavailable()),
+            Failure::Unavailable
+        ));
+        assert!(matches!(
+            failure(&AuthError::password_rejected(
+                sdk_auth::PasswordRejectedReason::Compromised
+            )),
+            Failure::InvalidInput
+        ));
     }
 }

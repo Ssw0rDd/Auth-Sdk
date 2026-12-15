@@ -10,9 +10,9 @@
 use std::process::Command;
 
 use sdk_auth::env::{
-    POSTGRES_INSECURE_LOCALHOST_ENV, POSTGRES_MAX_CONNECTIONS_ENV, POSTGRES_URL_ENV,
-    REDIS_INSECURE_LOCALHOST_ENV, REDIS_PRIVACY_KEY_ENV, REDIS_URL_ENV, RETIRED_VAULT_KEY_ENV,
-    RETIRED_VAULT_KEY_ID_ENV, SQLITE_PATH_ENV, STORE_ENV,
+    BREACH_CHECK_ENV, POSTGRES_INSECURE_LOCALHOST_ENV, POSTGRES_MAX_CONNECTIONS_ENV,
+    POSTGRES_URL_ENV, REDIS_INSECURE_LOCALHOST_ENV, REDIS_PRIVACY_KEY_ENV, REDIS_URL_ENV,
+    RETIRED_VAULT_KEY_ENV, RETIRED_VAULT_KEY_ID_ENV, SQLITE_PATH_ENV, STORE_ENV,
 };
 use sdk_auth::keys::{self, EMAIL_OTP_KEY_ENV, VAULT_KEY_ENV, VAULT_KEY_ID_ENV};
 use sdk_auth::prelude::*;
@@ -115,7 +115,9 @@ fn run_child(mode: &str) -> Result<(), AuthError> {
         command
             .env(VAULT_KEY_ENV, KEY)
             .env(VAULT_KEY_ID_ENV, "auth-process-test")
-            .env(STORE_ENV, "memory");
+            .env(STORE_ENV, "memory")
+            // The child signs up; no request may leave for Pwned Passwords.
+            .env(BREACH_CHECK_ENV, "off");
         if cfg!(feature = "email-otp") {
             command.env(EMAIL_OTP_KEY_ENV, OTP_KEY);
         }

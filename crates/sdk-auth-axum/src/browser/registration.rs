@@ -16,13 +16,17 @@ use tokio::time::Instant;
 use super::http::{js_len, js_trim, read_json, valid_token};
 use super::session::retire;
 use super::{
-    Failure, LEASE, Shared, State, failure, invalid_request, not_found_response, request_rejected,
-    unavailable,
+    Failure, LEASE, Shared, State, failure, invalid_input, invalid_request, not_found_response,
+    request_rejected, unavailable,
 };
 use crate::delivery::{Delivery, DeliveryKind, OutboundMessage, dispatch};
-use crate::response::{busy, empty, problem, rate_limited};
+use crate::response::{breach_unavailable, busy, empty, problem, rate_limited};
 
-fn send(delivery: &Arc<dyn Delivery>, kind: DeliveryKind, challenge: &ChallengeDispatch) {
+pub(super) fn send(
+    delivery: &Arc<dyn Delivery>,
+    kind: DeliveryKind,
+    challenge: &ChallengeDispatch,
+) {
     dispatch(
         delivery,
         OutboundMessage {
@@ -81,8 +85,9 @@ pub(super) async fn register(Extract(state): Extract<Shared>, request: Request) 
             // Policy and syntax checks run before any account lookup, so
             // reporting them leaks nothing; a 204 would send the person to
             // an inbox that never receives a message.
-            Failure::InvalidInput => return invalid_request(),
+            Failure::InvalidInput => return invalid_input(&error),
             Failure::Busy => return state.floored(started, busy()).await,
+            Failure::SourceDown => return state.floored(started, breach_unavailable()).await,
             Failure::Unavailable => return state.floored(started, unavailable()).await,
             // An address already registered answers like a new account.
             Failure::Rejected => {}
@@ -124,7 +129,7 @@ pub(super) async fn request_verification(
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
             Failure::Busy => return state.floored(started, busy()).await,
-            Failure::InvalidInput | Failure::Unavailable => {
+            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -159,7 +164,7 @@ pub(super) async fn verify_email(Extract(state): Extract<Shared>, request: Reque
             Failure::RateLimited => rate_limited(1),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "verification_failed"),
             Failure::Busy => busy(),
-            Failure::InvalidInput | Failure::Unavailable => unavailable(),
+            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
         },
     }
 }
@@ -193,7 +198,7 @@ pub(super) async fn request_reset(Extract(state): Extract<Shared>, request: Requ
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
             Failure::Busy => return state.floored(started, busy()).await,
-            Failure::InvalidInput | Failure::Unavailable => {
+            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -226,15 +231,17 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
         realm_id: state.config.realm_id,
         reset_token: SecretString::new(token),
         new_password: SecretString::new(new_password),
+        device: state.device(&parts),
     };
     if let Err(error) = state.kit.recovery().reset_password(request).await {
         return match failure(&error) {
             Failure::RateLimited => rate_limited(1),
             // The core checks the new password before consuming the token,
             // so a policy failure leaves the link usable.
-            Failure::InvalidInput => invalid_request(),
+            Failure::InvalidInput => invalid_input(&error),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "reset_failed"),
             Failure::Busy => busy(),
+            Failure::SourceDown => breach_unavailable(),
             Failure::Unavailable => unavailable(),
         };
     }
@@ -243,7 +250,7 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
         if retire(&state, &id).await.is_err() {
             tracing::debug!("browser session record left to expire after reset");
         }
-        state.clear_session_cookie(&mut response);
+        state.end_browser_session(&mut response);
     }
     drop_ceremonies(&state, &parts.headers, &mut response).await;
     response

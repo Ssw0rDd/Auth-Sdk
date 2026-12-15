@@ -128,9 +128,13 @@ impl Default for Options {
 async fn harness(options: Options) -> TestResult<Harness> {
     let access_ttl = options.access_ttl;
     let kit = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
-        .configure(|config| config.access_token_ttl = access_ttl)
+        .configure(|config| {
+            config.session_preset = sdk_auth::SessionPreset::Custom;
+            config.access_token_ttl = access_ttl;
+        })
         .build()
         .await?;
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -621,6 +625,7 @@ async fn a_full_hashing_queue_answers_503_with_retry_after() -> TestResult {
     let (entered, holding) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
     let kit = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
         .password_engine(Arc::new(HeldEngine {
@@ -771,8 +776,11 @@ async fn password_reset_signs_this_browser_out_and_is_single_use() -> TestResult
         )
         .await?;
     assert_eq!(
-        weak.error(),
-        Some("invalid_request"),
+        (weak.status, weak.body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "password_rejected", "reason": "too_short" })
+        ),
         "the link survives a weak password"
     );
 
@@ -1356,8 +1364,8 @@ async fn password_and_second_factor_are_managed() -> TestResult {
             .is_some_and(|cookie| cookie.contains("Max-Age=0"))
     );
 
-    // Change the password: a weak one is a bad request and keeps the
-    // session; the right proof ends it.
+    // Change the password: a weak one is refused with its reason and keeps
+    // the session; the right proof ends it.
     let change = |new_password: &str, proof: &str| {
         json!({
             "currentPassword": PASSWORD,
@@ -1370,8 +1378,11 @@ async fn password_and_second_factor_are_managed() -> TestResult {
         .post(app, "/password/change", &change("short", code(&codes, 0)?))
         .await?;
     assert_eq!(
-        (reply.status, reply.error()),
-        (StatusCode::BAD_REQUEST, Some("invalid_request"))
+        (reply.status, reply.body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "password_rejected", "reason": "too_short" })
+        )
     );
     assert!(authenticated(app, &mut browser).await?);
     let reply = browser

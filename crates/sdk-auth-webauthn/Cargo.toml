@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-webauthn"
 description = "WebAuthn relying-party adapter for SDK-Auth"
+readme = "README.md"
+keywords = ["webauthn", "passkey", "fido2", "authentication"]
+categories = ["authentication", "cryptography"]
+documentation = "https://docs.rs/sdk-auth-webauthn"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -31,6 +35,10 @@ criterion.workspace = true
 [[bench]]
 name = "registration"
 harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

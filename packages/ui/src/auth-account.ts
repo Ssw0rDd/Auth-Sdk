@@ -6,6 +6,10 @@ import { SdkAuthIdentities } from './auth-identities.js'
 import { SdkAuthSessions } from './auth-sessions.js'
 import { SdkAuthProfile } from './auth-profile.js'
 import { LocaleController, msg, type SdkAuthMessageKey } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /**
  * The account screens, in the order the Account Center shows them. `profile`
@@ -85,9 +89,9 @@ export class SdkAuthAccount extends LitElement {
   protected render(): TemplateResult {
     const sections = this.visible()
     return html`
-      <div class="account">
+      <div class="account" part="container">
         <header>
-          <h1 id="account-heading">${this.heading}</h1>
+          <h1 part="heading" id="account-heading">${this.heading}</h1>
           ${this.lede ? html`<p class="lede">${this.lede}</p>` : nothing}
         </header>
         <nav aria-label=${msg('account.nav')}>
@@ -116,12 +120,8 @@ export class SdkAuthAccount extends LitElement {
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_flare: var(--ska-flare, #ff6a5c);
       display: block;
       container-type: inline-size;
       color: var(--_bone);
@@ -204,7 +204,7 @@ export class SdkAuthAccount extends LitElement {
       outline-offset: 4px;
       border-radius: var(--ska-radius, 1.15rem);
     }
-  `
+  `, themeScheme]
 }
 
 const SECTION_LABELS: Readonly<Record<AccountSection, SdkAuthMessageKey>> = {

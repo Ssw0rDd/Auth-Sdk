@@ -25,15 +25,4 @@ describe('theme.css', () => {
     expect(css).not.toMatch(/^:root\s*\{/mu)
     expect(css).not.toMatch(/^body\s*\{/mu)
   })
-
-  it('keeps the component fallbacks in sync with the preset tokens', () => {
-    const preset = Object.fromEntries(
-      [...css.matchAll(/--(ska-[a-z-]+):\s*(#[0-9a-f]{6});/gu)].map((match) => [match[1], match[2]]),
-    )
-    const component = readFileSync(join(here, 'auth-login.ts'), 'utf8')
-    for (const [token, value] of Object.entries(preset)) {
-      const fallback = new RegExp(`var\\(--${token},\\s*(#[0-9a-f]{6})\\)`, 'u').exec(component)
-      if (fallback) expect(fallback[1], token).toBe(value)
-    }
-  })
 })

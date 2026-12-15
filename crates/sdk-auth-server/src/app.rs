@@ -2,8 +2,9 @@
 //!
 //! - **Public:** the browser routes under the base path, `GET /healthz`
 //!   (the process answers) and `GET /readyz` (the store and Redis answer).
-//! - **Administration:** loopback only; empty until the admin API lands, so
-//!   every request gets `404`.
+//! - **Administration:** loopback only; `GET /metrics` in the Prometheus text
+//!   format (attack-signal counters, closed labels), and `404` for the rest.
+//!   The public listener never serves it.
 //!
 //! Every response carries the security headers of `sdk_auth_axum::response`.
 //! Requests run at most 30 s. The access log has method, route template,
@@ -46,7 +47,7 @@ fn not_found() -> Response {
     problem(StatusCode::NOT_FOUND, "not_found")
 }
 
-fn get_only(route: MethodRouter<Arc<Readiness>>) -> MethodRouter<Arc<Readiness>> {
+fn get_only<S: Clone + Send + Sync + 'static>(route: MethodRouter<S>) -> MethodRouter<S> {
     route.fallback(|| async {
         let mut response = problem(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
         response.headers_mut().insert(
@@ -122,9 +123,25 @@ pub fn public_router(
     }
 }
 
-/// The administration router: nothing yet.
-pub fn admin_router() -> Router {
+/// What `GET /metrics` answers: the text of the counters at that moment.
+pub type MetricsSource = Arc<dyn Fn() -> String + Send + Sync>;
+
+async fn metrics(State(source): State<MetricsSource>) -> Response {
+    let mut response = Response::new(axum::body::Body::from(source()));
+    sdk_auth_axum::response::security_headers(response.headers_mut());
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    response
+}
+
+/// The administration router: `GET /metrics` from `source`, `404` for the
+/// rest. Serve it on a loopback listener only.
+pub fn admin_router(source: MetricsSource) -> Router {
     Router::new()
+        .route("/metrics", get_only(get(metrics)))
+        .with_state(source)
         .fallback(|| async { not_found() })
         .layer(middleware::from_fn(guard))
 }
@@ -157,6 +174,7 @@ pub fn browser_config(config: &ServerConfig) -> Result<BrowserConfig, AuthError>
         browser = browser.totp_issuer(issuer)?;
     }
     browser = browser.hsts(config.hsts_max_age_seconds, config.hsts_include_subdomains)?;
+    browser = browser.clear_site_data(&config.clear_site_data);
     let network = match &config.network {
         Some(network) => Some(Arc::new(NetworkFingerprint::new(
             sdk_auth::types::SecretBytes::new(network.key.expose_secret().to_vec()),
@@ -271,6 +289,54 @@ pub async fn serve(
     start(env, config, shutdown).await?.wait().await
 }
 
+/// Warnings about the Argon2 cost at startup; refuses nothing.
+fn warn_about_argon2(env: &dyn EnvSource) -> Result<(), AuthError> {
+    let configured = sdk_auth::env::argon2_settings(env)?;
+    if configured.is_some_and(|settings| !settings.meets_asvs_appendix_c()) {
+        // Rows 4 and 5 of the OWASP table are accepted (short memory, hashes
+        // imported from Keycloak) but are not in ASVS 5.0 appendix C.
+        tracing::warn!(
+            "argon2id cost is outside appendix C of ASVS 5.0 (requirement 11.4.2); OWASP equivalence table only"
+        );
+    }
+    let memory_kib = configured.unwrap_or_default().memory_kib;
+    let slots = sdk_auth::env::plain_var(env, sdk_auth::env::MAX_CONCURRENT_HASHES_ENV)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(2, |cpus| cpus.get().max(2) as u64)
+        });
+    if let Some(peak_gib) = peak_hashing_memory_gib(memory_kib, slots) {
+        tracing::warn!(
+            peak_gib,
+            concurrent_hashes = slots,
+            "argon2 peak memory can reach {peak_gib} GiB (memory per hash times concurrent hashes); lower SDK_AUTH_MAX_CONCURRENT_HASHES or the memory cost if the host has less"
+        );
+    }
+    Ok(())
+}
+
+/// Warns when the session idle timeout is off (the `custom` preset with
+/// `SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS=0`, which is the 0.9 behaviour);
+/// refuses nothing.
+fn warn_about_sessions(env: &dyn EnvSource) -> Result<(), AuthError> {
+    if sdk_auth::env::session_settings(env)?
+        .is_some_and(|config| config.session_idle_timeout.is_none())
+    {
+        tracing::warn!(
+            "the session idle timeout is off (SDK_AUTH_SESSION_PRESET=custom with SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS=0); ASVS 5.0 requirement 7.3.1 is not met"
+        );
+    }
+    Ok(())
+}
+
+/// The peak memory in whole GiB when hashing at full concurrency, if it is over
+/// the 8 GiB a host is usually sized for.
+fn peak_hashing_memory_gib(memory_kib: u32, slots: u64) -> Option<u64> {
+    const WARN_ABOVE_KIB: u64 = 8 * 1_048_576;
+    let peak = u64::from(memory_kib).saturating_mul(slots);
+    (peak > WARN_ABOVE_KIB).then(|| peak.div_ceil(1_048_576))
+}
+
 /// Connects the store, binds both listeners and serves in the background.
 /// Fails before binding when the configuration or a dependency is wrong.
 pub async fn start(
@@ -278,7 +344,28 @@ pub async fn start(
     config: ServerConfig,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<Running, AuthError> {
-    let kit = Arc::new(AuthKitBuilder::from_env_source(env).await?.build().await?);
+    let browser_config = browser_config(&config)?;
+    let mut kit = AuthKitBuilder::from_env_source(env).await?;
+    warn_about_argon2(env)?;
+    warn_about_sessions(env)?;
+    // `require_change` answers a breached sign-in with a reset link; with
+    // nowhere to send one, the sign-in goes on and the session says the
+    // password must change.
+    if config.delivery.is_none()
+        && sdk_auth::env::compromised_password(env)?
+            == sdk_auth::CompromisedPasswordPolicy::RequireChange
+    {
+        tracing::warn!(
+            "SDK_AUTH_COMPROMISED_PASSWORD falls back to flag: without SDK_AUTH_DELIVERY_WEBHOOK_URL no reset link can be sent"
+        );
+        kit = kit.compromised_password(sdk_auth::CompromisedPasswordPolicy::Flag);
+    }
+    // The service name a password must not be: the TOTP issuer, unless the
+    // operator named the app.
+    if sdk_auth::env::plain_var(env, sdk_auth::env::APP_NAME_ENV).is_none() {
+        kit = kit.app_name(browser_config.totp_issuer_name());
+    }
+    let kit = Arc::new(kit.build().await?);
     let retention = chrono::Duration::days(7).max(kit.sessions().minimum_purge_retention());
     let maintenance = kit.spawn_maintenance(MAINTENANCE_EVERY, retention)?;
     let (store, store_probe) = blob_store(&config).await?;
@@ -290,7 +377,6 @@ pub async fn start(
     })];
     probes.extend(store_probe);
 
-    let browser_config = browser_config(&config)?;
     let hsts = browser_config.strict_transport_security().cloned();
     let browser = browser::router(Arc::clone(&kit), browser_config, store, config.keys);
     let public = public_router(browser, Arc::new(Readiness::new(probes)), hsts);
@@ -309,6 +395,7 @@ pub async fn start(
     tracing::info!(
         listen = %public_address,
         admin = %admin_address.map_or_else(|| "off".to_owned(), |address| address.to_string()),
+        breach_check = kit.recovery().breach_check_counts().is_some(),
         "sdk-auth-server ready"
     );
 
@@ -326,10 +413,12 @@ pub async fn start(
         .into_future(),
     );
     if let Some(listener) = admin_listener {
+        let counted = Arc::clone(&kit);
+        let metrics_source: MetricsSource = Arc::new(move || counted.security_metrics());
         servers.spawn(
             axum::serve(
                 listener,
-                admin_router().into_make_service_with_connect_info::<SocketAddr>(),
+                admin_router(metrics_source).into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(signal(stopped))
             .into_future(),
@@ -368,4 +457,18 @@ pub async fn start(
         admin: admin_address,
         task,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peak_hashing_memory_gib;
+
+    #[test]
+    fn the_peak_memory_warning_starts_above_eight_gib() {
+        // 19456 KiB x 256 = 4.75 GiB: quiet. 1 GiB x 9 hashes: warns.
+        assert_eq!(peak_hashing_memory_gib(19_456, 256), None);
+        assert_eq!(peak_hashing_memory_gib(1_048_576, 8), None);
+        assert_eq!(peak_hashing_memory_gib(1_048_576, 9), Some(9));
+        assert_eq!(peak_hashing_memory_gib(47_104, 256), Some(12));
+    }
 }

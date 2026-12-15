@@ -1,4 +1,5 @@
 //! Stable error codes shared by the SDK-Auth crates and bindings.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,6 +15,9 @@ pub enum ErrorCode {
     InvalidCredentials,
     /// The account cannot perform the operation until its email is verified.
     AccountUnverified,
+    /// The password was right, but it is known to be breached: the account
+    /// gets no session until the password is replaced (by reset).
+    PasswordChangeRequired,
     /// The account is disabled by an administrator or pending deletion.
     AccountDisabled,
     /// A supplied MFA proof is invalid without exposing factor state.
@@ -67,6 +71,7 @@ impl ErrorCode {
             Self::InvalidInput => "INVALID_INPUT",
             Self::InvalidCredentials => "INVALID_CREDENTIALS",
             Self::AccountUnverified => "ACCOUNT_UNVERIFIED",
+            Self::PasswordChangeRequired => "PASSWORD_CHANGE_REQUIRED",
             Self::AccountDisabled => "ACCOUNT_DISABLED",
             Self::SecondFactorInvalid => "SECOND_FACTOR_INVALID",
             Self::MfaNotEnrolled => "MFA_NOT_ENROLLED",
@@ -109,7 +114,7 @@ impl ErrorCode {
             | Self::TokenReused
             | Self::AuthenticatorCompromised
             | Self::SessionRevoked => 401,
-            Self::AccountUnverified | Self::PermissionDenied => 403,
+            Self::AccountUnverified | Self::PasswordChangeRequired | Self::PermissionDenied => 403,
             Self::MfaNotEnrolled | Self::Conflict | Self::OutboxClaimInvalid => 409,
             Self::RateLimited => 429,
             Self::RealmNotInitialized
@@ -136,6 +141,8 @@ pub struct AuthError {
     message: &'static str,
     retryable: bool,
 }
+
+const BREACH_CHECK_UNAVAILABLE: &str = "the password breach source is unavailable";
 
 impl AuthError {
     /// Creates a new sanitized SDK error.
@@ -264,6 +271,141 @@ impl AuthError {
             false,
         )
     }
+
+    /// Creates the failure for a new password that could not be looked up
+    /// because the breach source did not answer and the check is `strict`.
+    /// Retryable, with `DEPENDENCY_UNAVAILABLE`: HTTP adapters answer `503`
+    /// with `Retry-After: 5`.
+    #[must_use]
+    pub const fn breach_check_unavailable() -> Self {
+        Self::new(
+            ErrorCode::DependencyUnavailable,
+            BREACH_CHECK_UNAVAILABLE,
+            true,
+        )
+    }
+
+    /// Creates the refusal of a sign-in whose password was right but is
+    /// known to be breached, with `PASSWORD_CHANGE_REQUIRED` (HTTP `403`).
+    /// No session is issued until the password changes.
+    #[must_use]
+    pub const fn password_change_required() -> Self {
+        Self::new(
+            ErrorCode::PasswordChangeRequired,
+            "the password must be changed before signing in",
+            false,
+        )
+    }
+
+    /// Creates the refusal, in `strict` mode, of a request that needed a
+    /// breach lookup while the process already ran as many as it allows:
+    /// `POOL_EXHAUSTED`, retryable, answered as busy like a full hashing
+    /// queue.
+    #[must_use]
+    pub const fn breach_check_busy() -> Self {
+        Self::new(
+            ErrorCode::PoolExhausted,
+            "too many password breach lookups are in flight",
+            true,
+        )
+    }
+
+    /// Whether this error was made by [`Self::breach_check_unavailable`].
+    #[must_use]
+    pub fn is_breach_check_unavailable(&self) -> bool {
+        self.code == ErrorCode::DependencyUnavailable && self.message == BREACH_CHECK_UNAVAILABLE
+    }
+
+    /// Creates the refusal of a new password, with `INVALID_INPUT`.
+    ///
+    /// The message is `password_rejected:<reason>`, so a binding that sends
+    /// `CODE:message` sends `INVALID_INPUT:password_rejected:<reason>`. Only
+    /// the reason leaves: never the password, the rule's input or the list
+    /// entry that matched.
+    #[must_use]
+    pub const fn password_rejected(reason: PasswordRejectedReason) -> Self {
+        Self::new(ErrorCode::InvalidInput, reason.message(), false)
+    }
+
+    /// The reason of an error made by [`Self::password_rejected`], or `None`
+    /// for any other error.
+    #[must_use]
+    pub fn password_rejected_reason(&self) -> Option<PasswordRejectedReason> {
+        if self.code != ErrorCode::InvalidInput {
+            return None;
+        }
+        PasswordRejectedReason::ALL
+            .into_iter()
+            .find(|reason| reason.message() == self.message)
+    }
+}
+
+/// Why a new password is refused, as the wire names it: `reason` in
+/// `{"error":"password_rejected","reason":...}`.
+///
+/// The set is closed. One reason goes out per response, and the variants are
+/// declared in precedence order, so the smallest one that applies is the one
+/// to report. The full list of issues stays on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordRejectedReason {
+    /// Fewer characters, counted as Unicode scalar values, than the minimum.
+    TooShort,
+    /// More characters than the maximum.
+    TooLong,
+    /// A predictable shape: few distinct characters, a run, a keyboard walk
+    /// or one short unit repeated.
+    Pattern,
+    /// A commonly used password.
+    TooCommon,
+    /// Canonicalized, the whole password equals a word tied to the account or
+    /// the service.
+    Context,
+    /// A breach corpus reports the password.
+    Compromised,
+}
+
+impl PasswordRejectedReason {
+    /// Every reason, in precedence order.
+    pub const ALL: [Self; 6] = [
+        Self::TooShort,
+        Self::TooLong,
+        Self::Pattern,
+        Self::TooCommon,
+        Self::Context,
+        Self::Compromised,
+    ];
+
+    /// The wire name: `too_short`, `too_long`, `pattern`, `too_common`,
+    /// `context` or `compromised`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TooShort => "too_short",
+            Self::TooLong => "too_long",
+            Self::Pattern => "pattern",
+            Self::TooCommon => "too_common",
+            Self::Context => "context",
+            Self::Compromised => "compromised",
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::TooShort => "password_rejected:too_short",
+            Self::TooLong => "password_rejected:too_long",
+            Self::Pattern => "password_rejected:pattern",
+            Self::TooCommon => "password_rejected:too_common",
+            Self::Context => "password_rejected:context",
+            Self::Compromised => "password_rejected:compromised",
+        }
+    }
+}
+
+impl std::fmt::Display for PasswordRejectedReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +423,10 @@ mod tests {
         assert_eq!(AuthError::hashing_busy().code(), ErrorCode::PoolExhausted);
         assert!(AuthError::hashing_busy().retryable());
         assert_eq!(ErrorCode::Internal.http_status(), 500);
+        let change = AuthError::password_change_required();
+        assert_eq!(change.code().as_str(), "PASSWORD_CHANGE_REQUIRED");
+        assert_eq!(change.code().http_status(), 403);
+        assert!(!change.retryable());
         assert!(
             [
                 AuthError::invalid_input(),
@@ -338,5 +484,62 @@ mod tests {
         assert!(codes.into_iter().all(|code| !code.as_str().is_empty()));
         assert!(AuthError::storage_unavailable().retryable());
         assert!(!AuthError::new(ErrorCode::Internal, "internal", false).retryable());
+    }
+
+    #[test]
+    fn a_breach_source_outage_is_told_apart_from_other_dependencies() {
+        let down = AuthError::breach_check_unavailable();
+        assert_eq!(down.code(), ErrorCode::DependencyUnavailable);
+        assert!(down.retryable());
+        assert!(down.is_breach_check_unavailable());
+        assert_eq!(down.password_rejected_reason(), None);
+        for other in [
+            AuthError::dependency_unavailable(),
+            AuthError::storage_unavailable(),
+            AuthError::password_rejected(PasswordRejectedReason::Compromised),
+            AuthError::new(ErrorCode::Internal, down.message(), false),
+        ] {
+            assert!(!other.is_breach_check_unavailable(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_password_refusal_carries_only_its_reason() -> Result<(), serde_json::Error> {
+        let names: Vec<&str> = PasswordRejectedReason::ALL
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "too_short",
+                "too_long",
+                "pattern",
+                "too_common",
+                "context",
+                "compromised"
+            ]
+        );
+        let mut sorted = PasswordRejectedReason::ALL;
+        sorted.sort();
+        assert_eq!(sorted, PasswordRejectedReason::ALL, "precedence order");
+        for reason in PasswordRejectedReason::ALL {
+            let error = AuthError::password_rejected(reason);
+            assert_eq!(error.code(), ErrorCode::InvalidInput);
+            assert!(!error.retryable());
+            assert_eq!(error.message(), format!("password_rejected:{reason}"));
+            assert_eq!(error.password_rejected_reason(), Some(reason));
+            let wire = format!("\"{reason}\"");
+            assert_eq!(serde_json::to_string(&reason)?, wire);
+            assert_eq!(
+                serde_json::from_str::<PasswordRejectedReason>(&wire)?,
+                reason
+            );
+        }
+        assert!(serde_json::from_str::<PasswordRejectedReason>("\"breached\"").is_err());
+        assert_eq!(AuthError::invalid_input().password_rejected_reason(), None);
+        let other_code = AuthError::new(ErrorCode::Internal, "password_rejected:context", false);
+        assert_eq!(other_code.password_rejected_reason(), None);
+        Ok(())
     }
 }

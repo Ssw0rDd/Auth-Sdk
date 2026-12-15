@@ -1,14 +1,17 @@
 //! Composable validation for untrusted boundary inputs.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{
     collections::{BTreeSet, HashSet},
-    fmt::Display,
+    fmt::{self, Display},
     net::IpAddr,
+    ops::RangeInclusive,
     str::FromStr,
 };
 
 use async_trait::async_trait;
 use regex::Regex;
+pub use sdk_auth_error::PasswordRejectedReason;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 use url::Url;
@@ -39,6 +42,16 @@ impl ValidationIssue {
             message: message.into(),
         }
     }
+
+    /// The reason this issue stands for when a password rule raised it, or
+    /// `None` for any other code.
+    #[must_use]
+    pub fn password_rejected_reason(&self) -> Option<PasswordRejectedReason> {
+        PasswordRule::ALL
+            .into_iter()
+            .find(|rule| rule.code() == self.code)
+            .map(PasswordRule::reason)
+    }
 }
 
 /// Collection returned when validation fails.
@@ -61,6 +74,16 @@ impl ValidationErrors {
     /// Combines another collection into this one.
     pub fn extend(&mut self, other: Self) {
         self.0.extend(other.0);
+    }
+
+    /// The reason to report for a refused password: the first in precedence
+    /// among the password issues, or `None` when there is none.
+    #[must_use]
+    pub fn password_rejected_reason(&self) -> Option<PasswordRejectedReason> {
+        self.0
+            .iter()
+            .filter_map(ValidationIssue::password_rejected_reason)
+            .min()
     }
 }
 
@@ -136,16 +159,84 @@ impl Validator<str> for StringLength {
     }
 }
 
+/// The local password rules, each with its issue code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordRule {
+    TooShort,
+    TooLong,
+    Predictable,
+    Blocked,
+    Context,
+}
+
+impl PasswordRule {
+    const ALL: [Self; 5] = [
+        Self::TooShort,
+        Self::TooLong,
+        Self::Predictable,
+        Self::Blocked,
+        Self::Context,
+    ];
+
+    const fn code(self) -> &'static str {
+        match self {
+            Self::TooShort => "password_too_short",
+            Self::TooLong => "password_too_long",
+            Self::Predictable => "password_predictable",
+            Self::Blocked => "password_blocked",
+            Self::Context => "password_context",
+        }
+    }
+
+    /// Exhaustive, with no catch-all: a new rule does not compile until it
+    /// has a reason.
+    const fn reason(self) -> PasswordRejectedReason {
+        match self {
+            Self::TooShort => PasswordRejectedReason::TooShort,
+            Self::TooLong => PasswordRejectedReason::TooLong,
+            Self::Predictable => PasswordRejectedReason::Pattern,
+            Self::Blocked => PasswordRejectedReason::TooCommon,
+            Self::Context => PasswordRejectedReason::Context,
+        }
+    }
+}
+
+/// Most context words a host may configure.
+pub const MAX_CONTEXT_WORDS: usize = 100;
+
+/// How many characters a host context word must have.
+pub const CONTEXT_WORD_CHARS: RangeInclusive<usize> = 3..=64;
+
+/// The minimum lengths a deployment may set, in characters: never below 8.
+pub const CONFIGURABLE_MIN_CHARS: RangeInclusive<usize> = 8..=64;
+
+/// Context tokens shorter than this are dropped: too many passwords would
+/// equal them by chance.
+const MIN_TOKEN_CHARS: usize = 3;
+
+/// Removed from a password and from a token before they are compared.
+const SEPARATORS: [char; 5] = ['.', '_', '-', '+', ' '];
+
+/// At most this many ASCII digits, and as many ASCII symbols, come off each
+/// end of a password before it is compared with the context words.
+const EDGE_STRIP: usize = 4;
+
 /// Password policy aligned with modern length and blocklist guidance.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PasswordPolicy {
     min_chars: usize,
     max_chars: usize,
     blocked: HashSet<String>,
+    /// Canonical words of the service and the host.
+    context: BTreeSet<String>,
 }
 
 impl PasswordPolicy {
     /// Creates a password policy and normalized local blocklist.
+    ///
+    /// Entries are compared the way a password is: whole, with only `A`-`Z`
+    /// lowered. An entry with a character outside printable ASCII never
+    /// matches, since such a password skips the list.
     #[must_use]
     pub fn new<I, S>(min_chars: usize, max_chars: usize, blocked: I) -> Self
     where
@@ -158,20 +249,22 @@ impl PasswordPolicy {
             blocked: blocked
                 .into_iter()
                 .map(Into::into)
-                .map(|value: String| value.to_lowercase())
+                .map(|value: String| value.to_ascii_lowercase())
                 .collect(),
+            context: BTreeSet::new(),
         }
     }
 
     /// Recommended single-factor password policy for the SDK.
     ///
-    /// The 8-character floor is the deployment policy for this project.
-    /// Structural checks still reject predictable strings; [`Validator::validate`]
+    /// At least 12 and at most 128 characters, counted as Unicode scalar
+    /// values; NIST SP 800-63B-4 asks that at least 64 be allowed. Structural
+    /// checks still reject predictable strings; [`Validator::validate`]
     /// additionally rejects the structural classes a length rule cannot see.
     #[must_use]
     pub fn recommended() -> Self {
         Self::new(
-            8,
+            12,
             128,
             [
                 "password",
@@ -194,6 +287,264 @@ impl PasswordPolicy {
             ],
         )
     }
+
+    /// Sets the minimum length, counted as Unicode scalar values, in place of
+    /// the recommended 12.
+    ///
+    /// # Errors
+    ///
+    /// A `password_min_length_invalid` issue for a minimum outside
+    /// [`CONFIGURABLE_MIN_CHARS`].
+    pub fn with_min_chars(mut self, min_chars: usize) -> Result<Self, ValidationErrors> {
+        if !CONFIGURABLE_MIN_CHARS.contains(&min_chars) {
+            return Err(ValidationErrors::one(ValidationIssue::new(
+                "password_min_length_invalid",
+                "password_min_length",
+                "must be 8 to 64 characters",
+            )));
+        }
+        self.min_chars = min_chars;
+        Ok(self)
+    }
+
+    /// Adds the host's own context words, such as product or company names.
+    ///
+    /// # Errors
+    ///
+    /// A `password_context_words_invalid` issue for more than
+    /// [`MAX_CONTEXT_WORDS`] words or a word whose length is outside
+    /// [`CONTEXT_WORD_CHARS`]. The message never names a word.
+    pub fn with_context_words<I, S>(mut self, words: I) -> Result<Self, ValidationErrors>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let words: Vec<S> = words.into_iter().collect();
+        if words.len() > MAX_CONTEXT_WORDS
+            || words
+                .iter()
+                .any(|word| !CONTEXT_WORD_CHARS.contains(&word.as_ref().chars().count()))
+        {
+            return Err(ValidationErrors::one(ValidationIssue::new(
+                "password_context_words_invalid",
+                "password_context_words",
+                "at most 100 words, each of 3 to 64 characters",
+            )));
+        }
+        self.context.extend(
+            words
+                .iter()
+                .filter_map(|word| canonical_token(word.as_ref())),
+        );
+        Ok(self)
+    }
+
+    /// Adds the name users see for the service as a context word:
+    /// `SDK_AUTH_APP_NAME`, else the TOTP issuer.
+    #[must_use]
+    pub fn with_app_name(mut self, name: &str) -> Self {
+        self.context.extend(canonical_token(name));
+        self
+    }
+
+    /// [`Validator::validate`] with the account's email address: the password
+    /// must not be one of its words either. Without an email only the words of
+    /// the service and the host apply, as in [`Validator::validate`].
+    ///
+    /// The comparison is equality: the password, with `A`-`Z` lowered, the
+    /// separators `. _ - +` and spaces removed and up to four ASCII digits and
+    /// four ASCII symbols taken off each end, against each word. Nothing is
+    /// searched inside the password.
+    ///
+    /// # Errors
+    ///
+    /// Every issue found; [`ValidationErrors::password_rejected_reason`] picks the one to
+    /// report.
+    pub fn validate_with_context(
+        &self,
+        field: &str,
+        value: &str,
+        email: Option<&str>,
+    ) -> Result<(), ValidationErrors> {
+        let mut issues = Vec::new();
+        let length = value.chars().count();
+        if length < self.min_chars {
+            issues.push(ValidationIssue::new(
+                PasswordRule::TooShort.code(),
+                field,
+                format!("must contain at least {} characters", self.min_chars),
+            ));
+        }
+        if length > self.max_chars {
+            issues.push(ValidationIssue::new(
+                PasswordRule::TooLong.code(),
+                field,
+                format!("must contain at most {} characters", self.max_chars),
+            ));
+        }
+        // A password with a character outside printable ASCII skips the list.
+        if is_printable_ascii(value) && self.blocked.contains(&value.to_ascii_lowercase()) {
+            issues.push(ValidationIssue::new(
+                PasswordRule::Blocked.code(),
+                field,
+                "is a commonly used password",
+            ));
+        }
+
+        // Structural weakness. An exact blocklist cannot enumerate these: they
+        // are shapes, not strings, and a length floor makes them *more*
+        // attractive rather than less.
+        //
+        // Reported under one code so the failure reason is not a hint about
+        // which pattern was matched.
+        let distinct = value.chars().collect::<BTreeSet<char>>().len();
+        let structurally_weak = distinct < MIN_DISTINCT_CHARS
+            || is_sequential_run(value)
+            || is_keyboard_walk(value)
+            || is_repeated_unit(value);
+
+        if structurally_weak && length >= self.min_chars {
+            issues.push(ValidationIssue::new(
+                PasswordRule::Predictable.code(),
+                field,
+                "password is long but follows a predictable pattern",
+            ));
+        }
+
+        let canonical = canonical_password(value);
+        if self.context.contains(&canonical)
+            || email.is_some_and(|email| email_tokens(email).contains(&canonical))
+        {
+            issues.push(ValidationIssue::new(
+                PasswordRule::Context.code(),
+                field,
+                "password matches a word tied to this account or this service",
+            ));
+        }
+
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(ValidationErrors(issues))
+        }
+    }
+}
+
+/// Counts only: the words are configuration the server never repeats.
+impl fmt::Debug for PasswordPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PasswordPolicy")
+            .field("min_chars", &self.min_chars)
+            .field("max_chars", &self.max_chars)
+            .field("blocked_entries", &self.blocked.len())
+            .field("context_words", &self.context.len())
+            .finish()
+    }
+}
+
+/// Whether every byte is printable ASCII other than the space (0x21-0x7E).
+fn is_printable_ascii(value: &str) -> bool {
+    value.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
+}
+
+/// A word as it is compared: `A`-`Z` lowered and the separators removed.
+/// `None` when fewer than [`MIN_TOKEN_CHARS`] characters are left.
+fn canonical_token(word: &str) -> Option<String> {
+    let token: String = word
+        .chars()
+        .filter(|character| !SEPARATORS.contains(character))
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    (token.chars().count() >= MIN_TOKEN_CHARS).then_some(token)
+}
+
+/// A password as it is compared with the context words: `A`-`Z` lowered, the
+/// separators removed and up to [`EDGE_STRIP`] ASCII digits and as many ASCII
+/// symbols taken off each end.
+fn canonical_password(password: &str) -> String {
+    let joined: String = password
+        .chars()
+        .filter(|character| !SEPARATORS.contains(character))
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    let start = edge_bytes(joined.chars());
+    let rest = joined.get(start..).unwrap_or_default();
+    let end = edge_bytes(rest.chars().rev());
+    rest.get(..rest.len().saturating_sub(end))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The length in bytes of the digits and symbols `characters` starts with,
+/// counting at most [`EDGE_STRIP`] of each. Both are ASCII, one byte each.
+fn edge_bytes(characters: impl Iterator<Item = char>) -> usize {
+    let (mut digits, mut symbols) = (0, 0);
+    for character in characters {
+        if character.is_ascii_digit() && digits < EDGE_STRIP {
+            digits += 1;
+        } else if character.is_ascii_punctuation() && symbols < EDGE_STRIP {
+            symbols += 1;
+        } else {
+            break;
+        }
+    }
+    digits + symbols
+}
+
+/// The words of an email address a password must not be: the whole local
+/// part without separators, its pieces cut at `. _ - +` and where digits meet
+/// other characters, and the domain labels before the public suffix. The
+/// suffix is approximated without a list: the last label, and the one before
+/// it too when that has at most three characters and the last is a two-letter
+/// country code (`com.br`, `co.uk`).
+fn email_tokens(email: &str) -> BTreeSet<String> {
+    let Some((local, domain)) = email.rsplit_once('@') else {
+        return BTreeSet::new();
+    };
+    let mut tokens = BTreeSet::new();
+    tokens.extend(canonical_token(local));
+    for piece in local.split(['.', '_', '-', '+']) {
+        tokens.extend(digit_runs(piece).into_iter().filter_map(canonical_token));
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    let mut kept = labels.len().saturating_sub(1);
+    let country_code = labels
+        .last()
+        .is_some_and(|last| last.len() == 2 && last.bytes().all(|byte| byte.is_ascii_alphabetic()));
+    if country_code
+        && kept
+            .checked_sub(1)
+            .and_then(|index| labels.get(index))
+            .is_some_and(|label| label.chars().count() <= 3)
+    {
+        kept -= 1;
+    }
+    tokens.extend(
+        labels
+            .iter()
+            .take(kept)
+            .filter_map(|label| canonical_token(label)),
+    );
+    tokens
+}
+
+/// Cuts `piece` where ASCII digits meet other characters: `lima2024` gives
+/// `lima` and `2024`.
+fn digit_runs(piece: &str) -> Vec<&str> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    let mut previous: Option<bool> = None;
+    for (index, character) in piece.char_indices() {
+        let digit = character.is_ascii_digit();
+        if previous.is_some_and(|was_digit| was_digit != digit) {
+            runs.extend(piece.get(start..index));
+            start = index;
+        }
+        previous = Some(digit);
+    }
+    runs.extend(piece.get(start..));
+    runs
 }
 
 /// Minimum number of distinct characters.
@@ -283,56 +634,10 @@ impl Default for PasswordPolicy {
 }
 
 impl Validator<str> for PasswordPolicy {
+    /// The rules that need no account: length, pattern, the common list and
+    /// the words of the service and the host.
     fn validate(&self, field: &str, value: &str) -> Result<(), ValidationErrors> {
-        let mut issues = Vec::new();
-        let length = value.chars().count();
-        if length < self.min_chars {
-            issues.push(ValidationIssue::new(
-                "password_too_short",
-                field,
-                format!("must contain at least {} characters", self.min_chars),
-            ));
-        }
-        if length > self.max_chars {
-            issues.push(ValidationIssue::new(
-                "password_too_long",
-                field,
-                format!("must contain at most {} characters", self.max_chars),
-            ));
-        }
-        if self.blocked.contains(&value.to_lowercase()) {
-            issues.push(ValidationIssue::new(
-                "password_blocked",
-                field,
-                "password is present in the local compromised-password blocklist",
-            ));
-        }
-
-        // Structural weakness. An exact blocklist cannot enumerate these: they
-        // are shapes, not strings, and a length floor makes them *more*
-        // attractive rather than less.
-        //
-        // Reported under one code so the failure reason is not a hint about
-        // which pattern was matched.
-        let distinct = value.chars().collect::<BTreeSet<char>>().len();
-        let structurally_weak = distinct < MIN_DISTINCT_CHARS
-            || is_sequential_run(value)
-            || is_keyboard_walk(value)
-            || is_repeated_unit(value);
-
-        if structurally_weak && length >= self.min_chars {
-            issues.push(ValidationIssue::new(
-                "password_predictable",
-                field,
-                "password is long but follows a predictable pattern",
-            ));
-        }
-
-        if issues.is_empty() {
-            Ok(())
-        } else {
-            Err(ValidationErrors(issues))
-        }
+        self.validate_with_context(field, value, None)
     }
 }
 
@@ -623,6 +928,74 @@ mod tests {
         assert!(is_repeated_unit("aaaaaaaa"));
         assert!(!is_repeated_unit("abcabcabd"));
         assert!(!is_repeated_unit("abcabc"));
+    }
+
+    #[test]
+    fn passwords_are_canonicalized_before_the_context_comparison() {
+        for (password, canonical) in [
+            ("maria.silva2026", "mariasilva"),
+            ("Maria_Silva-2024!", "mariasilva"),
+            ("Acme2024!", "acme"),
+            ("Silva_123", "silva"),
+            ("7391Acme5826", "acme"),
+            ("@@acme2024!!", "acme"),
+            ("Correct-Horse-Battery-9", "correcthorsebattery"),
+            // At most four digits and four symbols come off each end.
+            ("12345acme", "5acme"),
+            ("acme!!!!!", "acme!"),
+            ("acme 12 34", "acme"),
+            // Only `A`-`Z` are lowered, and letters stop the strip.
+            ("\u{c1}CME", "\u{c1}cme"),
+            ("Maria_Silva-X9q", "mariasilvax9q"),
+            ("2024!", ""),
+        ] {
+            assert_eq!(canonical_password(password), canonical, "{password}");
+        }
+    }
+
+    #[test]
+    fn an_email_gives_its_local_part_its_pieces_and_its_domain_labels() {
+        let tokens = |email: &str| email_tokens(email).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            tokens("maria.silva@acme.com.br"),
+            ["acme", "maria", "mariasilva", "silva"]
+        );
+        assert!(tokens("jo@x.io").is_empty());
+        assert_eq!(
+            tokens("jo.lima2024@mail.acme.co.uk"),
+            ["2024", "acme", "jolima2024", "lima", "mail"]
+        );
+        assert_eq!(
+            tokens("Ana+News@Exemplo.com"),
+            ["ana", "ananews", "exemplo", "news"]
+        );
+        // Under a two-letter country code, a short second label is suffix too.
+        assert_eq!(tokens("joao@gov.br"), ["joao"]);
+        assert_eq!(tokens("joao@acme.io"), ["acme", "joao"]);
+        assert!(tokens("not-an-email").is_empty());
+    }
+
+    #[test]
+    fn digits_are_cut_from_what_surrounds_them() {
+        assert_eq!(digit_runs("lima2024"), ["lima", "2024"]);
+        assert_eq!(digit_runs("a1b22c"), ["a", "1", "b", "22", "c"]);
+        assert_eq!(digit_runs("2024"), ["2024"]);
+        assert_eq!(digit_runs(""), [""]);
+    }
+
+    #[test]
+    fn every_rule_has_its_own_code_and_a_reason() {
+        let codes: BTreeSet<&str> = PasswordRule::ALL
+            .into_iter()
+            .map(PasswordRule::code)
+            .collect();
+        assert_eq!(codes.len(), PasswordRule::ALL.len());
+        for rule in PasswordRule::ALL {
+            assert_eq!(
+                ValidationIssue::new(rule.code(), "password", "").password_rejected_reason(),
+                Some(rule.reason())
+            );
+        }
     }
 
     #[test]

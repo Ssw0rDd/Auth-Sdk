@@ -8,7 +8,8 @@ use chrono::{Duration, SubsecRound as _, Utc};
 use sdk_auth_core::{AttemptDecision, AttemptKey, LoginAttemptPolicy, RateLimitStore as _};
 use sdk_auth_error::AuthError;
 use sdk_auth_testing::{
-    verify_concurrent_rate_limit_contract, verify_outbox_contract, verify_rate_limit_contract,
+    verify_append_audit_contract, verify_concurrent_rate_limit_contract, verify_outbox_contract,
+    verify_rate_limit_contract,
 };
 use sdk_auth_types::RealmId;
 use sqlx::{Connection as _, PgConnection};
@@ -22,6 +23,12 @@ async fn postgres_distributed_contract() -> Result<(), AuthError> {
         verify_outbox_contract(store.as_ref()).await
     })
     .await
+}
+
+#[tokio::test]
+async fn postgres_audit_appended_alone_keeps_its_outbox_twin() -> Result<(), AuthError> {
+    support::with_database(async |store, _| verify_append_audit_contract(store.as_ref()).await)
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

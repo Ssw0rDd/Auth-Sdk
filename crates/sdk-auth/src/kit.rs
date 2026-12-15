@@ -5,8 +5,9 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use sdk_auth_core::{
-    AuthConfig, AuthorizationConfig, Clock, EmailOtpMode, EmailOtpStore, FederationConfig,
-    PasskeyStore, RateLimitStore, SdkAuth, SdkAuthBuilder, SdkStore, SecondFactorMethod,
+    AuthConfig, AuthorizationConfig, BreachCheckMode, Clock, EmailOtpMode, EmailOtpStore,
+    FederationConfig, PasskeyStore, PasswordBreachChecker, RateLimitStore, SdkAuth, SdkAuthBuilder,
+    SdkStore, SecondFactorMethod,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, SoftwareCryptoProvider,
@@ -78,8 +79,89 @@ pub struct AuthKit {
     sdk: SdkAuth,
     methods: EnabledMethods,
     health: Vec<HealthProbe>,
+    counters: Arc<sdk_auth_core::AtomicSecurityCounters>,
     #[cfg(feature = "oauth")]
     providers: sdk_auth_oauth::ProviderRegistry,
+    /// The login stage's lookups, stopped with the kit.
+    #[cfg(any(feature = "tokio", feature = "breach-check"))]
+    _breach_workers: Option<LoginBreachTasks>,
+}
+
+/// How many lookups the login stage runs at once.
+#[cfg(any(feature = "tokio", feature = "breach-check"))]
+const LOGIN_BREACH_WORKERS: usize = 4;
+
+/// The tasks that drain the login stage's queue; aborted on drop, each with
+/// the run it has in flight.
+#[cfg(any(feature = "tokio", feature = "breach-check"))]
+struct LoginBreachTasks {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Aborts a run when the task that waits for it ends, so a kit that is
+/// dropped leaves no lookup, mark or revocation running behind it.
+#[cfg(any(feature = "tokio", feature = "breach-check"))]
+struct AbortWithTask(tokio::task::AbortHandle);
+
+#[cfg(any(feature = "tokio", feature = "breach-check"))]
+impl Drop for AbortWithTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "breach-check"))]
+impl LoginBreachTasks {
+    fn spawn(
+        runtime: &tokio::runtime::Handle,
+        worker: &sdk_auth_core::LoginBreachWorker,
+        notify: &Arc<tokio::sync::Notify>,
+    ) -> Self {
+        let tasks = (0..LOGIN_BREACH_WORKERS)
+            .map(|_| {
+                let worker = worker.clone();
+                let notify = Arc::clone(notify);
+                let runtime = runtime.clone();
+                runtime.clone().spawn(async move {
+                    loop {
+                        // Each run in a task of its own: a lookup that panics
+                        // (a host's own checker) ends that run, not the
+                        // worker, and the password is queued again by its
+                        // next sign-in.
+                        let run = worker.clone();
+                        let handle = runtime.spawn(async move {
+                            run.run_queued().await;
+                        });
+                        let _abort = AbortWithTask(handle.abort_handle());
+                        if handle.await.is_err_and(|error| error.is_panic()) {
+                            // Said without the panic's message, which may
+                            // carry what the host's checker was given.
+                            tracing::warn!(
+                                stage = "login",
+                                "a breach lookup panicked and was dropped; the password is queued again by its next sign-in"
+                            );
+                            // The lookups that were queued behind it have not
+                            // run: take them now, not at the next sign-in.
+                            continue;
+                        }
+                        // A wake that came while the queue was drained is
+                        // kept as a permit, so no queued lookup waits.
+                        notify.notified().await;
+                    }
+                })
+            })
+            .collect();
+        Self { tasks }
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "breach-check"))]
+impl Drop for LoginBreachTasks {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
 }
 
 impl AuthKit {
@@ -97,6 +179,21 @@ impl AuthKit {
             probe().await?;
         }
         Ok(())
+    }
+
+    /// The attack-signal counters of this kit: reused refresh tokens and
+    /// trusted-device tokens, failed sign-ins, wrong second factors and
+    /// refusals by a limit. See [`Self::security_metrics`].
+    #[must_use]
+    pub fn security_counters(&self) -> &Arc<sdk_auth_core::AtomicSecurityCounters> {
+        &self.counters
+    }
+
+    /// The signal counters and the breach check's, in the Prometheus text
+    /// format. Closed label values only: no address, email or session.
+    #[must_use]
+    pub fn security_metrics(&self) -> String {
+        self.counters.render(self.sdk.recovery().breach_metrics())
     }
 
     /// The composed capability façades.
@@ -289,6 +386,38 @@ pub type HealthProbe = Arc<
         + Sync,
 >;
 
+/// The breach source a kit gets: the default of its features, none, or the
+/// host's.
+#[derive(Default)]
+enum BreachSetting {
+    /// HIBP Pwned Passwords in `api` mode with the feature `breach-check`;
+    /// none without it.
+    #[default]
+    Default,
+    Off,
+    Source(Arc<dyn PasswordBreachChecker>, BreachCheckMode),
+}
+
+type BreachSource = (Arc<dyn PasswordBreachChecker>, BreachCheckMode);
+
+impl BreachSetting {
+    /// The checker and mode to inject, if any. Makes no request.
+    fn resolve(self) -> Result<Option<BreachSource>, AuthError> {
+        Ok(match self {
+            Self::Off => None,
+            Self::Source(checker, mode) => Some((checker, mode)),
+            #[cfg(feature = "breach-check")]
+            Self::Default => {
+                let checker: Arc<dyn PasswordBreachChecker> =
+                    Arc::new(crate::breach::HibpBreachChecker::new()?);
+                Some((checker, BreachCheckMode::Api))
+            }
+            #[cfg(not(feature = "breach-check"))]
+            Self::Default => None,
+        })
+    }
+}
+
 /// Builder for [`AuthKit`].
 ///
 /// Required: one vault key ([`Self::vault_key`] or [`Self::ephemeral_dev_keys`])
@@ -310,6 +439,18 @@ pub struct AuthKitBuilder {
     passkey_store: Option<Arc<dyn PasskeyStore>>,
     clock: Option<Arc<dyn Clock>>,
     session_issued_after: Option<chrono::DateTime<chrono::Utc>>,
+    password_min_length: Option<usize>,
+    password_context_words: Vec<String>,
+    app_name: Option<String>,
+    breach_check: BreachSetting,
+    /// `None` until [`AuthKitBuilder::compromised_password`] names one:
+    /// `require_change`, where it can run.
+    #[cfg(any(feature = "tokio", feature = "breach-check"))]
+    compromised_password: Option<sdk_auth_core::CompromisedPasswordPolicy>,
+    #[cfg(any(feature = "tokio", feature = "breach-check"))]
+    breach_recheck_after: Option<chrono::Duration>,
+    #[cfg(any(feature = "tokio", feature = "breach-check"))]
+    breach_marks: Option<Arc<dyn sdk_auth_core::BreachMarks>>,
     deferred_error: Option<AuthError>,
     health: Vec<HealthProbe>,
     #[cfg(feature = "email-otp")]
@@ -466,6 +607,105 @@ impl AuthKitBuilder {
     /// a later [`Self::auth_config`]; when both set a floor, the later wins.
     pub fn session_issued_after(mut self, floor: chrono::DateTime<chrono::Utc>) -> Self {
         self.session_issued_after = Some(floor);
+        self
+    }
+
+    /// The fewest characters, counted as Unicode scalar values, a new
+    /// password may have: 8 to 64, default 12. Otherwise [`Self::build`]
+    /// fails with `MISCONFIGURED`. Survives a later [`Self::auth_config`].
+    pub fn password_min_length(mut self, chars: usize) -> Self {
+        self.password_min_length = Some(chars);
+        self
+    }
+
+    /// Words a new password must not be, besides the account's email: the
+    /// product, company or brand names users would reach for. Compared whole
+    /// after case, separators and up to four digits and four symbols at each
+    /// end are set aside. At most 100 words, each of 3 to 64 characters;
+    /// otherwise [`Self::build`] fails with `MISCONFIGURED`. Survives a later
+    /// [`Self::auth_config`].
+    pub fn password_context_words<I, S>(mut self, words: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.password_context_words
+            .extend(words.into_iter().map(Into::into));
+        self
+    }
+
+    /// The name users see for the service, which a new password must not be
+    /// either. Survives a later [`Self::auth_config`].
+    pub fn app_name(mut self, name: impl Into<String>) -> Self {
+        self.app_name = Some(name.into());
+        self
+    }
+
+    /// Looks every new password up in `checker` (sign-up, set, change and
+    /// reset), after the local rules and before hashing, so a breached
+    /// password is refused with `password_rejected:compromised`. `mode`
+    /// decides what an outage of the source does: [`BreachCheckMode::Api`]
+    /// accepts the password, [`BreachCheckMode::Strict`] refuses it with the
+    /// retryable `DEPENDENCY_UNAVAILABLE`.
+    ///
+    /// Without this call, a kit built with the feature `breach-check` (a
+    /// default feature) uses `sdk_auth::breach::HibpBreachChecker` against
+    /// the Pwned Passwords API in `api` mode; without the feature, it makes
+    /// no lookup. [`Self::breach_check_off`] turns the lookup off.
+    pub fn breach_check(
+        mut self,
+        checker: Arc<dyn PasswordBreachChecker>,
+        mode: BreachCheckMode,
+    ) -> Self {
+        self.breach_check = BreachSetting::Source(checker, mode);
+        self
+    }
+
+    /// Looks no password up: no request leaves for a breach source. Tests
+    /// and hosts without internet access use it, or point
+    /// [`Self::breach_check`] at a local source.
+    pub fn breach_check_off(mut self) -> Self {
+        self.breach_check = BreachSetting::Off;
+        self
+    }
+
+    /// What a correct password sign-in does when the account's password is
+    /// known to be breached; [`RequireChange`](sdk_auth_core::CompromisedPasswordPolicy::RequireChange)
+    /// by default. Given a breach source and a Tokio runtime, the kit looks
+    /// the account's password up after each correct sign-in (once per
+    /// password and recheck period, in four background tasks) and marks a
+    /// breached one. [`Off`](sdk_auth_core::CompromisedPasswordPolicy::Off)
+    /// turns that stage off; new passwords are still looked up.
+    ///
+    /// Naming `RequireChange` or `Flag` is a promise that the stage runs:
+    /// `build` stops with `MISCONFIGURED` when there is no breach source
+    /// ([`Self::breach_check`], or the default of the feature `breach-check`)
+    /// or no Tokio runtime to run the lookups in. Without this call the
+    /// default, `RequireChange`, only logs a warning when the stage cannot
+    /// run for want of a runtime.
+    #[cfg(any(feature = "tokio", feature = "breach-check"))]
+    pub fn compromised_password(
+        mut self,
+        policy: sdk_auth_core::CompromisedPasswordPolicy,
+    ) -> Self {
+        self.compromised_password = Some(policy);
+        self
+    }
+
+    /// How long a sign-in's breach mark is trusted before the password is
+    /// looked up again: 1 to 90 days, 30 by default.
+    #[cfg(any(feature = "tokio", feature = "breach-check"))]
+    pub fn breach_recheck_after(mut self, period: chrono::Duration) -> Self {
+        self.breach_recheck_after = Some(period);
+        self
+    }
+
+    /// Where sign-in breach marks are kept; in process memory (100 000 at
+    /// most) by default. Give replicas one shared store, such as the Redis
+    /// rate limiter, so a password is looked up once, not once per replica.
+    #[cfg(any(feature = "tokio", feature = "breach-check"))]
+    pub fn breach_marks(mut self, marks: Arc<dyn sdk_auth_core::BreachMarks>) -> Self {
+        self.breach_marks = Some(marks);
         self
     }
 
@@ -702,6 +942,29 @@ impl AuthKitBuilder {
         );
 
         let mut auth_config = self.auth_config;
+        if let Some(chars) = self.password_min_length {
+            auth_config.password_policy = auth_config
+                .password_policy
+                .with_min_chars(chars)
+                .map_err(|_| {
+                    misconfigured(
+                        "password minimum length (SDK_AUTH_PASSWORD_MIN_LENGTH) must be 8 to 64",
+                    )
+                })?;
+        }
+        if !self.password_context_words.is_empty() {
+            auth_config.password_policy = auth_config
+                .password_policy
+                .with_context_words(&self.password_context_words)
+                .map_err(|_| {
+                    misconfigured(
+                        "password context words (SDK_AUTH_PASSWORD_CONTEXT_WORDS): at most 100, each of 3 to 64 characters",
+                    )
+                })?;
+        }
+        if let Some(name) = &self.app_name {
+            auth_config.password_policy = auth_config.password_policy.with_app_name(name);
+        }
         if let Some(floor) = self.session_issued_after {
             auth_config.session_issued_after = Some(
                 auth_config
@@ -731,6 +994,76 @@ impl AuthKitBuilder {
         }
         if let Some(clock) = self.clock {
             builder = builder.clock(clock);
+        }
+        let breach = self.breach_check.resolve()?;
+        // The login stage needs a source and a runtime for its tasks. Its
+        // settings are checked either way.
+        #[cfg(any(feature = "tokio", feature = "breach-check"))]
+        let login_breach = {
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let wake = {
+                let notify = Arc::clone(&notify);
+                Arc::new(move || notify.notify_one())
+            };
+            let named = self.compromised_password;
+            let policy = named.unwrap_or_default();
+            let mut check = sdk_auth_core::LoginBreachCheck::new(policy, wake)
+                .revoke_pause(Arc::new(|pause| Box::pin(tokio::time::sleep(pause))));
+            if let Some(period) = self.breach_recheck_after {
+                check = check.recheck_after(period)?;
+            }
+            if let Some(marks) = self.breach_marks {
+                check = check.marks(marks);
+            }
+            match (&breach, tokio::runtime::Handle::try_current()) {
+                (Some(_), Ok(runtime))
+                    if policy != sdk_auth_core::CompromisedPasswordPolicy::Off =>
+                {
+                    builder = builder.login_breach_check(check);
+                    Some((runtime, notify, policy))
+                }
+                (source, runtime) => {
+                    // A policy that was named is a promise that the check
+                    // runs; the default is not, so it only says why it does
+                    // not.
+                    if policy != sdk_auth_core::CompromisedPasswordPolicy::Off {
+                        if named.is_some() && source.is_none() {
+                            return Err(misconfigured(
+                                "compromised password policy (SDK_AUTH_COMPROMISED_PASSWORD) needs a breach source: call breach_check, or name the policy off",
+                            ));
+                        }
+                        if runtime.is_err() && source.is_some() {
+                            if named.is_some() {
+                                return Err(misconfigured(
+                                    "compromised password policy (SDK_AUTH_COMPROMISED_PASSWORD) needs a Tokio runtime for its lookups: build the kit inside one, or name the policy off",
+                                ));
+                            }
+                            #[cfg(feature = "breach-check")]
+                            tracing::warn!(
+                                "the password check after a sign-in is off: the kit was built outside a Tokio runtime, which its lookups need; build it inside one, or name the policy off"
+                            );
+                        }
+                    }
+                    None
+                }
+            }
+        };
+        // One line at startup: the mode, the source's host (never a URL) and
+        // what a correct sign-in with a breached password does.
+        #[cfg(feature = "breach-check")]
+        match &breach {
+            Some((checker, mode)) => tracing::info!(
+                mode = mode.as_str(),
+                source = checker.source_host().unwrap_or("custom"),
+                after_sign_in = login_breach
+                    .as_ref()
+                    .map_or("off", |(_, _, policy)| policy.as_str()),
+                "password breach check"
+            ),
+            None => tracing::info!(mode = "off", "password breach check"),
+        }
+        if let Some((checker, mode)) = breach {
+            builder = builder.password_breach_checker(checker, mode);
         }
         #[cfg(feature = "tokio")]
         if !self.inline_hashing {
@@ -795,7 +1128,13 @@ impl AuthKitBuilder {
         #[cfg(feature = "oauth")]
         let providers = register_providers(self.providers).await?;
 
-        let sdk = builder.build()?;
+        let counters = Arc::new(sdk_auth_core::AtomicSecurityCounters::new());
+        let sdk = builder.security_signals(counters.clone()).build()?;
+        #[cfg(any(feature = "tokio", feature = "breach-check"))]
+        let breach_workers = login_breach.and_then(|(runtime, notify, _)| {
+            let worker = sdk.authentication().login_breach_worker()?;
+            Some(LoginBreachTasks::spawn(&runtime, &worker, &notify))
+        });
 
         let mut primary = vec![LoginMethod::Password];
         if email_otp_mode != EmailOtpMode::Disabled {
@@ -812,6 +1151,7 @@ impl AuthKitBuilder {
         );
         Ok(AuthKit {
             sdk,
+            counters,
             health: self.health,
             methods: EnabledMethods {
                 primary,
@@ -820,6 +1160,8 @@ impl AuthKitBuilder {
             },
             #[cfg(feature = "oauth")]
             providers,
+            #[cfg(any(feature = "tokio", feature = "breach-check"))]
+            _breach_workers: breach_workers,
         })
     }
 }
@@ -853,4 +1195,67 @@ async fn register_providers(
 
 fn misconfigured(message: &'static str) -> AuthError {
     AuthError::new(ErrorCode::Misconfigured, message, false)
+}
+
+#[cfg(test)]
+mod breach_default_tests {
+    use super::*;
+
+    /// Without `.breach_check(...)`, the feature `breach-check` gives the kit
+    /// HIBP Pwned Passwords at the default URL in `api` mode. Resolving it
+    /// makes no request.
+    #[cfg(feature = "breach-check")]
+    #[test]
+    fn the_default_source_is_hibp_in_api_mode() -> Result<(), AuthError> {
+        let builder = AuthKitBuilder::default();
+        assert!(matches!(builder.breach_check, BreachSetting::Default));
+        let (checker, mode) = builder
+            .breach_check
+            .resolve()?
+            .ok_or_else(|| misconfigured("no default breach source"))?;
+        assert_eq!(mode, BreachCheckMode::Api);
+        assert_eq!(checker.source_host(), Some("api.pwnedpasswords.com"));
+        assert_eq!(
+            crate::breach::DEFAULT_BREACH_CHECK_URL,
+            "https://api.pwnedpasswords.com/range/"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "breach-check"))]
+    #[test]
+    fn without_the_feature_there_is_no_default_source() -> Result<(), AuthError> {
+        assert!(BreachSetting::Default.resolve()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn off_turns_the_source_off() -> Result<(), AuthError> {
+        let builder = AuthKitBuilder::default().breach_check_off();
+        assert!(builder.breach_check.resolve()?.is_none());
+        Ok(())
+    }
+
+    /// The built kit has the default source and has not used it.
+    #[cfg(all(feature = "breach-check", feature = "memory"))]
+    #[tokio::test]
+    async fn a_kit_starts_with_the_source_unused() -> Result<(), AuthError> {
+        let kit = AuthKit::builder()
+            .ephemeral_dev_keys()
+            .store(crate::storage::memory())
+            .build()
+            .await?;
+        assert_eq!(
+            kit.recovery().breach_check_counts(),
+            Some(sdk_auth_core::BreachCheckCounts::default())
+        );
+        let off = AuthKit::builder()
+            .ephemeral_dev_keys()
+            .store(crate::storage::memory())
+            .breach_check_off()
+            .build()
+            .await?;
+        assert_eq!(off.recovery().breach_check_counts(), None);
+        Ok(())
+    }
 }

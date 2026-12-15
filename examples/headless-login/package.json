@@ -1,0 +1,12 @@
+{
+  "name": "headless-login-example",
+  "private": true,
+  "type": "module",
+  "description": "The page of docs/guides/your-own-login-page.md, runnable with Vite.",
+  "scripts": {
+    "dev": "vite"
+  },
+  "devDependencies": {
+    "vite": "8.4.2"
+  }
+}

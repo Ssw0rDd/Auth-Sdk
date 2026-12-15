@@ -2,7 +2,7 @@
 // importing it costs nothing in a bundle. It names the custom properties
 // `theme.css` defines, so a host that rebrands gets them checked and completed.
 
-/** Every `--ska-*` custom property the forge preset defines. */
+/** Every `--ska-*` custom property the components read. `theme.css` defines them for the forge preset and for `data-theme`. */
 export type SdkAuthThemeToken =
   // Surfaces, dark to light.
   | '--ska-void'
@@ -19,10 +19,15 @@ export type SdkAuthThemeToken =
   // State colours.
   | '--ska-success'
   | '--ska-danger'
+  // Form-control borders and the text on `--ska-ember` fills.
+  | '--ska-control'
+  | '--ska-on-ember'
   // Lines and glow, derived from the accents with `color-mix`.
   | '--ska-line'
   | '--ska-line-strong'
   | '--ska-glow'
+  // `light` or `dark`: what a `[data-theme]` scope tells the components.
+  | '--ska-scheme'
   // Shape, type and motion.
   | '--ska-radius'
   | '--ska-radius-sm'

@@ -282,6 +282,36 @@ describe('BrowserAuthClient', () => {
     )
   })
 
+  it('exposes passwordChangeRequired only when it is true, and refuses any other value', async () => {
+    const read = (flag: unknown) => new BrowserAuthClient({
+      baseUrl: 'https://app.example.com/auth',
+      fetch: vi.fn(async () => json({
+        authenticated: true,
+        user: {
+          userId: 'user-42', email: 'owner@example.com', assuranceLevel: 'aal1', expiresAt: '2026-08-08T20:00:00Z',
+          ...(flag === undefined ? {} : { passwordChangeRequired: flag }),
+        },
+      })),
+    }).session()
+    expect(await read(true)).toMatchObject({ user: { passwordChangeRequired: true } })
+    expect(JSON.stringify(await read(undefined))).not.toContain('passwordChangeRequired')
+    for (const bad of [false, 'yes', 1]) {
+      await expect(read(bad)).rejects.toEqual(new BrowserAuthError(502, 'invalid_response'))
+    }
+  })
+
+  it('names a breached password at sign-in with its own code', async () => {
+    const client = new BrowserAuthClient({
+      baseUrl: 'https://app.example.com/auth',
+      fetch: vi.fn(async (input: RequestInfo | URL) =>
+        String(input).endsWith('/csrf') ? json({ csrfToken }) : json({ error: 'password_change_required' }, 403)),
+    })
+    await expect(client.password({ email: 'owner@example.com', password: 'secret' })).rejects.toEqual(
+      new BrowserAuthError(403, 'password_change_required'),
+    )
+    await expect(client.session()).rejects.toEqual(new BrowserAuthError(403, 'password_change_required'))
+  })
+
   it('uses a stable safe error shape', async () => {
     const client = new BrowserAuthClient({
       baseUrl: 'https://app.example.com/auth',
@@ -752,5 +782,32 @@ describe('human verification and error codes', () => {
     const failure = await client.password({ email: 'owner@example.com', password: 'x' }).catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(BrowserAuthError)
     expect((failure as BrowserAuthError).code).toBe('request_failed')
+  })
+})
+
+describe('password_rejected', () => {
+  const register = (body: unknown) => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith('/csrf') ? json({ csrfToken }) : json(body, 400))
+    return new BrowserAuthClient({ baseUrl: 'https://app.example.com/auth', fetch: fetcher })
+      .register({ email: 'a@example.com', password: 'x' })
+      .catch((error: unknown) => error)
+  }
+
+  it('carries the reason from the closed set and drops anything else', async () => {
+    for (const reason of ['too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised']) {
+      const error = await register({ error: 'password_rejected', reason })
+      expect(error).toBeInstanceOf(BrowserAuthError)
+      expect(error).toMatchObject({ status: 400, code: 'password_rejected', reason })
+    }
+    expect(await register({ error: 'password_rejected', reason: 'owner@example.com' }))
+      .toMatchObject({ code: 'password_rejected', reason: undefined })
+    expect(await register({ error: 'invalid_request', reason: 'too_short' }))
+      .toMatchObject({ code: 'invalid_request', reason: undefined })
+  })
+
+  it('reads the alias a breached password still answers with', async () => {
+    expect(await register({ error: 'password_compromised', reason: 'compromised' }))
+      .toMatchObject({ code: 'password_compromised', reason: 'compromised' })
   })
 })

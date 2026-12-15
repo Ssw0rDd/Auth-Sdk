@@ -1,5 +1,5 @@
 import { dispatchDelivery, type DeliveryErrorHandler } from './delivery.js'
-import type { PendingFlowStore } from './index.js'
+import type { DeviceMetadata, PendingFlowStore } from './index.js'
 
 const SELECTOR = /^[A-Za-z0-9_-]{32,512}$/u
 const CODE = /^\d{8}$/u
@@ -23,7 +23,14 @@ export interface PasswordResetCodeOptions {
   issue(email: string): Promise<{ email: string; token: string; expiresAt: string } | null>
   /** Runs in the background; the request answers before it finishes. */
   deliver(payload: { email: string; code: string; expiresAt: string }): Promise<void>
-  complete(token: string, password: string): Promise<void>
+  /** `device` carries the network the backend's per-network reset limit needs; pass it on to the reset. */
+  complete(token: string, password: string, device?: DeviceMetadata): Promise<void>
+  /**
+   * The realm's password rules, with no token or account state. When set, the
+   * BFF runs it on every completion before the selector or code is looked at,
+   * so a wrong code and a right one get the same answer for the same password.
+   */
+  checkPassword?(request: { newPassword: string }): Promise<void>
   /** Receives background delivery failures. Defaults to a generic `console.error`. */
   onDeliveryError?: DeliveryErrorHandler
   /** Accepts a store that keeps records in plaintext. Tests and loopback development only. */
@@ -65,6 +72,7 @@ export function createPasswordResetCode(options: PasswordResetCodeOptions) {
   }
   const now = options.now ?? Date.now
   return {
+    ...(options.checkPassword === undefined ? {} : { checkPassword: (request: { newPassword: string }) => options.checkPassword!(request) }),
     async request(selector: string, email: string): Promise<void> {
       if (!SELECTOR.test(selector)) throw new Error('invalid selector')
       const challenge = await options.issue(email)
@@ -82,25 +90,36 @@ export function createPasswordResetCode(options: PasswordResetCodeOptions) {
           'password_reset_code',
           () => options.deliver(payload),
           options.onDeliveryError,
-          () => options.store.delete(selector),
+          // Neutralise, never delete: a missing record would answer a wrong
+          // code with one store read where an address without an account costs
+          // the same three as a live code, and that difference tells them apart.
+          () => options.store.runExclusive(selector, async () => {
+            const record = await options.store.get(selector)
+            if (record?.kind === 'password_reset_code') {
+              await options.store.delete(selector)
+              await options.store.put(selector, { ...record, resetToken: null })
+            }
+          }),
         )
       }
     },
-    async complete(selector: string, code: string, password: string): Promise<boolean> {
+    async complete(selector: string, code: string, password: string, device?: DeviceMetadata): Promise<boolean> {
       if (!SELECTOR.test(selector) || !CODE.test(code) || password.length < 1 || password.length > 4096) return false
       return options.store.runExclusive(selector, async () => {
         const record = await options.store.get(selector)
         if (record === null || record.kind !== 'password_reset_code' || record.expiresAt <= now()) return false
-        const correct = sameDigest(record.codeDigest, await digest(selector, code))
-        if (!correct) {
+        // A neutralised record (the delivery failed) has no token to redeem: the
+        // right code counts as a wrong one, with the same store operations.
+        const token = record.resetToken
+        const matches = sameDigest(record.codeDigest, await digest(selector, code))
+        if (!matches || token === null) {
           await options.store.delete(selector)
           if (record.attempts + 1 < MAX_ATTEMPTS) {
             await options.store.put(selector, { ...record, attempts: record.attempts + 1 })
           }
           return false
         }
-        if (record.resetToken === null) return false
-        await options.complete(record.resetToken, password)
+        await options.complete(token, password, device)
         await options.store.delete(selector)
         return true
       })

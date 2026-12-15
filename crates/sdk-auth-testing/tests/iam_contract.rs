@@ -55,6 +55,7 @@ where
     T: SdkStore + 'static,
 {
     let auth_config = AuthConfig {
+        session_preset: sdk_auth_core::SessionPreset::Custom,
         access_token_ttl: Duration::hours(4),
         ..AuthConfig::default()
     };

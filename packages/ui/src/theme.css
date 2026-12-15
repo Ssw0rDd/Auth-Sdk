@@ -35,6 +35,8 @@
   --ska-mist: #b6bcc6;
   --ska-success: #4ed6a6;
   --ska-danger: #ff7a83;
+  --ska-control: #6d7480;
+  --ska-on-ember: #140406;
   --ska-line: color-mix(in srgb, var(--ska-ash) 28%, transparent);
   --ska-line-strong: color-mix(in srgb, var(--ska-ember) 55%, transparent);
   --ska-glow: color-mix(in srgb, var(--ska-ember) 42%, transparent);
@@ -62,6 +64,20 @@ body[data-ska-theme='forge'] {
   margin: 0;
   min-width: 20rem;
   min-height: 100dvh;
+}
+
+/*
+ * Light or dark for everything inside a scope: the components read
+ * `--ska-scheme`. A `data-theme` on a component itself wins over an ancestor;
+ * without either, each follows `prefers-color-scheme`. The forge preset above
+ * is a dark page and stays dark: use `data-theme` on a plain wrapper for light.
+ */
+[data-theme='light'] {
+  --ska-scheme: light;
+}
+
+[data-theme='dark'] {
+  --ska-scheme: dark;
 }
 
 .ska-forge ::selection,

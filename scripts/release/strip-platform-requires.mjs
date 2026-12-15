@@ -12,8 +12,8 @@
 // packages are published under names this project owns.
 //
 //   node scripts/release/strip-platform-requires.mjs <index.js> [...]
-import { readFileSync, writeFileSync } from 'node:fs'
-import { pathToFileURL } from 'node:url'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
 const PLATFORM_REQUIRE = /^(\s*)const binding = require\('@sdk-auth\/[A-Za-z0-9-]+'\)$/u
 const PLATFORM_WASI = "__napiWasiResolveCandidate('@sdk-auth/"
@@ -69,7 +69,18 @@ export function stripPlatformRequires(source, label = 'index.js') {
   return { source: crlf ? out.replace(/\n/gu, '\r\n') : out, removed }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+/** True when this file is the script node was started with, also through a junction or symlink. */
+function isMain(url) {
+  const entry = process.argv[1]
+  if (entry === undefined) return false
+  try {
+    return realpathSync(fileURLToPath(url)) === realpathSync(entry)
+  } catch {
+    return false
+  }
+}
+
+if (isMain(import.meta.url)) {
   const files = process.argv.slice(2)
   if (files.length === 0) {
     console.error('usage: strip-platform-requires.mjs <index.js> [...]')

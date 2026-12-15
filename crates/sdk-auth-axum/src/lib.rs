@@ -9,6 +9,7 @@
 //!   routes you add next to these (health checks, your own JSON API).
 //!
 //! Design and parity rules: `docs/adr/0020-rust-server-and-axum.md`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod api;
 pub mod browser;
@@ -20,7 +21,7 @@ mod sealed;
 pub mod store;
 
 pub use api::{ApiAuth, AuthUser};
-pub use browser::{BrowserConfig, DeviceHook};
+pub use browser::{BrowserConfig, ClearSiteData, DeviceHook};
 pub use delivery::{Delivery, DeliveryKind, OutboundMessage};
 #[cfg(feature = "redis")]
 pub use redis_store::{RedisBlobStore, RedisBlobStoreConfig};

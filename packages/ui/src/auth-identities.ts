@@ -2,6 +2,10 @@ import { LitElement, css, html, nothing, type PropertyValues, type TemplateResul
 
 import type { ChallengeMethod } from './auth-challenge.js'
 import { LocaleController, formatDate, msg } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** One active external identity as the BFF exposes it. The subject is an opaque handle. */
 export interface LinkedIdentityView {
@@ -135,12 +139,12 @@ export class SdkAuthIdentities extends LitElement {
   protected render(): TemplateResult {
     const selected = this.identities.find((identity) => identity.id === this.selectedId)
     return html`
-      <section class="identities" aria-busy=${String(this.busy)} aria-labelledby="identities-heading">
+      <section class="identities" part="container" aria-busy=${String(this.busy)} aria-labelledby="identities-heading">
         <div class="edge" aria-hidden="true"></div>
         <header>
           <span class="index">${msg('identities.index')}</span>
         </header>
-        <h2 id="identities-heading">${this.heading}</h2>
+        <h2 part="heading" id="identities-heading">${this.heading}</h2>
         <p class="lede">${msg('identities.lede')}</p>
 
         ${this.identities.length === 0
@@ -156,7 +160,7 @@ export class SdkAuthIdentities extends LitElement {
                       lastUsedAt: formatDate(identity.lastUsedAt),
                     })}</span>
                   </div>
-                  <button
+                  <button part="button-secondary"
                     type="button"
                     class="unlink"
                     aria-pressed=${String(identity.id === this.selectedId)}
@@ -171,12 +175,12 @@ export class SdkAuthIdentities extends LitElement {
             </ul>`}
 
         ${selected
-          ? html`<form @submit=${this.submit} novalidate aria-labelledby="unlink-heading">
+          ? html`<form part="form" @submit=${this.submit} novalidate aria-labelledby="unlink-heading">
               <h3 id="unlink-heading">${msg('identities.form.heading', { provider: providerLabel(selected.providerId) })}</h3>
               ${this.proofMode === 'password'
-                ? html`<div class="field">
-                      <label for="password">${msg('common.currentPassword')}</label>
-                      <input
+                ? html`<div class="field" part="field">
+                      <label part="label" for="password">${msg('common.currentPassword')}</label>
+                      <input part="input"
                         id="password"
                         name="password"
                         type="password"
@@ -187,14 +191,14 @@ export class SdkAuthIdentities extends LitElement {
                       />
                     </div>
                     ${this.requireSecondFactor
-                      ? html`<div class="field">
-                          <label for="secondFactor">${msg('common.secondFactor.label')}</label>
+                      ? html`<div class="field" part="field">
+                          <label part="label" for="secondFactor">${msg('common.secondFactor.label')}</label>
                           <div class="second-factor">
-                            <select name="secondFactorMethod" aria-label=${msg('common.secondFactor.type')} ?disabled=${this.busy}>
+                            <select part="input" name="secondFactorMethod" aria-label=${msg('common.secondFactor.type')} ?disabled=${this.busy}>
                               <option value="totp">${msg('common.secondFactor.totp')}</option>
                               <option value="recovery_code">${msg('common.secondFactor.recoveryCode')}</option>
                             </select>
-                            <input
+                            <input part="input"
                               id="secondFactor"
                               name="secondFactor"
                               type="text"
@@ -209,16 +213,16 @@ export class SdkAuthIdentities extends LitElement {
                       : nothing}`
                 : html`<p class="status">${msg('common.sessionProof')}</p>`}
               ${this.error
-                ? html`<p id="identities-error" class="error" role="alert" tabindex="-1">
+                ? html`<p id="identities-error" class="error" part="error" role="alert" tabindex="-1">
                     <span aria-hidden="true">!</span>${this.error}
                   </p>`
                 : html`<p class="status" aria-live="polite">${this.busy ? msg('identities.busy.status') : ''}</p>`}
-              <button class="submit" type="submit" ?disabled=${this.busy}>
+              <button part="button-primary" class="submit" type="submit" ?disabled=${this.busy}>
                 <span>${this.busy ? msg('identities.busy.button') : msg('identities.submit')}</span>
               </button>
             </form>`
           : this.error
-            ? html`<p id="identities-error" class="error" role="alert" tabindex="-1">
+            ? html`<p id="identities-error" class="error" part="error" role="alert" tabindex="-1">
                 <span aria-hidden="true">!</span>${this.error}
               </p>`
             : nothing}
@@ -226,22 +230,13 @@ export class SdkAuthIdentities extends LitElement {
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       --_ease: var(--ska-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -349,7 +344,7 @@ export class SdkAuthIdentities extends LitElement {
     .submit {
       min-height: 2.75rem;
       padding: 0 1rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: transparent;
       color: var(--_bone);
@@ -372,7 +367,7 @@ export class SdkAuthIdentities extends LitElement {
       width: 100%;
       margin-top: 0.75rem;
       background: linear-gradient(135deg, var(--_flare), var(--_ember));
-      color: #140406;
+      color: var(--_on-ember);
       font-weight: 700;
     }
 
@@ -398,7 +393,7 @@ export class SdkAuthIdentities extends LitElement {
     select {
       min-height: 2.75rem;
       padding: 0 0.85rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: var(--_void);
       color: var(--_bone);
@@ -457,7 +452,7 @@ export class SdkAuthIdentities extends LitElement {
         transition: none !important;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-identities')) {

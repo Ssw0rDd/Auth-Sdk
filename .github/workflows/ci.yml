@@ -60,7 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           for features in "" email-otp oauth google microsoft github apple linkedin \
-            memory sqlite postgres redis tokio memory,email-otp memory,oauth; do
+            memory sqlite postgres redis tokio memory,email-otp memory,oauth \
+            breach-check memory,breach-check; do
             echo "::group::--no-default-features --features '$features'"
             cargo +1.97.1 clippy --locked -p sdk-auth --all-targets --no-default-features \
               --features "$features" -- -D warnings
@@ -95,8 +96,12 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Every crate carries the license texts
+        run: node scripts/check-license-copies.mjs
       - run: npm install --global --ignore-scripts npm@11.16.0
       - run: npm ci --ignore-scripts
+      - name: Lint the BFF OpenAPI contract (redocly.yaml)
+        run: npm run openapi:lint
       - run: npm run bff:check
       - run: npm run browser:check
       - run: npm run ui:check
@@ -108,6 +113,8 @@ jobs:
       - run: npm run bff:build
       - run: npm run browser:build
       - run: npm run ui:build
+      - name: Verify the built BFF dist (error classes, shipped chunks, lazy routes, missing chunk)
+        run: node scripts/verify-bff-dist.mjs
       - name: Gzip budget of every published entry point
         run: npm run bundle:budget
       - name: Every TypeScript tarball ships the files its package.json declares
@@ -241,6 +248,53 @@ jobs:
       - run: npm run conformance:check
       - run: npm run conformance
 
+  # The browser journey in Chromium (Playwright, axe) against both backends:
+  # the TypeScript BFF over the native binding, and the Rust server behind a
+  # reverse proxy. e2e/ has its own lockfile and stays out of the root install.
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install --yes libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm install --global --ignore-scripts npm@11.16.0
+      - run: npm ci --ignore-scripts
+      - run: cargo build --locked -p sdk-auth-server
+      - run: npm run build:ci --workspace @sdk-auth/node
+      # The host page bundles the packages' dist.
+      - run: npm run build
+      - run: npm ci --ignore-scripts --prefix e2e
+      - id: playwright
+        run: echo "version=$(node -p "require('./e2e/node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-${{ hashFiles('e2e/package-lock.json') }}
+      # With a cache hit the download is skipped; the system libraries are
+      # installed either way, because they live outside the cache.
+      - if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx --prefix e2e playwright install --with-deps chromium
+      - if: steps.browsers.outputs.cache-hit == 'true'
+        run: npx --prefix e2e playwright install-deps chromium
+      - run: npm --prefix e2e test
+        env:
+          SDK_AUTH_E2E_SERVER_BIN: ${{ github.workspace }}/target/debug/sdk-auth-server
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: e2e-test-results
+          path: e2e/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
   # The server image for both architectures (built, never pushed), then the
   # amd64 one started read-only until its health check passes. The builder
   # cross-compiles, so arm64 needs no emulation.
@@ -310,6 +364,70 @@ jobs:
           name: sdk-auth-server-image-sbom
           path: sbom/
           if-no-files-found: error
+
+  # The production templates under examples/ must at least parse and validate:
+  # the Compose file resolves, and the kustomize build is schema-valid.
+  # Placeholder values only; nothing here is a real secret.
+  templates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Resolve the production Compose file
+        shell: bash
+        env:
+          SDK_AUTH_PUBLIC_ORIGIN: https://auth.example.com
+          SDK_AUTH_REALM_ID: 00000000-0000-7000-8000-000000000000
+        run: |
+          set -euo pipefail
+          cd examples/production
+          mkdir secrets
+          for f in SDK_AUTH_VAULT_KEY_B64 SDK_AUTH_BFF_KEY_B64 SDK_AUTH_BFF_INDEX_KEY_B64 \
+                   SDK_AUTH_NETWORK_HASH_KEY_B64 SDK_AUTH_REDIS_PRIVACY_KEY_B64 \
+                   SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_migrate_url \
+                   postgres_password postgres_owner_password postgres_app_password \
+                   postgres_roles.sh redis_url redis_users.acl webhook_url ca.pem postgres_cert.pem \
+                   postgres_key.pem redis_cert.pem redis_key.pem proxy_cert.pem proxy_key.pem; do
+            echo placeholder > "secrets/${f}"
+          done
+          docker compose -f compose.yaml config -q
+      - name: Resolve the server example Compose files
+        shell: bash
+        env:
+          SDK_AUTH_PUBLIC_ORIGIN: http://localhost:5173
+          POSTGRES_PASSWORD: placeholder
+        run: |
+          set -euo pipefail
+          cd examples/server
+          docker compose -f compose.yaml config -q
+          docker compose -f compose.yaml -f compose.dev.yaml config -q
+      - name: Install kubeconform (pinned, checksum verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="${RUNNER_TEMP}/kube-tools"
+          mkdir -p "${tools}"
+          file="${tools}/kubeconform-linux-amd64.tar.gz"
+          curl --fail --silent --show-error --location --output "${file}" \
+            https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  ${file}" | sha256sum --check --strict -
+          tar -xzf "${file}" -C "${tools}" kubeconform
+          echo "${tools}" >> "${GITHUB_PATH}"
+      - name: Build and validate the Kubernetes manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd examples/kubernetes
+          mkdir secrets
+          for f in SDK_AUTH_VAULT_KEY_B64 SDK_AUTH_BFF_KEY_B64 SDK_AUTH_BFF_INDEX_KEY_B64 \
+                   SDK_AUTH_NETWORK_HASH_KEY_B64 SDK_AUTH_REDIS_PRIVACY_KEY_B64 \
+                   SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_migrate_url redis_url \
+                   webhook_url ca.pem; do
+            echo placeholder > "secrets/${f}"
+          done
+          kubectl kustomize . | kubeconform -strict -summary -kubernetes-version 1.33.0
 
   msrv:
     runs-on: ubuntu-latest

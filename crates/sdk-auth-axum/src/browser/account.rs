@@ -22,10 +22,10 @@ use super::http::{iso, js_len, read_json};
 use super::registration::drop_ceremonies;
 use super::session::{Resolved, resolve_locked};
 use super::{
-    Failure, LEASE, Shared, State, failure, invalid_request, not_found_response, request_rejected,
-    unavailable,
+    Failure, LEASE, Shared, State, failure, invalid_input, invalid_request, not_found_response,
+    request_rejected, unavailable,
 };
-use crate::response::{busy, empty, json, problem, rate_limited};
+use crate::response::{breach_unavailable, busy, empty, json, problem, rate_limited};
 use crate::store::Lease;
 
 /// Sessions per page, as in the TypeScript BFF.
@@ -50,9 +50,10 @@ pub(super) fn authentication_required() -> Response {
 pub(super) fn answer(error: &AuthError) -> Response {
     match failure(error) {
         Failure::RateLimited => rate_limited(1),
-        Failure::InvalidInput => invalid_request(),
+        Failure::InvalidInput => invalid_input(error),
         Failure::Rejected => problem(StatusCode::UNAUTHORIZED, "authentication_failed"),
         Failure::Busy => busy(),
+        Failure::SourceDown => breach_unavailable(),
         Failure::Unavailable => unavailable(),
     }
 }
@@ -248,7 +249,7 @@ pub(super) async fn forget(state: &State, handle: &str, response: &mut Response)
     if state.sessions.delete(handle).await.is_err() {
         tracing::debug!("browser session record left to expire after revocation");
     }
-    state.clear_session_cookie(response);
+    state.end_browser_session(response);
 }
 
 /// `POST /sessions/revoke` `{"id"}`: ends one session of the account; `404`

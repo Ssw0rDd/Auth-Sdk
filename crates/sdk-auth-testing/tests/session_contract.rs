@@ -120,6 +120,7 @@ pub async fn exercise_session_idle_timeout(store: Arc<dyn AuthStore>) -> Result<
         store,
         clock.clone(),
         AuthConfig {
+            session_preset: sdk_auth_core::SessionPreset::Custom,
             access_token_ttl: Duration::hours(2),
             session_idle_timeout: Some(Duration::minutes(30)),
             ..AuthConfig::default()
@@ -598,7 +599,13 @@ pub async fn exercise_logout_with_expired_access(
 pub async fn exercise_purge_expired(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
     let t0 = start()?;
     let clock = Arc::new(ManualClock::new(t0));
-    let service = service(store, clock.clone(), AuthConfig::default())?;
+    // Idle longer than the three days the clock jumps: this test is about
+    // purging, not about the idle timeout.
+    let config = AuthConfig {
+        session_idle_timeout: Some(Duration::days(7)),
+        ..AuthConfig::default()
+    };
+    let service = service(store, clock.clone(), config)?;
     let realm_id = RealmId::new();
 
     let revoked = sign_in(&service, realm_id).await?;

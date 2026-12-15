@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { AccountConstraintError, InvalidInputError, ServiceBusyError } from './index.js'
+import {
+  AccountConstraintError,
+  AuthenticationRejectedError,
+  InvalidInputError,
+  PasswordChangeRequiredError,
+  MemoryBrowserSessionStore,
+  MemoryOAuthTransactionStore,
+  MemoryPendingFlowStore,
+  ServiceBusyError,
+  createAuthBff,
+} from './index.js'
 import {
   createNativeOAuthAdapter,
   createNodeAccountManagementBackend,
@@ -778,6 +788,21 @@ describe('Node adapters', () => {
   })
 })
 
+describe('password reset by link', () => {
+  it('hands the device to the native reset, so its per-network limit has a network', async () => {
+    const resetPassword = vi.fn(async (..._args: unknown[]) => {})
+    const reset = createNodePasswordResetBackend({
+      realmId: 'realm-1',
+      service: { requestPasswordResetDelivery: vi.fn(), resetPassword },
+      deliverReset: async () => {},
+    })
+    const device = { networkHash: 'n'.repeat(24), userAgent: 'agent' }
+    await reset.complete({ token: 'a'.repeat(43), newPassword: 'a-long-new-password', device })
+    await reset.complete({ token: 'a'.repeat(43), newPassword: 'a-long-new-password' })
+    expect(resetPassword.mock.calls.map((call) => call[3])).toEqual([device, undefined])
+  })
+})
+
 describe('background delivery', () => {
   it('answers before a slow delivery finishes and reports failures without rejecting', async () => {
     let release = () => {}
@@ -868,6 +893,171 @@ describe('background delivery', () => {
     expect(requestEmailOtpDelivery).toHaveBeenCalledWith('realm-1', 'owner@example.com', device.networkHash)
     await otp.complete({ email: 'owner@example.com', code: '12345678', rememberMe: false, device })
     expect(completeEmailOtp).toHaveBeenCalledWith('realm-1', 'owner@example.com', '12345678', false, device)
+  })
+})
+
+describe('password policy errors from the binding', () => {
+  const registerWith = async (message: string) => {
+    const service = {
+      register: vi.fn(async () => {
+        throw new Error(message)
+      }),
+    } as unknown as Parameters<typeof createNodeRegistrationBackend>[0]['service']
+    const backend = createNodeRegistrationBackend({ realmId: 'realm-1', service, deliverVerification: async () => {} })
+    return backend.register({ email: 'owner@example.com', password: 'x' }).catch((error: unknown) => error)
+  }
+
+  it('carries only a reason from the closed set', async () => {
+    for (const reason of ['too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised']) {
+      const error = await registerWith(`INVALID_INPUT:password_rejected:${reason}`)
+      expect(error).toBeInstanceOf(InvalidInputError)
+      expect((error as InvalidInputError).passwordReason).toBe(reason)
+    }
+    for (const message of [
+      'INVALID_INPUT:password_rejected:owner',
+      'INVALID_INPUT:password_rejected:too_short extra',
+      'INVALID_INPUT:password_rejected:',
+      'INVALID_INPUT:password_rejected:TOO_SHORT',
+      'INVALID_INPUT:invalid input',
+      'MISCONFIGURED:password_rejected:too_short',
+    ]) {
+      const error = await registerWith(message)
+      if (message.startsWith('INVALID_INPUT:')) {
+        expect(error).toBeInstanceOf(InvalidInputError)
+        expect((error as InvalidInputError).passwordReason).toBeUndefined()
+      }
+    }
+  })
+})
+
+describe('the native checkPassword pre-check', () => {
+  const reject = (reason: string) =>
+    vi.fn(async () => {
+      throw new Error(`INVALID_INPUT:password_rejected:${reason}`)
+    })
+
+  it('is exposed only when the binding has it', () => {
+    const service = {} as Parameters<typeof createNodeRegistrationBackend>[0]['service']
+    expect(createNodeRegistrationBackend({ realmId: 'realm-1', service, deliverVerification: async () => {} }).checkPassword).toBeUndefined()
+    expect(createNodePasswordResetBackend({ realmId: 'realm-1', service: {} as never, deliverReset: async () => {} }).checkPassword).toBeUndefined()
+  })
+
+  it('passes the address at sign-up, null for a reset and for the account routes, and keeps the reason', async () => {
+    const checkPassword = reject('too_common')
+    const registration = createNodeRegistrationBackend({
+      realmId: 'realm-1',
+      service: { checkPassword } as unknown as Parameters<typeof createNodeRegistrationBackend>[0]['service'],
+      deliverVerification: async () => {},
+    })
+    const error = await registration.checkPassword!({ email: 'owner@example.com', password: 'pw' }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(InvalidInputError)
+    expect((error as InvalidInputError).passwordReason).toBe('too_common')
+    expect(checkPassword).toHaveBeenCalledWith('realm-1', 'owner@example.com', 'pw')
+
+    const ok = vi.fn(async () => {})
+    const reset = createNodePasswordResetBackend({
+      realmId: 'realm-1',
+      service: { checkPassword: ok } as unknown as Parameters<typeof createNodePasswordResetBackend>[0]['service'],
+      deliverReset: async () => {},
+    })
+    await reset.checkPassword!({ newPassword: 'pw2' })
+    expect(ok).toHaveBeenCalledWith('realm-1', null, 'pw2')
+
+    const management = createNodeAccountManagementBackend({
+      realmId: 'realm-1',
+      totpIssuer: 'Example',
+      service: { checkPassword: ok } as unknown as Parameters<typeof createNodeAccountManagementBackend>[0]['service'],
+    })
+    await management.checkPassword!({ accessToken: 't' } as never, { newPassword: 'pw3' })
+    expect(ok).toHaveBeenCalledWith('realm-1', null, 'pw3')
+  })
+})
+
+describe('a breached password from the binding', () => {
+  it('keeps the old code, with the new reason, for one release', async () => {
+    const service = {
+      register: vi.fn(async () => {
+        throw new Error('INVALID_INPUT:password_rejected:compromised')
+      }),
+    } as unknown as Parameters<typeof createNodeRegistrationBackend>[0]['service']
+    const handle = createAuthBff({
+      publicOrigin: 'https://app.example.com',
+      providers: {},
+      backend: createNodeAuthBackend({
+        realmId: 'realm-1',
+        service: service as unknown as Parameters<typeof createNodeAuthBackend>[0]['service'],
+      }),
+      registration: createNodeRegistrationBackend({ realmId: 'realm-1', service, deliverVerification: async () => {} }),
+      allowInMemoryStoresInProduction: true,
+      transactions: new MemoryOAuthTransactionStore(),
+      sessions: new MemoryBrowserSessionStore(),
+      pendingFlows: new MemoryPendingFlowStore(),
+    })
+    const csrf = await handle(new Request('https://app.example.com/auth/csrf'))
+    const token = (await csrf.json()).csrfToken as string
+    const cookie = csrf.headers.getSetCookie().map((line) => line.split(';')[0]).join('; ')
+    const response = await handle(new Request('https://app.example.com/auth/register', {
+      method: 'POST',
+      headers: {
+        origin: 'https://app.example.com',
+        'content-type': 'application/json',
+        'x-csrf-token': token,
+        cookie,
+      },
+      body: JSON.stringify({ email: 'new@example.com', password: 'whatever long enough' }),
+    }))
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({ error: 'password_compromised', reason: 'compromised' })
+  })
+})
+
+describe('a session without remember-me', () => {
+  it('carries persistent: false from the native login, and nothing when it is absent or true', async () => {
+    const session = async (extra: object) => {
+      const service = {
+        login: vi.fn(async () => ({ kind: 'authenticated', authentication: { ...authentication, ...extra } })),
+      } as unknown as Parameters<typeof createNodeAuthBackend>[0]['service']
+      const outcome = await createNodeAuthBackend({ realmId: 'realm-1', service })
+        .password({ email: 'owner@example.com', password: 'secret', rememberMe: true })
+      return outcome.kind === 'authenticated' ? outcome.session : null
+    }
+    expect(await session({ persistent: false })).toMatchObject({ persistent: false })
+    expect(await session({ persistent: true })).not.toHaveProperty('persistent')
+    expect(await session({})).not.toHaveProperty('persistent')
+  })
+})
+
+describe('a breached password at sign-in', () => {
+  const authentication = {
+    kind: 'authenticated', accessToken: 'a', refreshToken: 'r',
+    expiresAt: '2099-08-09T00:00:00Z', sessionExpiresAt: '2099-09-09T00:00:00Z',
+  }
+
+  it('maps PASSWORD_CHANGE_REQUIRED to an error that still reads as a rejection', async () => {
+    const service = {
+      login: vi.fn(async () => { throw new Error('PASSWORD_CHANGE_REQUIRED:password change required') }),
+    } as unknown as Parameters<typeof createNodeAuthBackend>[0]['service']
+    const backend = createNodeAuthBackend({ realmId: 'realm-1', service })
+    const error = await backend.password({ email: 'owner@example.com', password: 'secret', rememberMe: false }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(PasswordChangeRequiredError)
+    expect(error).toBeInstanceOf(AuthenticationRejectedError)
+  })
+
+  it('shows passwordChangeRequired on the session only when the native claims say true', async () => {
+    const inspect = async (flag: boolean | undefined) => {
+      const service = {
+        refresh: vi.fn(async () => authentication),
+        inspectAccess: vi.fn(async () => ({
+          userId: 'user-42', email: 'owner@example.com', assuranceLevel: 'aal1', sessionExpiresAt: '2099-09-09T00:00:00Z',
+          ...(flag === undefined ? {} : { passwordChangeRequired: flag }),
+        })),
+      } as unknown as Parameters<typeof createNodeAuthBackend>[0]['service']
+      const backend = createNodeAuthBackend({ realmId: 'realm-1', service })
+      return (await backend.inspect({ accessToken: 'a', refreshToken: 'r', expiresAt: '2099-08-09T00:00:00Z', sessionExpiresAt: '2099-09-09T00:00:00Z' }))?.public
+    }
+    expect(await inspect(true)).toMatchObject({ passwordChangeRequired: true })
+    expect(await inspect(false)).not.toHaveProperty('passwordChangeRequired')
+    expect(await inspect(undefined)).not.toHaveProperty('passwordChangeRequired')
   })
 })
 

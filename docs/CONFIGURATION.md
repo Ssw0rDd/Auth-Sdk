@@ -43,6 +43,10 @@ Rust SDK uses, connects the store and returns a ready kit;
 and policies. Each secret (`*_URL`, `*_B64`) can come from a file instead: set
 `NAME_FILE` to its path (Docker and Kubernetes secrets). Setting both `NAME` and
 `NAME_FILE` is an error, as is setting the Redis URL without its privacy key.
+The file must be a regular file of at most 64 KiB (a link to one, as a
+Kubernetes secret mount uses, is followed); a directory, a FIFO, a device, a
+Windows named pipe or a larger file stops startup with `MISCONFIGURED` before
+anything is read.
 
 PostgreSQL TLS uses **verify-full** by default. Plaintext is only for explicit
 loopback scenarios. Migrate **before** app replicas open the store.
@@ -112,6 +116,220 @@ Critical constraints:
 - Load from a secret manager in production; prefer ephemeral env injection.
 - Version key ids so you can rotate without locking existing sealed data.
 
+### Password policy
+
+`AuthKit::from_env()` and `sdk-auth-server` read these. The policy runs when a
+password is set (sign-up, set, change and reset), never at login, so a
+password set before a higher minimum still signs in.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_ARGON2_MEMORY_KIB` / `SDK_AUTH_ARGON2_ITERATIONS` / `SDK_AUTH_ARGON2_PARALLELISM` | Argon2id cost of new password hashes. Set all three or none (one or two stop startup); unset means 19456 KiB, 2 passes, 1 lane. Must sit on the OWASP equivalence table (see "Argon2id cost" below), at most 1 GiB, 10 passes and 8 lanes; anything else, or a value that is not a whole number, stops startup. |
+| `SDK_AUTH_PASSWORD_MIN_LENGTH` | Fewest characters a new password may have, counted as Unicode code points: 8 to 64, default 12. The most is always 128. A value out of range, or not a whole number, stops startup with `MISCONFIGURED`. |
+| `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | Comma-separated words a new password must not be, such as product, company or brand names. At most 100 words, each of 3 to 64 characters; blank entries are skipped. More words, or a word out of range, stops startup with `MISCONFIGURED`, and the message never repeats a word. |
+| `SDK_AUTH_APP_NAME` | Name users see for the service; a new password must not be it either. `sdk-auth-server` defaults it to the TOTP issuer (`SDK_AUTH_TOTP_ISSUER`, else the host of `SDK_AUTH_PUBLIC_ORIGIN`). A name shorter than 3 characters adds nothing. |
+
+The account's email counts too: its whole local part, the pieces of it, and
+the domain labels before the public suffix. A password matches a word only
+when it equals the word after three steps: `A`–`Z` lowered, `. _ - +` and
+spaces removed, and up to four ASCII digits and four ASCII symbols taken off
+each end. Nothing is searched inside the password. With
+`maria.silva@example.com`, `Maria_Silva-2024!` is refused and
+`monkey-garden-violin-silva` is accepted.
+
+A refusal is `400 {"error":"password_rejected","reason":"<reason>"}`, with
+one reason: `too_short`, `too_long`, `pattern`, `too_common`, `context` or
+`compromised`. For one release a breached password keeps
+`{"error":"password_compromised","reason":"compromised"}`. The Node binding
+throws `INVALID_INPUT:password_rejected:<reason>`. Only the reason leaves,
+never the password or the word it matched.
+
+In code, the same values are set by:
+
+- Rust: `AuthKitBuilder::password_min_length(n)`,
+  `password_context_words(words)` and `app_name(name)`;
+- the Node binding: `passwordMinLength`, `passwordContextWords` and `appName`
+  in `NodeAuthOptions` and `NodePostgresAuthOptions`.
+
+The limits and the `MISCONFIGURED` error are the same.
+
+### Breached-password check
+
+With the `sdk-auth` feature `breach-check`, a default feature that
+`sdk-auth-server` also enables, every kit (`AuthKit::from_env()` and
+`AuthKit::builder()`) looks every new password (sign-up, set, change and
+reset) up in [HIBP Pwned Passwords](https://haveibeenpwned.com/Passwords)
+after the policy above and before it is hashed. Only the first 5 hex digits
+of the password's SHA-1 leave the process, with `Add-Padding: true`; the rest
+is compared locally. A password the policy already refuses is never looked
+up.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_BREACH_CHECK` | `api` (default), `strict` or `off`. When the source does not answer in time, or answers anything but a valid range, `api` accepts the password and `strict` refuses it with `503 {"error":"temporarily_unavailable"}` and `Retry-After: 5`. `off` makes no request, and `/capabilities` answers `"passwordBreachCheck": false`. |
+| `SDK_AUTH_BREACH_CHECK_URL` | The range API, default `https://api.pwnedpasswords.com/range/`, or an operator's mirror that serves `GET <url><PREFIX>` the same way. `https`, without user, query or fragment, ending in `/`. A private address is allowed. Never allowed: link-local addresses (`169.254.169.254` among them), the cloud metadata addresses in `fd00:ec2::/32`, `fd20:ce::254`, `100.100.100.200` and `192.0.0.0/24`, unspecified, multicast, site-local, discard-only, IPv4-compatible and Teredo addresses, the local-use NAT64 prefix `64:ff9b:1::/48`, and NAT64, 6to4 and SIIT addresses that carry a refused IPv4 address. Every address the host resolves to is checked, and the connection goes only to those; redirects and proxy variables are ignored. |
+| `SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST` | `1` allows an `http` source and loopback, and only when the URL names a loopback host (`localhost` or a loopback address): a mirror on the same machine or a test stand-in. Without it, a URL that names one stops startup. |
+| `SDK_AUTH_BREACH_CHECK_TIMEOUT_MS` | One lookup, name resolution included: 500 to 5000, default 1500. One attempt, no retry. |
+| `SDK_AUTH_BREACH_CHECK_MIN_COUNT` | Fewest times the source must report a password for it to count as breached: 1 to 1000, default 1. |
+
+A value out of range stops startup with `MISCONFIGURED`. Without the feature,
+any of these variables other than `SDK_AUTH_BREACH_CHECK=off` stops startup
+too, rather than running without the check.
+
+A breached password is refused as above:
+`{"error":"password_compromised","reason":"compromised"}`. At startup the kit
+logs one INFO line, `password breach check`, with the mode and the source's
+host (never a URL). The first lookup that fails after a good one logs one
+warning, and the next good answer logs that the source is back, so an outage
+is one line, not one per request. The warning carries `reason`: `dns`,
+`address_refused`, `connect`, `status`, `shape` or `timeout`, never the host,
+the URL or the underlying error.
+At most 32 lookups run at once. Past that the source is not asked: `api`
+accepts the password, as during an outage, and `strict` answers the busy
+`503 {"error":"temporarily_unavailable"}` with `Retry-After: 1`, as when the
+hashing queue is full. Saturation is counted as `busy`, apart from
+`unavailable`, and logs one warning, `every password breach lookup place is
+taken`, with the mode, until a lookup finds a place again. So that one client
+cannot cause it, a holder runs at most 4 of the 32: the request's network on
+sign-up and reset by link, the account on change and set. Its fifth at once
+is `429 rate_limited` in either mode, without a lookup and not counted as
+`busy`; in `api` its password is never accepted unchecked. A sign-up or reset
+without a network fingerprint has only the 32.
+`RecoveryService::breach_check_counts()` returns the lookups by outcome
+(clean, breached, unavailable, busy) since startup. Nothing is kept between
+lookups, so the time one takes says nothing about earlier ones; no password,
+full hash or verdict is stored.
+
+The Node host (`createSdkAuthFromEnv`, `@sdk-auth/bff/env`) reads
+`SDK_AUTH_BREACH_CHECK` (case-sensitive, so `API` stops startup), `_TIMEOUT_MS`
+and `_MIN_COUNT`, and answers like this server: the same 256 KiB cap, the same
+strict line format, and `503` with `Retry-After: 5` in `strict` mode. It does
+not read `_URL` or `_ALLOW_INSECURE_LOCALHOST` (the BFF cannot pin the resolved
+address); pass `bff: { passwordBreach }` with your own checker for a mirror.
+One difference remains: the Rust core looks the password up inside sign-up, so
+a breached password spends the core's sign-up budget (30 per network and 5 per
+address, per hour). The BFF checks before
+it calls the native `register`, so it keeps its own budget for the source: a
+password refused as breached spends one of 5 per network per hour. Every
+lookup, whatever the answer, also counts toward 20 per network per hour, taken
+before the lookup starts so a burst cannot pass the limit. With either budget
+spent the BFF answers `429 rate_limited` with `Retry-After` before it asks the
+source, so a password that is not breached cannot keep asking the source after
+the native budget says 429. At most 4 lookups per network and 32 per process run
+at once, so one network cannot take every place. A fifth at once from one
+network is that network's own excess: `429 rate_limited` with `Retry-After: 1`,
+under any policy, and not a lookup that goes unchecked. Networks that cannot be
+told apart share one entry, so only the 32 apply to them. When the 32 are taken
+the lookup follows `onUnavailable` like a source that is down: `allow` goes on
+unchecked (and the `busy` signal says so), `reject` answers `503` with
+`Retry-After: 5`. A checker
+that does not answer in 5 seconds counts as down and frees its place. The limits
+live in memory, per process and per replica, and nothing is cached: an answer
+that came faster for a password someone else tried would be a timing oracle. The
+network is the one `fetchClientAddress` (or `nodeHandler()`) gives; without it
+there is no hourly limit and no limit of 4, only the 32 in flight shared by all
+unknown networks, so configure one to have it.
+
+In code, a kit starts with `HibpBreachChecker` at the default URL in `api`
+mode. `AuthKitBuilder::breach_check(checker, mode)` replaces it with any
+`PasswordBreachChecker`, such as `sdk_auth::breach::HibpBreachChecker` on a
+mirror, and `AuthKitBuilder::breach_check_off()` turns it off. Without the
+feature, a kit makes no lookup unless `breach_check` is called. The core
+(`sdk-auth-core`) makes no network call itself: `AuthService` looks a
+password up only through the source it is given.
+
+### Breached password after a sign-in
+
+Where the breach check is on, a correct password sign-in also looks the
+account's password up, after the sign-in and off its path: the answer never
+waits for the source. The answer is kept as a mark per account and password
+revision, never the password or its hash. A clean password is looked up again
+once per recheck period. A breached one is not: it stays on the lists, so its
+mark is kept 400 days and only a new password (set, change, reset) ends it.
+
+Because the lookup is not on the sign-in path, the sign-in that queues it still
+opens a session. Under `require_change`, the finding then revokes every session
+the account has open, and the next correct sign-in is refused. A session the
+finding races with is not revoked: one that a second factor completes after the
+lookup answered (the common case for an account with TOTP), or one whose commit
+lands after it. The next sign-in is refused all the same, and `/session` of
+such a session carries `user.passwordChangeRequired: true`. Under `flag`
+sessions are never revoked.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_COMPROMISED_PASSWORD` | `require_change` (default), `flag` or `off`, case-sensitive. `require_change`: once the password is found breached, the next correct sign-in answers `403 {"error":"password_change_required"}` with no session, and a reset link goes out through the reset path, under its limits. `flag`: the sign-in goes on and `/session` carries `user.passwordChangeRequired: true`. `off`: no lookup after a sign-in; new passwords are still looked up. |
+| `SDK_AUTH_BREACH_RECHECK_DAYS` | Days a clean mark is trusted before the password is looked up again: 1 to 90, default 30. A breached mark does not expire with it. |
+
+A policy other than `off` with `SDK_AUTH_BREACH_CHECK=off`, or without the
+feature, stops startup with `MISCONFIGURED`, rather than a check that never
+runs. The same holds in code: `AuthKitBuilder::compromised_password` with
+`require_change` or `flag` and no breach source, or built outside a Tokio
+runtime (the lookups run in tasks of one), stops `build` with `MISCONFIGURED`
+naming `SDK_AUTH_COMPROMISED_PASSWORD`. Left at its default, the same kit
+builds with the stage off, and logs a warning when the missing piece is the
+runtime. `sdk-auth-server` without `SDK_AUTH_DELIVERY_WEBHOOK_URL` has nowhere to
+send the reset link, so `require_change` falls back to `flag` and logs a
+warning at startup; an axum `browser::router` with no delivery under
+`require_change` logs a warning too, and answers the `403` without a link. A wrong password is still `401`, so the `403` tells
+nothing to someone who does not know the password. When the reset path
+refuses the link (throttled after 5 an hour per address, or a store error),
+the answer is the same `403` and the refusal is logged (at debug when it is
+throttled, since whoever knows the password makes one per attempt; as a
+warning otherwise).
+
+The marks live in process memory (100 000 at most; when full, clean marks
+are dropped before breached ones) unless `SDK_AUTH_REDIS_URL` is set; then the
+replicas share them, so a password is looked up once, not once per replica.
+Memory marks are lost at a restart and are not shared between replicas. Redis
+marks are the keys `<namespace>:pwmark:*` (`sdk-auth` by default), and **a mark
+that is lost gives that account one more sign-in with a session**: the next
+correct sign-in finds no mark, opens a session, queues the lookup again, and
+only then is the password marked again (and, under `require_change`, the
+sessions revoked again). Set `maxmemory-policy noeviction` on the Redis that
+holds them, or give them a Redis database of their own that nothing else
+fills: `allkeys-*` policies evict a breached mark like any other key, and a
+`FLUSHDB` removes them all. The rate limiter's counters need the same: an
+evicted counter is a lost block.
+
+A password found breached is recorded as `password_compromised` with
+`{"stage":"login"}` in the audit log and the outbox; under `require_change` the
+sessions it revokes are recorded as `sessions_revoked` with
+`{"stage":"login","reason":"password_compromised"}`, by the system. The lookup
+is not atomic with the mark, the record and the revocation: they are separate
+writes, since the marks may be in Redis. A finding whose mark cannot be written
+is neither recorded nor acted on, and the next sign-in queues the lookup again.
+A revocation that fails after the mark is kept is tried three times in the
+worker task (the kit pauses 1 s, then 2 s, between them), then given up on: the
+log says so at error level, `BreachMetrics::revocations_failed` counts it, and
+the sessions the account had open stay until they expire. The refused sign-in
+never revokes: whoever knows a breached password would end the account's
+sessions with every attempt. The next sign-in is refused all the same.
+
+The lookup fails open: an outage of the source, a full set of lookup places or
+a mark that cannot be written never refuses a sign-in. `SDK_AUTH_BREACH_CHECK`
+does not change that: `strict` makes an outage refuse **new passwords**, not
+the sign-in. Marks that cannot be read are the exception: under
+`require_change` (Redis down, or a store of the host's that errors) they fail
+the sign-in of an active account with the retryable `503 temporarily_unavailable`
+(`DEPENDENCY_UNAVAILABLE` in the core), because the mark may be there; a
+disabled account still answers as disabled. Under `flag` the sign-in goes on. The rate limiter lives in the same Redis, so with
+it down the sign-in already fails. Once a password is marked breached, a store that cannot
+read the account's status fails the sign-in with its error rather than open a
+session with that password.
+
+`GET /session` reads the account's password revision and its mark on every call
+(a lookup by address and one mark read, in Redis one round trip), for every
+session, whether or not anyone is marked. A page that polls it adds that to
+the load of the store and of Redis, so count it on a busy deployment; the sign-in path
+itself pays one mark read. Setting `SDK_AUTH_COMPROMISED_PASSWORD=off` removes
+both. In code: `AuthKitBuilder::compromised_password`, `breach_recheck_after` and
+`breach_marks`; `sdk_auth::env::compromised_password(env)` reads the policy
+the way `from_env` does. The Node binding has no breach source: its
+`compromisedPassword` accepts only `off`, and `require_change` or `flag`
+stops it with `MISCONFIGURED`; the check after a sign-in runs in the Rust
+server.
+
 ### Standalone server (`sdk-auth-server`)
 
 `sdk-auth-server` reads the store, vault and Redis variables above plus these.
@@ -129,6 +347,7 @@ prints the `*_FILE` lines, an alternative to `openssl rand`. The
 | `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://localhost` origin (development). |
 | `SDK_AUTH_HSTS_MAX_AGE_SECONDS` | 0 to 63072000 (two years), default one year. `max-age` of `Strict-Transport-Security`, sent only for an `https` public origin that is not loopback or `*.localhost`, and never with `preload`; `0` turns it off. |
 | `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS` | `1` adds `includeSubDomains`. Set it only when every subdomain serves HTTPS. |
+| `SDK_AUTH_CLEAR_SITE_DATA` | What `Clear-Site-Data` asks the browser to remove when a request ends its session: `storage` (default), `cookies` and `cache`, separated by commas, or `off`. Sent by `/logout`, `/logout/all`, revoking the current session and a completed reset or change; never on a passive expiry, a `401`, `403` or `429`. `cookies` clears every cookie of the whole registered domain, siblings included; `cache` is costly. `*` and anything else stops the start. |
 | `SDK_AUTH_TRUSTED_PROXY_HOPS` | `0`–`8`: proxies in front that append to `X-Forwarded-For`. The client address is that many entries from the right; `0` uses the TCP peer. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_URL` / `SDK_AUTH_DELIVERY_WEBHOOK_SECRET` | Signed (Standard Webhooks) receiver of verification and reset links. Without it, sign-up, verification and reset answer `404`. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://127.0.0.1` or `http://[::1]` receiver (local mail catcher). Development only. |
@@ -140,6 +359,41 @@ required, `SDK_AUTH_BFF_KEY_ID` defaults to `bff-v1`, and records are sealed
 with XChaCha20-Poly1305. The server and the TypeScript BFF do not share
 stored browser state.
 
+### Attack signals and metrics
+
+Rust. Every event below moves one counter and writes one log line on the
+target `sdk_auth::audit`, with `outcome=failed` and closed values only: never
+an email, an address, a user agent, a password, a code, a token or a session
+id. A wrong password for a real account and any password for an address with
+no account are the same signal, the same line and the same answer.
+
+| Counter | Labels | Raised by |
+|---------|--------|-----------|
+| `sdk_auth_login_failures_total` | `method`: `password`, `email_otp`, `passkey` | a refused sign-in (log fields `kind=login_failed`, `method`, `reason`: `invalid_credentials`, `unverified`, `disabled`) |
+| `sdk_auth_second_factor_failures_total` | `method`: `totp`, `recovery_code` | a wrong second-factor proof (`kind=second_factor_failed`) |
+| `sdk_auth_rate_limited_total` | `scope`: `account` (sign-in and email-code attempts), `second_factor` | a request refused by a limit of the core (`kind=rate_limited`) |
+| `sdk_auth_refresh_token_reuse_total` | none | a used refresh token came back (`kind=refresh_token_reuse`) |
+| `sdk_auth_trusted_device_replay_total` | none | a used trusted-device token came back (`kind=trusted_device_replay`) |
+| `sdk_auth_password_compromised_total` | `stage`: `set`, `login` | a new password refused as breached; a sign-in password marked compromised |
+| `sdk_auth_breach_check_total` | `stage`: `set`, `login`; `outcome`: `clean`, `breached`, `unavailable` | the breach lookups |
+
+The set is fixed, 17 series: the labels are closed words, so nothing a user
+sent can become a label. Scopes for sign-up and delivery limits, the
+`account_locked` event and the human-verification counters arrive in later
+releases. Counters start at zero with the process and are per replica.
+
+- **`sdk-auth-server`:** `GET /metrics` on the administration listener
+  (`SDK_AUTH_ADMIN_ADDR`, loopback). The public listener answers `404`. Send
+  the `sdk_auth::audit` target to a log system of its own that the
+  application cannot alter.
+- **`AuthKit`:** `security_metrics()` returns the same text and
+  `security_counters()` the counters.
+- **Node:** `service.securityCounters()` returns `{ name, labels, value }`
+  for each series, a read of atomic counters.
+- **Your own sink:** `AuthServiceBuilder::security_signals` takes any
+  `SecuritySignals`. `record` runs on the request path: keep it O(1), without
+  locks or I/O.
+
 ## Password hashing (Rust, non-env)
 
 With the `tokio` feature (on in the default `AuthKit`), Argon2 runs on Tokio's
@@ -149,6 +403,29 @@ logins wait without holding a thread, up to `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`
 (100 to 30000, default 2000 ms), then fail with the retryable `POOL_EXHAUSTED`
 (`503` with `Retry-After: 1`). `SDK_AUTH_MAX_CONCURRENT_HASHES` (1 to 256)
 sets the cap from the environment.
+
+### Argon2id cost
+
+New hashes use 19456 KiB, 2 passes and 1 lane unless `AuthKitBuilder::argon2(..)`
+or `SDK_AUTH_ARGON2_*` says otherwise. A cost is accepted when it reaches one row
+of the OWASP table (memory in KiB, passes), with 1 to 8 lanes, at most 1 GiB
+and 10 passes:
+
+| Passes | At least |
+|---|---|
+| 1 | 47104 KiB |
+| 2 | 19456 KiB |
+| 3 | 12288 KiB |
+| 4 | 9216 KiB |
+| 5 to 10 | 7168 KiB |
+
+Anything else fails with `MISCONFIGURED` ("argon2id parameters are outside the
+OWASP equivalence table"): no clamp, no fallback to the default. The rows with
+4 and 5 passes are not in ASVS 5.0 appendix C (requirement 11.4.2), so the
+server logs a warning at startup when it runs one. Hashes already stored keep
+verifying with the parameters they carry, and are rehashed at the next login
+when any dimension is below the configured cost. See
+[MIGRATION-0.10](MIGRATION-0.10.md#parâmetros-do-argon2-pela-tabela-da-owasp).
 
 - `AuthKitBuilder::max_concurrent_hashes(n)` changes the cap.
 - `AuthKitBuilder::offload_hashing(false)` hashes inline on the calling task.
@@ -163,6 +440,16 @@ Configured in host code when calling `createAuthBff` / store factories:
 - `hsts` — `false`, or `{ maxAgeSeconds, includeSubDomains }`: the
   `Strict-Transport-Security` header for an `https`, non-local public origin
   (default one year, no `preload`)
+- `clearSiteData` — what the browser forgets when the BFF ends its session
+  (`Clear-Site-Data`). Default `['storage']`: local storage, session storage,
+  IndexedDB and service workers of the origin. `'cookies'` is opt-in and
+  clears the cookies of the **whole registered domain** (subdomains and other
+  apps included); `'cache'` is opt-in and can freeze Chrome for seconds. `false`
+  sends nothing; `'*'` and any other directive are refused with a `TypeError`.
+  Sent on logout, logout everywhere, revoking the current session, requesting
+  account deletion, changing the password, turning MFA off, confirming or
+  reverting an email change and finishing a password reset that drops local
+  access; never on a passive 401, a CSRF 403 or `GET /session`.
 - `allowInMemoryStoresInProduction` — accepts the in-memory stores in
   production; off by default (see [MIGRATION-0.9.md](MIGRATION-0.9.md))
 - `passkeyRpId` — RP ID durável; use explicitamente quando for um domínio pai
@@ -247,10 +534,31 @@ Cada limite é um `LoginAttemptPolicy` (`max_failures`, `window`, `lockout`,
 
 | Campo | Padrão | Efeito |
 |---|---|---|
-| `session_idle_timeout` | `None` | Encerra a sessão sem uso por esse tempo. O access token é recusado e o refresh devolve `TokenExpired`. Deve ser ao menos 2 × `session_touch_interval` |
+| `session_preset` | `Aal1` | Nível contra o qual os cinco tempos abaixo são julgados (`SessionPreset`): `Aal1`, `Aal2`, `Aal3` ou `Custom`. No ambiente, `SDK_AUTH_SESSION_PRESET`. O preset ajusta os tempos, mas não torna a sessão AAL2: isso exige MFA obrigatório. Use `AuthConfig::with_session_preset` e depois ajuste; fora da faixa, `validate` falha com `Misconfigured` |
+| `access_token_ttl`, `session_ttl`, `remember_me_ttl` | 10 min, 7 d, 30 d | No ambiente, `SDK_AUTH_SESSION_ACCESS_TTL_SECONDS`, `SDK_AUTH_SESSION_TTL_SECONDS` e `SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS`. `Aal2` e `Aal3` não têm remember-me: o pedido é aceito e ignorado, a sessão vale o mesmo e o cookie fica sem `Max-Age` |
+| `session_idle_timeout` | 72 h | Encerra a sessão sem uso por esse tempo (`SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS`; `0` desliga e só vale com `Custom`). O access token é recusado e o refresh devolve `TokenExpired`. Deve ser ao menos 2 × `session_touch_interval` |
 | `session_touch_interval` | 60 s | Intervalo mínimo entre duas gravações de `last_seen_at`. Uma rajada de requisições grava uma vez |
 | `session_issued_after` | `None` | Piso de sessão: sessões criadas antes desse instante são recusadas na validação e no refresh, mesmo ativas no banco. No ambiente, `SDK_AUTH_SESSION_ISSUED_AFTER` (RFC 3339, no máximo 5 min no futuro). Depois de restaurar um backup, use o horário do restore |
 | `refresh_reuse_grace` | `None` | Janela (até 60 s) em que o cliente pode repetir um refresh cuja resposta se perdeu. Só vale se o token emitido no lugar nunca foi usado, e esse token é aposentado. Fora dela, o segundo uso é reuso e revoga a sessão |
+
+### Faixa de cada preset (segundos; padrão entre parênteses)
+
+Fora da faixa, a partida falha com `Misconfigured` e a mensagem cita a variável, não o valor. Os tetos de `aal2` e
+`aal3` são os do NIST SP 800-63B-4; a ociosidade de 72 h do `aal1` é uma decisão de risco documentada (o ASVS 5.0
+7.1.1 pede justificativa para cada desvio) e segue a referência de mercado de 3 dias.
+
+| Variável | `aal1` | `aal2` | `aal3` | `custom` |
+|---|---|---|---|---|
+| `SDK_AUTH_SESSION_ACCESS_TTL_SECONDS` | 60 a 3600 (600) | 60 a 900 (600) | 60 a 300 (300) | 1 até a sessão |
+| `SDK_AUTH_SESSION_TTL_SECONDS` | 900 a 2592000 (604800) | 900 a 86400 (43200) | 900 a 43200 (28800) | 1 até o remember-me |
+| `SDK_AUTH_SESSION_REMEMBER_ME_TTL_SECONDS` | sessão a 2592000 (2592000) | não aceita; vale a sessão | não aceita; vale a sessão | sessão a 31536000 |
+| `SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS` | 900 a 604800 (259200) | 300 a 3600 (1800) | 120 a 900 (900) | 0 (desliga) ou ao menos 2 × touch |
+| `SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS` | 1 a 900 (60) | igual | igual | igual |
+
+Para manter o comportamento da 0.9 (sem ociosidade): `SDK_AUTH_SESSION_PRESET=custom` e
+`SDK_AUTH_SESSION_IDLE_TIMEOUT_SECONDS=0`. O servidor registra um aviso na partida, porque o ASVS 5.0 7.3.1 não é
+atendido. No Node, as mesmas opções são `sessionPreset`, `accessTtlSeconds`, `sessionTtlSeconds`,
+`rememberMeTtlSeconds`, `idleTimeoutSeconds` e `touchIntervalSeconds`.
 
 ### Ciclo de vida da conta
 

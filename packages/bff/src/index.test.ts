@@ -7,6 +7,7 @@ import {
   MemoryTrustedDeviceStore,
   createAuthBff,
   createAuthBffRuntime,
+  createPasswordResetCode,
   hcaptchaVerifier,
   hibpBreachChecker,
   turnstileVerifier,
@@ -16,6 +17,7 @@ import {
   AccountConstraintError,
   AuthenticationRejectedError,
   InvalidInputError,
+  PasswordChangeRequiredError,
   RateLimitedError,
   ServiceBusyError,
   type AccountManagementBackend,
@@ -326,7 +328,7 @@ const accountSessionId = 'ae8b07d6-bf65-4347-953f-68d1f6042433'
 const accountSession = { id: accountSessionId, current: true, deviceName: 'Notebook',
   createdAt: '2026-01-01T00:00:00Z', lastSeenAt: '2026-01-01T00:00:00Z', expiresAt: '2099-01-01T00:00:00Z' }
 
-async function accountFixture() {
+async function accountFixture(extra: object = {}) {
   const management: AccountManagementBackend = {
     accountSecurity: vi.fn(async () => ({ emailVerified: true, hasPassword: true, mfaEnabled: true, accessToken: 'never-public' })),
     listSessions: vi.fn(async () => ({ sessions: [{ ...accountSession, refreshToken: 'never-public' }], nextCursor: accountSessionId })),
@@ -348,7 +350,7 @@ async function accountFixture() {
   const sessions = new MemoryBrowserSessionStore()
   const pendingFlows = new MemoryPendingFlowStore()
   const handle = createAuthBff({ publicOrigin: origin, providers: {}, backend: new FakeBackend(),
-    transactions: new MemoryOAuthTransactionStore(), sessions, pendingFlows, management })
+    transactions: new MemoryOAuthTransactionStore(), sessions, pendingFlows, management, ...extra })
   const issued = await csrf(handle)
   const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
   const id = cookieValue(login, '__Host-ska-session')
@@ -377,12 +379,83 @@ describe('password reset code endpoints', () => {
     const result = await handle(post('/auth/password/reset/code/complete', { code: '12345678', newPassword: 'password' },
       issued.token, `${issued.cookie}; __Host-ska-reset-code=${selector}`))
     expect(result.status).toBe(204)
-    expect(reset.complete).toHaveBeenCalledWith(selector, '12345678', 'password')
+    expect(reset.complete).toHaveBeenCalledWith(selector, '12345678', 'password', undefined)
     expect(result.headers.get('set-cookie')).toContain('__Host-ska-reset-code=;')
     reset.request.mockRejectedValueOnce(new Error('delivery failed'))
     const failedDelivery = await handle(post('/auth/password/reset/code/request', { email: 'user@example.com' },
       issued.token, issued.cookie))
     expect(failedDelivery.status).toBe(204)
+  })
+})
+
+describe('password reset code routes under attack', () => {
+  function codeBff(floor = 0) {
+    const reset = { request: vi.fn(async () => {}), complete: vi.fn(async () => true) }
+    const handle = createAuthBff({ publicOrigin: origin, providers: {}, backend: new FakeBackend(),
+      transactions: new MemoryOAuthTransactionStore(), sessions: new MemoryBrowserSessionStore(),
+      pendingFlows: new MemoryPendingFlowStore(), passwordResetCode: reset, genericResponseFloorMs: floor })
+    return { handle, reset }
+  }
+  const complete = (handle: ReturnType<typeof createAuthBff>, issued: { token: string; cookie: string }, extra?: HeadersInit,
+    token = issued.token) =>
+    handle(post('/auth/password/reset/code/complete', { code: '12345678', newPassword: 'a-long-new-password' },
+      token, `${issued.cookie}; __Host-ska-reset-code=${'s'.repeat(43)}`, extra))
+
+  it('refuses a completion without a valid Origin or CSRF token, before any store work', async () => {
+    const { handle, reset } = codeBff()
+    const issued = await csrf(handle)
+    const crossOrigin = await complete(handle, issued, { origin: 'https://attacker.example' })
+    expect(crossOrigin.status).toBe(403)
+    expect(await crossOrigin.json()).toEqual({ error: 'request_rejected' })
+    const crossSite = await complete(handle, issued, { 'sec-fetch-site': 'cross-site' })
+    expect(crossSite.status).toBe(403)
+    const wrongToken = await complete(handle, issued, undefined, 'x'.repeat(43))
+    expect(wrongToken.status).toBe(403)
+    const noToken = await complete(handle, issued, { 'x-csrf-token': '' })
+    expect(noToken.status).toBe(403)
+    expect(reset.complete).not.toHaveBeenCalled()
+    expect((await complete(handle, issued)).status).toBe(204)
+  })
+
+  it('answers a request the same way whether or not the address has an account, and holds the floor', async () => {
+    const { handle, reset } = codeBff(120)
+    const issued = await csrf(handle)
+    const ask = async (email: string) => {
+      const startedAt = performance.now()
+      const response = await handle(post('/auth/password/reset/code/request', { email }, issued.token, issued.cookie))
+      return { response, elapsed: performance.now() - startedAt }
+    }
+    const known = await ask('known@example.com')
+    // The core swallows an unknown address and a failed delivery alike; a throw here must not show either.
+    reset.request.mockRejectedValueOnce(new Error('no such account'))
+    const unknown = await ask('unknown@example.com')
+    for (const { response, elapsed } of [known, unknown]) {
+      expect(response.status).toBe(204)
+      expect(await response.text()).toBe('')
+      expect(elapsed).toBeGreaterThanOrEqual(115)
+    }
+    const shape = (response: Response) =>
+      response.headers.get('set-cookie')!.replace(/=[^;]+/u, '=<selector>')
+    expect(shape(unknown.response)).toBe(shape(known.response))
+    expect(cookieValue(known.response, '__Host-ska-reset-code')).not.toBe(cookieValue(unknown.response, '__Host-ska-reset-code'))
+  })
+
+  it('does not turn an infrastructure failure into reset_failed', async () => {
+    const { handle, reset } = codeBff()
+    const issued = await csrf(handle)
+    reset.complete.mockRejectedValueOnce(new Error('database down'))
+    const outage = await complete(handle, issued)
+    expect(outage.status).toBe(503)
+    expect(await outage.json()).toEqual({ error: 'temporarily_unavailable' })
+    expect(outage.headers.get('set-cookie')).toBeNull()
+
+    reset.complete.mockRejectedValueOnce(new AuthenticationRejectedError())
+    const rejected = await complete(handle, issued)
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toEqual({ error: 'reset_failed' })
+
+    reset.complete.mockResolvedValueOnce(false)
+    expect((await (await complete(handle, issued)).json())).toEqual({ error: 'reset_failed' })
   })
 })
 
@@ -454,7 +527,7 @@ describe('authenticated account management', () => {
     expect((await get(`?cursor=${accountSessionId}`)).status).toBe(200)
     expect(management.listSessions).toHaveBeenCalledWith(expect.any(Object), accountSessionId)
     // A cursor the backend no longer knows is a bad request, not a sign-in failure.
-    vi.mocked(management.listSessions!).mockRejectedValueOnce(new InvalidInputError())
+    vi.mocked(management.listSessions!).mockRejectedValueOnce(new InvalidInputError('compromised'))
     const stale = await get(`?cursor=${accountSessionId}`)
     expect([stale.status, await stale.json()]).toEqual([400, { error: 'invalid_request' }])
     expect(stale.headers.get('set-cookie')).toBeNull()
@@ -538,6 +611,10 @@ describe('authenticated account management', () => {
     expect(response.headers.get('set-cookie')).toBeNull()
     vi.mocked(management.revokeOtherSessions!).mockResolvedValueOnce({ revoked: -1 })
     expect((await handle(post('/auth/sessions/revoke-others', {}, issued.token, cookies))).status).toBe(503)
+    // The catch-all for the other management routes drops a reason too.
+    vi.mocked(management.revokeOtherSessions!).mockRejectedValueOnce(new InvalidInputError('pattern'))
+    const reasoned = await handle(post('/auth/sessions/revoke-others', {}, issued.token, cookies))
+    expect([reasoned.status, await reasoned.json()]).toEqual([400, { error: 'invalid_request' }])
   })
 
   it('signs out everywhere and clears this browser too', async () => {
@@ -564,6 +641,10 @@ describe('authenticated account management', () => {
     expect(management.requestEmailChange).toHaveBeenLastCalledWith(expect.any(Object), { newEmail: 'new@example.com', proof })
     vi.mocked(management.requestEmailChange!).mockRejectedValueOnce(new InvalidInputError())
     expect((await handle(post('/auth/account/email/change', { newEmail: 'owner@example.com', proof }, issued.token, cookies))).status).toBe(400)
+    // Only the password routes carry a reason: here it is dropped, not sent.
+    vi.mocked(management.requestEmailChange!).mockRejectedValueOnce(new InvalidInputError('too_short'))
+    const reasoned = await handle(post('/auth/account/email/change', { newEmail: 'owner@example.com', proof }, issued.token, cookies))
+    expect([reasoned.status, await reasoned.json()]).toEqual([400, { error: 'invalid_request' }])
     vi.mocked(management.requestEmailChange!).mockRejectedValueOnce(new AuthenticationRejectedError())
     expect((await handle(post('/auth/account/email/change', { newEmail: 'new@example.com', proof }, issued.token, cookies))).status).toBe(401)
     expect(await sessions.get(id)).not.toBeNull()
@@ -3446,7 +3527,8 @@ describe('abuse guards', () => {
     const refused = await handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
       issued.token, issued.cookie))
     expect(refused.status).toBe(400)
-    expect(await refused.json()).toEqual({ error: 'password_compromised' })
+    // For one release the breached case keeps its old code and adds the new reason.
+    expect(await refused.json()).toEqual({ error: 'password_compromised', reason: 'compromised' })
     expect(registration.register).not.toHaveBeenCalled()
     const accepted = await handle(post('/auth/register', { email: 'new@example.com', password: 'a long unique passphrase' },
       issued.token, issued.cookie))
@@ -3552,6 +3634,90 @@ describe('abuse guards', () => {
     expect(events.at(-1)!.guardUnavailable).toEqual(['human_verification', 'breach_check'])
   })
 
+  describe('observe.signals', () => {
+    const registration = () => ({
+      register: vi.fn(async () => {}),
+      requestEmailVerification: vi.fn(async () => {}),
+      verifyEmail: vi.fn(async () => {}),
+    })
+    async function signUp(config: Parameters<typeof minimalBff>[0], headers: Record<string, string> = {}) {
+      const events: AuthBffObservation[] = []
+      const handle = minimalBff({ registration: registration(), observe: (event) => { events.push(event) }, ...config })
+      const issued = await csrf(handle)
+      const response = await handle(post('/auth/register', { email: 'canary@example.com', password: 'password123' },
+        issued.token, issued.cookie, { 'x-forwarded-for': '203.0.113.9', ...headers }))
+      return { response, events, signals: events.at(-1)?.signals }
+    }
+    const checker = (breached: boolean | Error) => ({
+      isBreached: async () => { if (breached instanceof Error) throw breached; return breached },
+    })
+
+    it('counts the breach check by outcome, and a breached password once more', async () => {
+      expect((await signUp({ passwordBreach: { checker: checker(false) } })).signals).toEqual([
+        { name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'clean' },
+      ])
+      expect((await signUp({ passwordBreach: { checker: checker(true) } })).signals).toEqual([
+        { name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'breached' },
+        { name: 'sdk_auth_password_compromised_total', stage: 'set' },
+      ])
+      expect((await signUp({ passwordBreach: { checker: checker(new Error('down')) } })).signals).toEqual([
+        { name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'unavailable' },
+      ])
+      expect((await signUp({})).signals).toBeUndefined()
+    })
+
+    it('tells a full process (busy) from a source that is down (unavailable)', async () => {
+      let open: () => void = () => {}
+      const blocked = new Promise<void>((resolve) => { open = resolve })
+      const events: AuthBffObservation[] = []
+      const handle = minimalBff({
+        registration: registration(),
+        passwordBreach: { checker: { isBreached: async () => { await blocked; return false } }, onUnavailable: 'reject' },
+        device: async (request) => ({ networkHash: (request.headers.get('x-net') ?? 'n').padEnd(24, 'x') }),
+        observe: (event) => { events.push(event) },
+      })
+      const issued = await csrf(handle)
+      const attempt = (net: string) => handle(post('/auth/register', { email: 'a@example.com', password: 'password123' }, issued.token, issued.cookie, { 'x-net': net }))
+      // 32 places taken, four per network: the next network finds none.
+      const held = Array.from({ length: 32 }, (_, index) => attempt(`net-${Math.floor(index / 4)}`))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect((await attempt('net-9')).status).toBe(503)
+      expect(events.at(-1)?.signals).toEqual([{ name: 'sdk_auth_breach_check_total', stage: 'set', outcome: 'busy' }])
+      // A fifth from a network that already holds four is that network's limit, not "busy".
+      expect((await attempt('net-0')).status).toBe(429)
+      expect(events.at(-1)?.signals).toBeUndefined()
+      open()
+      await Promise.all(held)
+    })
+
+    it('counts the human check as pass, required, failed or unavailable', async () => {
+      const verifier = { verify: async ({ token }: { token: string }) => token === 'human-ok' }
+      const config = { humanVerification: { verifier, require: 'always' as const } }
+      const outcome = async (headers: Record<string, string>, extra = config) => (await signUp(extra, headers)).signals
+      expect(await outcome({ 'x-human-verification': 'human-ok' })).toEqual([
+        { name: 'sdk_auth_human_verification_total', action: 'register', outcome: 'pass' },
+      ])
+      expect(await outcome({})).toEqual([{ name: 'sdk_auth_human_verification_total', action: 'register', outcome: 'required' }])
+      expect(await outcome({ 'x-human-verification': 'bot' })).toEqual([{ name: 'sdk_auth_human_verification_total', action: 'register', outcome: 'failed' }])
+      const down = { humanVerification: { verifier: { verify: async () => { throw new Error('down') } }, require: 'always' as const } }
+      expect(await outcome({ 'x-human-verification': 'x' }, down)).toEqual([{ name: 'sdk_auth_human_verification_total', action: 'register', outcome: 'unavailable' }])
+    })
+
+    it('carries no e-mail, address or free text, and an observe that throws changes nothing', async () => {
+      const { events, response } = await signUp({
+        passwordBreach: { checker: checker(true) },
+        humanVerification: { verifier: { verify: async () => true }, require: 'always' },
+      }, { 'x-human-verification': 'human-ok' })
+      const text = JSON.stringify(events)
+      expect(text).not.toMatch(/@|203\.0\.113|canary/u)
+      expect(response.status).toBe(400)
+      const thrown = await signUp({ observe: () => { throw new Error('boom') } })
+      expect(thrown.response.status).toBe(204)
+      const rejected = await signUp({ observe: async () => { throw new Error('boom') } })
+      expect(rejected.response.status).toBe(204)
+    })
+  })
+
   it('sends only a five-character hash prefix to HIBP and ignores padding', async () => {
     const hash = await sha1Hex('password123')
     const fetcher = vi.fn(async (url: string | URL | Request) => {
@@ -3568,10 +3734,10 @@ describe('abuse guards', () => {
     await expect(down.isBreached('password123')).rejects.toThrow()
   })
 
-  it('stops reading a HIBP body as soon as it passes 2 MB', async () => {
+  it('stops reading a HIBP body as soon as it passes 256 KiB', async () => {
     let pulled = 0
     let cancelled = false
-    const chunk = new Uint8Array(512 * 1024).fill(65)
+    const chunk = new Uint8Array(128 * 1024).fill(65)
     const body = new ReadableStream<Uint8Array>({
       pull(controller) {
         pulled += 1
@@ -3585,6 +3751,34 @@ describe('abuse guards', () => {
     await expect(checker.isBreached('password123')).rejects.toThrow()
     expect(cancelled).toBe(true)
     expect(pulled).toBeLessThan(10)
+  })
+
+  it('reads a HIBP answer as strictly as the Rust parser: one trailing CR, no other space, 256 KiB', async () => {
+    const hash = await sha1Hex('password123')
+    const answer = (body: string) => hibpBreachChecker({ fetch: (async () => new Response(body, { status: 200 })) as unknown as typeof fetch })
+    const line = `${hash.slice(5)}:42`
+    const valid = `${'A'.repeat(35)}:1`
+    expect(await answer(`${line}\r\n\n`).isBreached('password123')).toBe(true)
+    // A lone CR at the end of the body is a line ending too.
+    expect(await answer(`${line}\r`).isBreached('password123')).toBe(true)
+    for (const bad of [` ${line}`, `${line} `, `${line}\t`, `${line}\r\r`, line.toLowerCase()]) {
+      await expect(answer(`${valid}\n${bad}\n`).isBreached('password123'), JSON.stringify(bad)).rejects.toThrow()
+    }
+    const filler = `${valid}\n`
+    const fits = Math.floor((256 * 1024) / filler.length)
+    expect(await answer(filler.repeat(fits)).isBreached('password123')).toBe(false)
+    await expect(answer(filler.repeat(fits + 2)).isBreached('password123')).rejects.toThrow()
+  })
+
+  it('answers 503 with Retry-After: 5 when the strict policy meets an outage, like the Rust server', async () => {
+    const registration = { register: vi.fn(async () => {}), requestEmailVerification: vi.fn(async () => {}), verifyEmail: vi.fn(async () => {}) }
+    const outage = (async () => { throw new Error('down') }) as unknown as typeof fetch
+    for (const [onUnavailable, status] of [['reject', 503], ['allow', 204]] as const) {
+      const handle = minimalBff({ registration, passwordBreach: { checker: hibpBreachChecker({ fetch: outage }), onUnavailable } })
+      const issued = await csrf(handle)
+      const response = await handle(post('/auth/register', { email: 'new@example.com', password: 'password123' }, issued.token, issued.cookie))
+      expect([response.status, response.headers.get('retry-after')]).toEqual([status, status === 503 ? '5' : null])
+    }
   })
 
   it('checks Turnstile hostname and action', async () => {
@@ -4098,5 +4292,750 @@ describe('hardening from the T48 review', () => {
   it('bounds a non-finite Retry-After to one second', () => {
     expect(new ServiceBusyError(Number.NaN).retryAfterSeconds).toBe(1)
     expect(new RateLimitedError(Number.NaN).retryAfterSeconds).toBe(1)
+  })
+})
+
+describe('the password pre-check', () => {
+  const registrationWith = (checkPassword: () => Promise<void>) => ({
+    register: vi.fn(async () => {}),
+    requestEmailVerification: vi.fn(async () => {}),
+    verifyEmail: vi.fn(async () => {}),
+    checkPassword: vi.fn(checkPassword),
+  })
+  const breached = () => ({ isBreached: vi.fn(async () => true) })
+  const signUp = async (handle: ReturnType<typeof minimalBff>) => {
+    const issued = await csrf(handle)
+    const response = await handle(post('/auth/register', { email: 'new@example.com', password: 'a long unique passphrase' },
+      issued.token, issued.cookie))
+    return response
+  }
+
+  it('says nothing about a reset link: the pre-check takes no token and the answer does not depend on it', async () => {
+    const checker = breached()
+    const checkPassword = vi.fn(async (_input: { newPassword: string }) => {
+      throw new InvalidInputError('too_short')
+    })
+    const passwordReset = { request: vi.fn(async () => {}), complete: vi.fn(async () => {}), checkPassword }
+    const handle = minimalBff({ passwordReset, passwordBreach: { checker } })
+    const issued = await csrf(handle)
+    const answers = []
+    for (const token of ['v'.repeat(40), 'i'.repeat(40)]) {
+      const response = await handle(post('/auth/password/reset/complete', { token, newPassword: '123456' },
+        issued.token, issued.cookie))
+      answers.push({ status: response.status, body: await response.text() })
+    }
+    expect(answers[0]).toEqual(answers[1])
+    expect(answers[0]).toEqual({ status: 400, body: JSON.stringify({ error: 'password_rejected', reason: 'too_short' }) })
+    expect(checkPassword.mock.calls.every(([input]) => Object.keys(input).join() === 'newPassword')).toBe(true)
+    expect(checker.isBreached).not.toHaveBeenCalled()
+    expect(passwordReset.complete).not.toHaveBeenCalled()
+  })
+
+  it('fails closed: a pre-check that cannot answer stops the breach source and the mutation', async () => {
+    for (const [error, status, retryAfter] of [
+      [new ServiceBusyError(), 503, '1'],
+      [new Error('backend down'), 503, null],
+      [new RateLimitedError(30), 429, '30'],
+    ] as Array<[Error, number, string | null]>) {
+      const checker = breached()
+      const registration = registrationWith(async () => { throw error })
+      const response = await signUp(minimalBff({ registration, passwordBreach: { checker } }))
+      expect(response.status).toBe(status)
+      expect(response.headers.get('retry-after')).toBe(retryAfter)
+      expect(checker.isBreached).not.toHaveBeenCalled()
+      expect(registration.register).not.toHaveBeenCalled()
+    }
+  })
+
+  it('runs only when a breach source is configured', async () => {
+    const registration = registrationWith(async () => { throw new InvalidInputError('too_common') })
+    const response = await signUp(minimalBff({ registration }))
+    expect(registration.checkPassword).not.toHaveBeenCalled()
+    expect(response.status).toBe(204)
+    expect(registration.register).toHaveBeenCalledTimes(1)
+  })
+
+  it('counts toward the response floor on sign-up', async () => {
+    const registration = registrationWith(() => new Promise((done) => setTimeout(done, 60)))
+    const handle = minimalBff({
+      registration,
+      genericResponseFloorMs: 120,
+      passwordBreach: { checker: { isBreached: async () => false } },
+    })
+    const startedAt = performance.now()
+    const response = await signUp(handle)
+    const elapsed = performance.now() - startedAt
+    expect(response.status).toBe(204)
+    // The 60 ms pre-check sits inside the 120 ms floor instead of adding to it.
+    expect(elapsed).toBeGreaterThanOrEqual(115)
+    expect(elapsed).toBeLessThan(175)
+  })
+})
+
+describe('password_rejected', () => {
+  const registrationWith = (overrides: Record<string, unknown> = {}) => ({
+    register: vi.fn(async () => {}),
+    requestEmailVerification: vi.fn(async () => {}),
+    verifyEmail: vi.fn(async () => {}),
+    ...overrides,
+  })
+  const submit = async (handle: ReturnType<typeof minimalBff>, password = 'a long unique passphrase') => {
+    const issued = await csrf(handle)
+    const response = await handle(post('/auth/register', { email: 'new@example.com', password }, issued.token, issued.cookie))
+    return { status: response.status, body: await response.text() }
+  }
+
+  it.each(['too_short', 'too_long', 'pattern', 'too_common', 'context', 'compromised'] as const)(
+    'answers 400 with the reason %s from a backend',
+    async (reason) => {
+      const registration = registrationWith({ register: vi.fn(async () => { throw new InvalidInputError(reason) }) })
+      // For one release a breached password keeps its old code, with the same reason.
+      expect(await submit(minimalBff({ registration }))).toEqual({
+        status: 400,
+        body: JSON.stringify({ error: reason === 'compromised' ? 'password_compromised' : 'password_rejected', reason }),
+      })
+    },
+  )
+
+  it('adds no reason when the backend gives none, and never echoes native text', async () => {
+    const registration = registrationWith({ register: vi.fn(async () => { throw new InvalidInputError() }) })
+    expect(await submit(minimalBff({ registration }))).toEqual({
+      status: 400,
+      body: JSON.stringify({ error: 'invalid_request' }),
+    })
+    const unknown = registrationWith({
+      register: vi.fn(async () => { throw new InvalidInputError('owner' as never) }),
+    })
+    // A plain JavaScript backend can pass anything: only the closed set is sent.
+    expect(await submit(minimalBff({ registration: unknown }))).toEqual({
+      status: 400,
+      body: JSON.stringify({ error: 'invalid_request' }),
+    })
+  })
+
+  it('reads the reason once, so a getter cannot change it between the check and the body', async () => {
+    let reads = 0
+    const error = new InvalidInputError()
+    Object.defineProperty(error, 'passwordReason', { get: () => (reads += 1) === 1 ? 'too_short' : 'owner@example.com' })
+    const registration = registrationWith({ register: vi.fn(async () => { throw error }) })
+    expect(await submit(minimalBff({ registration }))).toEqual({
+      status: 400,
+      body: JSON.stringify({ error: 'password_rejected', reason: 'too_short' }),
+    })
+    expect(reads).toBe(1)
+  })
+
+  it('does not call the breach source when the backend policy check refuses the password', async () => {
+    const isBreached = vi.fn(async () => false)
+    const registration = registrationWith({
+      checkPassword: vi.fn(async () => { throw new InvalidInputError('context') }),
+    })
+    const handle = minimalBff({ registration, passwordBreach: { checker: { isBreached } } })
+    expect(await submit(handle)).toEqual({
+      status: 400,
+      body: JSON.stringify({ error: 'password_rejected', reason: 'context' }),
+    })
+    expect(isBreached).not.toHaveBeenCalled()
+    expect(registration.register).not.toHaveBeenCalled()
+  })
+
+  it('still asks the breach source when the policy check passes, or the backend has none', async () => {
+    const isBreached = vi.fn(async () => true)
+    const checked = registrationWith({ checkPassword: vi.fn(async () => {}) })
+    expect((await submit(minimalBff({ registration: checked, passwordBreach: { checker: { isBreached } } }))).body)
+      .toBe(JSON.stringify({ error: 'password_compromised', reason: 'compromised' }))
+    expect(isBreached).toHaveBeenCalledTimes(1)
+    await submit(minimalBff({ registration: registrationWith(), passwordBreach: { checker: { isBreached } } }))
+    expect(isBreached).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('a pre-check that finds the session gone', () => {
+  it.each([
+    ['/auth/password/change', { currentPassword: 'secret', newPassword: 'a long unique passphrase' }, 'changePassword'],
+    ['/auth/password/set', { newPassword: 'a long unique passphrase', proof: { kind: 'recent_sign_in' } }, 'setPassword'],
+  ] as const)('answers 401 on %s, so the client signs in again, and runs nothing else', async (path, body, method) => {
+    const isBreached = vi.fn(async () => false)
+    const management = {
+      accountSecurity: vi.fn(), changePassword: vi.fn(async () => {}), setPassword: vi.fn(async () => {}),
+      checkPassword: vi.fn(async () => { throw new AuthenticationRejectedError() }),
+    } as unknown as AccountManagementBackend
+    const handle = minimalBff({ management, passwordBreach: { checker: { isBreached } } })
+    const issued = await csrf(handle)
+    const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+    const cookies = `${issued.cookie}; __Host-ska-session=${cookieValue(login, '__Host-ska-session')}`
+    const response = await handle(post(path, body, issued.token, cookies))
+    expect([response.status, await response.json()]).toEqual([401, { error: 'authentication_failed' }])
+    expect(management.checkPassword).toHaveBeenCalledTimes(1)
+    expect(management[method as 'changePassword' | 'setPassword']).not.toHaveBeenCalled()
+    expect(isBreached).not.toHaveBeenCalled()
+  })
+
+  it('still answers 503 on register and reset, where there is no session to lose', async () => {
+    const registration = {
+      register: vi.fn(async () => {}), requestEmailVerification: vi.fn(async () => {}), verifyEmail: vi.fn(async () => {}),
+      checkPassword: vi.fn(async () => { throw new AuthenticationRejectedError() }),
+    }
+    const handle = minimalBff({ registration, passwordBreach: { checker: { isBreached: vi.fn(async () => false) } } })
+    const issued = await csrf(handle)
+    const response = await handle(post('/auth/register', { email: 'new@example.com', password: 'a long unique passphrase' },
+      issued.token, issued.cookie))
+    expect(response.status).toBe(503)
+    expect(registration.register).not.toHaveBeenCalled()
+  })
+})
+
+describe('the password reset by code', () => {
+  const good = 'a long unique passphrase'
+  const BAD = 'short'
+
+  async function setup(options: {
+    check?: () => Promise<void>
+    complete?: (token: string, password: string) => Promise<void>
+    breached?: boolean
+    breach?: boolean
+    now?: () => number
+    unknownAccount?: boolean
+  } = {}) {
+    const store = new MemoryPendingFlowStore()
+    const delivered: string[] = []
+    const complete = vi.fn(options.complete ?? (async () => {}))
+    const checkPassword = options.check === undefined ? undefined : vi.fn(options.check)
+    const passwordResetCode = createPasswordResetCode({
+      store, allowUnsealedStore: true, indexKey: new Uint8Array(32).fill(7),
+      issue: async () => options.unknownAccount === true ? null
+        : ({ email: 'user@example.com', token: 'r'.repeat(43), expiresAt: new Date(Date.now() + 3_600_000).toISOString() }),
+      deliver: async ({ code }) => { delivered.push(code) },
+      complete,
+      ...(checkPassword === undefined ? {} : { checkPassword }),
+      ...(options.now === undefined ? {} : { now: options.now }),
+    })
+    const isBreached = vi.fn(async () => options.breached === true)
+    const handle = minimalBff({
+      passwordResetCode, pendingFlows: store,
+      ...(options.breach === false ? {} : { passwordBreach: { checker: { isBreached } } }),
+    })
+    const issued = await csrf(handle)
+    const started = await handle(post('/auth/password/reset/code/request', { email: 'user@example.com' }, issued.token, issued.cookie))
+    const selector = cookieValue(started, '__Host-ska-reset-code')
+    if (options.unknownAccount !== true) await vi.waitFor(() => expect(delivered).toHaveLength(1))
+    else delivered.push('12345678')
+    const submit = async (code: string, newPassword: string, withSelector: string | null = selector) => {
+      const response = await handle(post('/auth/password/reset/code/complete', { code, newPassword }, issued.token,
+        withSelector === null ? issued.cookie : `${issued.cookie}; __Host-ska-reset-code=${withSelector}`))
+      return { response, status: response.status, body: await response.text() }
+    }
+    return { store, selector, code: delivered[0]!, wrong: delivered[0] === '00000000' ? '11111111' : '00000000', submit, complete, checkPassword, isBreached }
+  }
+
+  it('answers a refused password the same for a right code, a wrong code and an unknown selector (V1)', async () => {
+    const t = await setup({ check: async () => { throw new InvalidInputError('too_short') } })
+    const answers = [
+      await t.submit(t.code, BAD),
+      await t.submit(t.wrong, BAD),
+      await t.submit(t.code, BAD, 'u'.repeat(43)),
+    ]
+    for (const answer of answers) {
+      expect([answer.status, answer.body]).toEqual([400, JSON.stringify({ error: 'password_rejected', reason: 'too_short' })])
+    }
+    // Nothing read, nothing counted: the record is whole and no hash prefix left.
+    expect(await t.store.get(t.selector)).toMatchObject({ kind: 'password_reset_code', attempts: 0 })
+    expect(t.isBreached).not.toHaveBeenCalled()
+    expect(t.complete).not.toHaveBeenCalled()
+  })
+
+  it('runs the pre-check on every completion, with or without a breach source (V2)', async () => {
+    const t = await setup({ check: async () => {}, breach: false })
+    await t.submit(t.wrong, good)
+    await t.submit(t.code, good, 'u'.repeat(43))
+    expect(t.checkPassword).toHaveBeenCalledTimes(2)
+    expect(t.checkPassword).toHaveBeenCalledWith({ newPassword: good })
+  })
+
+  it('checks the syntax first and never runs the pre-check on a malformed request (V3)', async () => {
+    const t = await setup({ check: async () => {} })
+    for (const answer of [await t.submit('1234', good), await t.submit(t.code, ''), await t.submit(t.code, good, null),
+      await t.submit(t.code, 'x'.repeat(4_097))]) {
+      expect([answer.status, answer.body]).toEqual([400, JSON.stringify({ error: 'invalid_request' })])
+    }
+    expect(t.checkPassword).not.toHaveBeenCalled()
+  })
+
+  it('fails closed when the pre-check is throttled or down, before the store is read (V4)', async () => {
+    const limited = await setup({ check: async () => { throw new RateLimitedError(30) } })
+    const reply = await limited.submit(limited.code, good)
+    expect(reply.status).toBe(429)
+    expect(reply.response.headers.get('retry-after')).toBe('30')
+    const down = await setup({ check: async () => { throw new Error('native down') } })
+    expect((await down.submit(down.code, good)).status).toBe(503)
+    for (const t of [limited, down]) {
+      expect(t.complete).not.toHaveBeenCalled()
+      expect(t.isBreached).not.toHaveBeenCalled()
+      expect(await t.store.get(t.selector)).toMatchObject({ attempts: 0 })
+    }
+  })
+
+  it('answers a breached password with the alias for any code, without counting an attempt (V5)', async () => {
+    const t = await setup({ check: async () => {}, breached: true })
+    const alias = JSON.stringify({ error: 'password_compromised', reason: 'compromised' })
+    for (const answer of [await t.submit(t.code, good), await t.submit(t.wrong, good), await t.submit(t.code, good, 'u'.repeat(43))]) {
+      expect([answer.status, answer.body]).toEqual([400, alias])
+    }
+    expect(await t.store.get(t.selector)).toMatchObject({ attempts: 0 })
+    expect(t.complete).not.toHaveBeenCalled()
+  })
+
+  it('answers reset_failed for a wrong or unknown code and counts the attempt (V6)', async () => {
+    const t = await setup({ check: async () => {} })
+    const failed = JSON.stringify({ error: 'reset_failed' })
+    expect([(await t.submit(t.wrong, good)).status, (await t.submit(t.wrong, good)).body.length]).toEqual([400, failed.length])
+    expect(await t.store.get(t.selector)).toMatchObject({ attempts: 2 })
+    expect((await t.submit(t.code, good, 'u'.repeat(43))).body).toBe(failed)
+    expect(t.complete).not.toHaveBeenCalled()
+  })
+
+  it('answers reset_failed for an expired code (V7)', async () => {
+    let clock = Date.now()
+    const t = await setup({ check: async () => {}, now: () => clock })
+    clock += 11 * 60 * 1000
+    const reply = await t.submit(t.code, good)
+    expect([reply.status, reply.body]).toEqual([400, JSON.stringify({ error: 'reset_failed' })])
+  })
+
+  it('keeps the record when the core refuses the password, then accepts a good one (V8)', async () => {
+    const outcomes: Array<InvalidInputError | null> = [new InvalidInputError('too_common'), null]
+    const t = await setup({
+      check: async () => {},
+      complete: async () => { const next = outcomes.shift(); if (next) throw next },
+    })
+    const refused = await t.submit(t.code, good)
+    expect([refused.status, refused.body]).toEqual([400, JSON.stringify({ error: 'password_rejected', reason: 'too_common' })])
+    expect(refused.response.headers.get('set-cookie')).toBeNull()
+    expect(await t.store.get(t.selector)).toMatchObject({ attempts: 0 })
+    const done = await t.submit(t.code, good)
+    expect(done.status).toBe(204)
+    expect(done.response.headers.get('set-cookie')).toContain('__Host-ska-reset-code=;')
+    expect(await t.store.get(t.selector)).toBeNull()
+  })
+
+  it('answers the alias when the core finds the password breached (V9)', async () => {
+    const t = await setup({ complete: async () => { throw new InvalidInputError('compromised') } })
+    const reply = await t.submit(t.code, good)
+    expect([reply.status, reply.body]).toEqual([400, JSON.stringify({ error: 'password_compromised', reason: 'compromised' })])
+    expect(await t.store.get(t.selector)).toMatchObject({ attempts: 0 })
+  })
+
+  it('never names a context failure to a wrong code or an unknown account (V6, V8)', async () => {
+    const context = async (token: string) => { if (token) throw new InvalidInputError('context') }
+    const t = await setup({ check: async () => {}, complete: context })
+    const failed = JSON.stringify({ error: 'reset_failed' })
+    expect((await t.submit(t.wrong, 'maria.silva2026')).body).toBe(failed)
+    expect(await t.store.get(t.selector)).toMatchObject({ attempts: 1 })
+    const ghost = await setup({ check: async () => {}, complete: context, unknownAccount: true })
+    expect((await ghost.submit(ghost.code, 'maria.silva2026')).body).toBe(failed)
+    expect(ghost.complete).not.toHaveBeenCalled()
+  })
+
+  it('answers 503 with Retry-After when the pre-check reports a full queue (V9)', async () => {
+    const t = await setup({ check: async () => { throw new ServiceBusyError(1) } })
+    const reply = await t.submit(t.code, good)
+    expect([reply.status, reply.response.headers.get('retry-after')]).toEqual([503, '1'])
+    expect(t.isBreached).not.toHaveBeenCalled()
+    expect(await t.store.get(t.selector)).toMatchObject({ attempts: 0 })
+  })
+
+  it('burns the record after five wrong codes, so the right one fails too (V10)', async () => {
+    const t = await setup({ check: async () => {} })
+    for (let i = 0; i < 5; i += 1) await t.submit(t.wrong, good)
+    expect(await t.store.get(t.selector)).toBeNull()
+    expect((await t.submit(t.code, good)).body).toBe(JSON.stringify({ error: 'reset_failed' }))
+    expect(t.complete).not.toHaveBeenCalled()
+  })
+
+  it('answers a plain rejection of the core as reset_failed, not as a policy failure (V10)', async () => {
+    const t = await setup({ complete: async () => { throw new AuthenticationRejectedError() } })
+    expect((await t.submit(t.code, good)).body).toBe(JSON.stringify({ error: 'reset_failed' }))
+  })
+})
+
+describe('Clear-Site-Data', () => {
+  const header = (response: Response) => response.headers.get('clear-site-data')
+  const stale = `__Host-ska-session=${'a'.repeat(43)}`
+
+  it('goes out as "storage" on the actions that end the browser session, and only on accepted ones', async () => {
+    const { handle, cookies, issued, management } = await accountFixture()
+    const forged = await handle(post('/auth/logout', {}, issued.token, cookies, { origin: 'https://attacker.example' }))
+    expect([forged.status, header(forged)]).toEqual([403, null])
+    const unauthorized = await handle(post('/auth/logout/all', {}, issued.token, `${issued.cookie}; ${stale}`))
+    expect([unauthorized.status, header(unauthorized)]).toEqual([401, null])
+    vi.mocked(management.revokeSession!).mockResolvedValueOnce({ revoked: true, current: false })
+    const other = await handle(post('/auth/sessions/revoke', { id: accountSessionId }, issued.token, cookies))
+    expect([other.status, header(other)]).toEqual([204, null])
+    vi.mocked(management.revokeSession!).mockResolvedValueOnce({ revoked: true, current: true })
+    const own = await handle(post('/auth/sessions/revoke', { id: accountSessionId }, issued.token, cookies))
+    expect([own.status, header(own)]).toEqual([204, '"storage"'])
+  })
+
+  it('logs out everywhere and logs out with the header, even when the session is already gone', async () => {
+    const everywhere = await accountFixture()
+    const all = await everywhere.handle(post('/auth/logout/all', {}, everywhere.issued.token, everywhere.cookies))
+    expect([all.status, header(all)]).toEqual([204, '"storage"'])
+    const { handle, issued, cookies } = await accountFixture()
+    const first = await handle(post('/auth/logout', {}, issued.token, cookies))
+    expect([first.status, header(first)]).toEqual([204, '"storage"'])
+    const again = await handle(post('/auth/logout', {}, issued.token, cookies))
+    expect([again.status, header(again), again.headers.get('set-cookie')]).toEqual([
+      204, '"storage"', expect.stringContaining('Max-Age=0'),
+    ])
+    const bare = await handle(post('/auth/logout', {}, issued.token, issued.cookie))
+    expect([bare.status, header(bare)]).toEqual([204, '"storage"'])
+  })
+
+  it('never goes out on a passive 401 or an empty session read', async () => {
+    const { handle, issued } = await accountFixture()
+    const none = await handle(new Request(`${origin}/auth/session`, { headers: { cookie: issued.cookie } }))
+    expect(header(none)).toBeNull()
+    const expired = await handle(new Request(`${origin}/auth/session`, { headers: { cookie: `${issued.cookie}; ${stale}` } }))
+    expect([expired.status, header(expired), expired.headers.get('set-cookie')]).toEqual([
+      200, null, expect.stringContaining('Max-Age=0'),
+    ])
+    const listing = await handle(new Request(`${origin}/auth/sessions`, { headers: { cookie: `${issued.cookie}; ${stale}` } }))
+    expect([listing.status, header(listing)]).toEqual([401, null])
+  })
+
+  it('is configurable: cookies and cache are opt-in, false turns it off, and nothing new is set', async () => {
+    const wide = await accountFixture({ clearSiteData: ['storage', 'cookies', 'cache'] })
+    const response = await wide.handle(post('/auth/logout', {}, wide.issued.token, wide.cookies))
+    expect(header(response)).toBe('"storage", "cookies", "cache"')
+    const cookiesSet = (response.headers.get('set-cookie') ?? '').split(/,(?=\s*__Host-)/u)
+    expect(cookiesSet.length).toBeGreaterThan(0)
+    for (const line of cookiesSet) expect(line).toContain('Max-Age=0')
+    const off = await accountFixture({ clearSiteData: false })
+    expect(header(await off.handle(post('/auth/logout', {}, off.issued.token, off.cookies)))).toBeNull()
+  })
+
+  it('goes out when a password reset drops local access, and only then', async () => {
+    const reset = { request: vi.fn(async () => {}), complete: vi.fn(async () => true) }
+    const sessions = new MemoryBrowserSessionStore()
+    const handle = createAuthBff({ publicOrigin: origin, providers: {}, backend: new FakeBackend(),
+      transactions: new MemoryOAuthTransactionStore(), sessions, pendingFlows: new MemoryPendingFlowStore(), passwordResetCode: reset })
+    const issued = await csrf(handle)
+    const started = await handle(post('/auth/password/reset/code/request', { email: 'user@example.com' }, issued.token, issued.cookie))
+    const selector = cookieValue(started, '__Host-ska-reset-code')
+    const body = { code: '12345678', newPassword: 'a-long-new-password' }
+    const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+    const withSession = `${issued.cookie}; __Host-ska-reset-code=${selector}; __Host-ska-session=${cookieValue(login, '__Host-ska-session')}`
+    const dropped = await handle(post('/auth/password/reset/code/complete', body, issued.token, withSession))
+    expect([dropped.status, header(dropped)]).toEqual([204, '"storage"'])
+    const nobody = await handle(post('/auth/password/reset/code/complete', body, issued.token, `${issued.cookie}; __Host-ska-reset-code=${selector}`))
+    expect([nobody.status, header(nobody)]).toEqual([204, null])
+  })
+
+  it('refuses "*" and every other directive when the BFF is built', () => {
+    const build = (clearSiteData: unknown) => () => createAuthBff({
+      publicOrigin: origin, providers: {}, backend: new FakeBackend(), clearSiteData: clearSiteData as never,
+      transactions: new MemoryOAuthTransactionStore(), sessions: new MemoryBrowserSessionStore(),
+      pendingFlows: new MemoryPendingFlowStore(),
+    })
+    for (const bad of [['*'], ['executionContexts'], ['clientHints'], ['storage', '*'], 'storage', 'cookies', ['Storage']]) {
+      expect(build(bad), JSON.stringify(bad)).toThrow(TypeError)
+    }
+    expect(build(['cache'])).not.toThrow()
+  })
+})
+
+describe('a breached password at sign-in', () => {
+  const change = () => vi.fn(async () => { throw new PasswordChangeRequiredError() })
+
+  it('answers 403 password_change_required with no session, and sends the reset link through the reset path', async () => {
+    const backend = new FakeBackend()
+    backend.password.mockImplementationOnce(change())
+    const passwordReset = { request: vi.fn(async () => {}), complete: vi.fn(async () => {}) }
+    const handle = minimalBff({ backend, passwordReset })
+    const issued = await csrf(handle)
+    const refused = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+    expect([refused.status, await refused.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(refused.headers.get('set-cookie') ?? '').not.toContain('__Host-ska-session')
+    expect(passwordReset.request).toHaveBeenCalledWith({ email: 'owner@example.com' })
+    // A wrong password stays a plain 401 and sends nothing.
+    backend.password.mockRejectedValueOnce(new AuthenticationRejectedError())
+    const wrong = await handle(post('/auth/password', { email: 'owner@example.com', password: 'nope' }, issued.token, issued.cookie))
+    expect(wrong.status).toBe(401)
+    expect(passwordReset.request).toHaveBeenCalledOnce()
+  })
+
+  it('still answers 403 when the host sends no reset mail, or the reset path fails', async () => {
+    for (const passwordReset of [undefined, { request: vi.fn(async () => { throw new Error('mail down') }), complete: vi.fn(async () => {}) }]) {
+      const backend = new FakeBackend()
+      backend.password.mockImplementationOnce(change())
+      const handle = minimalBff({ backend, ...(passwordReset === undefined ? {} : { passwordReset }) })
+      const issued = await csrf(handle)
+      const refused = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+      expect([refused.status, await refused.json()]).toEqual([403, { error: 'password_change_required' }])
+    }
+  })
+
+  it('shows passwordChangeRequired on /session only when it is true', async () => {
+    const read = async (flag: boolean | undefined) => {
+      const backend = new FakeBackend()
+      backend.inspect.mockResolvedValue({
+        backend: backendSession(),
+        public: { userId: 'user-42', email: 'owner@example.com', assuranceLevel: 'aal1', expiresAt: '2026-08-08T20:00:00Z',
+          ...(flag === undefined ? {} : { passwordChangeRequired: flag as true }) },
+      })
+      const handle = minimalBff({ backend })
+      const issued = await csrf(handle)
+      const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+      const session = await handle(new Request(`${origin}/auth/session`, {
+        headers: { cookie: `${issued.cookie}; __Host-ska-session=${cookieValue(login, '__Host-ska-session')}` },
+      }))
+      return (await session.json()).user
+    }
+    expect(await read(true)).toMatchObject({ passwordChangeRequired: true })
+    expect(await read(false)).not.toHaveProperty('passwordChangeRequired')
+    expect(await read(undefined)).not.toHaveProperty('passwordChangeRequired')
+  })
+})
+
+describe('a session preset without remember-me', () => {
+  const sessionCookie = async (persistent: boolean | undefined, rememberMe: boolean) => {
+    const backend = new FakeBackend()
+    backend.password.mockResolvedValueOnce({
+      kind: 'authenticated',
+      session: { ...backendSession(), ...(persistent === undefined ? {} : { persistent }) },
+    })
+    const handle = minimalBff({ backend })
+    const issued = await csrf(handle)
+    const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret', rememberMe }, issued.token, issued.cookie))
+    return (login.headers.get('set-cookie') ?? '').split(/,(?=\s*__Host-)/u).find((line) => line.startsWith('__Host-ska-session=')) ?? ''
+  }
+
+  it('S4: gives a cookie with no Max-Age when the backend says persistent is false, and keeps it otherwise', async () => {
+    expect(await sessionCookie(false, true)).not.toMatch(/Max-Age/u)
+    expect(await sessionCookie(true, true)).toMatch(/Max-Age=\d+/u)
+    expect(await sessionCookie(undefined, true)).toMatch(/Max-Age=\d+/u)
+    expect(await sessionCookie(undefined, false)).not.toMatch(/Max-Age/u)
+  })
+
+  it('does not store the flag with the session', async () => {
+    const backend = new FakeBackend()
+    backend.password.mockResolvedValueOnce({ kind: 'authenticated', session: { ...backendSession(), persistent: false } })
+    const sessions = new MemoryBrowserSessionStore()
+    const handle = minimalBff({ backend, sessions })
+    const issued = await csrf(handle)
+    const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+    const stored = await sessions.get(cookieValue(login, '__Host-ska-session'))
+    expect(stored?.backend).not.toHaveProperty('persistent')
+  })
+})
+
+describe('password reset by link: the network', () => {
+  it('passes the network the device hook knows to the backend, and nothing when it knows none', async () => {
+    const passwordReset = { request: vi.fn(async () => {}), complete: vi.fn(async (_request: { device?: unknown }) => {}) }
+    const handle = minimalBff({
+      passwordReset,
+      device: async (request) => (request.headers.has('x-net') ? { networkHash: 'n'.repeat(24) } : {}),
+      genericResponseFloorMs: 0,
+    })
+    const issued = await csrf(handle)
+    const body = { token: 'a'.repeat(43), newPassword: 'a-long-new-password' }
+    expect((await handle(post('/auth/password/reset/complete', body, issued.token, issued.cookie, { 'x-net': '1' }))).status).toBe(204)
+    expect((await handle(post('/auth/password/reset/complete', body, issued.token, issued.cookie))).status).toBe(204)
+    expect(passwordReset.complete.mock.calls.map((call) => call[0].device))
+      .toEqual([{ networkHash: 'n'.repeat(24) }, undefined])
+  })
+
+  it('does the same for the reset by code', async () => {
+    const reset = { request: vi.fn(async () => {}), complete: vi.fn(async (..._args: unknown[]) => true) }
+    const handle = minimalBff({
+      passwordResetCode: reset,
+      device: async (request) => (request.headers.has('x-net') ? { networkHash: 'n'.repeat(24) } : {}),
+      genericResponseFloorMs: 0,
+    })
+    const issued = await csrf(handle)
+    const started = await handle(post('/auth/password/reset/code/request', { email: 'user@example.com' }, issued.token, issued.cookie))
+    const cookies = `${issued.cookie}; __Host-ska-reset-code=${cookieValue(started, '__Host-ska-reset-code')}`
+    const body = { code: '12345678', newPassword: 'a-long-new-password' }
+    expect((await handle(post('/auth/password/reset/code/complete', body, issued.token, cookies, { 'x-net': '1' }))).status).toBe(204)
+    expect((await handle(post('/auth/password/reset/code/complete', body, issued.token, cookies))).status).toBe(204)
+    expect(reset.complete.mock.calls.map((call) => call[3])).toEqual([{ networkHash: 'n'.repeat(24) }, undefined])
+  })
+})
+
+describe('what the breach source is shown', () => {
+  const registration = () => ({
+    register: vi.fn(async () => {}),
+    requestEmailVerification: vi.fn(async () => {}),
+    verifyEmail: vi.fn(async () => {}),
+  })
+  const networkOf = (request: Request) => {
+    const named = request.headers.get('x-net')
+    return named === null ? {} : { networkHash: named.padEnd(24, 'x') }
+  }
+  async function setup(isBreached: (password: string) => Promise<boolean>, extra: object = {}) {
+    let lookups = 0
+    const accounts = registration()
+    const handle = minimalBff({
+      registration: accounts,
+      passwordBreach: { checker: { isBreached: async (password) => (lookups += 1, isBreached(password)) }, ...extra },
+      device: async (request) => networkOf(request),
+      genericResponseFloorMs: 0,
+    })
+    const issued = await csrf(handle)
+    const signUp = (net?: string) => handle(post('/auth/register', { email: 'new@example.com', password: 'password123' },
+      issued.token, issued.cookie, net === undefined ? {} : { 'x-net': net }))
+    return { signUp, lookups: () => lookups, registered: () => accounts.register.mock.calls.length }
+  }
+  const held = () => {
+    let open: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { open = resolve })
+    return { gate, open }
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+
+  it('spends one of five refusals per network and hour, then answers 429 without a lookup', async () => {
+    const { signUp, lookups } = await setup(async () => true)
+    for (let attempt = 0; attempt < 5; attempt += 1) expect((await signUp('net-a')).status).toBe(400)
+    expect(lookups()).toBe(5)
+    const limited = await signUp('net-a')
+    expect([limited.status, await limited.json()]).toEqual([429, { error: 'rate_limited' }])
+    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(3_500)
+    expect(lookups()).toBe(5)
+    // Another network has its own budget, and the first lookup of the other is still made.
+    expect((await signUp('net-b')).status).toBe(400)
+    expect(lookups()).toBe(6)
+  })
+
+  it('allows 20 lookups per network and hour whatever the answer, then 429 without a lookup', async () => {
+    const { signUp, lookups } = await setup(async () => false)
+    for (let attempt = 0; attempt < 20; attempt += 1) expect((await signUp('net-a')).status).toBe(204)
+    const limited = await signUp('net-a')
+    expect([limited.status, await limited.json()]).toEqual([429, { error: 'rate_limited' }])
+    expect(lookups()).toBe(20)
+    expect((await signUp('net-b')).status).toBe(204)
+  })
+
+  it('reserves the lookup before it starts: eight at once from one network are four refusals and four 429s, none registered', async () => {
+    const { gate, open } = held()
+    const { signUp, lookups, registered } = await setup(async () => { await gate; return true })
+    const burst = Array.from({ length: 8 }, () => signUp('net-a'))
+    await settle()
+    expect(lookups()).toBe(4)
+    open()
+    const statuses = (await Promise.all(burst)).map((response) => response.status).sort()
+    // The excess of one's own network is a limit under `allow` too, not a pass.
+    expect(statuses).toEqual([400, 400, 400, 400, 429, 429, 429, 429])
+    expect([lookups(), registered()]).toEqual([4, 0])
+  })
+
+  it('opens again an hour later, and keeps no memory of what it was told before', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const { signUp, lookups } = await setup(async () => true)
+      for (let attempt = 0; attempt < 5; attempt += 1) await signUp('net-a')
+      expect((await signUp('net-a')).status).toBe(429)
+      vi.setSystemTime(Date.now() + 3_600_001)
+      expect((await signUp('net-a')).status).toBe(400)
+      expect(lookups()).toBe(6)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('spends no refusal on a password that is not breached, and does not limit a network it cannot tell per hour', async () => {
+    const clean = await setup(async () => false)
+    for (let attempt = 0; attempt < 9; attempt += 1) expect((await clean.signUp('net-a')).status).toBe(204)
+    expect(clean.lookups()).toBe(9)
+    const unknown = await setup(async () => true)
+    for (let attempt = 0; attempt < 25; attempt += 1) expect((await unknown.signUp()).status).toBe(400)
+    expect(unknown.lookups()).toBe(25)
+  })
+
+  it('does not cut the places of a host that cannot tell networks apart to four', async () => {
+    const { gate, open } = held()
+    const { signUp, lookups } = await setup(async () => { await gate; return false }, { onUnavailable: 'reject' })
+    const pending = Array.from({ length: 8 }, () => signUp())
+    await settle()
+    expect(lookups()).toBe(8)
+    open()
+    expect((await Promise.all(pending)).map((response) => response.status)).toEqual(Array(8).fill(204))
+  })
+
+  it('keeps one network from holding the places of the others', async () => {
+    const { gate, open } = held()
+    const { signUp, lookups } = await setup(async () => { await gate; return false }, { onUnavailable: 'reject' })
+    const first = Array.from({ length: 4 }, () => signUp('net-a'))
+    await settle()
+    expect(lookups()).toBe(4)
+    const over = await signUp('net-a')
+    expect([over.status, over.headers.get('retry-after')]).toEqual([429, '1'])
+    expect(lookups()).toBe(4)
+    const other = signUp('net-b')
+    await settle()
+    expect(lookups()).toBe(5)
+    open()
+    expect((await Promise.all([...first, other])).map((response) => response.status)).toEqual([204, 204, 204, 204, 204])
+  })
+
+  it('takes at most 32 lookups at once; busy is 503 with Retry-After 5 in strict mode and goes on unchecked in allow mode', async () => {
+    const { gate, open } = held()
+    const strict = await setup(async () => { await gate; return false }, { onUnavailable: 'reject' })
+    const pending = Array.from({ length: 32 }, (_, index) => strict.signUp(`net-${Math.floor(index / 4)}`))
+    await settle()
+    expect(strict.lookups()).toBe(32)
+    const busy = await strict.signUp('net-9')
+    expect([busy.status, busy.headers.get('retry-after')]).toEqual([503, '5'])
+    expect(strict.lookups()).toBe(32)
+    open()
+    expect((await Promise.all(pending)).map((response) => response.status)).toEqual(Array(32).fill(204))
+
+    const second = held()
+    const allow = await setup(async () => { await second.gate; return true })
+    const crowd = Array.from({ length: 32 }, (_, index) => allow.signUp(`net-${Math.floor(index / 4)}`))
+    await settle()
+    const unchecked = await allow.signUp('net-9')
+    expect(unchecked.status).toBe(204)
+    expect(allow.lookups()).toBe(32)
+    second.open()
+    await Promise.all(crowd)
+  })
+
+  it('keeps the order by age when an expired entry comes back, so a blocked network is not evicted first', async () => {
+    const { resolveGuards } = await import('./guards.js')
+    const budget = resolveGuards(undefined, { checker: { isBreached: async () => true } }).breach!.budget
+    const refuse = (network: string) => { budget.enter(network).done(true) }
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      refuse('net-a')
+      vi.setSystemTime(Date.now() + 1_800_000)
+      for (let index = 0; index < 9_990; index += 1) refuse(`other-${index}`)
+      vi.setSystemTime(Date.now() + 1_800_001)
+      // net-a has expired and returns; it spends its five refusals and is blocked.
+      for (let attempt = 0; attempt < 5; attempt += 1) refuse('net-a')
+      expect(budget.enter('net-a').wait).toBeGreaterThan(0)
+      // Fresh networks fill the map and then evict the oldest ones, which are not net-a.
+      for (let index = 0; index < 12; index += 1) refuse(`new-${index}`)
+      expect(budget.enter('net-a').wait).toBeGreaterThan(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('counts a checker that never answers as down after 5 seconds, and frees its place', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      let stuck = true
+      const { signUp, lookups } = await setup(async () => (stuck ? new Promise<boolean>(() => {}) : false), { onUnavailable: 'reject' })
+      const hanging = Array.from({ length: 4 }, () => signUp('net-a'))
+      await vi.advanceTimersByTimeAsync(10)
+      expect(lookups()).toBe(4)
+      expect((await signUp('net-a')).status).toBe(429)
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect((await Promise.all(hanging)).map((response) => response.status)).toEqual([503, 503, 503, 503])
+      stuck = false
+      expect((await signUp('net-a')).status).toBe(204)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

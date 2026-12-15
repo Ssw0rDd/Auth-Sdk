@@ -1,0 +1,6 @@
+# Lint of the browser contract: `npm run openapi:lint`, which runs the Redocly
+# CLI pinned with its own lockfile in tools/openapi-lint (CI runs the same
+# script). The recommended ruleset applies as is; the only exceptions are the
+# two OAuth callbacks in .redocly.lint-ignore.yaml.
+extends:
+  - recommended

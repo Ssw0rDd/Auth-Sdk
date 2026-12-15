@@ -2,6 +2,7 @@
 //!
 //! This binding deliberately excludes WebAuthn and native OpenSSL. Provider
 //! HTTP uses Rustls through `sdk-auth-oauth`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::sync::Arc;
 

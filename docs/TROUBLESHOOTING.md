@@ -77,7 +77,7 @@ default `cargo test` workspace members build without it. You have three routes:
 | Route | How | Needs |
 |---|---|---|
 | Link an installed OpenSSL | The plain build; when it is not found, set `OPENSSL_DIR` (a prefix with `include` and `lib`, as on Linux and macOS) or `OPENSSL_INCLUDE_DIR` and `OPENSSL_LIB_DIR`. The Windows installer keeps its libraries in `libVCdMD`, so it needs the second form: [steps](#could-not-find-directory-of-openssl-installation) | OpenSSL 3 or later: headers and libraries to build, the shared libraries to run |
-| Compile OpenSSL in | `--features vendored-openssl` (Node binding), `passkey-vendored-openssl` (`sdk-auth` crate) | Perl and a C compiler. On Windows: Strawberry Perl and the Visual Studio Build Tools C++ workload. NASM is optional |
+| Compile OpenSSL in | `--features vendored-openssl` (Node binding), `passkey-vendored-openssl` (`sdk-auth` crate) | Perl and a C compiler. On Windows: Strawberry Perl and the Visual Studio Build Tools C++ workload. NASM is optional. The Perl that comes with Git for Windows (`usr/bin/perl`) does not work: OpenSSL's `Configure` stops with `Can't locate Locale/Maketext/Simple.pm`. Put Strawberry Perl first on `PATH` |
 | No OpenSSL | `--no-default-features` (Node binding), or leave `passkey` off | Nothing, and you get no passkeys |
 
 ### `Could not find directory of OpenSSL installation`
