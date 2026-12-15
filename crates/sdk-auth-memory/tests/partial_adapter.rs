@@ -195,13 +195,19 @@ impl<const LOGIN: bool> SessionStore for Partial<LOGIN> {
         audit: AuditRecord,
     ) -> Result<u64, AuthError> {
         self.1.revocations.fetch_add(1, Ordering::SeqCst);
-        let refused = self
-            .1
-            .fail_revocations
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
+        // Takes one planned failure when any is left (no `fetch_update`:
+        // nightly deprecates it for `try_update`, which the MSRV lacks).
+        let failures = &self.1.fail_revocations;
+        let mut left = failures.load(Ordering::SeqCst);
+        let refused = loop {
+            let Some(next) = left.checked_sub(1) else {
+                break false;
+            };
+            match failures.compare_exchange_weak(left, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break true,
+                Err(current) => left = current,
+            }
+        };
         if refused {
             return Err(AuthError::storage_unavailable());
         }

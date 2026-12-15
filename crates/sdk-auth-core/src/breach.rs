@@ -229,11 +229,23 @@ impl BreachGuard {
         {
             return Err(Refused::Holder);
         }
-        self.in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
-                (running < BREACH_LOOKUPS_IN_FLIGHT).then_some(running + 1)
-            })
-            .map_err(|_| Refused::Full)?;
+        // A compare-exchange loop rather than `fetch_update`, which nightly
+        // deprecates for `try_update`, a name the MSRV does not have.
+        let mut running = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if running >= BREACH_LOOKUPS_IN_FLIGHT {
+                return Err(Refused::Full);
+            }
+            match self.in_flight.compare_exchange_weak(
+                running,
+                running + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => running = current,
+            }
+        }
         if let Some(holder) = holder {
             *holders.entry(holder.to_owned()).or_insert(0) += 1;
         }
