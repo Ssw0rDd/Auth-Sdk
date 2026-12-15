@@ -28,6 +28,10 @@ jobs:
     permissions:
       contents: read
       security-events: write # upload the SARIF results to code scanning
+    env:
+      # Extract the Rust crates without cfg(test): the #[cfg(test)] modules in
+      # src/ are test code too (see .github/codeql/codeql-config.yml).
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: "-test"
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +44,7 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: /language:${{ matrix.language }}
