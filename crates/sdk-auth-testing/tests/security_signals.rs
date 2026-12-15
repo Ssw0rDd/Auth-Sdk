@@ -1,8 +1,9 @@
 //! Attack signals: each event moves its signal once, with closed values, and
 //! writes one `sdk_auth::audit` log line that carries no address or secret.
 
+use std::cell::RefCell;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -51,15 +52,19 @@ impl Recorder {
     }
 }
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    /// What the test subscriber wrote on this thread. Each test runs on its
+    /// own thread and `#[tokio::test]` keeps its runtime there, so a test
+    /// reads only its own lines.
+    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
-impl io::Write for Log {
+/// The writer of the one test subscriber: it appends to this thread's log.
+struct ThreadLog;
+
+impl io::Write for ThreadLog {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| io::Error::other("log poisoned"))?
-            .extend_from_slice(bytes);
+        LOGGED.with(|logged| logged.borrow_mut().extend_from_slice(bytes));
         Ok(bytes.len())
     }
 
@@ -68,13 +73,38 @@ impl io::Write for Log {
     }
 }
 
+/// The log lines of the running test.
+struct Log;
+
 impl Log {
     fn text(&self) -> String {
-        self.0
-            .lock()
-            .map(|logged| String::from_utf8_lossy(&logged).into_owned())
-            .unwrap_or_default()
+        LOGGED.with(|logged| String::from_utf8_lossy(&logged.borrow()).into_owned())
     }
+}
+
+/// Installs, once for this test binary, the global subscriber every test
+/// logs to, and empties the running test's log. Every test of this file calls
+/// it before anything logs, so no callsite is registered before the
+/// subscriber is.
+///
+/// One global subscriber rather than a `set_default` per test: with scoped
+/// subscribers, a test that has none can leave an audit callsite cached as
+/// "never" while another test installs its own, which then sees no line
+/// (it happened on macOS runners).
+fn logs() -> Log {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    let installed = *INSTALLED.get_or_init(|| {
+        tracing_subscriber::fmt()
+            .with_writer(|| ThreadLog)
+            .with_ansi(false)
+            .without_time()
+            .finish()
+            .try_init()
+            .is_ok()
+    });
+    assert!(installed, "the test subscriber is the global one");
+    LOGGED.with(|logged| logged.borrow_mut().clear());
+    Log
 }
 
 /// The builder of a service over a fresh store that sends its signals to
@@ -138,14 +168,7 @@ const PASSWORD_FAILURE: SecuritySignal = SecuritySignal::LoginFailure {
 #[tokio::test]
 async fn a_failed_sign_in_is_one_signal_and_one_log_line_for_either_address()
 -> Result<(), AuthError> {
-    let log = Log::default();
-    let writer = log.clone();
-    let _logging = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .without_time()
-        .finish()
-        .set_default();
+    let log = logs();
     let recorder = Arc::new(Recorder::default());
     let (service, _store) = service(&recorder)?;
     let realm = RealmId::new();
@@ -181,6 +204,7 @@ async fn a_failed_sign_in_is_one_signal_and_one_log_line_for_either_address()
 #[tokio::test]
 async fn a_refused_attempt_over_the_limit_is_a_rate_limit_signal_not_a_failure()
 -> Result<(), AuthError> {
+    logs();
     let recorder = Arc::new(Recorder::default());
     let (service, _store) = service(&recorder)?;
     let realm = RealmId::new();
@@ -222,6 +246,7 @@ async fn a_refused_attempt_over_the_limit_is_a_rate_limit_signal_not_a_failure()
 
 #[tokio::test]
 async fn a_reused_refresh_token_is_one_signal() -> Result<(), AuthError> {
+    logs();
     let recorder = Arc::new(Recorder::default());
     let (service, _store) = service(&recorder)?;
     let realm = RealmId::new();
@@ -254,6 +279,7 @@ async fn a_reused_refresh_token_is_one_signal() -> Result<(), AuthError> {
 
 #[tokio::test]
 async fn a_wrong_second_factor_is_one_signal_per_method() -> Result<(), AuthError> {
+    logs();
     let recorder = Arc::new(Recorder::default());
     let (service, _store) = service(&recorder)?;
     let realm = RealmId::new();
@@ -327,14 +353,7 @@ async fn a_wrong_second_factor_is_one_signal_per_method() -> Result<(), AuthErro
 /// before it raises nothing.
 #[tokio::test]
 async fn a_replayed_trusted_device_token_is_one_signal_and_one_log_line() -> Result<(), AuthError> {
-    let log = Log::default();
-    let writer = log.clone();
-    let _logging = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .without_time()
-        .finish()
-        .set_default();
+    let log = logs();
     let instant = Utc
         .with_ymd_and_hms(2026, 7, 28, 12, 0, 0)
         .single()
@@ -488,6 +507,7 @@ fn total(counters: &AtomicSecurityCounters, only: Option<&str>) -> u64 {
 /// any other series. A wrong password on the same service does, once.
 #[tokio::test]
 async fn a_forced_password_change_and_an_outage_are_not_failed_sign_ins() -> Result<(), AuthError> {
+    logs();
     let counters = Arc::new(AtomicSecurityCounters::new());
     let listed = Arc::new(Listed::default());
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
