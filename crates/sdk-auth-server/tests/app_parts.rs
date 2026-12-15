@@ -42,6 +42,7 @@ fn env(extra: &[(&str, &str)]) -> HashMap<String, String> {
         ("SDK_AUTH_REALM_ID", "0192f0c4-5b1e-7c4a-9d2e-3f4a5b6c7d8e"),
         ("SDK_AUTH_BFF_KEY_B64", KEY_B),
         ("SDK_AUTH_BFF_INDEX_KEY_B64", KEY_C),
+        ("SDK_AUTH_NETWORK_HASH_KEY_B64", NETWORK_KEY),
         ("SDK_AUTH_LISTEN_ADDR", "127.0.0.1:0"),
         ("SDK_AUTH_ADMIN_ADDR", "off"),
     ]
@@ -70,7 +71,7 @@ fn get_request(path: &str) -> TestResult<Request<Body>> {
 async fn readiness_fails_closed_and_errors_pass_through_the_guard() -> TestResult {
     let failing: Probe = Arc::new(|| Box::pin(async { Err(AuthError::storage_unavailable()) }));
     let routes = Router::new().route("/boom", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
-    let app = app::public_router(routes, Arc::new(Readiness::new(vec![failing])));
+    let app = app::public_router(routes, Arc::new(Readiness::new(vec![failing])), None);
 
     let response = app.clone().oneshot(get_request("/readyz")?).await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

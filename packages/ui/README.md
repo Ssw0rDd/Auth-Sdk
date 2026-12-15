@@ -25,7 +25,8 @@ add `class="ska-forge"` or `data-ska-theme="forge"` to `<html>`, `<body>` or a
 wrapper. Without it, `theme.css` only sets `box-sizing` and a focus ring; the
 components still render with their built-in forge-coloured surfaces, and the
 host keeps its own page background. Override any `--ska-*` token on the same
-scope to rebrand. Animations use `transform`/`opacity` only and are disabled
+scope to rebrand. The tokens are typed: `import type { SdkAuthThemeToken, SdkAuthThemeOverrides } from '@sdk-auth/ui/theme-tokens'`
+(types only, no JavaScript, no bundle cost). Animations use `transform`/`opacity` only and are disabled
 under `prefers-reduced-motion: reduce`.
 
 `providers` accepts up to eight validated provider IDs. Built-in presentation
@@ -179,7 +180,7 @@ if it wants one, and the component drops both when the user leaves the panel.
 
 React bindings for these screens come from `@sdk-auth/ui/identities/react`.
 
-See the repository [Getting started](../../docs/GETTING_STARTED.md) for wiring
+See the repository [Getting started](https://github.com/Ssw0rDd/Auth-Sdk/blob/main/docs/GETTING_STARTED.md) for wiring
 examples.
 
 This package is an alpha and is not yet approved for production-critical use.

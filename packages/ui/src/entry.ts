@@ -1,5 +1,5 @@
-export { SdkAuthRegister, type RegisterSubmitDetail, type ResendVerificationDetail } from './auth-register'
-export { SdkAuthRecovery, type RecoveryRequestDetail, type RecoveryResetDetail } from './auth-recovery'
+export { SdkAuthRegister, type RegisterSubmitDetail, type ResendVerificationDetail } from './auth-register.js'
+export { SdkAuthRecovery, type RecoveryRequestDetail, type RecoveryResetDetail } from './auth-recovery.js'
 export {
   connectAuthRecovery,
   connectAuthRegister,
@@ -7,7 +7,7 @@ export {
   type ConnectAuthRegisterOptions,
   type TokenBlindRecoveryClient,
   type TokenBlindRegisterClient,
-} from './connect-entry'
+} from './connect-entry.js'
 export {
   LocaleController,
   errorMessage,
@@ -17,4 +17,4 @@ export {
   type SdkAuthLocale,
   type SdkAuthMessageKey,
   type SdkAuthMessages,
-} from './i18n'
+} from './i18n.js'

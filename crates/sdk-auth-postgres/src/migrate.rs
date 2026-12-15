@@ -102,7 +102,7 @@ impl PostgresMigrator {
                 return Err(AuthError::schema_incompatible());
             };
             let stored: Vec<u8> = row.try_get("checksum").map_err(mapping::storage)?;
-            if stored.as_slice() != blake3::hash(migration.as_bytes()).as_bytes() {
+            if !checksum_matches(&stored, migration) {
                 return Err(AuthError::schema_incompatible());
             }
         }
@@ -118,7 +118,7 @@ impl PostgresMigrator {
                 .execute(&mut *transaction)
                 .await
                 .map_err(mapping::storage)?;
-            let checksum = blake3::hash(migration.as_bytes());
+            let checksum = checksum(migration);
             sqlx::query("INSERT INTO sdk_migrations(version,checksum,applied_at) VALUES($1,$2,$3)")
                 .bind(i32::try_from(*version).map_err(|_| AuthError::schema_incompatible())?)
                 .bind(checksum.as_bytes().as_slice())
@@ -138,9 +138,54 @@ impl PostgresMigrator {
     }
 }
 
+/// Checksum recorded for a migration: of its text with LF line endings, as
+/// in git, so builds from a CRLF checkout (Windows) and an LF one agree.
+fn checksum(migration: &str) -> blake3::Hash {
+    blake3::hash(migration.replace("\r\n", "\n").as_bytes())
+}
+
+/// Whether a recorded checksum belongs to `migration`. Builds from a CRLF
+/// checkout before 0.9 hashed the CRLF text; that checksum stays accepted.
+fn checksum_matches(stored: &[u8], migration: &str) -> bool {
+    let crlf = migration.replace("\r\n", "\n").replace('\n', "\r\n");
+    stored == checksum(migration).as_bytes() || stored == blake3::hash(crlf.as_bytes()).as_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksums_ignore_the_checkout_line_endings() {
+        let lf = "CREATE TABLE a(id INT);\nCREATE TABLE b(id INT);\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(checksum(lf), checksum(&crlf));
+        for embedded in [lf, crlf.as_str()] {
+            // Recorded by this release, or by an older build on either checkout.
+            assert!(checksum_matches(checksum(embedded).as_bytes(), lf));
+            assert!(checksum_matches(checksum(embedded).as_bytes(), &crlf));
+            assert!(checksum_matches(
+                blake3::hash(embedded.as_bytes()).as_bytes(),
+                lf
+            ));
+            assert!(checksum_matches(
+                blake3::hash(embedded.as_bytes()).as_bytes(),
+                &crlf
+            ));
+        }
+        // A migration that really changed is still refused.
+        let changed = "CREATE TABLE a(id BIGINT);\nCREATE TABLE b(id INT);\n";
+        for recorded in [changed.to_owned(), changed.replace('\n', "\r\n")] {
+            assert!(!checksum_matches(
+                blake3::hash(recorded.as_bytes()).as_bytes(),
+                lf
+            ));
+            assert!(!checksum_matches(
+                blake3::hash(recorded.as_bytes()).as_bytes(),
+                &crlf
+            ));
+        }
+    }
 
     #[test]
     fn installed_migrations_must_be_an_exact_prefix() {

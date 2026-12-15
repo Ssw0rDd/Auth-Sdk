@@ -1,7 +1,7 @@
 //! `docs/config/env.schema.json` is the single list of SDK-Auth environment
 //! variables. These checks fail when the code, `.env.example` or the catalog
-//! itself drift apart, so tools that read the catalog (the MCP server,
-//! create-sdk-auth, `sdk-auth doctor`) never miss or invent a variable.
+//! itself drift apart, so tools that will read the catalog (planned: an MCP
+//! server, create-sdk-auth, a doctor command) never miss or invent a variable.
 
 use std::collections::BTreeSet;
 

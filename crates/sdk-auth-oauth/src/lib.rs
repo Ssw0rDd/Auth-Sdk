@@ -11,6 +11,8 @@ mod catalog;
 mod github;
 mod oidc;
 mod registry;
+#[cfg(test)]
+mod test_http;
 
 pub use catalog::{
     BuiltInProvider, CapabilitySupport, ProviderCapabilities, ProviderDescriptor, ProviderId,

@@ -47,6 +47,12 @@ RUN set -eu; \
     fi; \
     printf '%s\n%s\n' "$triple" "$cross" > /target
 
+# cargo-auditable embeds the dependency list in the binary, so Trivy and Syft
+# can see the Rust crates in the image. Pinned, installed before the sources
+# are copied so a source change does not rebuild it.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    cargo install cargo-auditable --locked --version 0.7.8 ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
+
 COPY . .
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
@@ -56,11 +62,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cross="$(sed -n 2p /target)"; \
     linker="CARGO_TARGET_$(printf '%s' "$triple" | tr 'a-z-' 'A-Z_')_LINKER"; \
     export "$linker=$cross" "CC_$(printf '%s' "$triple" | tr '-' '_')=$cross"; \
-    cargo build --locked --release -p sdk-auth-server --target "$triple" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}; \
+    cargo auditable build --locked --release -p sdk-auth-server --target "$triple" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}; \
     install -D -m 0755 "target/$triple/release/sdk-auth-server" /out/usr/local/bin/sdk-auth-server; \
     install -d -m 0700 /out/var/lib/sdk-auth
 
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+# Debian 13 base: cc-debian12 still ships libssl3 3.0.20 (CVE-2026-84782).
+# The bookworm-built binary (glibc 2.36) runs on this glibc 2.41 image.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
 LABEL org.opencontainers.image.title="sdk-auth-server" \
       org.opencontainers.image.description="Standalone SDK-Auth server: the browser routes of docs/openapi/bff.yaml" \
       org.opencontainers.image.source="https://github.com/Ssw0rDd/Auth-Sdk" \

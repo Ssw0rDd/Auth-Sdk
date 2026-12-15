@@ -1,5 +1,5 @@
-import type { LinkProof, LinkSubmitDetail, SdkAuthLink } from './auth-link'
-import { isProof, run, type Failure } from './connect-shared'
+import type { LinkProof, LinkSubmitDetail, SdkAuthLink } from './auth-link.js'
+import { isProof, run, type Failure } from './connect-shared.js'
 
 /** Client surface the link screen needs; `@sdk-auth/browser` satisfies it. */
 export interface TokenBlindLinkClient {

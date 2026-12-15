@@ -12,11 +12,13 @@ jobs:
   fuzz-and-sbom:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - run: cargo install cargo-deny --version 0.22.3 --locked
       # Same policy as CI; deny.toml is the only exception list.
       - run: cargo deny check
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - run: npm install --global --ignore-scripts npm@11.16.0
@@ -32,7 +34,7 @@ jobs:
       - run: cargo +nightly fuzz run webauthn_response -- -max_total_time=300
       - run: cargo install cargo-cyclonedx --version 0.5.10 --locked
       - run: cargo cyclonedx --format json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: "**/*.cdx.json"

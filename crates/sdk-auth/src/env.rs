@@ -16,6 +16,9 @@
 //! | `SDK_AUTH_REDIS_URL`, `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | distributed rate limiter (both or neither) |
 //! | `SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext to a loopback Redis |
 //! | `SDK_AUTH_EMAIL_OTP_KEY_B64` | email-OTP pepper (feature `email-otp`) |
+//! | `SDK_AUTH_SESSION_ISSUED_AFTER` | RFC 3339 instant; sessions created earlier are refused (after a restore or a key compromise) |
+//! | `SDK_AUTH_MAX_CONCURRENT_HASHES` | password hashes at once, 1 to 256 (feature `tokio`) |
+//! | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` | wait for a hashing slot, 100 to 30000, default 2000 (feature `tokio`) |
 //!
 //! The memory store is never chosen implicitly: it needs
 //! `SDK_AUTH_STORE=memory` and loses every account on restart.
@@ -46,6 +49,15 @@ pub const REDIS_INSECURE_LOCALHOST_ENV: &str = "SDK_AUTH_REDIS_ALLOW_INSECURE_LO
 pub const RETIRED_VAULT_KEY_ENV: &str = "SDK_AUTH_RETIRED_VAULT_KEY_B64";
 /// Identifier of the previous vault key.
 pub const RETIRED_VAULT_KEY_ID_ENV: &str = "SDK_AUTH_RETIRED_VAULT_KEY_ID";
+/// RFC 3339 instant; sessions created earlier are refused.
+pub const SESSION_ISSUED_AFTER_ENV: &str = "SDK_AUTH_SESSION_ISSUED_AFTER";
+/// How far ahead of now the session floor may be. A later floor would
+/// refuse every new session until that moment.
+const MAX_SESSION_FLOOR_LEAD_MINUTES: i64 = 5;
+/// Password hashes computed at once, 1 to 256.
+pub const MAX_CONCURRENT_HASHES_ENV: &str = "SDK_AUTH_MAX_CONCURRENT_HASHES";
+/// Longest wait for a hashing slot in milliseconds, 100 to 30000.
+pub const HASH_QUEUE_TIMEOUT_MS_ENV: &str = "SDK_AUTH_HASH_QUEUE_TIMEOUT_MS";
 
 /// Where configuration values come from. The process environment by default;
 /// tests pass a map instead of mutating global state.
@@ -201,6 +213,10 @@ impl AuthKitBuilder {
             }
             builder = builder.retired_vault_key(keys::vault_key_from_base64(&id, &retired)?);
         }
+        if let Some(floor) = session_floor(env, chrono::Utc::now())? {
+            builder = builder.session_issued_after(floor);
+        }
+        builder = with_hashing(builder, env)?;
         builder = with_store(builder, env).await?;
         builder = with_redis(builder, env).await?;
         with_email_otp(builder, env)
@@ -378,6 +394,67 @@ async fn with_redis(
     Ok(builder)
 }
 
+/// The session floor, if set: an RFC 3339 instant with an offset, at most
+/// five minutes after `now`.
+fn session_floor(
+    env: &dyn EnvSource,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, AuthError> {
+    let Some(value) = plain(env, SESSION_ISSUED_AFTER_ENV) else {
+        return Ok(None);
+    };
+    let floor = chrono::DateTime::parse_from_rfc3339(&value)
+        .map_err(|_| {
+            misconfigured(
+                "SDK_AUTH_SESSION_ISSUED_AFTER must be an RFC 3339 time with an offset (Z or +hh:mm)",
+            )
+        })?
+        .with_timezone(&chrono::Utc);
+    if floor > now + chrono::Duration::minutes(MAX_SESSION_FLOOR_LEAD_MINUTES) {
+        return Err(misconfigured(
+            "SDK_AUTH_SESSION_ISSUED_AFTER is more than 5 minutes in the future",
+        ));
+    }
+    Ok(Some(floor))
+}
+
+#[cfg(feature = "tokio")]
+fn with_hashing(
+    mut builder: AuthKitBuilder,
+    env: &dyn EnvSource,
+) -> Result<AuthKitBuilder, AuthError> {
+    if let Some(value) = plain(env, MAX_CONCURRENT_HASHES_ENV) {
+        let limit = value
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| sdk_auth_crypto::CONCURRENT_HASHES.contains(limit))
+            .and_then(std::num::NonZeroUsize::new)
+            .ok_or_else(|| misconfigured("SDK_AUTH_MAX_CONCURRENT_HASHES must be 1 to 256"))?;
+        builder = builder.max_concurrent_hashes(limit);
+    }
+    if let Some(value) = plain(env, HASH_QUEUE_TIMEOUT_MS_ENV) {
+        let millis = value
+            .parse::<u64>()
+            .ok()
+            .filter(|millis| sdk_auth_crypto::HASH_QUEUE_TIMEOUT_MS.contains(millis))
+            .ok_or_else(|| misconfigured("SDK_AUTH_HASH_QUEUE_TIMEOUT_MS must be 100 to 30000"))?;
+        builder = builder.hash_queue_timeout(std::time::Duration::from_millis(millis));
+    }
+    Ok(builder)
+}
+
+#[cfg(not(feature = "tokio"))]
+fn with_hashing(builder: AuthKitBuilder, env: &dyn EnvSource) -> Result<AuthKitBuilder, AuthError> {
+    if plain(env, MAX_CONCURRENT_HASHES_ENV).is_some()
+        || plain(env, HASH_QUEUE_TIMEOUT_MS_ENV).is_some()
+    {
+        return Err(misconfigured(
+            "the hashing queue is not compiled in (feature tokio)",
+        ));
+    }
+    Ok(builder)
+}
+
 #[cfg(feature = "email-otp")]
 fn with_email_otp(
     builder: AuthKitBuilder,
@@ -473,6 +550,96 @@ mod tests {
         );
         let _removed = std::fs::remove_file(path);
         Ok(())
+    }
+
+    #[test]
+    fn session_floor_is_rfc3339_and_not_far_ahead() -> Result<(), AuthError> {
+        use chrono::TimeZone as _;
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 8, 10, 0, 0)
+            .single()
+            .ok_or_else(|| misconfigured("test clock"))?;
+        let floor = |value: &str| session_floor(&env(&[(SESSION_ISSUED_AFTER_ENV, value)]), now);
+
+        assert_eq!(session_floor(&env(&[]), now)?, None);
+        assert_eq!(
+            session_floor(&env(&[(SESSION_ISSUED_AFTER_ENV, " ")]), now)?,
+            None
+        );
+        assert_eq!(
+            floor("2026-12-08T09:00:00Z")?,
+            Some(now - chrono::Duration::hours(1))
+        );
+        assert_eq!(floor("2026-12-08T07:00:00-03:00")?, Some(now));
+        assert_eq!(
+            floor("2026-12-08T10:05:00Z")?,
+            Some(now + chrono::Duration::minutes(5))
+        );
+        for value in [
+            "2026-12-08T10:05:01Z",
+            "2027-01-01T00:00:00Z",
+            "2026-12-08T10:00:00",
+            "2026-12-08",
+            "yesterday",
+        ] {
+            let error = floor(value).err();
+            assert_eq!(
+                error.as_ref().map(AuthError::code),
+                Some(ErrorCode::Misconfigured)
+            );
+            let message = error.map(|error| error.message()).unwrap_or_default();
+            assert!(message.contains(SESSION_ISSUED_AFTER_ENV), "{message}");
+            assert!(!message.contains(value), "{message}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn hashing_limits_are_bounded_and_never_echo_the_value() {
+        let message = |pairs: &[(&str, &str)]| {
+            with_hashing(AuthKitBuilder::default(), &env(pairs))
+                .err()
+                .map(|error| (error.code(), error.message()))
+        };
+        for (name, value) in [
+            (MAX_CONCURRENT_HASHES_ENV, "0"),
+            (MAX_CONCURRENT_HASHES_ENV, "257"),
+            (MAX_CONCURRENT_HASHES_ENV, "-1"),
+            (MAX_CONCURRENT_HASHES_ENV, "eight"),
+            (HASH_QUEUE_TIMEOUT_MS_ENV, "99"),
+            (HASH_QUEUE_TIMEOUT_MS_ENV, "30001"),
+            (HASH_QUEUE_TIMEOUT_MS_ENV, "2s"),
+        ] {
+            let (code, text) = message(&[(name, value)]).unwrap_or((ErrorCode::Internal, ""));
+            assert_eq!(code, ErrorCode::Misconfigured, "{name}={value}");
+            assert!(text.contains(name), "{text}");
+            assert!(!text.contains(value), "{text}");
+        }
+        for pairs in [
+            &[][..],
+            &[
+                (MAX_CONCURRENT_HASHES_ENV, "1"),
+                (HASH_QUEUE_TIMEOUT_MS_ENV, "100"),
+            ][..],
+            &[
+                (MAX_CONCURRENT_HASHES_ENV, "256"),
+                (HASH_QUEUE_TIMEOUT_MS_ENV, "30000"),
+            ][..],
+            &[(MAX_CONCURRENT_HASHES_ENV, " 4 ")][..],
+        ] {
+            assert!(message(pairs).is_none(), "{pairs:?}");
+        }
+    }
+
+    #[cfg(not(feature = "tokio"))]
+    #[test]
+    fn hashing_limits_need_the_tokio_feature() {
+        let result = with_hashing(
+            AuthKitBuilder::default(),
+            &env(&[(MAX_CONCURRENT_HASHES_ENV, "4")]),
+        );
+        assert!(result.is_err());
     }
 
     #[test]

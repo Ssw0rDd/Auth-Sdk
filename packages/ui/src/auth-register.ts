@@ -1,6 +1,6 @@
-import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
-import { LocaleController, msg, msgParts } from './i18n'
+import { LocaleController, msg, msgParts } from './i18n.js'
 
 export interface RegisterSubmitDetail {
   email: string
@@ -96,7 +96,7 @@ export class SdkAuthRegister extends LitElement {
     this.dispatchEvent(new CustomEvent<ResendVerificationDetail>('sdk-auth:resend-verification', { bubbles: true, composed: true, detail: { email: this.sentTo } }))
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     return html`
       <section class="register" aria-busy=${String(this.busy)} aria-labelledby="register-heading">
         <div class="edge" aria-hidden="true"></div>

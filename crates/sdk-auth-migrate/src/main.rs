@@ -1,6 +1,6 @@
 //! Offline, all-or-nothing SQLite to PostgreSQL migration command.
 
-use std::{env, path::PathBuf, process::ExitCode, str::FromStr as _, time::Duration};
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, types::Value};
@@ -9,10 +9,9 @@ use sdk_auth_postgres::{PostgresConfig, PostgresMigrator};
 use sdk_auth_sqlite::LATEST_SCHEMA_VERSION;
 use sdk_auth_types::SecretString;
 use sqlx::{
-    ConnectOptions as _, PgPool, Postgres, QueryBuilder,
-    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    PgPool, Postgres, QueryBuilder,
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
-use url::Url;
 use uuid::Uuid;
 
 const IMPORT_LOCK_ID: i64 = 0x5344_4B41_494D_5006;
@@ -951,7 +950,11 @@ async fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
-    match run().await {
+    let Ok(arguments) = parse_arguments() else {
+        eprintln!("sdk-auth-migrate: invalid arguments\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    match run(arguments).await {
         Ok(rows) => {
             println!("migration complete: {rows} rows copied and verified");
             ExitCode::SUCCESS
@@ -963,8 +966,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<u64, AuthError> {
-    let arguments = parse_arguments()?;
+async fn run(arguments: Arguments) -> Result<u64, AuthError> {
     let database_url = env::var(&arguments.postgres_url_env).map_err(|_| {
         AuthError::new(
             ErrorCode::Misconfigured,
@@ -1029,10 +1031,10 @@ fn parse_arguments() -> Result<Arguments, AuthError> {
     })
 }
 
+const USAGE: &str = "Usage: sdk-auth-migrate sqlite-to-postgres --sqlite <path> [--postgres-url-env <name>] [--allow-insecure-localhost]";
+
 fn print_usage() {
-    println!(
-        "Usage: sdk-auth-migrate sqlite-to-postgres --sqlite <path> [--postgres-url-env <name>] [--allow-insecure-localhost]"
-    );
+    println!("{USAGE}");
 }
 
 fn valid_env_name(value: &str) -> bool {
@@ -1085,28 +1087,16 @@ fn verify_source(source: &Connection) -> Result<(), AuthError> {
     Ok(())
 }
 
+/// The target connection, with the PostgreSQL adapter's own TLS decision.
+fn target_options(database_url: &str, allow_insecure: bool) -> Result<PgConnectOptions, AuthError> {
+    let mut config = PostgresConfig::new(SecretString::new(database_url));
+    config.application_name = "sdk-auth-migrate".to_owned();
+    config.allow_insecure_localhost = allow_insecure;
+    config.connect_options()
+}
+
 async fn connect_target(database_url: &str, allow_insecure: bool) -> Result<PgPool, AuthError> {
-    let parsed = Url::parse(database_url).map_err(|_| AuthError::invalid_input())?;
-    let loopback = parsed
-        .host_str()
-        .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1"));
-    if allow_insecure && !loopback {
-        return Err(AuthError::new(
-            ErrorCode::Misconfigured,
-            "insecure PostgreSQL transport is restricted to loopback",
-            false,
-        ));
-    }
-    let ssl_mode = if allow_insecure {
-        PgSslMode::Disable
-    } else {
-        PgSslMode::VerifyFull
-    };
-    let options = PgConnectOptions::from_str(database_url)
-        .map_err(|_| AuthError::invalid_input())?
-        .ssl_mode(ssl_mode)
-        .application_name("sdk-auth-migrate")
-        .disable_statement_logging();
+    let options = target_options(database_url, allow_insecure)?;
     tokio::time::timeout(
         Duration::from_secs(5),
         PgPoolOptions::new()
@@ -1391,12 +1381,65 @@ fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, AuthError> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr as _;
+
     use rusqlite::params;
     use sdk_auth_postgres::PostgresAuthStore;
     use sdk_auth_sqlite::SqliteMigrator;
+    use sqlx::postgres::PgSslMode;
     use tempfile::NamedTempFile;
+    use url::Url;
 
     use super::*;
+
+    #[test]
+    fn plaintext_target_follows_the_adapter_loopback_rule() {
+        for (url, loopback) in [
+            ("postgres://sdk@127.0.0.1:5432/db", true),
+            ("postgres://sdk@localhost/db", true),
+            // The old copy compared "::1", which `Url::host_str` never yields.
+            ("postgres://sdk@[::1]:5432/db", true),
+            ("postgres://sdk@db.example.test/db", false),
+            ("postgres://sdk@localhost/db?host=db.example.test", false),
+            ("postgres://sdk@localhost/db?hostaddr=192.0.2.10", false),
+            (
+                "postgres://sdk@localhost/db?host=/var/run/postgresql",
+                false,
+            ),
+        ] {
+            let ssl_mode = |allow_insecure| {
+                target_options(url, allow_insecure)
+                    .map(|options| options.get_ssl_mode())
+                    .map_err(|error| error.code())
+            };
+            assert!(
+                matches!(ssl_mode(false), Ok(PgSslMode::VerifyFull)),
+                "{url}"
+            );
+            if loopback {
+                assert!(matches!(ssl_mode(true), Ok(PgSslMode::Disable)), "{url}");
+            } else {
+                assert!(
+                    matches!(ssl_mode(true), Err(ErrorCode::Misconfigured)),
+                    "{url}"
+                );
+            }
+        }
+        let options = target_options("postgres://sdk@localhost/db", true);
+        assert_eq!(
+            options
+                .as_ref()
+                .ok()
+                .and_then(|options| options.get_application_name()),
+            Some("sdk-auth-migrate")
+        );
+        assert_eq!(
+            target_options("not a database url", false)
+                .err()
+                .map(|error| error.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+    }
 
     #[test]
     fn credential_revisions_are_explicitly_preserved() -> Result<(), AuthError> {

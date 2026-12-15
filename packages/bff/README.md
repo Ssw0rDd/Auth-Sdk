@@ -58,8 +58,8 @@ paginated owned sessions, owned-session revocation and authenticated password
 replacement. Older adapters return 404 for unsupported capabilities. Password
 replacement requires the current password and a fresh second factor when
 enrolled, and invalidates existing authentication state. See
-[ADR 0012](../../docs/adr/0012-authenticated-account-security.md) for invariants,
+[ADR 0012](https://github.com/Ssw0rDd/Auth-Sdk/blob/main/docs/adr/0012-authenticated-account-security.md) for invariants,
 remaining concurrency/performance gates and the matching native-build requirement.
-See the repository [Getting started](../../docs/GETTING_STARTED.md),
-[Configuration](../../docs/CONFIGURATION.md), OpenAPI, migration guide, threat
+See the repository [Getting started](https://github.com/Ssw0rDd/Auth-Sdk/blob/main/docs/GETTING_STARTED.md),
+[Configuration](https://github.com/Ssw0rDd/Auth-Sdk/blob/main/docs/CONFIGURATION.md), OpenAPI, migration guide, threat
 model and security policy before integration.

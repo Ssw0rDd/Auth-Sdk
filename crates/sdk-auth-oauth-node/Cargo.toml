@@ -17,10 +17,10 @@ crate-type = ["cdylib"]
 [dependencies]
 napi.workspace = true
 napi-derive.workspace = true
-sdk-auth-core = { path = "../sdk-auth-core", version = "=0.8.0" }
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.8.0" }
-sdk-auth-oauth = { path = "../sdk-auth-oauth", version = "=0.8.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.8.0" }
+sdk-auth-core = { path = "../sdk-auth-core", version = "=0.9.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
+sdk-auth-oauth = { path = "../sdk-auth-oauth", version = "=0.9.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 
 [build-dependencies]
 napi-build.workspace = true

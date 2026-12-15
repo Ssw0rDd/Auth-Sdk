@@ -2,7 +2,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { CLIENT_ADDRESS_HEADER, honoHandler, nextRouteHandlers, toNodeHandler, type FetchHandler } from './adapters'
+import { CLIENT_ADDRESS_HEADER, honoHandler, nextRouteHandlers, toNodeHandler, type FetchHandler } from './adapters.js'
 
 const ORIGIN = 'https://app.example.com'
 
@@ -101,14 +101,33 @@ describe('toNodeHandler', () => {
 
   it('refuses oversized bodies, absolute-form targets and pre-parsed bodies', async () => {
     const port = await listen(toNodeHandler(echo, { publicOrigin: ORIGIN, maxBodyBytes: 8 }))
-    expect((await call(port, { method: 'POST', path: '/auth/login', body: '0123456789' })).status).toBe(413)
-    expect((await call(port, { path: 'http://evil.example/auth/login' })).status).toBe(400)
+    const tooLarge = await call(port, { method: 'POST', path: '/auth/login', body: '0123456789' })
+    expect(tooLarge.status).toBe(413)
+    const absolute = await call(port, { path: 'http://evil.example/auth/login' })
+    expect(absolute.status).toBe(400)
 
     const parsed = await listen((request, response) => {
       Object.assign(request, { body: {} })
       return toNodeHandler(echo, { publicOrigin: ORIGIN })(request, response)
     })
-    expect((await call(parsed, { method: 'POST', path: '/auth/login', body: '{}' })).status).toBe(500)
+    const failed = await call(parsed, { method: 'POST', path: '/auth/login', body: '{}' })
+    expect(failed.status).toBe(500)
+
+    // The adapter's own answers carry the BFF's static security headers.
+    for (const reply of [tooLarge, absolute, failed]) {
+      expect(reply.headers).toMatchObject({
+        'cache-control': 'no-store, max-age=0',
+        'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        'content-type': 'application/json; charset=utf-8',
+        'cross-origin-opener-policy': 'same-origin',
+        'cross-origin-resource-policy': 'same-origin',
+        'permissions-policy': 'camera=(), geolocation=(), microphone=(), payment=(), usb=()',
+        pragma: 'no-cache',
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        'x-frame-options': 'DENY',
+      })
+    }
   })
 
   it('uses the mount-independent originalUrl and passes errors to next', async () => {

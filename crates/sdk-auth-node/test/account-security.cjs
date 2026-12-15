@@ -125,7 +125,21 @@ async function exercise(database) {
     assert.equal(page.sessions.length, 1);
     await assert.rejects(async () => {
       new NodeAuthService({ ...options, sessionIssuedAfter: 'not-a-date' });
-    }, /INVALID_INPUT/);
+    }, /MISCONFIGURED:sessionIssuedAfter/);
+    await assert.rejects(async () => {
+      new NodeAuthService({ ...options, sessionIssuedAfter: new Date(Date.now() + 3_600_000).toISOString() });
+    }, /MISCONFIGURED:sessionIssuedAfter/);
+    for (const [option, value] of [['maxConcurrentHashes', 0], ['maxConcurrentHashes', 257], ['hashQueueTimeoutMs', 99], ['hashQueueTimeoutMs', 30_001]]) {
+      await assert.rejects(async () => {
+        new NodeAuthService({ ...options, [option]: value });
+      }, new RegExp(`MISCONFIGURED:${option}`));
+    }
+    const bounded = new NodeAuthService({ ...options, maxConcurrentHashes: 2, hashQueueTimeoutMs: 500 });
+    try {
+      assert.equal(typeof await bounded.validateAccess(realm, authenticated.accessToken), 'string');
+    } finally {
+      await bounded.close();
+    }
     const open = new NodeAuthService({ ...options, sessionIssuedAfter: new Date(Date.now() - 86_400_000).toISOString() });
     try {
       assert.equal(typeof await open.validateAccess(realm, authenticated.accessToken), 'string');

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { SdkAuthLogin, type PasswordSubmitDetail } from './auth-login'
+import { SdkAuthLogin, type PasswordSubmitDetail } from './auth-login.js'
 
 afterEach(() => {
   document.body.replaceChildren()

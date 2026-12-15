@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { SdkAuthPasskeys, type PasskeyView } from './auth-passkeys'
-import { connectAuthPasskeys } from './controller'
+import { SdkAuthPasskeys, type PasskeyView } from './auth-passkeys.js'
+import { connectAuthPasskeys } from './controller.js'
 
 afterEach(() => document.body.replaceChildren())
 

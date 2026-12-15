@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { SdkAuthSessions, type AccountSessionView } from './auth-sessions'
-import { connectAuthSessions } from './controller'
+import { SdkAuthSessions, type AccountSessionView } from './auth-sessions.js'
+import { connectAuthSessions } from './controller.js'
 
 type Page = { sessions: AccountSessionView[]; nextCursor: string | null }
 

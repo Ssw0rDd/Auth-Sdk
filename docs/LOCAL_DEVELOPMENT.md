@@ -38,7 +38,7 @@ From the repository root:
 Install once after clone:
 
 ```bash
-npm install
+npm ci --ignore-scripts    # exact versions from package-lock.json, as in CI
 ```
 
 ## Rust commands
@@ -88,10 +88,10 @@ scripts/test-services.sh down
 PowerShell:
 
 ```powershell
-scripts	est-services.ps1 up
-. scripts	est-services.ps1 env
+scripts\test-services.ps1 up
+. scripts\test-services.ps1 env
 cargo test --locked -j 2 -p sdk-auth-postgres -p sdk-auth-redis -p sdk-auth-migrate
-scripts	est-services.ps1 down
+scripts\test-services.ps1 down
 ```
 
 `env` sets `SDK_AUTH_TEST_POSTGRES_URL`, `SDK_AUTH_TEST_REDIS_URL` and
@@ -109,17 +109,43 @@ scripts	est-services.ps1 down
 
 ## SQLite developer loop
 
+SQLite needs no external service. The adapter tests run with the default
+workspace members:
+
 ```bash
-# After compose in code: migrate then open (never skip migrate)
-# auth.db is gitignored
+cargo test --locked -p sdk-auth-sqlite
 ```
+
+To measure SQLite under concurrent load, run the `load` example. It creates a
+database file in the system temp directory and deletes it when it finishes:
+
+```bash
+cargo run --release -p sdk-auth --example load --features sqlite,tokio -- sqlite 16 20
+```
+
+To point `AuthKit::from_env()` or the server at a file, set
+`SDK_AUTH_SQLITE_PATH` (see [Configuration](CONFIGURATION.md)). `auth.db` is
+gitignored.
 
 Delete local `*.db` / `*.db-shm` / `*.db-wal` when resetting schema experiments.
 
 ## Native Node bindings
 
-Packages under `crates/sdk-auth-node` and `crates/sdk-auth-oauth-node` are private
-workspace members. Build with their N-API tooling when changing the binding surface.
+`crates/sdk-auth-node` (`@sdk-auth/node`) and `crates/sdk-auth-oauth-node`
+(`@sdk-auth/oauth-node`) are members of both the Cargo workspace and the root
+npm workspace. All crates keep `publish = false`.
+
+- `sdk-auth-oauth-node` is a default workspace member, so plain `cargo` commands
+  at the root build it.
+- `sdk-auth-node` is **not** a default member: it includes the WebAuthn adapter,
+  which needs OpenSSL 3 (or the `vendored-openssl` feature). Build it explicitly.
+
+Build a binding with its N-API tooling when you change its surface:
+
+```bash
+npm run build --workspace @sdk-auth/node
+```
+
 Output `*.node` files are gitignored and are **not** release artifacts.
 
 ## Local pentest harness

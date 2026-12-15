@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { SdkAuthChallenge } from './auth-challenge'
-import { SdkAuthIdentities } from './auth-identities'
-import { SdkAuthLogin } from './auth-login'
-import { SdkAuthSessions } from './auth-sessions'
-import { SdkAuthPasskeys } from './auth-passkeys'
-import { SdkAuthMfa } from './auth-mfa'
-import { SdkAuthLink } from './auth-link'
-import { SdkAuthRegister } from './auth-register'
-import { SdkAuthRecovery } from './auth-recovery'
+import { SdkAuthChallenge } from './auth-challenge.js'
+import { SdkAuthIdentities } from './auth-identities.js'
+import { SdkAuthLogin } from './auth-login.js'
+import { SdkAuthSessions } from './auth-sessions.js'
+import { SdkAuthPasskeys } from './auth-passkeys.js'
+import { SdkAuthMfa } from './auth-mfa.js'
+import { SdkAuthLink } from './auth-link.js'
+import { SdkAuthRegister } from './auth-register.js'
+import { SdkAuthRecovery } from './auth-recovery.js'
 
 afterEach(() => document.body.replaceChildren())
 

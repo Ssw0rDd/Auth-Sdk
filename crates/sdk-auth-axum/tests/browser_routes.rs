@@ -12,8 +12,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use sdk_auth::chrono::TimeDelta;
 use sdk_auth::chrono::{DateTime, Utc};
-use sdk_auth::crypto::VaultKey;
-use sdk_auth::types::{RealmId, SecretBytes};
+use sdk_auth::crypto::{PasswordEngine, VaultKey};
+use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::{AuthError, AuthKit, ErrorCode};
 use sdk_auth_axum::{
     AtomicBlobStore, BffKeys, BrowserConfig, Delivery, DeliveryKind, Lease, MemoryBlobStore,
@@ -582,6 +582,95 @@ async fn wrong_credentials_get_401_and_no_cookie() -> TestResult {
         assert_eq!(reply.error(), Some("authentication_failed"));
         assert!(reply.set_cookie("__Host-ska-session").is_none());
     }
+    Ok(())
+}
+
+/// Unknown-account checks wait until released, so one sign-in holds the
+/// only hashing slot.
+struct HeldEngine {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl PasswordEngine for HeldEngine {
+    fn hash(&self, _password: &SecretString) -> Result<String, AuthError> {
+        Err(AuthError::crypto_failure())
+    }
+
+    fn verify(&self, _password: &SecretString, _encoded: &str) -> Result<bool, AuthError> {
+        Ok(false)
+    }
+
+    fn fake_verify(&self, _password: &SecretString) -> Result<(), AuthError> {
+        let _sent = self.entered.send(());
+        let release = self
+            .release
+            .lock()
+            .map_err(|_| AuthError::crypto_failure())?;
+        let _released = release.recv_timeout(Duration::from_secs(10));
+        Ok(())
+    }
+
+    fn needs_rehash(&self, _encoded: &str) -> bool {
+        false
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_hashing_queue_answers_503_with_retry_after() -> TestResult {
+    let (entered, holding) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let kit = AuthKit::builder()
+        .ephemeral_dev_keys()
+        .store(sdk_auth::storage::memory())
+        .password_engine(Arc::new(HeldEngine {
+            entered,
+            release: std::sync::Mutex::new(held),
+        }))
+        .max_concurrent_hashes(std::num::NonZeroUsize::MIN)
+        .hash_queue_timeout(Duration::from_millis(100))
+        .build()
+        .await?;
+    let keys = BffKeys::new(
+        VaultKey::new("bff-1", SecretBytes::new(vec![7; 32]))?,
+        vec![],
+        SecretBytes::new(vec![8; 32]),
+    )?;
+    let app = browser::router(
+        Arc::new(kit),
+        BrowserConfig::new(ORIGIN, RealmId::new())?,
+        Arc::new(MemoryBlobStore::new(1_024)),
+        keys,
+    );
+
+    // The first sign-in for an unknown address takes the only slot.
+    let mut first = Browser::ready(&app).await?;
+    let holder = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            sign_in(&app, &mut first, "nobody@example.com", PASSWORD)
+                .await
+                .map(|reply| reply.status)
+        })
+    };
+    tokio::task::spawn_blocking(move || holding.recv_timeout(Duration::from_secs(10))).await??;
+
+    // The next one waits for a slot, then is asked to retry.
+    let mut browser = Browser::ready(&app).await?;
+    let reply = sign_in(&app, &mut browser, "nobody@example.com", PASSWORD).await?;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.error(), Some("temporarily_unavailable"));
+    assert_eq!(
+        reply
+            .headers
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert!(reply.set_cookie("__Host-ska-session").is_none());
+
+    release.send(())?;
+    assert_eq!(holder.await??, StatusCode::UNAUTHORIZED);
     Ok(())
 }
 

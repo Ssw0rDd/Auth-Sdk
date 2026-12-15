@@ -16,6 +16,7 @@ const ORIGIN: &str = "https://app.example";
 const KEY_A: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const KEY_B: &str = "Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA=";
 const KEY_C: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
+const KEY_D: &str = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=";
 
 fn env(extra: &[(&str, &str)]) -> HashMap<String, String> {
     let mut map: HashMap<String, String> = [
@@ -25,6 +26,7 @@ fn env(extra: &[(&str, &str)]) -> HashMap<String, String> {
         ("SDK_AUTH_REALM_ID", "0192f0c4-5b1e-7c4a-9d2e-3f4a5b6c7d8e"),
         ("SDK_AUTH_BFF_KEY_B64", KEY_B),
         ("SDK_AUTH_BFF_INDEX_KEY_B64", KEY_C),
+        ("SDK_AUTH_NETWORK_HASH_KEY_B64", KEY_D),
         ("SDK_AUTH_LISTEN_ADDR", "127.0.0.1:0"),
         ("SDK_AUTH_ADMIN_ADDR", "127.0.0.1:0"),
     ]
@@ -110,6 +112,14 @@ fn assert_secure(reply: &Reply) {
     assert_eq!(reply.header("x-frame-options"), Some("DENY"));
     assert_eq!(reply.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(reply.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(
+        reply.header("cross-origin-opener-policy"),
+        Some("same-origin")
+    );
+    assert_eq!(
+        reply.header("permissions-policy"),
+        Some("camera=(), geolocation=(), microphone=(), payment=(), usb=()")
+    );
 }
 
 async fn running(extra: &[(&str, &str)]) -> Result<(app::Running, oneshot::Sender<()>), AuthError> {
@@ -151,11 +161,28 @@ async fn serves_health_browser_routes_and_an_empty_admin_listener() -> Result<()
         assert_eq!(missing.status, 404, "{path}");
         assert_eq!(missing.json(), serde_json::json!({"error": "not_found"}));
         assert_secure(&missing);
+        assert_eq!(
+            missing.header("strict-transport-security"),
+            Some("max-age=31536000"),
+            "{path}"
+        );
+    }
+    // HSTS covers the routes next to the browser ones too.
+    for reply in [&live, &ready, &wrong_method] {
+        assert_eq!(
+            reply.header("strict-transport-security"),
+            Some("max-age=31536000")
+        );
     }
 
     // The browser routes are mounted under /auth with their own contract.
     let csrf = call(public, "GET", "/auth/csrf", &[], "").await?;
     assert_eq!(csrf.status, 200);
+    // The origin is https and not loopback, so the browser routes pin it.
+    assert_eq!(
+        csrf.header("strict-transport-security"),
+        Some("max-age=31536000")
+    );
     assert!(
         csrf.header("set-cookie")
             .is_some_and(|cookie| cookie.starts_with("__Host-ska-csrf="))

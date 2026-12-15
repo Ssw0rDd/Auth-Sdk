@@ -20,7 +20,7 @@ use super::{
     unavailable,
 };
 use crate::delivery::{Delivery, DeliveryKind, OutboundMessage, dispatch};
-use crate::response::{empty, problem, rate_limited};
+use crate::response::{busy, empty, problem, rate_limited};
 
 fn send(delivery: &Arc<dyn Delivery>, kind: DeliveryKind, challenge: &ChallengeDispatch) {
     dispatch(
@@ -82,6 +82,7 @@ pub(super) async fn register(Extract(state): Extract<Shared>, request: Request) 
             // reporting them leaks nothing; a 204 would send the person to
             // an inbox that never receives a message.
             Failure::InvalidInput => return invalid_request(),
+            Failure::Busy => return state.floored(started, busy()).await,
             Failure::Unavailable => return state.floored(started, unavailable()).await,
             // An address already registered answers like a new account.
             Failure::Rejected => {}
@@ -122,6 +123,7 @@ pub(super) async fn request_verification(
         Err(error) => match failure(&error) {
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
+            Failure::Busy => return state.floored(started, busy()).await,
             Failure::InvalidInput | Failure::Unavailable => {
                 return state.floored(started, unavailable()).await;
             }
@@ -156,6 +158,7 @@ pub(super) async fn verify_email(Extract(state): Extract<Shared>, request: Reque
         Err(error) => match failure(&error) {
             Failure::RateLimited => rate_limited(1),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "verification_failed"),
+            Failure::Busy => busy(),
             Failure::InvalidInput | Failure::Unavailable => unavailable(),
         },
     }
@@ -189,6 +192,7 @@ pub(super) async fn request_reset(Extract(state): Extract<Shared>, request: Requ
         Err(error) => match failure(&error) {
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
+            Failure::Busy => return state.floored(started, busy()).await,
             Failure::InvalidInput | Failure::Unavailable => {
                 return state.floored(started, unavailable()).await;
             }
@@ -230,6 +234,7 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
             // so a policy failure leaves the link usable.
             Failure::InvalidInput => invalid_request(),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "reset_failed"),
+            Failure::Busy => busy(),
             Failure::Unavailable => unavailable(),
         };
     }

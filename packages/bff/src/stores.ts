@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 
-import { SealedRecordUnreadableError, assertAuthFlowBindingUpdate } from './index'
+import { SealedRecordUnreadableError, assertAuthFlowBindingUpdate } from './index.js'
 import type {
   AuthFlowBindingTransaction,
   BrowserSessionStore,
@@ -12,7 +12,7 @@ import type {
   StoredPendingFlow,
   StoredTrustedDevice,
   TrustedDeviceStore,
-} from './index'
+} from './index.js'
 
 /**
  * Minimal distributed-store port. `putIfAbsent` and `getAndDelete` must be
@@ -78,11 +78,20 @@ const GUARDED_SET_SCRIPT =
 const GUARDED_DELETE_SCRIPT =
   "if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[2]); return 1 else return 0 end"
 
-/** Redis 7/8 adapter using server-side atomic primitives and absolute TTLs. */
+/**
+ * Redis 7/8 adapter using server-side atomic primitives and absolute TTLs.
+ *
+ * When the client exposes the URL it was created with (node-redis keeps it
+ * in `options.url`), that URL must be `rediss://` (TLS) unless its host is
+ * `localhost`, `127.0.0.1` or `[::1]`: session and OAuth records must not
+ * cross a network in plaintext. A client without a URL is not checked, so
+ * its transport stays the host's responsibility.
+ */
 export function createRedisAtomicBlobStore(
   client: RedisCommandClient,
   leaseOptions: RedisLeaseOptions = {},
 ): AtomicBlobStore {
+  assertRedisTransport(client)
   const leaseTtlMs = boundedInteger(leaseOptions.leaseTtlMs ?? 30_000, 15, 120_000, 'lease TTL')
   const acquireAttempts = boundedInteger(
     leaseOptions.acquireAttempts ?? 20,
@@ -238,6 +247,29 @@ export function createRedisAtomicBlobStore(
         if (completed && !redisOne(released)) throw new Error('session lease lost before release')
       }
     },
+  }
+}
+
+function assertRedisTransport(client: RedisCommandClient): void {
+  const url = (client as { options?: { url?: unknown } | null }).options?.url
+  // node-redis reads an empty URL as none.
+  if (typeof url !== 'string' || url === '') return
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    // Never echo the URL: it usually carries the Redis password.
+    throw new Error('invalid Redis URL')
+  }
+  // `redis:` is not a special scheme, so the parser keeps the host's case.
+  const host = parsed.hostname.toLowerCase().replace(/\.$/u, '')
+  if (
+    parsed.protocol !== 'rediss:' &&
+    host !== 'localhost' &&
+    host !== '127.0.0.1' &&
+    host !== '[::1]'
+  ) {
+    throw new Error('Redis URL must use rediss:// (TLS) unless the host is loopback')
   }
 }
 

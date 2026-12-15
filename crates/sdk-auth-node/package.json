@@ -1,6 +1,6 @@
 {
   "name": "@sdk-auth/node",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Production Node.js facade for SDK-Auth",
   "keywords": [
     "auth",
@@ -24,19 +24,28 @@
     "directory": "crates/sdk-auth-node"
   },
   "license": "MIT OR Apache-2.0",
-  "main": "index.js",
+  "main": "loader.cjs",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./loader.cjs"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
+    "loader.cjs",
     "index.js",
     "index.d.ts",
-    "*.node",
+    "sdk-auth-node.*.node",
+    "README.md",
     "LICENSE-APACHE",
     "LICENSE-MIT"
   ],
   "scripts": {
-    "build": "napi build --platform --release",
-    "build:ci": "napi build --platform --release -- --locked",
-    "test": "node test/smoke.cjs && node test/flow.cjs && node test/connect-input.cjs && node --test test/account-security.cjs",
+    "build": "node ../../scripts/release/build-native.mjs",
+    "build:ci": "node ../../scripts/release/build-native.mjs -- --locked",
+    "test": "node test/loader.cjs && node test/smoke.cjs && node test/flow.cjs && node test/connect-input.cjs && node --test test/account-security.cjs test/hash-options.cjs test/no-platform-requires.cjs test/loader-specifiers.cjs test/build-native.cjs test/exports.cjs",
     "test:postgres": "node test/postgres-lifecycle.cjs"
   },
   "devDependencies": {

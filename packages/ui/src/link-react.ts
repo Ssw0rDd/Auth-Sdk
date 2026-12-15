@@ -1,7 +1,7 @@
 import React from 'react'
 import { createComponent } from '@lit/react'
 
-import { SdkAuthLink } from './auth-link'
+import { SdkAuthLink } from './auth-link.js'
 
 export const AuthLink = createComponent({
   tagName: 'sdk-auth-link',

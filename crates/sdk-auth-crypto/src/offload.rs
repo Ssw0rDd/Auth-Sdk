@@ -1,32 +1,53 @@
 //! Keeps memory-hard password hashing from stalling async worker threads.
 
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, ops::RangeInclusive, sync::Arc, time::Duration};
 
 use crate::{BlockingExecutor, BlockingFuture, BlockingJob, PasswordEngine};
 use sdk_auth_error::AuthError;
 use sdk_auth_types::SecretString;
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
-    sync::Semaphore,
+    sync::{Semaphore, TryAcquireError},
 };
+
+/// Concurrent hashes a host may configure. Each Argon2 call holds ~19 MiB.
+pub const CONCURRENT_HASHES: RangeInclusive<usize> = 1..=256;
+/// Wait for a hashing slot a host may configure, in milliseconds.
+pub const HASH_QUEUE_TIMEOUT_MS: RangeInclusive<u64> = 100..=30_000;
+/// Default wait for a hashing slot.
+pub const DEFAULT_HASH_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runs blocking jobs on Tokio's blocking pool, at most `limit` at once.
 ///
-/// Waiting for a slot is asynchronous, so a burst of logins queues without
-/// holding threads or hash memory: at most `limit` Argon2 calls exist at any
-/// moment. The slot is released when the job ends, even if the caller
-/// stopped waiting. Works on current-thread and multi-thread runtimes.
+/// Waiting for a slot is asynchronous and does not hold a thread or hash
+/// memory: at most `limit` Argon2 calls exist at any moment. The wait is
+/// bounded (2 s by default): when no slot frees in time the job fails with
+/// [`AuthError::hashing_busy`], a retryable error, so a burst of logins is
+/// shed instead of queuing without limit. The slot is released when the job
+/// ends, even if the caller stopped waiting. Works on current-thread and
+/// multi-thread runtimes; a full queue needs the runtime's timer
+/// (`enable_all`, as `#[tokio::main]` does).
 pub struct TokioBlockingExecutor {
     slots: Arc<Semaphore>,
+    queue_timeout: Duration,
 }
 
 impl TokioBlockingExecutor {
-    /// Allows `limit` concurrent jobs.
+    /// Allows `limit` concurrent jobs; each waits up to 2 s for a slot.
     #[must_use]
     pub fn new(limit: NonZeroUsize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(limit.get())),
+            queue_timeout: DEFAULT_HASH_QUEUE_TIMEOUT,
         }
+    }
+
+    /// Sets how long a job waits for a free slot before it fails with
+    /// [`AuthError::hashing_busy`].
+    #[must_use]
+    pub fn with_queue_timeout(mut self, timeout: Duration) -> Self {
+        self.queue_timeout = timeout;
+        self
     }
 
     /// One slot per available CPU, and at least two.
@@ -40,12 +61,20 @@ impl TokioBlockingExecutor {
 impl BlockingExecutor for TokioBlockingExecutor {
     fn execute(&self, job: BlockingJob) -> BlockingFuture {
         let slots = Arc::clone(&self.slots);
+        let wait = self.queue_timeout;
         Box::pin(async move {
             let handle = Handle::try_current().map_err(|_| AuthError::dependency_unavailable())?;
-            let slot = slots
-                .acquire_owned()
-                .await
-                .map_err(|_| AuthError::dependency_unavailable())?;
+            // A free slot is taken at once; only a full queue arms the timer.
+            let slot = match Arc::clone(&slots).try_acquire_owned() {
+                Ok(slot) => slot,
+                Err(TryAcquireError::NoPermits) => {
+                    tokio::time::timeout(wait, slots.acquire_owned())
+                        .await
+                        .map_err(|_| AuthError::hashing_busy())?
+                        .map_err(|_| AuthError::dependency_unavailable())?
+                }
+                Err(TryAcquireError::Closed) => return Err(AuthError::dependency_unavailable()),
+            };
             handle
                 .spawn_blocking(move || {
                     let _slot = slot;
@@ -176,6 +205,51 @@ mod tests {
         }
         assert_eq!(peak.load(Ordering::SeqCst), 2);
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_queue_fails_fast_with_a_retryable_error() -> Result<(), AuthError> {
+        let timeout = std::time::Duration::from_millis(150);
+        let executor =
+            Arc::new(TokioBlockingExecutor::new(NonZeroUsize::MIN).with_queue_timeout(timeout));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel::<()>();
+        let holder = {
+            let executor = Arc::clone(&executor);
+            tokio::spawn(async move {
+                executor
+                    .execute(Box::new(move || {
+                        let _sent = started.send(());
+                        let _released = hold.recv();
+                    }))
+                    .await
+            })
+        };
+        running.await.map_err(|_| AuthError::crypto_failure())?;
+
+        let begun = std::time::Instant::now();
+        let refused = executor.execute(Box::new(|| {})).await;
+        let waited = begun.elapsed();
+        assert_eq!(refused, Err(AuthError::hashing_busy()));
+        assert!(refused.err().is_some_and(|error| error.retryable()));
+        assert!(waited >= timeout, "returned before the timeout: {waited:?}");
+        assert!(
+            waited < timeout + std::time::Duration::from_secs(2),
+            "waited far past the timeout: {waited:?}"
+        );
+
+        // The slot frees, and the next job runs normally.
+        release.send(()).map_err(|_| AuthError::crypto_failure())?;
+        holder.await.map_err(|_| AuthError::crypto_failure())??;
+        executor.execute(Box::new(|| {})).await
+    }
+
+    #[test]
+    fn hashing_bounds_match_the_documented_ranges() {
+        assert_eq!(CONCURRENT_HASHES, 1..=256);
+        assert_eq!(HASH_QUEUE_TIMEOUT_MS, 100..=30_000);
+        let default = u64::try_from(DEFAULT_HASH_QUEUE_TIMEOUT.as_millis()).unwrap_or(0);
+        assert!(HASH_QUEUE_TIMEOUT_MS.contains(&default));
     }
 
     #[test]

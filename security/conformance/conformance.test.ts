@@ -25,12 +25,24 @@ const SECURITY_HEADERS: Record<string, string> = {
   'referrer-policy': 'no-referrer',
 }
 
+/** Headers both targets must send byte for byte. */
+const EXACT_HEADERS: Record<string, string> = {
+  'cross-origin-opener-policy': 'same-origin',
+  'permissions-policy': 'camera=(), geolocation=(), microphone=(), payment=(), usb=()',
+}
+
 function expectSecure(reply: Reply): void {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     expect(reply.header(name), name).toContain(value)
   }
+  for (const [name, value] of Object.entries(EXACT_HEADERS)) {
+    expect(reply.header(name), name).toBe(value)
+  }
   expect(reply.header('content-security-policy')).toContain("default-src 'none'")
   expect(reply.header('content-security-policy')).toContain("frame-ancestors 'none'")
+  // Both targets serve the https public origin ORIGIN (only the listener is
+  // plain loopback), so both send the default HSTS, byte for byte.
+  expect(reply.header('strict-transport-security')).toBe('max-age=31536000')
 }
 
 /** No response may carry a bearer: only the CSRF token is ever readable. */

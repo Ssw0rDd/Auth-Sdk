@@ -1,7 +1,7 @@
-import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
-import type { ChallengeMethod } from './auth-challenge'
-import { LocaleController, formatDate, msg } from './i18n'
+import type { ChallengeMethod } from './auth-challenge.js'
+import { LocaleController, formatDate, msg } from './i18n.js'
 
 /** One active external identity as the BFF exposes it. The subject is an opaque handle. */
 export interface LinkedIdentityView {
@@ -132,7 +132,7 @@ export class SdkAuthIdentities extends LitElement {
     )
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     const selected = this.identities.find((identity) => identity.id === this.selectedId)
     return html`
       <section class="identities" aria-busy=${String(this.busy)} aria-labelledby="identities-heading">

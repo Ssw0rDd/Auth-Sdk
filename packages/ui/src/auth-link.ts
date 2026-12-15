@@ -1,7 +1,7 @@
-import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
-import type { ChallengeMethod } from './auth-challenge'
-import { LocaleController, msg } from './i18n'
+import type { ChallengeMethod } from './auth-challenge.js'
+import { LocaleController, msg } from './i18n.js'
 
 /** Proof relayed to `POST /link/complete`. Secrets leave only through the event. */
 export type LinkProof =
@@ -98,7 +98,7 @@ export class SdkAuthLink extends LitElement {
     this.dispatchEvent(new CustomEvent('sdk-auth:link-cancel', { bubbles: true, composed: true }))
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     const provider = providerLabels[this.providerId] ?? (this.providerId || msg('link.providerFallback'))
     return html`
       <section class="link" aria-busy=${String(this.busy)} aria-labelledby="link-heading">

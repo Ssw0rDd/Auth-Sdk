@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { SdkAuthMfa, type TotpEnrollmentView, type TrustedDeviceView } from './auth-mfa'
-import { connectAuthMfa } from './controller'
+import { SdkAuthMfa, type TotpEnrollmentView, type TrustedDeviceView } from './auth-mfa.js'
+import { connectAuthMfa } from './controller.js'
 
 afterEach(() => document.body.replaceChildren())
 

@@ -24,7 +24,7 @@ use sdk_auth::{
 };
 use sdk_auth_authorization::PermissionKey;
 
-use crate::response::{problem, rate_limited};
+use crate::response::{busy, problem, rate_limited};
 
 /// What the extractors need: the kit and the realm your API serves.
 #[derive(Clone)]
@@ -54,7 +54,8 @@ impl fmt::Debug for ApiAuth {
 ///
 /// Rejects with `401` and `WWW-Authenticate: Bearer` when the header is
 /// missing, malformed, expired or revoked; `429` when rate limited; `503`
-/// when the store is unavailable. The token never appears in a response.
+/// when the store is unavailable, with `Retry-After` when it is only busy.
+/// The token never appears in a response.
 pub struct AuthUser {
     validation: AccessValidation,
     token: SecretString,
@@ -167,9 +168,9 @@ fn unauthorized(presented: bool) -> Response {
 fn rejection(error: &AuthError) -> Response {
     match error.code() {
         ErrorCode::RateLimited => rate_limited(1),
+        ErrorCode::PoolExhausted => busy(),
         ErrorCode::StorageUnavailable
         | ErrorCode::DependencyUnavailable
-        | ErrorCode::PoolExhausted
         | ErrorCode::SchemaIncompatible
         | ErrorCode::MigrationIncomplete
         | ErrorCode::RealmNotInitialized
@@ -186,6 +187,7 @@ fn rejection(error: &AuthError) -> Response {
 #[cfg(test)]
 mod tests {
     use axum::http::Request;
+    use axum::http::header::RETRY_AFTER;
 
     use super::*;
 
@@ -229,5 +231,25 @@ mod tests {
             invalid.headers().get(WWW_AUTHENTICATE),
             Some(&HeaderValue::from_static("Bearer error=\"invalid_token\""))
         );
+    }
+
+    #[test]
+    fn only_a_full_pool_asks_for_a_retry() {
+        for full in [AuthError::hashing_busy(), AuthError::pool_exhausted()] {
+            let response = rejection(&full);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.headers().get(RETRY_AFTER),
+                Some(&HeaderValue::from_static("1"))
+            );
+        }
+        for down in [
+            AuthError::storage_unavailable(),
+            AuthError::dependency_unavailable(),
+        ] {
+            let response = rejection(&down);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers().get(RETRY_AFTER), None);
+        }
     }
 }

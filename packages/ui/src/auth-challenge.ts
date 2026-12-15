@@ -1,6 +1,6 @@
-import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
-import { LocaleController, msg, type SdkAuthMessageKey } from './i18n'
+import { LocaleController, msg, type SdkAuthMessageKey } from './i18n.js'
 
 export type ChallengeMethod = 'totp' | 'recovery_code'
 
@@ -73,7 +73,7 @@ export class SdkAuthChallenge extends LitElement {
     )
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     const recovery = this.selectedMethod === 'recovery_code'
     return html`
       <section class="challenge" aria-busy=${String(this.busy)} aria-labelledby="challenge-heading">

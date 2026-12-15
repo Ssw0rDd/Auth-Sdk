@@ -36,6 +36,7 @@ use sdk_auth_core::{
     StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
     UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
     UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
+    refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 use sdk_auth_crypto::{AeadAlgorithm, KeyedFingerprint, SealedSecret, TokenDigest};
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -1963,12 +1964,12 @@ impl SessionStore for SqliteAuthStore {
         let Some(mut validation) = found else {
             return Ok(None);
         };
-        if validation.session.last_seen_at < check.touch_before {
+        if check.touches(validation.session.last_seen_at) {
             let session_id = validation.session.id;
             let touched = self.run(move |connection| {
                 connection.execute(
-                    "UPDATE sessions SET last_seen_at=? WHERE realm_id=? AND id=? AND last_seen_at<? AND revoked_at IS NULL",
-                    params![ts(check.now), realm_id.to_string(), session_id.to_string(), ts(check.touch_before)],
+                    "UPDATE sessions SET last_seen_at=? WHERE realm_id=? AND id=? AND (last_seen_at<? OR last_seen_at>?) AND revoked_at IS NULL",
+                    params![ts(check.now), realm_id.to_string(), session_id.to_string(), ts(check.touch_before), ts(check.latest_trusted_last_seen_at())],
                 ).map_err(storage)
             }).await?;
             if touched == 1 {
@@ -1976,6 +1977,24 @@ impl SessionStore for SqliteAuthStore {
             }
         }
         Ok(Some(validation))
+    }
+
+    async fn find_access_session(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(UserId, SessionId)>, AuthError> {
+        self.read(move |connection| {
+            let found = connection.query_row(
+                "SELECT s.user_id,s.id FROM access_tokens a JOIN sessions s ON s.realm_id=a.realm_id AND s.id=a.session_id WHERE a.realm_id=?1 AND a.digest=?2 AND s.revoked_at IS NULL AND s.expires_at>?3",
+                params![realm_id.to_string(), digest.as_bytes().as_slice(), ts(now)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional().map_err(storage)?;
+            found
+                .map(|(user_id, session_id)| Ok((UserId::parse(&user_id)?, SessionId::parse(&session_id)?)))
+                .transpose()
+        }).await
     }
 
     async fn is_flow_receipt_refresh_active(
@@ -2028,7 +2047,7 @@ impl SessionStore for SqliteAuthStore {
             let mut retired: Option<Vec<u8>> = None;
             if let Some(consumed_at) = consumed_at.as_deref().map(parse_ts).transpose()? {
                 let retry = session.revoked_at.is_none()
-                    && reuse_grace.is_some_and(|grace| now - consumed_at <= grace);
+                    && reuse_grace.is_some_and(|grace| within_refresh_reuse_grace(consumed_at, now, grace));
                 if retry && let Some(successor) = successor {
                     let unused = transaction.query_row(
                         "SELECT 1 FROM refresh_tokens WHERE realm_id=? AND digest=? AND consumed_at IS NULL",
@@ -2077,12 +2096,14 @@ impl SessionStore for SqliteAuthStore {
                 params![realm_id.to_string(), replacement.as_bytes().as_slice(), session.id.to_string(), family_text, ts(session.expires_at)],
             ).map_err(storage)?;
             insert_access(&transaction, realm_id, session.id, &access)?;
+            // Read under this write transaction, so no rotation runs between.
+            let last_seen_at = refreshed_last_seen_at(session.last_seen_at, now);
             transaction.execute(
                 "UPDATE sessions SET last_seen_at=? WHERE realm_id=? AND id=?",
-                params![ts(now), realm_id.to_string(), session.id.to_string()],
+                params![ts(last_seen_at), realm_id.to_string(), session.id.to_string()],
             ).map_err(storage)?;
             transaction.commit().map_err(storage)?;
-            session.last_seen_at = now;
+            session.last_seen_at = last_seen_at;
             Ok(RefreshRotation::Rotated(Box::new(AccessValidation { session, user })))
         }).await
     }
