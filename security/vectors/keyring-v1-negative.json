@@ -1,0 +1,241 @@
+{
+  "format": 1,
+  "description": "Keyring documents every loader refuses, with the fixed message of each refusal. A message never quotes the document. Written by hand: each case changes one thing in a valid document.",
+  "cases": [
+    {
+      "name": "not JSON",
+      "document": "format: 1",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "a JSON array",
+      "document": "[]",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "text after the document",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]} x",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "format 2",
+      "document": "{\"format\":2,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring format must be 1"
+    },
+    {
+      "name": "format missing",
+      "document": "{\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "format as text",
+      "document": "{\"format\":\"1\",\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "format repeated",
+      "document": "{\"format\":1,\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "unknown field",
+      "document": "{\"format\":1,\"active\":1,\"comment\":\"rotated in March\",\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "unknown field named like a key",
+      "document": "{\"format\":1,\"active\":1,\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "unknown field in a key",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\",\"note\":\"x\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "kek",
+      "document": "{\"format\":1,\"active\":1,\"kek\":{\"provider\":\"kms\"},\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "wrapped keys need a key-encryption provider (not in this version)"
+    },
+    {
+      "name": "wrapped, even null",
+      "document": "{\"format\":1,\"active\":1,\"wrapped\":null,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "wrapped keys need a key-encryption provider (not in this version)"
+    },
+    {
+      "name": "a wrapped key",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"wrapped\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "wrapped keys need a key-encryption provider (not in this version)"
+    },
+    {
+      "name": "kek in a key",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\",\"kek\":\"kms\"}]}",
+      "error": "wrapped keys need a key-encryption provider (not in this version)"
+    },
+    {
+      "name": "no keys",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[]}",
+      "error": "a keyring holds 1 to 32 root keys"
+    },
+    {
+      "name": "keys missing",
+      "document": "{\"format\":1,\"active\":1}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "generation 0",
+      "document": "{\"format\":1,\"active\":0,\"keys\":[{\"generation\":0,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "a root key generation is 1 to 32767"
+    },
+    {
+      "name": "generation 32768",
+      "document": "{\"format\":1,\"active\":0,\"keys\":[{\"generation\":32768,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "a root key generation is 1 to 32767"
+    },
+    {
+      "name": "generation 70000",
+      "document": "{\"format\":1,\"active\":0,\"keys\":[{\"generation\":70000,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "a root key generation is 1 to 32767"
+    },
+    {
+      "name": "generation -1",
+      "document": "{\"format\":1,\"active\":0,\"keys\":[{\"generation\":-1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "generation 1.0",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1.0,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "generation as text holding a key",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\",\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "generation missing",
+      "document": "{\"format\":1,\"active\":0,\"keys\":[{\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "generation repeated",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":1,\"material\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "root key generations must be unique"
+    },
+    {
+      "name": "material missing",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "material null",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":null}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "material as a number",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":1}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "material with a JSON escape",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"\\u0045RERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "material with an escaped slash",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"\\//////////////////////////////////////////8=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "material of 31 bytes",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"EREREREREREREREREREREREREREREREREREREREREQ==\"}]}",
+      "error": "a root key must be 32 bytes of base64"
+    },
+    {
+      "name": "material of 33 bytes",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERER\"}]}",
+      "error": "a root key must be 32 bytes of base64"
+    },
+    {
+      "name": "material with a space",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE= \"}]}",
+      "error": "a root key must be 32 bytes of base64"
+    },
+    {
+      "name": "material mixing both alphabets",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"/_////////////////////////////////////////8=\"}]}",
+      "error": "a root key must be 32 bytes of base64"
+    },
+    {
+      "name": "material with trailing bits set",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERF=\"}]}",
+      "error": "a root key must be 32 bytes of base64"
+    },
+    {
+      "name": "material with padding on the short form",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE==\"}]}",
+      "error": "a root key must be 32 bytes of base64"
+    },
+    {
+      "name": "material repeated",
+      "document": "{\"format\":1,\"active\":2,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":2,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "root keys must be distinct"
+    },
+    {
+      "name": "material all zeros",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}]}",
+      "error": "a root key must not be all zeros"
+    },
+    {
+      "name": "published test root 1",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}]}",
+      "error": "the published test root keys are refused outside tests"
+    },
+    {
+      "name": "published test root 2",
+      "document": "{\"format\":1,\"active\":1,\"keys\":[{\"generation\":1,\"material\":\"__________________________________________8\"}]}",
+      "error": "the published test root keys are refused outside tests"
+    },
+    {
+      "name": "active missing",
+      "document": "{\"format\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    },
+    {
+      "name": "active not listed",
+      "document": "{\"format\":1,\"active\":3,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":2,\"material\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "the active generation is not in the keyring"
+    },
+    {
+      "name": "active 32768",
+      "document": "{\"format\":1,\"active\":32768,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":2,\"material\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "the active generation is not in the keyring"
+    },
+    {
+      "name": "lookup after active",
+      "document": "{\"format\":1,\"active\":1,\"lookup\":2,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":2,\"material\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "the lookup generation must be in the keyring, at or before the active one"
+    },
+    {
+      "name": "lookup not listed",
+      "document": "{\"format\":1,\"active\":3,\"lookup\":2,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":3,\"material\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "the lookup generation must be in the keyring, at or before the active one"
+    },
+    {
+      "name": "lookup without an active root",
+      "document": "{\"format\":1,\"active\":0,\"lookup\":1,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":2,\"material\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "the lookup generation must be in the keyring, at or before the active one"
+    },
+    {
+      "name": "lookup 0",
+      "document": "{\"format\":1,\"active\":2,\"lookup\":0,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":2,\"material\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "the lookup generation must be in the keyring, at or before the active one"
+    },
+    {
+      "name": "lookup null",
+      "document": "{\"format\":1,\"active\":2,\"lookup\":null,\"keys\":[{\"generation\":1,\"material\":\"ERERERERERERERERERERERERERERERERERERERERERE=\"},{\"generation\":2,\"material\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\"}]}",
+      "error": "the keyring is not a valid format 1 document"
+    }
+  ]
+}

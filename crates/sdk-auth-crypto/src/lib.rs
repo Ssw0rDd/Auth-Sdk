@@ -2,9 +2,11 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod executor;
+mod keyring;
 #[cfg(feature = "tokio")]
 mod offload;
 pub use executor::{BlockingExecutor, BlockingFuture, BlockingJob};
+pub use keyring::{Generation, KeyState, Purpose, RootKeyring};
 #[cfg(feature = "tokio")]
 #[allow(deprecated)]
 pub use offload::OffloadedPasswordEngine;
@@ -420,10 +422,13 @@ pub struct VaultKey {
 }
 
 impl VaultKey {
-    /// Validates a key identifier and 256-bit key.
+    /// Validates a configured key identifier (letters, digits, `.`, `_`
+    /// and `-`) and a 256-bit key. The `root:N` identifiers belong to the
+    /// keys a [`RootKeyring`] derives, which come from
+    /// [`RootKeyring::vault_keys`].
     pub fn new(id: impl Into<String>, material: SecretBytes) -> Result<Self, AuthError> {
         let id = id.into();
-        validate_key_id(&id)?;
+        validate_legacy_key_id(&id)?;
         if material.len() != 32 {
             return Err(AuthError::new(
                 sdk_auth_error::ErrorCode::Misconfigured,
@@ -432,6 +437,11 @@ impl VaultKey {
             ));
         }
         Ok(Self { id, material })
+    }
+
+    /// A subkey of a root keyring, under its `root:N` identifier.
+    pub(crate) const fn derived(id: String, material: SecretBytes) -> Self {
+        Self { id, material }
     }
 
     /// Returns the non-secret key identifier persisted with each ciphertext.
@@ -612,20 +622,45 @@ impl SecretVault for XChaCha20Vault {
     }
 }
 
+/// A key id read back from storage or chosen to seal: a configured id or a
+/// canonical `root:N`.
 fn validate_key_id(value: &str) -> Result<(), AuthError> {
-    if value.is_empty()
-        || value.len() > 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if is_legacy_key_id(value) || Generation::from_key_id(value).is_some() {
+        return Ok(());
+    }
+    Err(invalid_key_id())
+}
+
+/// A key id from configuration: `root:N` is never one.
+fn validate_legacy_key_id(value: &str) -> Result<(), AuthError> {
+    if Generation::from_key_id(value).is_some() {
         return Err(AuthError::new(
             sdk_auth_error::ErrorCode::Misconfigured,
-            "vault key identifier is invalid",
+            "root:N key identifiers belong to keys derived from a root key",
             false,
         ));
     }
-    Ok(())
+    if is_legacy_key_id(value) {
+        Ok(())
+    } else {
+        Err(invalid_key_id())
+    }
+}
+
+fn is_legacy_key_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn invalid_key_id() -> AuthError {
+    AuthError::new(
+        sdk_auth_error::ErrorCode::Misconfigured,
+        "vault key identifier is invalid",
+        false,
+    )
 }
 
 /// Argon2id parameters controlled by configuration and recorded in PHC output.
