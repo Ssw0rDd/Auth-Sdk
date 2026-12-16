@@ -1806,7 +1806,11 @@ pub const BREACH_LOOKUPS_IN_FLIGHT: usize = 32;
 pub const BREACH_LOOKUPS_PER_HOLDER: usize = 4;
 
 /// Breach lookups since the service was built, by outcome.
+///
+/// Built only by the service: a field may be added in a minor release. Start
+/// from [`Default`] to make one in a test.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BreachCheckCounts {
     /// The source answered and the password is not in it.
     pub clean: u64,
@@ -1815,9 +1819,14 @@ pub struct BreachCheckCounts {
     /// The source could not answer.
     pub unavailable: u64,
     /// Not looked up: [`BREACH_LOOKUPS_IN_FLIGHT`] were already running. A
-    /// holder past [`BREACH_LOOKUPS_PER_HOLDER`] is rate limited instead, and
-    /// not counted here.
+    /// holder past [`BREACH_LOOKUPS_PER_HOLDER`] is counted in `limited`
+    /// instead.
     pub busy: u64,
+    /// Not looked up: the request's holder (its network, or its account)
+    /// already ran [`BREACH_LOOKUPS_PER_HOLDER`] lookups, so the request was
+    /// rate limited. Only new passwords have a holder: this stays 0 for the
+    /// lookups after a sign-in. Nothing records which holder it was.
+    pub limited: u64,
 }
 
 /// What a breach lookup said about an account's password after a correct

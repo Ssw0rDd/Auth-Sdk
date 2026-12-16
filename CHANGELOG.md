@@ -43,6 +43,9 @@ line when they close a gap; each one below has upgrade steps in
   (`result.as_ref().err().map(AuthError::message)`) or copy the text
   (`.to_owned()`) where the message outlived it. `AuthError::new` is unchanged,
   and so are the text and the JSON shape of every error.
+- `BreachCheckCounts` and `BreachMetrics` are `#[non_exhaustive]`, so a new
+  counter no longer breaks code that builds them. Outside the SDK, start from
+  `Default::default()` and set the fields, and add `..` to patterns.
 
 ### Added
 
@@ -55,6 +58,11 @@ line when they close a gap; each one below has upgrade steps in
   result of `SessionStore::revoke_compromised_password_access`.
 - `AuthError::with_message`, for a sanitized message built at run time; the
   error owns it.
+- `BreachCheckCounts::limited`: requests refused with `429` because their
+  holder (a network, or an account) already ran its lookups at once, so a
+  burst from one holder is visible. One number per stage, always 0 for the
+  lookups after a sign-in; nothing records which holder, and the refusal logs
+  nothing. Not a Prometheus series, like `busy`.
 
 ### Changed
 

@@ -306,13 +306,12 @@ fn code<T>(outcome: Result<T, AuthError>) -> Option<ErrorCode> {
     outcome.err().map(|error| error.code())
 }
 
-const fn counts(clean: u64, breached: u64, unavailable: u64) -> BreachCheckCounts {
-    BreachCheckCounts {
-        clean,
-        breached,
-        unavailable,
-        busy: 0,
-    }
+fn counts(clean: u64, breached: u64, unavailable: u64) -> BreachCheckCounts {
+    let mut counts = BreachCheckCounts::default();
+    counts.clean = clean;
+    counts.breached = breached;
+    counts.unavailable = unavailable;
+    counts
 }
 
 #[tokio::test]
@@ -394,15 +393,10 @@ async fn a_password_found_breached_after_a_sign_in_blocks_the_next_one() -> Resu
     assert_eq!(worker.run_queued().await, 0);
     assert_eq!(source.calls(), 4);
     assert!(!service.password_change_required(realm, &user).await);
-    assert_eq!(
-        service.breach_metrics(),
-        Some(BreachMetrics {
-            set: counts(2, 0, 0),
-            login: counts(1, 1, 0),
-            dropped: 0,
-            revocations_failed: 0,
-        })
-    );
+    let mut expected = BreachMetrics::default();
+    expected.set = counts(2, 0, 0);
+    expected.login = counts(1, 1, 0);
+    assert_eq!(service.breach_metrics(), Some(expected));
     Ok(())
 }
 

@@ -80,7 +80,11 @@ impl CompromisedPasswordPolicy {
 }
 
 /// The breach check's counters since the service was built.
+///
+/// Built only by the service: a field may be added in a minor release. Start
+/// from [`Default`] to make one in a test.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BreachMetrics {
     /// Lookups of new passwords (sign-up, set, change, reset). `breached` is
     /// also the number of new passwords refused as compromised.
@@ -119,6 +123,7 @@ struct Counters {
     breached: AtomicU64,
     unavailable: AtomicU64,
     busy: AtomicU64,
+    limited: AtomicU64,
 }
 
 impl Counters {
@@ -128,6 +133,7 @@ impl Counters {
             breached: self.breached.load(Ordering::Relaxed),
             unavailable: self.unavailable.load(Ordering::Relaxed),
             busy: self.busy.load(Ordering::Relaxed),
+            limited: self.limited.load(Ordering::Relaxed),
         }
     }
 }
@@ -257,9 +263,10 @@ impl BreachGuard {
     }
 
     /// Asks the source, counts the answer and logs an outage once. A holder
-    /// past its own limit gets no lookup and no count. With every place
-    /// taken it asks nothing either, counts the lookup as busy and logs one
-    /// warning per saturation.
+    /// past its own limit gets no lookup and is counted as limited, without
+    /// a log line or anything that names the holder. With every place taken
+    /// it asks nothing either, counts the lookup as busy and logs one warning
+    /// per saturation.
     async fn lookup(
         &self,
         digest: &Zeroizing<[u8; 20]>,
@@ -272,7 +279,10 @@ impl BreachGuard {
         };
         let _running = match self.enter(holder) {
             Ok(running) => running,
-            Err(Refused::Holder) => return Err(NoAnswer::Limited),
+            Err(Refused::Holder) => {
+                counters.limited.fetch_add(1, Ordering::Relaxed);
+                return Err(NoAnswer::Limited);
+            }
             Err(Refused::Full) => {
                 counters.busy.fetch_add(1, Ordering::Relaxed);
                 if !self.saturated.swap(true, Ordering::Relaxed) {
@@ -1149,6 +1159,39 @@ mod tests {
                 BREACH_LOOKUPS_IN_FLIGHT - 1
             );
         }
+        Ok(())
+    }
+
+    /// A request past its holder's own limit is counted as limited, once per
+    /// request and apart from busy, also with every place taken; a request
+    /// that finds every place taken is busy, not limited. Lookups after a
+    /// sign-in have no holder and count nothing here.
+    #[test]
+    fn a_holder_past_its_limit_is_counted_as_limited_not_busy() -> Result<(), AuthError> {
+        let guard = BreachGuard::new(Arc::new(Never), BreachCheckMode::Strict);
+        let password = SecretString::new("unused password");
+        let refusal = |holder: &'static str| {
+            now_or_never(async { Ok::<_, AuthError>(guard.check(&password, Some(holder)).await) })
+                .map(|checked| checked.err().map(|error| error.code()))
+        };
+        let mine: Vec<_> = (0..BREACH_LOOKUPS_PER_HOLDER)
+            .map(|_| guard.enter(Some("net:a")))
+            .collect();
+        assert!(mine.iter().all(Result::is_ok));
+        for _ in 0..3 {
+            assert_eq!(refusal("net:a")?, Some(ErrorCode::RateLimited));
+        }
+        let metrics = guard.metrics();
+        assert_eq!((metrics.set.limited, metrics.set.busy), (3, 0));
+
+        guard
+            .in_flight
+            .store(BREACH_LOOKUPS_IN_FLIGHT, Ordering::SeqCst);
+        assert_eq!(refusal("net:b")?, Some(ErrorCode::PoolExhausted));
+        assert_eq!(refusal("net:a")?, Some(ErrorCode::RateLimited));
+        let metrics = guard.metrics();
+        assert_eq!((metrics.set.limited, metrics.set.busy), (4, 1));
+        assert_eq!(metrics.login, BreachCheckCounts::default());
         Ok(())
     }
 

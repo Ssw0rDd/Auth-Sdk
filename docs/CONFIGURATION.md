@@ -192,13 +192,17 @@ hashing queue is full. Saturation is counted as `busy`, apart from
 taken`, with the mode, until a lookup finds a place again. So that one client
 cannot cause it, a holder runs at most 4 of the 32: the request's network on
 sign-up and reset by link, the account on change and set. Its fifth at once
-is `429 rate_limited` in either mode, without a lookup and not counted as
-`busy`; in `api` its password is never accepted unchecked. A sign-up or reset
-without a network fingerprint has only the 32.
+is `429 rate_limited` in either mode, without a lookup, and is counted as
+`limited`, not `busy`; in `api` its password is never accepted unchecked. A
+sign-up or reset without a network fingerprint has only the 32.
 `RecoveryService::breach_check_counts()` returns the lookups by outcome
-(clean, breached, unavailable, busy) since startup. Nothing is kept between
-lookups, so the time one takes says nothing about earlier ones; no password,
-full hash or verdict is stored.
+(clean, breached, unavailable, busy, limited) since startup, and
+`breach_metrics()` adds the same for the lookups after a sign-in, where
+`limited` stays 0: those have no holder. `limited` is one number per stage;
+nothing records which network or account was refused, in the counts or in the
+log. `busy` and `limited` are not Prometheus series yet. Nothing is kept
+between lookups, so the time one takes says nothing about earlier ones; no
+password, full hash or verdict is stored.
 
 The Node host (`createSdkAuthFromEnv`, `@sdk-auth/bff/env`) reads
 `SDK_AUTH_BREACH_CHECK` (case-sensitive, so `API` stops startup), `_TIMEOUT_MS`

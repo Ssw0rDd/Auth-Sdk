@@ -200,3 +200,30 @@ muda nada.
 
 - **Para manter o comportamento antigo:** não há. Uma mensagem `&'static str`
   exigia vazar o texto montado na hora, e é isso que esta versão tira.
+
+## Contadores do breach check: `limited` e structs fechadas (Rust)
+
+**O que muda.** `BreachCheckCounts` ganhou o campo `limited`: os pedidos
+recusados com `429` porque o titular (a rede, ou a conta) já tinha
+`BREACH_LOOKUPS_PER_HOLDER` consultas em curso. Antes esses pedidos não
+entravam em contagem nenhuma, e uma rajada de um mesmo titular não aparecia.
+Só senha nova tem titular, então nas consultas depois do login `limited` fica
+em 0. O contador é um número por estágio: não diz qual rede ou conta foi
+recusada, e a recusa não escreve log.
+
+Para que o próximo campo não quebre de novo, `BreachCheckCounts` e
+`BreachMetrics` passaram a ser `#[non_exhaustive]`.
+
+**Quem é afetado e o que fazer.** Quem monta uma dessas structs fora do SDK,
+em geral num teste, campo a campo (`BreachCheckCounts { clean: 2, .. }`), ou
+a desestrutura sem `..`:
+
+- comece de `BreachCheckCounts::default()` (ou `BreachMetrics::default()`) e
+  atribua os campos que interessam;
+- num padrão, acrescente `..`.
+
+Quem só lê os campos de `breach_check_counts()` ou `breach_metrics()` não muda
+nada.
+
+- **Para manter o comportamento antigo:** não há. Ignorar o campo novo deixa a
+  recusa por titular tão invisível quanto na 0.10.
