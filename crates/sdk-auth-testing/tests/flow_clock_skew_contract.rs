@@ -97,7 +97,7 @@ fn password_step() -> AuthFlowStep {
     }
 }
 
-fn refusal<T>(result: &Result<T, AuthError>) -> Option<(ErrorCode, &'static str, bool)> {
+fn refusal<T>(result: &Result<T, AuthError>) -> Option<(ErrorCode, &str, bool)> {
     result
         .as_ref()
         .err()

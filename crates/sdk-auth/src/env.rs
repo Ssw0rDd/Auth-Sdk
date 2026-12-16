@@ -221,13 +221,14 @@ pub fn secret_var(env: &dyn EnvSource, name: &str) -> Result<Option<Zeroizing<St
 }
 
 /// A refusal about the secret `name`, which says which variable it is:
-/// `<name>_FILE: <what>`. Never the path or the content. The text is built at
-/// run time and leaked, because the error keeps a `&'static str`; it happens
-/// when startup is refused, so a host that retries `from_env` in a loop loses a
-/// few bytes per failure.
+/// `<name>_FILE: <what>`. Never the path or the content. The error owns the
+/// text, so a host that retries `from_env` in a loop keeps nothing per failure.
 fn named(name: &str, what: &str) -> AuthError {
-    let message: &'static str = Box::leak(format!("{name}_FILE: {what}").into_boxed_str());
-    misconfigured(message)
+    AuthError::with_message(
+        ErrorCode::Misconfigured,
+        format!("{name}_FILE: {what}"),
+        false,
+    )
 }
 
 /// The UTF-8 content of the secret file at `path`, measured and read through
@@ -1284,10 +1285,10 @@ mod tests {
     }
 
     /// The `MISCONFIGURED` message for `path`, or `None` when it is accepted.
-    fn vault_key_file_refusal(path: &str) -> Option<&'static str> {
+    fn vault_key_file_refusal(path: &str) -> Option<String> {
         vault_key_file(path).err().map(|error| {
             assert_eq!(error.code(), ErrorCode::Misconfigured);
-            error.message()
+            error.message().to_owned()
         })
     }
 
@@ -1309,33 +1310,33 @@ mod tests {
         content.push(b' ');
         write(&content)?;
         assert_eq!(
-            vault_key_file_refusal(&name),
+            vault_key_file_refusal(&name).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is larger than 64 KiB")
         );
         write(&vec![b'A'; 1024 * 1024])?;
         assert_eq!(
-            vault_key_file_refusal(&name),
+            vault_key_file_refusal(&name).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is larger than 64 KiB")
         );
         write(b" \n\t")?;
         assert_eq!(
-            vault_key_file_refusal(&name),
+            vault_key_file_refusal(&name).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is empty")
         );
         write(&[0xff, 0xfe, b'A'])?;
         assert_eq!(
-            vault_key_file_refusal(&name),
+            vault_key_file_refusal(&name).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file cannot be read")
         );
         let _removed = std::fs::remove_file(&path);
 
         let directory = std::env::temp_dir();
         assert_eq!(
-            vault_key_file_refusal(&directory.to_string_lossy()),
+            vault_key_file_refusal(&directory.to_string_lossy()).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
         assert_eq!(
-            vault_key_file_refusal("does/not/exist"),
+            vault_key_file_refusal("does/not/exist").as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file cannot be read")
         );
         Ok(())
@@ -1347,7 +1348,7 @@ mod tests {
         let harness = |_| misconfigured("test harness failed");
         // `/dev/zero` never ends: refused without a read.
         assert_eq!(
-            vault_key_file_refusal("/dev/zero"),
+            vault_key_file_refusal("/dev/zero").as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
 
@@ -1366,7 +1367,7 @@ mod tests {
         let outcome = receiver.recv_timeout(std::time::Duration::from_secs(5));
         let _removed = std::fs::remove_file(&fifo);
         assert_eq!(
-            outcome.ok().flatten(),
+            outcome.ok().flatten().as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
 
@@ -1413,7 +1414,7 @@ mod tests {
         .map_err(|_| misconfigured("test harness failed"))?;
         serve.abort();
         assert_eq!(
-            outcome.ok().flatten(),
+            outcome.ok().flatten().as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
         Ok(())
@@ -1454,7 +1455,7 @@ mod tests {
                 error.as_ref().map(AuthError::code),
                 Some(ErrorCode::Misconfigured)
             );
-            let message = error.map(|error| error.message()).unwrap_or_default();
+            let message = error.as_ref().map(AuthError::message).unwrap_or_default();
             assert!(message.contains(SESSION_ISSUED_AFTER_ENV), "{message}");
             assert!(!message.contains(value), "{message}");
         }
@@ -1467,7 +1468,7 @@ mod tests {
         let message = |pairs: &[(&str, &str)]| {
             with_hashing(AuthKitBuilder::default(), &env(pairs))
                 .err()
-                .map(|error| (error.code(), error.message()))
+                .map(|error| (error.code(), error.message().to_owned()))
         };
         for (name, value) in [
             (MAX_CONCURRENT_HASHES_ENV, "0"),
@@ -1478,7 +1479,8 @@ mod tests {
             (HASH_QUEUE_TIMEOUT_MS_ENV, "30001"),
             (HASH_QUEUE_TIMEOUT_MS_ENV, "2s"),
         ] {
-            let (code, text) = message(&[(name, value)]).unwrap_or((ErrorCode::Internal, ""));
+            let (code, text) =
+                message(&[(name, value)]).unwrap_or((ErrorCode::Internal, String::new()));
             assert_eq!(code, ErrorCode::Misconfigured, "{name}={value}");
             assert!(text.contains(name), "{text}");
             assert!(!text.contains(value), "{text}");
@@ -1604,7 +1606,7 @@ mod tests {
                 Some(ErrorCode::Misconfigured),
                 "{name}={value}"
             );
-            let message = error.map(|error| error.message()).unwrap_or_default();
+            let message = error.as_ref().map(AuthError::message).unwrap_or_default();
             assert!(message.contains(name), "{message}");
             assert!(!message.contains(value), "{message}");
         }
@@ -1731,7 +1733,7 @@ mod tests {
                 Some(ErrorCode::Misconfigured),
                 "{name}={value}"
             );
-            let message = error.map(|error| error.message()).unwrap_or_default();
+            let message = error.as_ref().map(AuthError::message).unwrap_or_default();
             assert!(message.contains(name), "{message}");
             assert!(
                 !message.contains("hunter2") && !message.contains("internal"),

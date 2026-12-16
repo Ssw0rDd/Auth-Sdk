@@ -839,8 +839,9 @@ mod tests {
         )
     }
 
-    fn refusal(result: Result<(), AuthError>) -> Option<(ErrorCode, &'static str, bool)> {
+    fn refusal(result: &Result<(), AuthError>) -> Option<(ErrorCode, &str, bool)> {
         result
+            .as_ref()
             .err()
             .map(|error| (error.code(), error.message(), error.retryable()))
     }
@@ -896,10 +897,10 @@ mod tests {
             Duration::seconds(3),
         ] {
             assert_eq!(
-                refusal(flow.advance(1, AuthFlowStepKind::VerifyEmail, ahead - behind)),
+                refusal(&flow.advance(1, AuthFlowStepKind::VerifyEmail, ahead - behind)),
                 BEHIND
             );
-            assert_eq!(refusal(flow.cancel(1, ahead - behind)), BEHIND);
+            assert_eq!(refusal(&flow.cancel(1, ahead - behind)), BEHIND);
             assert_eq!(flow.snapshot(), before);
         }
         Ok(())
@@ -913,7 +914,8 @@ mod tests {
         let behind = ahead - Duration::seconds(3);
         assert_eq!(
             refusal(
-                flow.clone()
+                &flow
+                    .clone()
                     .advance(0, AuthFlowStepKind::VerifyEmail, behind)
             )
             .map(|(code, _, _)| code),
@@ -922,13 +924,13 @@ mod tests {
         let mut cancelled = flow.clone();
         cancelled.cancel(1, ahead)?;
         assert_eq!(
-            refusal(cancelled.advance(2, AuthFlowStepKind::VerifyEmail, behind))
+            refusal(&cancelled.advance(2, AuthFlowStepKind::VerifyEmail, behind))
                 .map(|(code, _, _)| code),
             Some(ErrorCode::TokenReused)
         );
         // Expiry is judged on the node's own clock, with no tolerance.
         assert_eq!(
-            refusal(flow.advance(1, AuthFlowStepKind::VerifyEmail, flow.expires_at())),
+            refusal(&flow.advance(1, AuthFlowStepKind::VerifyEmail, flow.expires_at())),
             Some((
                 ErrorCode::TokenExpired,
                 "authentication flow expired",

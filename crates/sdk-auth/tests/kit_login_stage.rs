@@ -110,8 +110,10 @@ fn build_outside_a_runtime(builder: AuthKitBuilder) -> Result<AuthKit, AuthError
     }
 }
 
-fn refusal(built: Result<AuthKit, AuthError>) -> Option<(ErrorCode, &'static str)> {
-    built.err().map(|error| (error.code(), error.message()))
+fn refusal(built: Result<AuthKit, AuthError>) -> Option<(ErrorCode, String)> {
+    built
+        .err()
+        .map(|error| (error.code(), error.message().to_owned()))
 }
 
 #[tokio::test]

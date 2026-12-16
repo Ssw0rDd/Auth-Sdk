@@ -1,6 +1,8 @@
 //! Stable error codes shared by the SDK-Auth crates and bindings.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -138,7 +140,7 @@ impl ErrorCode {
 #[error("{message}")]
 pub struct AuthError {
     code: ErrorCode,
-    message: &'static str,
+    message: Cow<'static, str>,
     retryable: bool,
 }
 
@@ -150,7 +152,24 @@ impl AuthError {
     pub const fn new(code: ErrorCode, message: &'static str, retryable: bool) -> Self {
         Self {
             code,
-            message,
+            message: Cow::Borrowed(message),
+            retryable,
+        }
+    }
+
+    /// Creates a sanitized SDK error whose message is built at run time,
+    /// such as one that names the variable a configuration error is about.
+    /// The error owns the text. The rule of [`Self::new`] still holds: never
+    /// a secret, a path, a user's input or an infrastructure cause.
+    #[must_use]
+    pub fn with_message(
+        code: ErrorCode,
+        message: impl Into<Cow<'static, str>>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
             retryable,
         }
     }
@@ -161,10 +180,13 @@ impl AuthError {
         self.code
     }
 
-    /// Returns a sanitized human-readable message.
+    /// Returns a sanitized human-readable message, borrowed from the error.
     #[must_use]
-    pub const fn message(&self) -> &'static str {
-        self.message
+    pub const fn message(&self) -> &str {
+        match &self.message {
+            Cow::Borrowed(message) => message,
+            Cow::Owned(message) => message.as_str(),
+        }
     }
 
     /// Indicates whether retrying later can reasonably succeed.
@@ -497,10 +519,68 @@ mod tests {
             AuthError::dependency_unavailable(),
             AuthError::storage_unavailable(),
             AuthError::password_rejected(PasswordRejectedReason::Compromised),
-            AuthError::new(ErrorCode::Internal, down.message(), false),
+            AuthError::new(ErrorCode::Internal, BREACH_CHECK_UNAVAILABLE, false),
         ] {
             assert!(!other.is_breach_check_unavailable(), "{other:?}");
         }
+    }
+
+    /// A message built at run time is owned by the error: it compares, prints
+    /// and serializes like a fixed one, and an error read back from the wire
+    /// keeps its meaning however short-lived the input was.
+    #[test]
+    fn an_owned_message_behaves_like_a_fixed_one() -> Result<(), serde_json::Error> {
+        let named = |name: &str| {
+            AuthError::with_message(
+                ErrorCode::Misconfigured,
+                format!("{name}_FILE: an SDK-Auth secret file is empty"),
+                false,
+            )
+        };
+        let first = named("SDK_AUTH_VAULT_KEY_B64");
+        let second = named("SDK_AUTH_DELIVERY_WEBHOOK_SECRET");
+        assert_eq!(
+            first.message(),
+            "SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is empty"
+        );
+        assert_eq!(first.to_string(), first.message());
+        assert_eq!(
+            second.message(),
+            "SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE: an SDK-Auth secret file is empty"
+        );
+        assert_ne!(first, second);
+        assert_eq!(first.clone(), first);
+        assert_eq!(first.code(), ErrorCode::Misconfigured);
+        assert!(!first.retryable());
+
+        // Owned or fixed, the same text is the same error, on the wire too.
+        let fixed = AuthError::invalid_credentials();
+        let owned = AuthError::with_message(
+            ErrorCode::InvalidCredentials,
+            fixed.message().to_owned(),
+            false,
+        );
+        assert_eq!(owned, fixed);
+        assert_eq!(
+            serde_json::to_string(&owned)?,
+            serde_json::to_string(&fixed)?
+        );
+
+        // Read from a buffer that dies before the error does.
+        let read = |wire: String| serde_json::from_str::<AuthError>(&wire);
+        let down = read(serde_json::to_string(
+            &AuthError::breach_check_unavailable(),
+        )?)?;
+        assert!(down.is_breach_check_unavailable());
+        let refused = read(serde_json::to_string(&AuthError::password_rejected(
+            PasswordRejectedReason::TooCommon,
+        ))?)?;
+        assert_eq!(
+            refused.password_rejected_reason(),
+            Some(PasswordRejectedReason::TooCommon)
+        );
+        assert_eq!(read(serde_json::to_string(&first)?)?, first);
+        Ok(())
     }
 
     #[test]

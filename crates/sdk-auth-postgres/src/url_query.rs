@@ -371,7 +371,7 @@ mod tests {
         for query in ["sslmode=require&port=5433&mystery=1", "SSLMODE=require"] {
             let (result, log) = logged(|| screened(query));
             assert_eq!(
-                result.err().map(|error| error.message()),
+                result.as_ref().err().map(|error| error.message()),
                 Some(UNKNOWN),
                 "{query}"
             );

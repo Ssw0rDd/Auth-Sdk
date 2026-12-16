@@ -422,8 +422,10 @@ mod tests {
         map
     }
 
-    fn message(result: Result<ServerConfig, AuthError>) -> &'static str {
-        result.err().map_or("ok", |error| error.message())
+    fn message(result: Result<ServerConfig, AuthError>) -> String {
+        result
+            .err()
+            .map_or_else(|| "ok".to_owned(), |error| error.message().to_owned())
     }
 
     #[test]

@@ -174,3 +174,29 @@ própria:
   `503` pela marca, em vez de ser recusado como inválido.
 - **Para manter o comportamento antigo:** não há. Revogar só as sessões, fora
   de transação, era o que a 0.10 fazia, e é a falha que esta versão fecha.
+
+## A mensagem do `AuthError` pertence ao erro (Rust)
+
+**O que muda.** `AuthError` guarda a mensagem como `Cow<'static, str>`, e
+`AuthError::message()` devolve `&str` emprestado do erro, não mais
+`&'static str`. O construtor novo `AuthError::with_message` aceita um texto
+montado em tempo de execução. Assim, o erro de um segredo lido por `_FILE`
+(`<NOME>_FILE: ...`), que já dizia qual variável falhou, deixa de vazar alguns
+bytes a cada falha: um host que repete `from_env` num laço não acumula mais
+memória. O texto e o JSON do erro não mudam. `AuthError::new` continua
+`const` e com a mesma assinatura. O erro agora também desserializa de um
+buffer que não seja `'static`.
+
+**Quem é afetado e o que fazer.** Quem usa a mensagem depois de soltar o erro,
+por exemplo `result.err().map(|error| error.message())`, ou guarda o retorno
+num campo `&'static str`:
+
+- empreste o erro em vez de consumi-lo:
+  `result.as_ref().err().map(AuthError::message)`;
+- ou copie o texto: `error.message().to_owned()`.
+
+Quem só compara, formata ou registra a mensagem enquanto o erro existe não
+muda nada.
+
+- **Para manter o comportamento antigo:** não há. Uma mensagem `&'static str`
+  exigia vazar o texto montado na hora, e é isso que esta versão tira.

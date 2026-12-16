@@ -38,6 +38,11 @@ line when they close a gap; each one below has upgrade steps in
   `password_revision`, and `SessionStore` a new required method,
   `revoke_compromised_password_access`, with no default. The memory, SQLite and
   PostgreSQL stores implement both.
+- `AuthError::message()` returns `&str` borrowed from the error instead of
+  `&'static str`: the error now owns its message. Borrow the error
+  (`result.as_ref().err().map(AuthError::message)`) or copy the text
+  (`.to_owned()`) where the message outlived it. `AuthError::new` is unchanged,
+  and so are the text and the JSON shape of every error.
 
 ### Added
 
@@ -48,6 +53,8 @@ line when they close a gap; each one below has upgrade steps in
   breached, so it never starts a reset on its own.
 - `RevokeCompromisedPasswordAccess` and `RevokedAccess`, the command and the
   result of `SessionStore::revoke_compromised_password_access`.
+- `AuthError::with_message`, for a sanitized message built at run time; the
+  error owns it.
 
 ### Changed
 
@@ -72,6 +79,12 @@ line when they close a gap; each one below has upgrade steps in
   the `403` with the link.
 - `sdk-auth-axum`: `PASSWORD_CHANGE_REQUIRED` from an account or MFA route or
   from `/mfa/complete` is a `403`, never a `503`.
+
+### Fixed
+
+- `sdk-auth`: a refused secret file (`<NAME>_FILE`) no longer leaks its error
+  message. A host that retried `from_env` in a loop kept a few bytes per
+  failure.
 
 ## [0.10.0] - Unreleased (not published)
 

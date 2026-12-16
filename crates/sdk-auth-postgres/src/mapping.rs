@@ -404,9 +404,8 @@ mod tests {
         }
     }
 
-    fn mapped(sqlstate: &'static str) -> (ErrorCode, bool, &'static str) {
-        let error = storage(Error::Database(Box::new(Sqlstate(sqlstate))));
-        (error.code(), error.retryable(), error.message())
+    fn mapped(sqlstate: &'static str) -> AuthError {
+        storage(Error::Database(Box::new(Sqlstate(sqlstate))))
     }
 
     #[test]
@@ -414,10 +413,10 @@ mod tests {
         for sqlstate in ["40001", "40P01", "55P03"] {
             assert_eq!(
                 mapped(sqlstate),
-                (
+                AuthError::new(
                     ErrorCode::StorageUnavailable,
-                    true,
-                    "storage contention; retry"
+                    "storage contention; retry",
+                    true
                 ),
                 "{sqlstate}"
             );
@@ -426,11 +425,7 @@ mod tests {
         for sqlstate in ["23505", "57014", "57P01"] {
             assert_eq!(
                 mapped(sqlstate),
-                (
-                    ErrorCode::StorageUnavailable,
-                    true,
-                    "authentication storage is unavailable"
-                ),
+                AuthError::storage_unavailable(),
                 "{sqlstate}"
             );
         }
