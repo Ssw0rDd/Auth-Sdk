@@ -366,7 +366,9 @@ impl RootKeyring {
         lookup: Option<Generation>,
         published_test: bool,
     ) -> Result<Self, AuthError> {
-        let mut roots: Vec<Root> = Vec::new();
+        // Room for the maximum: growing would leave copies of the roots in
+        // freed memory.
+        let mut roots: Vec<Root> = Vec::with_capacity(MAX_ROOT_KEYS);
         for (generation, material) in keys {
             if roots.len() == MAX_ROOT_KEYS {
                 return Err(misconfigured(KEY_COUNT));
@@ -456,13 +458,18 @@ impl RootKeyring {
     }
 
     /// Vault keys of `purpose` for every generation, with `root:N` ids, and
-    /// the id that seals (`None` on standby). Meant for the purposes that
-    /// seal with XChaCha20-Poly1305: [`Purpose::Vault`] and
-    /// [`Purpose::BffRecordXChaCha`].
+    /// the id that seals (`None` on standby). Only for the purposes that seal
+    /// with XChaCha20-Poly1305, [`Purpose::Vault`] and
+    /// [`Purpose::BffRecordXChaCha`]; every other purpose is refused.
     pub fn vault_keys(
         &self,
         purpose: Purpose,
     ) -> Result<(Option<String>, Vec<VaultKey>), AuthError> {
+        if !matches!(purpose, Purpose::Vault | Purpose::BffRecordXChaCha) {
+            return Err(misconfigured(
+                "only the vault and bff-record/xchacha purposes have vault keys",
+            ));
+        }
         let mut keys = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
             let subkey = self.subkey(root, purpose)?;
@@ -606,7 +613,11 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Result<Zeroizing<[u8; ROOT_KEY_BY
 
 fn finish(mac: HmacSha256) -> Zeroizing<[u8; ROOT_KEY_BYTES]> {
     let mut output = Zeroizing::new([0_u8; ROOT_KEY_BYTES]);
-    // The `CtOutput` temporary wipes its own copy when it drops.
+    // The `CtOutput` temporary, the hash states and the block buffer are
+    // wiped when they drop (the `zeroize` feature of `sha2`). Stack copies
+    // remain, among them the key ⊕ pad block and the inner digest in hmac
+    // 0.13, the whole output in digest 0.11 (`CtOutWrapper`), and whatever
+    // moves leave behind.
     output.copy_from_slice(mac.finalize().as_bytes());
     output
 }
@@ -779,6 +790,13 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Stops compiling without the `zeroize` feature of `sha2`.
+    #[test]
+    fn hash_states_are_wiped_on_drop() {
+        const fn wiped<T: zeroize::ZeroizeOnDrop>() {}
+        wiped::<Sha256>();
     }
 
     #[test]

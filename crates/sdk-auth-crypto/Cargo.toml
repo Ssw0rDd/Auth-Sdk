@@ -25,7 +25,8 @@ sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
 sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-sha2 = "0.11.0"
+# `zeroize`: the HMAC states of the root keyring hold key material.
+sha2 = { version = "0.11.0", features = ["zeroize"] }
 subtle.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
 tracing.workspace = true

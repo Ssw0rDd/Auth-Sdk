@@ -270,6 +270,43 @@ fn a_root_vault_opens_what_the_legacy_key_sealed() -> TestResult {
     Ok(())
 }
 
+/// The other purposes would hand out their raw subkeys, of every generation,
+/// as vault keys. They are refused before anything is derived.
+#[test]
+fn only_the_xchacha_purposes_have_vault_keys() -> TestResult {
+    let (first, second) = (material(1), material(2));
+    let keyring = RootKeyring::from_roots(
+        [(generation(1)?, &first[..]), (generation(2)?, &second[..])],
+        Some(generation(2)?),
+        None,
+    )?;
+    let mut refused = 0;
+    for purpose in Purpose::ALL {
+        let result = keyring.vault_keys(purpose);
+        if matches!(purpose, Purpose::Vault | Purpose::BffRecordXChaCha) {
+            let (active, keys) = result?;
+            assert_eq!(active.as_deref(), Some("root:2"), "{}", purpose.label());
+            assert_eq!(
+                keys.iter().map(VaultKey::id).collect::<Vec<_>>(),
+                ["root:1", "root:2"],
+                "{}",
+                purpose.label()
+            );
+        } else {
+            refused += 1;
+            assert_eq!(
+                refusal(result),
+                misconfigured("only the vault and bff-record/xchacha purposes have vault keys"),
+                "{}",
+                purpose.label()
+            );
+        }
+    }
+    assert_eq!(refused, 13);
+    assert_eq!(keyring.derivations(), 4);
+    Ok(())
+}
+
 #[test]
 fn a_single_root_is_active_or_on_standby() -> TestResult {
     let active = RootKeyring::from_root(&material(3), generation(3)?, KeyState::Active)?;
@@ -448,7 +485,7 @@ mod file {
     fn every_negative_document_is_refused_with_its_message() -> TestResult {
         let negatives: Value = serde_json::from_str(NEGATIVES)?;
         let cases = negatives["cases"].as_array().ok_or("no cases")?;
-        assert!(cases.len() > 40);
+        assert_eq!(cases.len(), 47);
         for case in cases {
             let name = text(case, "name")?;
             assert_eq!(
