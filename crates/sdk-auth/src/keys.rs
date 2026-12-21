@@ -15,6 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
 use sdk_auth_crypto::VaultKey;
+pub use sdk_auth_crypto::{Generation, KeyState, Purpose, RootKeyring};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::SecretBytes;
 use zeroize::Zeroizing;

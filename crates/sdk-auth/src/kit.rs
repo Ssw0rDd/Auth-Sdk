@@ -10,8 +10,8 @@ use sdk_auth_core::{
     SdkStore, SecondFactorMethod,
 };
 use sdk_auth_crypto::{
-    Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, SoftwareCryptoProvider,
-    VaultKey, XChaCha20Vault,
+    Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, Purpose, RootKeyring,
+    SoftwareCryptoProvider, VaultKey, XChaCha20Vault,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 #[cfg(feature = "email-otp")]
@@ -420,14 +420,16 @@ impl BreachSetting {
 
 /// Builder for [`AuthKit`].
 ///
-/// Required: one vault key ([`Self::vault_key`] or [`Self::ephemeral_dev_keys`])
-/// and one store ([`Self::store`]). Everything else has a secure default.
+/// Required: one vault key ([`Self::vault_key`], [`Self::keyring`] or
+/// [`Self::ephemeral_dev_keys`]) and one store ([`Self::store`]). Everything
+/// else has a secure default.
 #[must_use]
 #[derive(Default)]
 pub struct AuthKitBuilder {
     store: Option<StoreParts>,
     active_vault_key: Option<VaultKey>,
     retired_vault_keys: Vec<VaultKey>,
+    keyring: Option<Arc<RootKeyring>>,
     dev_keys: bool,
     argon2: Option<Argon2Settings>,
     password_engine: Option<Arc<dyn PasswordEngine>>,
@@ -484,6 +486,20 @@ impl AuthKitBuilder {
     /// ciphertext to the active key.
     pub fn retired_vault_key(mut self, key: VaultKey) -> Self {
         self.retired_vault_keys.push(key);
+        self
+    }
+
+    /// Derives the vault key, and the email-code pepper when
+    /// `email_otp_key` was not called, from a root keyring.
+    ///
+    /// With an active generation, its key seals; the other generations, the
+    /// key of [`Self::vault_key`] and the retired ones only open, so data
+    /// sealed before the root existed stays readable. With every root on
+    /// standby, [`Self::vault_key`] is still required and still seals.
+    ///
+    /// For any other purpose take [`RootKeyring::active_subkey`].
+    pub fn keyring(mut self, keyring: Arc<RootKeyring>) -> Self {
+        self.keyring = Some(keyring);
         self
     }
 
@@ -917,14 +933,28 @@ impl AuthKitBuilder {
         let store = self
             .store
             .ok_or_else(|| misconfigured("a store is required"))?;
-        let active_key = match (self.active_vault_key, self.dev_keys) {
-            (Some(key), _) => key,
-            (None, true) => crate::keys::ephemeral_vault_key()?,
-            (None, false) => return Err(misconfigured("a vault key is required")),
+        let (root_key_id, mut keys) = match &self.keyring {
+            Some(keyring) => {
+                if keyring.is_published_test() {
+                    tracing::warn!(
+                        "the root keyring holds the published test keys: anyone can derive every key of this deployment"
+                    );
+                }
+                keyring.vault_keys(Purpose::Vault)?
+            }
+            None => (None, Vec::new()),
         };
-        let active_key_id = active_key.id().to_owned();
-        let mut keys = Vec::with_capacity(1 + self.retired_vault_keys.len());
-        keys.push(active_key);
+        let configured = match (self.active_vault_key, &root_key_id, self.dev_keys) {
+            (Some(key), _, _) => Some(key),
+            (None, Some(_), _) => None,
+            (None, None, true) => Some(crate::keys::ephemeral_vault_key()?),
+            (None, None, false) => return Err(misconfigured("a vault key is required")),
+        };
+        // An active root seals; the configured key then only opens.
+        let active_key_id = root_key_id
+            .or_else(|| configured.as_ref().map(|key| key.id().to_owned()))
+            .ok_or_else(|| misconfigured("a vault key is required"))?;
+        keys.extend(configured);
         keys.extend(self.retired_vault_keys);
         let vault = XChaCha20Vault::new(active_key_id, keys)?;
 
@@ -1087,7 +1117,11 @@ impl AuthKitBuilder {
         if email_otp_mode != EmailOtpMode::Disabled {
             #[cfg(feature = "email-otp")]
             {
-                let key = match (self.email_otp_key, self.dev_keys) {
+                let derived = match (&self.email_otp_key, &self.keyring) {
+                    (None, Some(keyring)) => keyring.active_subkey(Purpose::EmailOtp)?,
+                    _ => None,
+                };
+                let key = match (self.email_otp_key.or(derived), self.dev_keys) {
                     (Some(key), _) => key,
                     (None, true) => crate::keys::random_secret(),
                     (None, false) => return Err(misconfigured("email OTP requires a 32-byte key")),
