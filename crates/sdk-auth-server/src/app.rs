@@ -345,7 +345,7 @@ pub async fn start(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<Running, AuthError> {
     let browser_config = browser_config(&config)?;
-    let mut kit = AuthKitBuilder::from_env_source(env).await?;
+    let mut kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone()).await?;
     warn_about_argon2(env)?;
     warn_about_sessions(env)?;
     // `require_change` answers a breached sign-in with a reset link; with

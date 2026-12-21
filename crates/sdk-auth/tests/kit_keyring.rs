@@ -232,6 +232,58 @@ async fn a_root_takes_over_a_vault_key_in_use() -> TestResult {
     Ok(())
 }
 
+/// The same adoption through the environment, with a legacy id that looks
+/// like a generation.
+#[tokio::test]
+async fn the_environment_adopts_a_root_the_same_way() -> TestResult {
+    use base64::Engine as _;
+    let base64 = |byte: u8| base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+    let legacy = [
+        ("SDK_AUTH_VAULT_KEY_B64", base64(0x5a)),
+        ("SDK_AUTH_VAULT_KEY_ID", "r1".to_owned()),
+    ];
+    let root = |state: &str| {
+        [
+            ("SDK_AUTH_ROOT_KEY_B64", base64(0x42)),
+            ("SDK_AUTH_ROOT_KEY_GENERATION", "1".to_owned()),
+            ("SDK_AUTH_ROOT_KEY_STATE", state.to_owned()),
+        ]
+    };
+    let site = Site::new();
+    let start = async |pairs: Vec<(&str, String)>| {
+        let mut env: std::collections::HashMap<String, String> = pairs
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        env.insert("SDK_AUTH_STORE".to_owned(), "memory".to_owned());
+        site.start(AuthKitBuilder::from_env_source(&env).await?)
+            .await
+    };
+    let before = start(legacy.to_vec()).await?;
+    let old = site.enroll(&before, "old@example.com").await?;
+
+    let standby = start([legacy.to_vec(), root("standby").to_vec()].concat()).await?;
+    site.sign_in(&standby, "old@example.com", &old).await?;
+    let waiting = site.enroll(&standby, "waiting@example.com").await?;
+    site.sign_in(&before, "waiting@example.com", &waiting)
+        .await?;
+
+    let active = start([legacy.to_vec(), root("active").to_vec()].concat()).await?;
+    site.sign_in(&active, "old@example.com", &old).await?;
+    let new = site.enroll(&active, "new@example.com").await?;
+    site.sign_in(&standby, "new@example.com", &new).await?;
+    assert_eq!(active.mfa().rewrap_mfa_secrets(site.realm, 10).await?, 2);
+    let alone = start(root("active").to_vec()).await?;
+    for (email, seed) in [
+        ("old@example.com", &old),
+        ("waiting@example.com", &waiting),
+        ("new@example.com", &new),
+    ] {
+        site.sign_in(&alone, email, seed).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_root_on_standby_does_not_replace_the_vault_key() -> TestResult {
     let site = Site::new();

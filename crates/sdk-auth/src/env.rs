@@ -7,7 +7,11 @@
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `SDK_AUTH_VAULT_KEY_B64` | active 32-byte vault key (required) |
+//! | `SDK_AUTH_ROOT_KEY_B64` | 32-byte root key: every other key is derived from it, and one of the variables below that is still set wins or keeps opening older data |
+//! | `SDK_AUTH_ROOT_KEY_GENERATION` | its number, 1 to 32767 (required with it) |
+//! | `SDK_AUTH_ROOT_KEY_STATE` | `active` (default), or `standby`: only opens, and the variables below stay required |
+//! | `SDK_AUTH_KEYRING` | several root generations as a JSON document, instead of the three above |
+//! | `SDK_AUTH_VAULT_KEY_B64` | active 32-byte vault key (required without an active root key) |
 //! | `SDK_AUTH_VAULT_KEY_ID` | its identifier, default `auth-v1` |
 //! | `SDK_AUTH_RETIRED_VAULT_KEY_B64`, `SDK_AUTH_RETIRED_VAULT_KEY_ID` | previous key during rotation |
 //! | `SDK_AUTH_STORE` | `postgres`, `sqlite` or `memory`; inferred from the URL or path when unset |
@@ -15,7 +19,7 @@
 //! | `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext to a loopback database |
 //! | `SDK_AUTH_POSTGRES_MAX_CONNECTIONS` | pool size, default 16 |
 //! | `SDK_AUTH_SQLITE_PATH` | SQLite file, migrated on open |
-//! | `SDK_AUTH_REDIS_URL`, `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | distributed rate limiter (both or neither) |
+//! | `SDK_AUTH_REDIS_URL`, `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | distributed rate limiter (the key is optional with an active root key) |
 //! | `SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext to a loopback Redis |
 //! | `SDK_AUTH_EMAIL_OTP_KEY_B64` | email-OTP pepper (feature `email-otp`) |
 //! | `SDK_AUTH_SESSION_ISSUED_AFTER` | RFC 3339 instant; sessions created earlier are refused (after a restore or a key compromise) |
@@ -36,6 +40,9 @@
 //! The memory store is never chosen implicitly: it needs
 //! `SDK_AUTH_STORE=memory` and loses every account on restart.
 
+use std::sync::Arc;
+
+use sdk_auth_crypto::{Purpose, RootKeyring};
 use sdk_auth_error::{AuthError, ErrorCode};
 use zeroize::Zeroizing;
 
@@ -264,6 +271,17 @@ fn read_secret_file(name: &str, path: &str) -> Result<Zeroizing<String>, AuthErr
     if !metadata.is_file() {
         return Err(not_regular());
     }
+    // Only "others": a Kubernetes mount with `defaultMode: 0440` is readable
+    // by its group. Windows has no mode; the file inherits its folder's ACL.
+    #[cfg(unix)]
+    if [keys::ROOT_KEY_ENV, keys::KEYRING_ENV].contains(&name)
+        && std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o007 != 0
+    {
+        return Err(named(
+            name,
+            "the key file is readable by other users; use mode 0400 (or defaultMode 0440)",
+        ));
+    }
     if metadata.len() > SECRET_FILE_MAX_BYTES {
         return Err(too_large());
     }
@@ -282,6 +300,7 @@ fn read_secret_file(name: &str, path: &str) -> Result<Zeroizing<String>, AuthErr
     Ok(Zeroizing::new(text.to_owned()))
 }
 
+#[cfg(feature = "postgres")]
 fn required_secret(env: &dyn EnvSource, name: &str) -> Result<Zeroizing<String>, AuthError> {
     secret_var(env, name)?.ok_or_else(|| misconfigured("required SDK-Auth variable is missing"))
 }
@@ -337,20 +356,57 @@ impl AuthKitBuilder {
 
     /// Like [`Self::from_env`], reading from `env`.
     pub async fn from_env_source(env: &dyn EnvSource) -> Result<Self, AuthError> {
-        let vault = required_secret(env, keys::VAULT_KEY_ENV)?;
-        let vault_id = plain(env, keys::VAULT_KEY_ID_ENV)
-            .unwrap_or_else(|| keys::DEFAULT_VAULT_KEY_ID.to_owned());
-        let mut builder =
-            Self::default().vault_key(keys::vault_key_from_base64(&vault_id, &vault)?);
-        if let Some(retired) = secret_var(env, RETIRED_VAULT_KEY_ENV)? {
-            let id = plain(env, RETIRED_VAULT_KEY_ID_ENV)
-                .ok_or_else(|| misconfigured("SDK_AUTH_RETIRED_VAULT_KEY_ID is required"))?;
-            if id == vault_id {
-                return Err(misconfigured(
-                    "retired and active vault keys need different ids",
-                ));
-            }
-            builder = builder.retired_vault_key(keys::vault_key_from_base64(&id, &retired)?);
+        Self::from_env_source_with(env, keys::keyring_from_env(env)?).await
+    }
+
+    /// Like [`Self::from_env_source`], with the root keyring the host already
+    /// loaded ([`keys::keyring_from_env`]) and shares with its other parts.
+    /// The root variables are not read again: `None` means no root.
+    pub async fn from_env_source_with(
+        env: &dyn EnvSource,
+        keyring: Option<Arc<RootKeyring>>,
+    ) -> Result<Self, AuthError> {
+        let root = keyring.as_deref();
+        let vault = keys::purpose_vault_key(
+            env,
+            keys::VAULT_KEY_ENV,
+            keys::VAULT_KEY_ID_ENV,
+            Some(keys::DEFAULT_VAULT_KEY_ID),
+            root,
+        )?;
+        let retired = keys::purpose_vault_key(
+            env,
+            RETIRED_VAULT_KEY_ENV,
+            RETIRED_VAULT_KEY_ID_ENV,
+            None,
+            root,
+        )?;
+        if vault.is_none() && root.is_none_or(|root| root.active().is_none()) {
+            return Err(misconfigured(
+                "SDK_AUTH_VAULT_KEY_B64 is required unless a root key is active (SDK_AUTH_ROOT_KEY_B64)",
+            ));
+        }
+        if let (Some(vault), Some(retired)) = (&vault, &retired)
+            && vault.id() == retired.id()
+        {
+            return Err(misconfigured(
+                "retired and active vault keys need different ids",
+            ));
+        }
+        keys::log_overrides(
+            env,
+            root,
+            &[
+                (REDIS_PRIVACY_KEY_ENV, Purpose::RedisPrivacy),
+                (keys::EMAIL_OTP_KEY_ENV, Purpose::EmailOtp),
+            ],
+        );
+        let mut builder = Self::default();
+        if let Some(key) = vault {
+            builder = builder.vault_key(key);
+        }
+        if let Some(key) = retired {
+            builder = builder.retired_vault_key(key);
         }
         if let Some(floor) = session_floor(env, chrono::Utc::now())? {
             builder = builder.session_issued_after(floor);
@@ -372,8 +428,12 @@ impl AuthKitBuilder {
         builder = with_password_policy(builder, env)?;
         builder = with_breach_check(builder, env)?;
         builder = with_store(builder, env).await?;
-        builder = with_redis(builder, env).await?;
-        with_email_otp(builder, env)
+        builder = with_redis(builder, env, root).await?;
+        builder = with_email_otp(builder, env, root)?;
+        Ok(match keyring {
+            Some(keyring) => builder.keyring(keyring),
+            None => builder,
+        })
     }
 }
 
@@ -507,21 +567,26 @@ fn memory_store(_builder: AuthKitBuilder) -> Result<AuthKitBuilder, AuthError> {
 async fn with_redis(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
+    root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
     let url = secret_var(env, REDIS_URL_ENV)?;
-    let key = secret_var(env, REDIS_PRIVACY_KEY_ENV)?;
-    let (url, key) = match (url, key) {
+    let key = keys::purpose_key(env, REDIS_PRIVACY_KEY_ENV, root)?;
+    let derived = match (&url, &key, root) {
+        (Some(_), None, Some(root)) => root.active_subkey(Purpose::RedisPrivacy)?,
+        _ => None,
+    };
+    let (url, key) = match (url, key.or(derived)) {
         (None, None) => return Ok(builder),
         (Some(url), Some(key)) => (url, key),
         _ => {
             return Err(misconfigured(
-                "SDK_AUTH_REDIS_URL and SDK_AUTH_REDIS_PRIVACY_KEY_B64 go together",
+                "SDK_AUTH_REDIS_URL and SDK_AUTH_REDIS_PRIVACY_KEY_B64 go together, unless a root key is active",
             ));
         }
     };
     let mut config = sdk_auth_redis::RedisRateLimitConfig::new(
         sdk_auth_types::SecretString::new(url.as_str()),
-        keys::secret_from_base64(&key)?,
+        key,
     );
     config.allow_insecure_localhost = flag(env, REDIS_INSECURE_LOCALHOST_ENV)?;
     let store = std::sync::Arc::new(sdk_auth_redis::RedisRateLimitStore::connect(config).await?);
@@ -542,6 +607,7 @@ async fn with_redis(
 async fn with_redis(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
+    _root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
     if secret_var(env, REDIS_URL_ENV)?.is_some() {
         return Err(misconfigured(
@@ -923,17 +989,21 @@ fn with_hashing(builder: AuthKitBuilder, env: &dyn EnvSource) -> Result<AuthKitB
 fn with_email_otp(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
+    root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
-    Ok(match secret_var(env, keys::EMAIL_OTP_KEY_ENV)? {
-        Some(key) => builder.email_otp_key(keys::secret_from_base64(&key)?),
-        None => builder,
-    })
+    Ok(
+        match keys::purpose_key(env, keys::EMAIL_OTP_KEY_ENV, root)? {
+            Some(key) => builder.email_otp_key(key),
+            None => builder,
+        },
+    )
 }
 
 #[cfg(not(feature = "email-otp"))]
 fn with_email_otp(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
+    _root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
     if secret_var(env, keys::EMAIL_OTP_KEY_ENV)?.is_some() {
         return Err(misconfigured(

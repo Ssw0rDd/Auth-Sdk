@@ -5,11 +5,15 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use sdk_auth::env::{
     EnvSource, REDIS_INSECURE_LOCALHOST_ENV, REDIS_URL_ENV, digits, flag_var, plain_var, secret_var,
 };
-use sdk_auth::keys::{secret_from_base64, vault_key_from_base64};
+use sdk_auth::keys::{
+    Purpose, ROOT_KEY_ENV, RootKeyring, keyring_from_env, log_overrides, purpose_key,
+    purpose_vault_key,
+};
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::webhook::{WebhookEndpoint, WebhookSecret};
 use sdk_auth::{AuthError, ErrorCode};
@@ -71,6 +75,28 @@ pub const MAX_PROXY_HOPS: u8 = 8;
 
 fn misconfigured(message: &'static str) -> AuthError {
     AuthError::new(ErrorCode::Misconfigured, message, false)
+}
+
+/// The key variable `name` is missing, and no active root replaces it.
+fn key_required(name: &str, why: &str) -> AuthError {
+    AuthError::with_message(
+        ErrorCode::Misconfigured,
+        format!("{name} is required unless a root key is active ({ROOT_KEY_ENV}){why}"),
+        false,
+    )
+}
+
+/// The per-purpose key in `name`, or the one derived from the active root.
+fn key_or_derived(
+    env: &dyn EnvSource,
+    name: &str,
+    keyring: Option<&RootKeyring>,
+    purpose: Purpose,
+) -> Result<Option<SecretBytes>, AuthError> {
+    match (purpose_key(env, name, keyring)?, keyring) {
+        (None, Some(keyring)) => keyring.active_subkey(purpose),
+        (key, _) => Ok(key),
+    }
 }
 
 /// The client-network fingerprint: an HMAC key and where the address comes
@@ -156,6 +182,9 @@ pub struct ServerConfig {
     pub totp_issuer: Option<String>,
     /// Realm of every account the routes create or sign in.
     pub realm_id: RealmId,
+    /// Root keyring, read once and shared with the `AuthKit`; `None` when
+    /// the per-purpose variables hold every key.
+    pub keyring: Option<Arc<RootKeyring>>,
     /// Record and index keys.
     pub keys: BffKeys,
     /// Client-network fingerprint. Required unless the origin is the
@@ -181,6 +210,7 @@ impl fmt::Debug for ServerConfig {
             .field("base_path", &self.base_path)
             .field("totp_issuer", &self.totp_issuer)
             .field("realm_id", &self.realm_id)
+            .field("keyring", &self.keyring)
             .field("network", &self.network.is_some())
             .field("delivery", &self.delivery.is_some())
             .field("redis", &self.redis.is_some())
@@ -236,17 +266,28 @@ impl ServerConfig {
                     })
             })?;
         let allow_insecure_origin = flag_var(env, PUBLIC_ORIGIN_INSECURE_ENV)?;
-        let network = network(env)?;
+        let keyring = keyring_from_env(env)?;
+        let network = network(env, keyring.as_deref())?;
         // Without the fingerprint the password lock covers the whole account
         // and sign-up has no per-network limit: fine on a laptop, not online.
         // The flag alone proves nothing: an https origin is a real site.
         if network.is_none()
             && !(allow_insecure_origin && development_origin(&public_origin, realm_id))
         {
-            return Err(misconfigured(
-                "SDK_AUTH_NETWORK_HASH_KEY_B64 is required: without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+            return Err(key_required(
+                NETWORK_HASH_KEY_ENV,
+                ": without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
             ));
         }
+        let keys = bff_keys(env, keyring.as_deref())?;
+        log_overrides(
+            env,
+            keyring.as_deref(),
+            &[
+                (BFF_INDEX_KEY_ENV, Purpose::BffIndex),
+                (NETWORK_HASH_KEY_ENV, Purpose::NetworkHash),
+            ],
+        );
         Ok(Self {
             listen,
             admin,
@@ -258,7 +299,8 @@ impl ServerConfig {
             base_path: plain_var(env, BASE_PATH_ENV),
             totp_issuer: totp_issuer(env)?,
             realm_id,
-            keys: bff_keys(env)?,
+            keyring,
+            keys,
             network,
             delivery: delivery(env)?,
             redis: redis(env)?,
@@ -298,44 +340,60 @@ fn totp_issuer(env: &dyn EnvSource) -> Result<Option<String>, AuthError> {
     Ok(Some(issuer))
 }
 
-fn bff_keys(env: &dyn EnvSource) -> Result<BffKeys, AuthError> {
-    let active_id = plain_var(env, BFF_KEY_ID_ENV).unwrap_or_else(|| DEFAULT_BFF_KEY_ID.to_owned());
-    let active = secret_var(env, BFF_KEY_ENV)?
-        .ok_or_else(|| misconfigured("SDK_AUTH_BFF_KEY_B64 is required"))?;
-    let active = vault_key_from_base64(&active_id, &active)
-        .map_err(|_| misconfigured("SDK_AUTH_BFF_KEY_B64 must be base64 of 32 random bytes"))?;
-    let mut retired = Vec::new();
-    if let Some(previous) = secret_var(env, RETIRED_BFF_KEY_ENV)? {
-        let id = plain_var(env, RETIRED_BFF_KEY_ID_ENV).ok_or_else(|| {
-            misconfigured(
-                "SDK_AUTH_RETIRED_BFF_KEY_ID is required with SDK_AUTH_RETIRED_BFF_KEY_B64",
-            )
-        })?;
-        if id == active_id {
-            return Err(misconfigured(
-                "SDK_AUTH_RETIRED_BFF_KEY_ID must differ from SDK_AUTH_BFF_KEY_ID",
-            ));
-        }
-        retired.push(vault_key_from_base64(&id, &previous).map_err(|_| {
-            misconfigured("SDK_AUTH_RETIRED_BFF_KEY_B64 must be base64 of 32 random bytes")
-        })?);
+fn bff_keys(env: &dyn EnvSource, keyring: Option<&RootKeyring>) -> Result<BffKeys, AuthError> {
+    let mut configured = purpose_vault_key(
+        env,
+        BFF_KEY_ENV,
+        BFF_KEY_ID_ENV,
+        Some(DEFAULT_BFF_KEY_ID),
+        keyring,
+    )?;
+    let previous = purpose_vault_key(
+        env,
+        RETIRED_BFF_KEY_ENV,
+        RETIRED_BFF_KEY_ID_ENV,
+        None,
+        keyring,
+    )?;
+    if let (Some(active), Some(previous)) = (&configured, &previous)
+        && active.id() == previous.id()
+    {
+        return Err(misconfigured(
+            "SDK_AUTH_RETIRED_BFF_KEY_ID must differ from SDK_AUTH_BFF_KEY_ID",
+        ));
     }
-    let index = secret_var(env, BFF_INDEX_KEY_ENV)?
-        .ok_or_else(|| misconfigured("SDK_AUTH_BFF_INDEX_KEY_B64 is required"))?;
-    let index = secret_from_base64(&index).map_err(|_| {
-        misconfigured("SDK_AUTH_BFF_INDEX_KEY_B64 must be base64 of 32 random bytes")
-    })?;
+    let (root_id, mut retired) = match keyring {
+        Some(keyring) => keyring.vault_keys(Purpose::BffRecordXChaCha)?,
+        None => (None, Vec::new()),
+    };
+    // An active root seals new records; the configured key then only opens
+    // the ones it sealed.
+    let from_root = root_id.and_then(|id| retired.iter().position(|key| key.id() == id));
+    let active = match from_root {
+        Some(at) => retired.swap_remove(at),
+        None => configured
+            .take()
+            .ok_or_else(|| key_required(BFF_KEY_ENV, ""))?,
+    };
+    retired.extend(configured);
+    retired.extend(previous);
+    let index = key_or_derived(env, BFF_INDEX_KEY_ENV, keyring, Purpose::BffIndex)?
+        .ok_or_else(|| key_required(BFF_INDEX_KEY_ENV, ""))?;
     BffKeys::new(active, retired, index)
 }
 
-fn network(env: &dyn EnvSource) -> Result<Option<NetworkConfig>, AuthError> {
+fn network(
+    env: &dyn EnvSource,
+    keyring: Option<&RootKeyring>,
+) -> Result<Option<NetworkConfig>, AuthError> {
     let proxy_hops = match plain_var(env, TRUSTED_PROXY_HOPS_ENV) {
         None => 0,
         Some(value) => digits::<u8>(&value)
             .filter(|hops| *hops <= MAX_PROXY_HOPS)
             .ok_or_else(|| misconfigured("SDK_AUTH_TRUSTED_PROXY_HOPS must be 0 to 8"))?,
     };
-    let Some(encoded) = secret_var(env, NETWORK_HASH_KEY_ENV)? else {
+    let Some(key) = key_or_derived(env, NETWORK_HASH_KEY_ENV, keyring, Purpose::NetworkHash)?
+    else {
         if proxy_hops > 0 {
             return Err(misconfigured(
                 "SDK_AUTH_TRUSTED_PROXY_HOPS needs SDK_AUTH_NETWORK_HASH_KEY_B64",
@@ -343,9 +401,6 @@ fn network(env: &dyn EnvSource) -> Result<Option<NetworkConfig>, AuthError> {
         }
         return Ok(None);
     };
-    let key = secret_from_base64(&encoded).map_err(|_| {
-        misconfigured("SDK_AUTH_NETWORK_HASH_KEY_B64 must be base64 of 32 random bytes")
-    })?;
     Ok(Some(NetworkConfig { key, proxy_hops }))
 }
 
@@ -454,14 +509,21 @@ mod tests {
 
     #[test]
     fn required_variables_are_named_when_missing() {
+        // Spelled with the constant: this file names only server variables.
+        let required = |name: &str, why: &str| {
+            format!("{name} is required unless a root key is active ({ROOT_KEY_ENV}){why}")
+        };
         for (missing, expected) in [
             (PUBLIC_ORIGIN_ENV, "SDK_AUTH_PUBLIC_ORIGIN is required"),
             (REALM_ID_ENV, "SDK_AUTH_REALM_ID is required"),
-            (BFF_KEY_ENV, "SDK_AUTH_BFF_KEY_B64 is required"),
-            (BFF_INDEX_KEY_ENV, "SDK_AUTH_BFF_INDEX_KEY_B64 is required"),
+            (BFF_KEY_ENV, &*required(BFF_KEY_ENV, "")),
+            (BFF_INDEX_KEY_ENV, &*required(BFF_INDEX_KEY_ENV, "")),
             (
                 NETWORK_HASH_KEY_ENV,
-                "SDK_AUTH_NETWORK_HASH_KEY_B64 is required: without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+                &*required(
+                    NETWORK_HASH_KEY_ENV,
+                    ": without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+                ),
             ),
         ] {
             let mut map = env(&[]);

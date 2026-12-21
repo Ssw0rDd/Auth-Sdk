@@ -9,7 +9,18 @@
 //! | `SDK_AUTH_VAULT_KEY_ID` | key identifier, default `auth-v1` |
 //! | `SDK_AUTH_EMAIL_OTP_KEY_B64` | 32-byte email-OTP pepper (feature `email-otp`) |
 //!
+//! Or one root key, from which [`keyring_from_env`] derives a key per purpose:
+//!
+//! | Variable | Content |
+//! |---|---|
+//! | `SDK_AUTH_ROOT_KEY_B64` | 32-byte root key |
+//! | `SDK_AUTH_ROOT_KEY_GENERATION` | its number, 1 to 32767 |
+//! | `SDK_AUTH_ROOT_KEY_STATE` | `active` (default) or `standby` |
+//! | `SDK_AUTH_KEYRING` | several generations as a JSON document, instead of the three above |
+//!
 //! Generate a key with `openssl rand -base64 32`.
+
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -19,6 +30,8 @@ pub use sdk_auth_crypto::{Generation, KeyState, Purpose, RootKeyring};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::SecretBytes;
 use zeroize::Zeroizing;
+
+use crate::env::{EnvSource, digits, plain_var, secret_var};
 
 /// Default identifier for the first vault key.
 pub const DEFAULT_VAULT_KEY_ID: &str = "auth-v1";
@@ -31,6 +44,19 @@ pub const VAULT_KEY_ID_ENV: &str = "SDK_AUTH_VAULT_KEY_ID";
 
 /// Environment variable holding the base64 email-OTP pepper.
 pub const EMAIL_OTP_KEY_ENV: &str = "SDK_AUTH_EMAIL_OTP_KEY_B64";
+
+/// Environment variable holding one base64 root key.
+pub const ROOT_KEY_ENV: &str = "SDK_AUTH_ROOT_KEY_B64";
+
+/// Environment variable holding the generation of that root key.
+pub const ROOT_KEY_GENERATION_ENV: &str = "SDK_AUTH_ROOT_KEY_GENERATION";
+
+/// Environment variable holding its state, `active` or `standby`.
+pub const ROOT_KEY_STATE_ENV: &str = "SDK_AUTH_ROOT_KEY_STATE";
+
+/// Environment variable holding a keyring document
+/// ([`RootKeyring::from_json`]), usually through its `_FILE` form.
+pub const KEYRING_ENV: &str = "SDK_AUTH_KEYRING";
 
 const KEY_BYTES: usize = 32;
 
@@ -70,6 +96,138 @@ pub fn email_otp_key_from_env() -> Result<SecretBytes, AuthError> {
     secret_from_base64(&encoded)
 }
 
+/// Reads the root keyring: one root key from `SDK_AUTH_ROOT_KEY_B64`, or the
+/// document in `SDK_AUTH_KEYRING`. `None` when neither is set, and the
+/// per-purpose variables hold every key.
+///
+/// Call it once when the process starts and share the result: a second read
+/// during a rotation could return another generation. It logs the
+/// generations with a check value of each, never a key; without a root it
+/// logs that the per-purpose variables are deprecated.
+pub fn keyring_from_env(env: &dyn EnvSource) -> Result<Option<Arc<RootKeyring>>, AuthError> {
+    let root = secret_var(env, ROOT_KEY_ENV)?;
+    let document = secret_var(env, KEYRING_ENV)?;
+    let generation = plain_var(env, ROOT_KEY_GENERATION_ENV);
+    let state = plain_var(env, ROOT_KEY_STATE_ENV);
+    if root.is_none() && (generation.is_some() || state.is_some()) {
+        return Err(misconfigured(
+            "SDK_AUTH_ROOT_KEY_GENERATION and SDK_AUTH_ROOT_KEY_STATE need SDK_AUTH_ROOT_KEY_B64",
+        ));
+    }
+    let (source, keyring) = match (root, document) {
+        (Some(_), Some(_)) => {
+            return Err(misconfigured(
+                "SDK_AUTH_ROOT_KEY_B64 and SDK_AUTH_KEYRING are both set",
+            ));
+        }
+        (None, None) => {
+            tracing::warn!(
+                "no root key configured; per-purpose key variables are deprecated (ADR 0021)"
+            );
+            return Ok(None);
+        }
+        (Some(root), None) => {
+            let generation = generation.ok_or_else(|| {
+                misconfigured("SDK_AUTH_ROOT_KEY_GENERATION is required with SDK_AUTH_ROOT_KEY_B64")
+            })?;
+            let generation = digits(&generation)
+                .and_then(Generation::new)
+                .ok_or_else(|| misconfigured("SDK_AUTH_ROOT_KEY_GENERATION must be 1 to 32767"))?;
+            let state = match state.as_deref() {
+                None | Some("active") => KeyState::Active,
+                Some("standby") => KeyState::Standby,
+                Some(_) => {
+                    return Err(misconfigured(
+                        "SDK_AUTH_ROOT_KEY_STATE must be active or standby",
+                    ));
+                }
+            };
+            let material = decode(ROOT_KEY_ENV, &root)?;
+            let keyring = RootKeyring::from_root(material.expose_secret(), generation, state)
+                .map_err(|error| naming(ROOT_KEY_ENV, &error))?;
+            ("env", keyring)
+        }
+        (None, Some(document)) => (
+            "file",
+            RootKeyring::from_json(&document).map_err(|error| naming(KEYRING_ENV, &error))?,
+        ),
+    };
+    let mut states = Vec::new();
+    let mut checks = Vec::new();
+    for (generation, state) in keyring.generations() {
+        states.push(format!("{generation}:{}", state.as_str()));
+        if let Some(kcv) = keyring.kcv(generation)? {
+            checks.push(format!("{generation}:{:08x}", u32::from_be_bytes(kcv)));
+        }
+    }
+    tracing::info!(
+        "keyring source={source} generations=[{}] kcv=[{}]",
+        states.join(","),
+        checks.join(",")
+    );
+    Ok(Some(Arc::new(keyring)))
+}
+
+/// The 32-byte key in the per-purpose variable `name`, if set. One that
+/// equals a root key of `keyring` is refused: it would undo the separation
+/// the root exists for.
+pub fn purpose_key(
+    env: &dyn EnvSource,
+    name: &str,
+    keyring: Option<&RootKeyring>,
+) -> Result<Option<SecretBytes>, AuthError> {
+    let Some(encoded) = secret_var(env, name)? else {
+        return Ok(None);
+    };
+    let key = decode(name, &encoded)?;
+    if keyring.is_some_and(|keyring| keyring.matches(key.expose_secret())) {
+        return Err(refused(name, "must differ from every root key"));
+    }
+    Ok(Some(key))
+}
+
+/// [`purpose_key`] with the identifier in `id_name`, or `default_id` when
+/// that one is unset.
+pub fn purpose_vault_key(
+    env: &dyn EnvSource,
+    name: &str,
+    id_name: &str,
+    default_id: Option<&str>,
+    keyring: Option<&RootKeyring>,
+) -> Result<Option<VaultKey>, AuthError> {
+    let Some(key) = purpose_key(env, name, keyring)? else {
+        return Ok(None);
+    };
+    let id = plain_var(env, id_name)
+        .or_else(|| default_id.map(str::to_owned))
+        .ok_or_else(|| refused(id_name, &format!("is required with {name}")))?;
+    // The material is 32 bytes by now, so a refusal is about the identifier.
+    VaultKey::new(id, key)
+        .map(Some)
+        .map_err(|error| naming(id_name, &error))
+}
+
+/// Logs which per-purpose variables still win over the active root key.
+pub fn log_overrides(
+    env: &dyn EnvSource,
+    keyring: Option<&RootKeyring>,
+    variables: &[(&str, Purpose)],
+) {
+    if keyring.is_none_or(|keyring| keyring.active().is_none()) {
+        return;
+    }
+    let set: Vec<String> = variables
+        .iter()
+        .filter(|(name, _)| {
+            plain_var(env, name).is_some() || plain_var(env, &format!("{name}_FILE")).is_some()
+        })
+        .map(|(name, purpose)| format!("{name} ({})", purpose.label()))
+        .collect();
+    if !set.is_empty() {
+        tracing::info!("keyring legacy overrides: {}", set.join(", "));
+    }
+}
+
 /// Generates 32 random bytes from the operating system CSPRNG.
 ///
 /// Use it for tests and throwaway development databases only: data sealed with
@@ -89,7 +247,7 @@ pub fn ephemeral_vault_key() -> Result<VaultKey, AuthError> {
 
 /// Reads `name`, or the file named by `name_FILE`.
 fn required_env(name: &str) -> Result<String, AuthError> {
-    crate::env::secret_var(&crate::env::ProcessEnv, name)?
+    secret_var(&crate::env::ProcessEnv, name)?
         .map(|value| value.as_str().to_owned())
         .ok_or_else(|| {
             AuthError::new(
@@ -98,6 +256,28 @@ fn required_env(name: &str) -> Result<String, AuthError> {
                 false,
             )
         })
+}
+
+fn misconfigured(message: &'static str) -> AuthError {
+    AuthError::new(ErrorCode::Misconfigured, message, false)
+}
+
+/// `<name> <what>`: names the variable at fault, never its value.
+fn refused(name: &str, what: &str) -> AuthError {
+    AuthError::with_message(ErrorCode::Misconfigured, format!("{name} {what}"), false)
+}
+
+/// The fixed message of `error` after the variable it is about.
+fn naming(name: &str, error: &AuthError) -> AuthError {
+    AuthError::with_message(
+        error.code(),
+        format!("{name}: {}", error.message()),
+        error.retryable(),
+    )
+}
+
+fn decode(name: &str, encoded: &str) -> Result<SecretBytes, AuthError> {
+    secret_from_base64(encoded).map_err(|_| refused(name, "must be base64 of 32 random bytes"))
 }
 
 fn invalid_key() -> AuthError {

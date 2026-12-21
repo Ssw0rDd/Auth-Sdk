@@ -602,9 +602,17 @@ describe('the variables env.ts reads match docs/config/env.schema.json', () => {
     }
   })
 
+  // Not read here yet. Refused rather than skipped: a host that set one would
+  // believe its keys come from the root.
+  const rootKey = ['SDK_AUTH_KEYRING', 'SDK_AUTH_ROOT_KEY_B64', 'SDK_AUTH_ROOT_KEY_GENERATION', 'SDK_AUTH_ROOT_KEY_STATE']
+
+  it('refuses the root key variables', async () => {
+    for (const name of rootKey) expect((await reason({ ...base, [name]: '1' })).variable, name).toBe(name)
+  })
+
   it('leaves out only the variables of the standalone server', () => {
     const left = schema.variables
-      .filter((variable) => variable.consumer !== 'test' && !(variable.name in ENV_VARIABLES))
+      .filter((variable) => variable.consumer !== 'test' && !(variable.name in ENV_VARIABLES) && !rootKey.includes(variable.name))
       .map((variable) => variable.name)
       .sort()
     expect(left).toEqual([...SERVER_ONLY_VARIABLES].sort())
