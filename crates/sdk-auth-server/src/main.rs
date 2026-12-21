@@ -15,8 +15,10 @@ usage: sdk-auth-server <command>
 commands:
   serve               run the server (configuration from the environment)
   migrate             apply the store's schema migrations and exit
-  keygen --out <dir>  write fresh keys to <dir>, one file per variable;
-                      prints the *_FILE lines, never a key
+  keygen --out <dir> [--root]
+                      write fresh keys to <dir>, one file per variable;
+                      prints the *_FILE lines, never a key. --root writes
+                      one root key in place of the per-purpose keys
   health              exit 0 when the local server answers GET /readyz with 200
   --version           print the version
 
@@ -25,7 +27,7 @@ Variables: docs/config/env.schema.json";
 enum Command {
     Serve,
     Migrate,
-    Keygen(PathBuf),
+    Keygen { dir: PathBuf, root: bool },
     Health,
     Version,
     Help,
@@ -40,8 +42,18 @@ fn parse(args: &[String]) -> Option<Command> {
         [command] if command == "--help" || command == "-h" || command == "help" => {
             Some(Command::Help)
         }
-        [command, flag, dir] if command == "keygen" && flag == "--out" && !dir.is_empty() => {
-            Some(Command::Keygen(PathBuf::from(dir)))
+        [command, flag, dir, rest @ ..]
+            if command == "keygen" && flag == "--out" && !dir.is_empty() =>
+        {
+            let root = match rest {
+                [] => false,
+                [flag] if flag == "--root" => true,
+                _ => return None,
+            };
+            Some(Command::Keygen {
+                dir: PathBuf::from(dir),
+                root,
+            })
         }
         _ => None,
     }
@@ -94,10 +106,18 @@ async fn run(command: Command) -> Result<(), AuthError> {
                 _ => Err(AuthError::dependency_unavailable()),
             }
         }
-        Command::Keygen(dir) => {
+        Command::Keygen { dir, root } => {
             println!("# sdk-auth-server keygen: key files, never the keys themselves.");
-            for line in keygen::generate(&dir)? {
+            let keys = if root {
+                keygen::GENERATED_ROOT
+            } else {
+                keygen::GENERATED
+            };
+            for line in keygen::generate(&dir, keys)? {
                 println!("{line}");
+            }
+            if root {
+                println!("SDK_AUTH_ROOT_KEY_GENERATION=1");
             }
             println!(
                 "# A new realm id (not a secret); keep it for the life of the deployment:\nSDK_AUTH_REALM_ID={}",
@@ -157,7 +177,11 @@ mod tests {
         assert!(matches!(parse(&args("health")), Some(Command::Health)));
         assert!(matches!(
             parse(&args("keygen --out keys")),
-            Some(Command::Keygen(dir)) if dir.as_os_str() == "keys"
+            Some(Command::Keygen { dir, root: false }) if dir.as_os_str() == "keys"
+        ));
+        assert!(matches!(
+            parse(&args("keygen --out keys --root")),
+            Some(Command::Keygen { dir, root: true }) if dir.as_os_str() == "keys"
         ));
         for bad in [
             "",
@@ -165,6 +189,9 @@ mod tests {
             "keygen",
             "keygen keys",
             "keygen --out",
+            "keygen --out keys --legacy",
+            "keygen --out keys --root now",
+            "keygen --root --out keys",
             "Serve",
         ] {
             assert!(parse(&args(bad)).is_none(), "{bad:?}");

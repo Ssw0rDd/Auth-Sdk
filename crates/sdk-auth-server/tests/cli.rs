@@ -154,6 +154,53 @@ fn keygen_prints_file_lines_never_keys_and_never_overwrites() -> Result<(), Auth
     outcome
 }
 
+fn keygen_root_into(dir: &Path) -> Result<(), AuthError> {
+    let output = run(&["keygen", "--out", &dir.to_string_lossy(), "--root"], &[])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .map_err(|_| broken("read dir"))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        ["SDK_AUTH_DELIVERY_WEBHOOK_SECRET", "SDK_AUTH_ROOT_KEY_B64"]
+    );
+    for file in files {
+        let key = std::fs::read_to_string(dir.join(file)).map_err(|_| broken("read key"))?;
+        assert!(!text.contains(key.trim()));
+    }
+    // The printed lines are the whole key configuration of a server.
+    let mut env: std::collections::HashMap<String, String> = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    assert_eq!(env.len(), 3, "{text}");
+    env.insert(
+        "SDK_AUTH_PUBLIC_ORIGIN".to_owned(),
+        "https://app.example".to_owned(),
+    );
+    let config = ServerConfig::from_env(&env)?;
+    assert!(config.network.is_some());
+    assert!(
+        config
+            .keyring
+            .is_some_and(|keyring| keyring.active().is_some())
+    );
+    Ok(())
+}
+
+#[test]
+fn keygen_root_prints_a_configuration_that_starts() -> Result<(), AuthError> {
+    let dir = scratch("keygen-root");
+    let outcome = keygen_root_into(&dir);
+    remove(&dir);
+    outcome
+}
+
 fn migrate_sqlite_into(dir: &Path) -> Result<(), AuthError> {
     std::fs::create_dir_all(dir).map_err(|_| broken("mkdir"))?;
     let database = dir.join("auth.db");

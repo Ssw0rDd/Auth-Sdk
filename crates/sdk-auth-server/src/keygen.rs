@@ -1,4 +1,5 @@
 //! `sdk-auth-server keygen --out <dir>`: fresh keys, one file per variable.
+//! With `--root`, one root key in place of the per-purpose ones.
 //!
 //! Each key goes to `<dir>/<VARIABLE>`, read back through `<VARIABLE>_FILE`.
 //! Keys that only work next to another setting (the Redis privacy key needs
@@ -29,9 +30,25 @@ pub enum KeyKind {
     WebhookSecret,
 }
 
-/// Every key `keygen` writes: the catalog's `random-32` variables plus the
-/// delivery webhook secret, with what each one needs besides itself.
-pub const GENERATED: &[(&str, KeyKind, Option<&str>)] = &[
+/// A variable `keygen` writes a file for, what the file holds, and what the
+/// variable needs besides itself.
+pub type GeneratedKey = (&'static str, KeyKind, Option<&'static str>);
+
+const WEBHOOK_SECRET: GeneratedKey = (
+    "SDK_AUTH_DELIVERY_WEBHOOK_SECRET",
+    KeyKind::WebhookSecret,
+    Some("with SDK_AUTH_DELIVERY_WEBHOOK_URL"),
+);
+
+/// What `keygen --root` writes. With [`GENERATED`], every `random-32`
+/// variable of the catalog plus the delivery webhook secret.
+pub const GENERATED_ROOT: &[GeneratedKey] = &[
+    ("SDK_AUTH_ROOT_KEY_B64", KeyKind::Random32, None),
+    WEBHOOK_SECRET,
+];
+
+/// What `keygen` writes without `--root`: one key per purpose.
+pub const GENERATED: &[GeneratedKey] = &[
     ("SDK_AUTH_VAULT_KEY_B64", KeyKind::Random32, None),
     ("SDK_AUTH_BFF_KEY_B64", KeyKind::Random32, None),
     ("SDK_AUTH_BFF_INDEX_KEY_B64", KeyKind::Random32, None),
@@ -46,11 +63,7 @@ pub const GENERATED: &[(&str, KeyKind, Option<&str>)] = &[
         KeyKind::Random32,
         Some("with email one-time codes (an AuthKit built with feature email-otp)"),
     ),
-    (
-        "SDK_AUTH_DELIVERY_WEBHOOK_SECRET",
-        KeyKind::WebhookSecret,
-        Some("with SDK_AUTH_DELIVERY_WEBHOOK_URL"),
-    ),
+    WEBHOOK_SECRET,
 ];
 
 fn failure(message: &'static str) -> AuthError {
@@ -70,26 +83,26 @@ fn material(kind: KeyKind) -> Result<Zeroizing<String>, AuthError> {
     }
 }
 
-/// Writes every key of [`GENERATED`] into `dir` and returns the `_FILE`
-/// lines to put in the environment (paths only); conditional ones come
+/// Writes every key of `keys` ([`GENERATED`] or [`GENERATED_ROOT`]) into
+/// `dir` and returns the `_FILE` lines to put in the environment (paths only); conditional ones come
 /// commented out after a line saying what they need.
-pub fn generate(dir: &Path) -> Result<Vec<String>, AuthError> {
+pub fn generate(dir: &Path, keys: &[GeneratedKey]) -> Result<Vec<String>, AuthError> {
     create_private_dir(dir)?;
     // Absolute, so the printed paths work from any directory; unlike
     // `canonicalize`, without the Windows verbatim-path prefix.
     let dir =
         std::path::absolute(dir).map_err(|_| failure("the key directory cannot be resolved"))?;
     // Checked before writing anything, so a refusal leaves no partial set.
-    for (name, _, _) in GENERATED {
+    for (name, _, _) in keys {
         if fs::symlink_metadata(dir.join(name)).is_ok() {
             return Err(failure(
                 "a key file already exists in the directory; keygen never overwrites",
             ));
         }
     }
-    let mut written: Vec<PathBuf> = Vec::with_capacity(GENERATED.len());
-    let mut lines = Vec::with_capacity(GENERATED.len() * 2);
-    for (name, kind, needs) in GENERATED {
+    let mut written: Vec<PathBuf> = Vec::with_capacity(keys.len());
+    let mut lines = Vec::with_capacity(keys.len() * 2);
+    for (name, kind, needs) in keys {
         let path = dir.join(name);
         if let Err(error) = material(*kind).and_then(|key| write_new(&path, &key)) {
             for done in &written {
@@ -179,7 +192,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_printed_path_has_no_backslash_on_windows() -> Result<(), AuthError> {
-        let lines = generate(&scratch("slashes").join("keys"))?;
+        let lines = generate(&scratch("slashes").join("keys"), GENERATED)?;
         for line in lines.iter().filter(|line| line.contains("_FILE=")) {
             assert!(!line.contains('\\'), "{line}");
         }
@@ -189,7 +202,7 @@ mod tests {
     #[test]
     fn keys_are_written_once_and_read_back_through_file_variables() -> Result<(), AuthError> {
         let dir = scratch("roundtrip").join("keys");
-        let lines = generate(&dir)?;
+        let lines = generate(&dir, GENERATED)?;
         let mut env = HashMap::new();
         let mut values = BTreeSet::new();
         let mut active = 0;
@@ -243,7 +256,7 @@ mod tests {
 
         // A second run refuses and leaves the first set untouched.
         let before = fs::read(dir.join(GENERATED[0].0)).ok();
-        assert!(generate(&dir).is_err());
+        assert!(generate(&dir, GENERATED).is_err());
         assert_eq!(fs::read(dir.join(GENERATED[0].0)).ok(), before);
         let _ = fs::remove_dir_all(scratch("roundtrip"));
         Ok(())
@@ -255,7 +268,7 @@ mod tests {
         fs::create_dir_all(&dir).map_err(|_| AuthError::invalid_input())?;
         let last = GENERATED[GENERATED.len() - 1].0;
         fs::write(dir.join(last), "keep me").map_err(|_| AuthError::invalid_input())?;
-        assert!(generate(&dir).is_err());
+        assert!(generate(&dir, GENERATED).is_err());
         for (name, _, _) in &GENERATED[..GENERATED.len() - 1] {
             assert!(!dir.join(name).exists(), "{name} was written");
         }
@@ -271,7 +284,7 @@ mod tests {
     fn a_file_in_place_of_the_directory_is_refused() -> Result<(), AuthError> {
         let path = scratch("not-a-dir");
         fs::write(&path, "x").map_err(|_| AuthError::invalid_input())?;
-        assert!(generate(&path).is_err());
+        assert!(generate(&path, GENERATED).is_err());
         let _ = fs::remove_file(&path);
         Ok(())
     }
