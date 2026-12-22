@@ -54,8 +54,10 @@ line when they close a gap; each one below has upgrade steps in
   `attempts_before`: the cutoff of the attempt counters, now older than the one
   of the other rows.
 - Schema v15 (PostgreSQL and SQLite): run the migrations before deploying. It
-  adds one table, and 0.10 can still read and write the database. A custom
-  store implements the new `RootKeyStore`.
+  adds one table, and a 0.10 process can still read and write a PostgreSQL
+  database. The 0.10 migrator refuses it, so going back means skipping the
+  migration step; the 0.10 server and Rust kit do not open a migrated SQLite
+  file, so keep a copy. A custom store implements the new `RootKeyStore`.
 - Custom stores: `ChangePassword` carries `expected_revision`, the password
   revision that was proven, instead of `expected_password_hash`. A login that
   upgrades the stored hash, or `reseal`, no longer makes a password change fail.

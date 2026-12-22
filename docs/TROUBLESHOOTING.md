@@ -410,7 +410,11 @@ the text with LF line endings, and checksums recorded by CRLF builds stay
 accepted: upgrading both sides to 0.9 fixes it.
 
 **Fix.** Migrate and run every database with builds from the same platform
-and version. During development, start from a fresh database. Never edit
+and version. Going back one version on PostgreSQL, skip the migration step: an
+older server opens a newer database that still allows it, but an older migrator
+always refuses one (steps in the [migration guide](MIGRATION-0.11.md)). An
+older server or Rust kit does not open a newer SQLite file: restore the copy
+taken before the migration. During development, start from a fresh database. Never edit
 `sdk_migrations` by hand.
 
 ## Slow or stalled builds on Windows

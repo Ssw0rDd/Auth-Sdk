@@ -59,7 +59,10 @@ de navegador que não consegue abrir.
    | `SDK_AUTH_EMAIL_OTP_KEY_B64` | nada | os códigos pendentes deixam de valer |
 
 **Esquema v15.** Só acrescenta a tabela `crypto_key_checks`. Rode a migração antes
-de implantar. A 0.10 continua lendo e gravando no mesmo banco. Loja própria em
+de implantar. Um processo da 0.10 que já está no ar continua lendo e gravando no
+mesmo PostgreSQL, mas o **migrador** da 0.10 recusa o banco novo
+(`SCHEMA_INCOMPATIBLE`): veja [Para voltar atrás](#voltar-esquema-v15). Em
+SQLite, guarde uma cópia do arquivo antes de migrar. Loja própria em
 Rust: implemente `RootKeyStore` e, para selar senhas,
 `IdentityStore::password_hashes`. `ChangePassword::expected_password_hash` virou
 `expected_revision`: compare a revisão da senha, não o texto guardado.
@@ -72,10 +75,19 @@ em [CONFIGURATION](CONFIGURATION.md#sealed-passwords). Só ligue depois de decid
 ficar na 0.11, e em **todos** os processos que usam o banco: **uma versão anterior não lê uma senha selada**, e não há comando
 que tire o selo.
 
+<a id="voltar-esquema-v15"></a>
 **Para voltar atrás.**
 
+- **O esquema v15 fica.** Não rode o passo de migração da 0.10 num banco que a
+  0.11 já migrou:
+  - PostgreSQL com Compose: suba só o servidor, com
+    `docker compose up -d --no-deps sdk-auth`. No Kubernetes, não aplique o Job
+    de migração. Num host Node, tire `migrate: true`.
+  - SQLite: o servidor e o kit Rust da 0.10 sempre migram ao abrir, então não
+    abrem o arquivo novo. Volte com a cópia feita antes da migração; o que foi
+    gravado depois dela se perde. Um host Node sem `migrate: true` abre o arquivo.
 - Com `SDK_AUTH_PASSWORD_SEAL` já usado, não há volta para uma versão anterior.
-- Com a raiz em standby, é só remover as três variáveis.
+- Com a raiz em standby, remova também as três variáveis.
 - Depois de ativa, uma versão anterior não abre `root:N`. Antes de trocar a
   versão:
   1. volte para `SDK_AUTH_ROOT_KEY_STATE=standby` com as chaves antigas (com o
