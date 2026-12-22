@@ -284,6 +284,7 @@ fn request(realm: RealmId, email: &str, password: &str) -> LoginRequest {
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     }
 }
 

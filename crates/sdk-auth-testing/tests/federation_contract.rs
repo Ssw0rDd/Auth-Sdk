@@ -134,6 +134,7 @@ where
             device: DeviceContext::default(),
             remember_me: false,
             trusted_device_token: None,
+            device_token: None,
         })
         .await?
     {

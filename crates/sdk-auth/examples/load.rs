@@ -210,6 +210,7 @@ async fn login(
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     samples.login.push(started.elapsed());

@@ -98,6 +98,7 @@ async fn enrolled_admin(sdk: &SdkAuth, clock: Arc<ManualClock>) -> Result<AdminF
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     let authentication = match login {

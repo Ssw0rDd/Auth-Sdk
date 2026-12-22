@@ -102,6 +102,7 @@ async fn login(
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await
         .map_err(|error| error.code())?
@@ -269,6 +270,7 @@ pub async fn exercise_account_block(store: Arc<dyn AuthStore>) -> Result<(), Aut
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?
     else {
@@ -711,6 +713,7 @@ async fn login_on(
             remember_me: true,
             trusted_device_token: None,
             device,
+            device_token: None,
         })
         .await?
     {

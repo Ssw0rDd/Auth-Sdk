@@ -4,8 +4,8 @@ use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_crypto::{
-    EmailOtpCodeEngine, KeyedFingerprint, PasswordEngine, SecretVault, TokenDigest, TokenGenerator,
-    digest_token, digest_token_text,
+    DeviceTokenKey, EmailOtpCodeEngine, KeyedFingerprint, PasswordEngine, SecretVault, TokenDigest,
+    TokenGenerator, digest_token, digest_token_text,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_mfa::{
@@ -101,6 +101,7 @@ pub struct AuthService {
     email_otp_engine: Option<Arc<dyn EmailOtpCodeEngine>>,
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
     secret_vault: Arc<dyn SecretVault>,
+    device_tokens: Option<Arc<DeviceTokenKey>>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
     failure_floor: FailureFloor,
@@ -125,13 +126,15 @@ impl AuthService {
     ) -> Result<T, AuthError> {
         if let Err(error) = &result {
             let signal = match (error.code(), method) {
-                (ErrorCode::RateLimited, _) => Some(SecuritySignal::RateLimited {
-                    scope: if second_factor {
-                        RateLimitScope::SecondFactor
-                    } else {
-                        RateLimitScope::Account
-                    },
-                }),
+                (ErrorCode::RateLimited | ErrorCode::PasswordResetRequired, _) => {
+                    Some(SecuritySignal::RateLimited {
+                        scope: if second_factor {
+                            RateLimitScope::SecondFactor
+                        } else {
+                            RateLimitScope::Account
+                        },
+                    })
+                }
                 (ErrorCode::InvalidCredentials, Some(method)) => {
                     Some(SecuritySignal::LoginFailure {
                         method,
@@ -1094,12 +1097,20 @@ impl AuthService {
                 now,
             )
             .await?;
-        let subjects =
-            PasswordAttemptSubjects::new(email.normalized(), device.network_hash.as_deref());
+        let known_device = self
+            .device_tokens
+            .as_ref()
+            .zip(request.device_token.as_ref())
+            .and_then(|(key, token)| key.verify(request.realm_id, email.normalized(), token));
+        let subjects = PasswordAttemptSubjects::new(
+            email.normalized(),
+            device.network_hash.as_deref(),
+            known_device.as_deref(),
+        );
         let keys = subjects.keys(&self.config, vouched);
         let decision = self.record_keys(request.realm_id, &keys, now).await?;
-        if matches!(decision, AttemptDecision::BlockedUntil(_)) {
-            return Err(rate_limited());
+        if let AttemptDecision::BlockedUntil(until) = decision {
+            return Err(self.password_block(until, now));
         }
         let stored = self
             .store
@@ -1128,13 +1139,14 @@ impl AuthService {
         {
             return Err(AuthError::invalid_credentials());
         }
-        // A correct password is not a failure. The pair key is the owner's
-        // own budget, so it resets. The network and account keys only drop
-        // this attempt and keep counting failures someone else caused.
+        // A correct password is not a failure. The pair and device keys are
+        // the owner's own budget, so they reset, and it ends the streak. The
+        // network and account keys only drop this attempt and keep counting
+        // failures someone else caused.
         self.settle_keys(
             request.realm_id,
             subjects.shared_keys(&keys),
-            &[subjects.pair.as_str()],
+            &subjects.ended_by_a_right_password(&self.config),
             now,
         )
         .await?;
@@ -2573,7 +2585,8 @@ impl AuthService {
     }
 
     /// Lifts a block or cancels a scheduled deletion. Trusted administrative
-    /// code only; returns false when the account is not disabled.
+    /// code only; returns false when the account is not disabled. Either way
+    /// it starts the count of wrong passwords in a row again.
     #[tracing::instrument(name = "sdk_auth.enable_account", skip_all)]
     pub async fn enable_account(
         &self,
@@ -2581,14 +2594,21 @@ impl AuthService {
         user_id: UserId,
     ) -> Result<bool, AuthError> {
         let now = self.clock.now();
-        self.store
+        let enabled = self
+            .store
             .enable_account(EnableAccount {
                 realm_id,
                 user_id,
                 at: now,
                 event: event(realm_id, user_id, AuthEventKind::AccountEnabled, now),
             })
-            .await
+            .await?;
+        if self.config.max_consecutive_failures.is_some()
+            && let Some(stored) = self.store.find_user_by_id(realm_id, user_id).await?
+        {
+            self.end_password_streak(realm_id, &stored.user.email).await;
+        }
+        Ok(enabled)
     }
 
     /// Disables the account now and deletes it after
@@ -3150,6 +3170,8 @@ impl AuthService {
         if !changed {
             return Err(AuthError::invalid_credentials());
         }
+        self.end_password_streak(request.realm_id, &validated.user.email)
+            .await;
         Ok(())
     }
 
@@ -3194,12 +3216,15 @@ impl AuthService {
             .store
             .find_password_reset_owner(request.realm_id, digest, now)
             .await?;
-        if let Some(owner) = owner {
-            // A token whose account is gone has no email to check; the reset
-            // below decides on it.
-            if let Some(stored) = self.store.find_user_by_id(request.realm_id, owner).await? {
-                self.check_new_password(Some(stored.user.email.as_str()), &request.new_password)?;
-            }
+        // A token whose account is gone has no email to check; the reset
+        // below decides on it.
+        let email = match owner {
+            Some(owner) => self.store.find_user_by_id(request.realm_id, owner).await?,
+            None => None,
+        }
+        .map(|stored| stored.user.email);
+        if let Some(email) = &email {
+            self.check_new_password(Some(email.as_str()), &request.new_password)?;
         }
         // A source that could not answer, or a lookup refused as busy, checked
         // nothing, so the attempt is released, as for sign-up.
@@ -3236,7 +3261,11 @@ impl AuthService {
                 ),
             )
             .await?;
-        one_time_result(outcome)
+        one_time_result(outcome)?;
+        if let Some(email) = &email {
+            self.end_password_streak(request.realm_id, email).await;
+        }
+        Ok(())
     }
 
     /// Returns pending secret-free security and delivery events.
@@ -3891,6 +3920,59 @@ impl AuthService {
         Ok(())
     }
 
+    /// The refusal of a password sign-in blocked until `until`. Only the
+    /// ceiling blocks for longer than the other keys can. The day of slack
+    /// covers a block written by an instance whose clock runs ahead.
+    fn password_block(&self, until: DateTime<Utc>, now: DateTime<Utc>) -> AuthError {
+        let longest = [
+            self.config.login_attempts,
+            self.config.network_attempts,
+            self.config.account_attempts,
+            DEVICE_ATTEMPTS,
+        ]
+        .iter()
+        .map(|policy| policy.lockout)
+        .max()
+        .unwrap_or_default();
+        if self.config.max_consecutive_failures.is_some()
+            && until - now > longest + Duration::days(1)
+        {
+            AuthError::password_reset_required()
+        } else {
+            rate_limited()
+        }
+    }
+
+    /// Starts the count of wrong passwords in a row again, for a password
+    /// just replaced or an account just enabled. The change is committed: a
+    /// storage error here leaves the limit in place until the next reset.
+    async fn end_password_streak(&self, realm_id: RealmId, email: &EmailAddress) {
+        if self.config.max_consecutive_failures.is_none() {
+            return;
+        }
+        let subject = password_streak(email.normalized());
+        if let Err(error) = self.clear_attempts(realm_id, &subject).await {
+            tracing::warn!(code = ?error.code(), "the count of wrong passwords was not cleared");
+        }
+    }
+
+    /// A token for the browser where `user` just signed in, to come back as
+    /// [`LoginRequest::device_token`]. `None` without a `device_token_key`.
+    ///
+    /// It tells the owner's browsers from the ones that guess: it opens
+    /// nothing, is never stored, and is good for this address only. Keep it in
+    /// an `HttpOnly` cookie for about a year.
+    pub fn issue_device_token(
+        &self,
+        realm_id: RealmId,
+        user: &User,
+    ) -> Result<Option<SecretString>, AuthError> {
+        self.device_tokens
+            .as_ref()
+            .map(|key| key.issue(realm_id, user.email.normalized()))
+            .transpose()
+    }
+
     async fn clear_attempts(&self, realm_id: RealmId, subject: &str) -> Result<(), AuthError> {
         if let Some(store) = &self.rate_limit_store {
             store.clear_login_attempts(realm_id, subject).await
@@ -4163,6 +4245,7 @@ pub struct AuthServiceBuilder {
     token_generator: Option<Arc<dyn TokenGenerator>>,
     email_otp_engine: Option<Arc<dyn EmailOtpCodeEngine>>,
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
+    device_tokens: Option<Arc<DeviceTokenKey>>,
     secret_vault: Option<Arc<dyn SecretVault>>,
     clock: Option<Arc<dyn Clock>>,
     config: Option<AuthConfig>,
@@ -4242,6 +4325,14 @@ impl AuthServiceBuilder {
         self
     }
 
+    /// Supplies the key of [`AuthService::issue_device_token`], the same on
+    /// every instance. Required by [`AuthConfig::max_consecutive_failures`].
+    #[must_use]
+    pub fn device_token_key(mut self, key: Arc<DeviceTokenKey>) -> Self {
+        self.device_tokens = Some(key);
+        self
+    }
+
     /// Supplies keyed email-code generation and digesting.
     #[must_use]
     pub fn email_otp_engine(mut self, engine: Arc<dyn EmailOtpCodeEngine>) -> Self {
@@ -4301,6 +4392,13 @@ impl AuthServiceBuilder {
         {
             return Err(misconfigured());
         }
+        if config.max_consecutive_failures.is_some() && self.device_tokens.is_none() {
+            return Err(AuthError::new(
+                ErrorCode::Misconfigured,
+                "max_consecutive_failures needs a device token key: without device tokens a stranger could stop the owner's sign-in",
+                false,
+            ));
+        }
         Ok(AuthService {
             store: self.store.ok_or_else(misconfigured)?,
             rate_limit_store: self.rate_limit_store,
@@ -4310,6 +4408,7 @@ impl AuthServiceBuilder {
             email_otp_engine: self.email_otp_engine,
             email_otp_store: self.email_otp_store,
             secret_vault: self.secret_vault.ok_or_else(misconfigured)?,
+            device_tokens: self.device_tokens,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             failure_floor: FailureFloor::new(
                 config
@@ -4553,16 +4652,34 @@ fn email_otp_subject(scope: &str, value: &str) -> String {
 /// - `network`: one network across every account (credential stuffing).
 /// - `account`: one account across every network, progressive, so a
 ///   distributed attack slows down without a fixed lockout.
+/// - `streak`: wrong passwords in a row on one account, wherever they come
+///   from (`max_consecutive_failures`). Stops the password until a reset.
+/// - `device`: one browser with a device token. It stands in for `account`
+///   and `streak`, which strangers drive, so a stolen token guesses little.
 ///
 /// Emails cannot contain a newline, so `pair` is unambiguous.
 struct PasswordAttemptSubjects {
     pair: String,
     network: Option<String>,
     account: String,
+    streak: String,
+    device: Option<String>,
+}
+
+/// Wrong passwords of one browser that holds a device token.
+const DEVICE_ATTEMPTS: LoginAttemptPolicy = LoginAttemptPolicy {
+    max_failures: 10,
+    window: Duration::hours(1),
+    lockout: Duration::hours(1),
+    progressive: false,
+};
+
+fn password_streak(normalized_email: &str) -> String {
+    format!("pw:streak:{normalized_email}")
 }
 
 impl PasswordAttemptSubjects {
-    fn new(normalized_email: &str, network_hash: Option<&str>) -> Self {
+    fn new(normalized_email: &str, network_hash: Option<&str>, device: Option<&str>) -> Self {
         Self {
             pair: format!(
                 "pw:pair:{normalized_email}\n{}",
@@ -4570,12 +4687,14 @@ impl PasswordAttemptSubjects {
             ),
             network: network_hash.map(|network| format!("pw:net:{network}")),
             account: format!("pw:acct:{normalized_email}"),
+            streak: password_streak(normalized_email),
+            device: device.map(|device| format!("pw:device:{device}")),
         }
     }
 
     /// Keys in a fixed order: `pair` first, then the shared ones.
-    fn keys(&self, config: &AuthConfig, skip_account: bool) -> Vec<AttemptKey<'_>> {
-        let mut keys = Vec::with_capacity(3);
+    fn keys(&self, config: &AuthConfig, trusted: bool) -> Vec<AttemptKey<'_>> {
+        let mut keys = Vec::with_capacity(4);
         keys.push(AttemptKey {
             subject: &self.pair,
             policy: config.login_attempts,
@@ -4586,13 +4705,40 @@ impl PasswordAttemptSubjects {
                 policy: config.network_attempts,
             });
         }
-        if !skip_account {
+        if let Some(device) = &self.device {
+            keys.push(AttemptKey {
+                subject: device,
+                policy: DEVICE_ATTEMPTS,
+            });
+        } else if !trusted {
             keys.push(AttemptKey {
                 subject: &self.account,
                 policy: config.account_attempts,
             });
+            if let Some(limit) = config.max_consecutive_failures {
+                keys.push(AttemptKey {
+                    subject: &self.streak,
+                    policy: LoginAttemptPolicy {
+                        max_failures: limit,
+                        window: Duration::days(30),
+                        lockout: Duration::days(400),
+                        progressive: false,
+                    },
+                });
+            }
         }
         keys
+    }
+
+    /// The keys a right password starts again, `streak` also when this
+    /// browser was exempt from it.
+    fn ended_by_a_right_password(&self, config: &AuthConfig) -> Vec<&str> {
+        let mut ended = vec![self.pair.as_str()];
+        ended.extend(self.device.as_deref());
+        if config.max_consecutive_failures.is_some() {
+            ended.push(&self.streak);
+        }
+        ended
     }
 
     /// The keys other people can also drive: everything but `pair`.

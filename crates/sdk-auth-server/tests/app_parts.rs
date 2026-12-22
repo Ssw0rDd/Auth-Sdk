@@ -221,6 +221,7 @@ async fn the_client_network_comes_from_the_trusted_proxy_hop_only() -> TestResul
             remember_me: false,
             device: Default::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     let sdk_auth::LoginOutcome::Authenticated(authentication) = outcome else {

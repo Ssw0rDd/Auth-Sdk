@@ -1,10 +1,12 @@
 //! Cryptographic primitives with opinionated safe defaults.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod device;
 mod executor;
 mod keyring;
 #[cfg(feature = "tokio")]
 mod offload;
+pub use device::DeviceTokenKey;
 pub use executor::{BlockingExecutor, BlockingFuture, BlockingJob};
 pub use keyring::{Generation, KeyState, Purpose, RootKeyring};
 #[cfg(feature = "tokio")]

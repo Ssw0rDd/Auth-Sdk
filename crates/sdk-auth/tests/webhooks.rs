@@ -140,6 +140,7 @@ async fn kit_with_events_from(builder: AuthKitBuilder) -> Result<AuthKit, AuthEr
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     Ok(auth)

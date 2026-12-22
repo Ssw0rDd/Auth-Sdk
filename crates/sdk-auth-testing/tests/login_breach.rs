@@ -294,6 +294,7 @@ async fn login(
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?
     {
@@ -668,6 +669,7 @@ fn request(realm: RealmId, password: &str) -> LoginRequest {
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     }
 }
 

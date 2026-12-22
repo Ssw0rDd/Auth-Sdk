@@ -159,6 +159,7 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?
     else {

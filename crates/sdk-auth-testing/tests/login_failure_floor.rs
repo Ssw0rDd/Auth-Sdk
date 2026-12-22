@@ -88,6 +88,7 @@ async fn code(
         remember_me: false,
         device: DeviceContext::default(),
         trusted_device_token: None,
+        device_token: None,
     };
     service.login(request).await.err().map(|error| error.code())
 }

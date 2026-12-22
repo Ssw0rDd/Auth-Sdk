@@ -234,6 +234,7 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
         trusted_device_token: presented
             .as_ref()
             .map(|token| SecretString::new(token.as_str())),
+        device_token: None,
     };
     let challenge = match state.kit.authentication().login(request).await {
         Ok(LoginOutcome::Authenticated(authentication)) => {

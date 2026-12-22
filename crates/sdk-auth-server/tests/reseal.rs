@@ -52,6 +52,7 @@ async fn password(kit: &AuthKit, realm_id: RealmId) -> Result<LoginOutcome, Auth
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await
 }

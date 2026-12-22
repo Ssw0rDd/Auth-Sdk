@@ -243,6 +243,7 @@ async fn sign_in_as(kit: &AuthKit, realm: RealmId, email: &str) -> Result<(), Au
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     matches!(outcome, LoginOutcome::Authenticated(_))

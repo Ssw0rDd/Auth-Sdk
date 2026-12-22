@@ -80,6 +80,7 @@ fn login(realm_id: RealmId) -> LoginRequest {
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     }
 }
 

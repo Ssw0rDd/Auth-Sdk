@@ -155,6 +155,7 @@ async fn register_verify_login_as(
                 network_hash: Some("network:test".to_owned()),
                 user_agent: Some("contract-test".to_owned()),
             },
+            device_token: None,
         })
         .await?;
     authenticated(outcome)
@@ -416,6 +417,7 @@ pub async fn exercise_session_revocation_race(store: Arc<dyn AuthStore>) -> Resu
                     remember_me: false,
                     trusted_device_token: None,
                     device: DeviceContext::default(),
+                    device_token: None,
                 })
                 .await?,
         )?;
@@ -537,6 +539,7 @@ pub async fn exercise_password_change_retires_email_otp(
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -580,6 +583,7 @@ pub async fn exercise_password_change_retires_email_otp(
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await;
     assert_eq!(
@@ -685,6 +689,7 @@ pub async fn exercise_password_reset_races_email_otp(
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await;
     assert_eq!(
@@ -959,6 +964,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                     user_agent: Some("mfa-contract".to_owned()),
                 },
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1007,6 +1013,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: true,
                 device: DeviceContext::default(),
                 trusted_device_token: Some(SecretString::new(first_trusted_token.clone())),
+                device_token: None,
             })
             .await?,
     )?;
@@ -1042,6 +1049,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: Some(SecretString::new(first_trusted_token)),
+                device_token: None,
             })
             .await?,
     )?;
@@ -1067,6 +1075,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1091,6 +1100,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1128,6 +1138,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1174,6 +1185,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1257,6 +1269,7 @@ pub async fn exercise_vault_rewrap(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1397,6 +1410,7 @@ pub async fn exercise_mfa_management(store: Arc<dyn AuthStore>) -> Result<(), Au
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1422,6 +1436,7 @@ pub async fn exercise_mfa_management(store: Arc<dyn AuthStore>) -> Result<(), Au
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1520,6 +1535,7 @@ pub async fn exercise_reset_closes_pending_mfa(
         remember_me: false,
         trusted_device_token,
         device: DeviceContext::default(),
+        device_token: None,
     };
     let pending = second_factor(service.login(login(old, None)).await?)?;
     let pending_digest = sdk_auth_crypto::digest_token(&pending.token);
@@ -1780,6 +1796,7 @@ pub async fn exercise_password_rejected_order(store: Arc<dyn AuthStore>) -> Resu
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             })
             .await?,
     )?;
@@ -1941,6 +1958,7 @@ fn user_login(realm: RealmId, password: &str) -> LoginRequest {
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     }
 }
 
@@ -2237,6 +2255,7 @@ async fn exercise_password_change(store: Arc<dyn AuthStore>) -> Result<(), AuthE
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     };
     assert!(service.login(login(old)).await.is_err());
     let changed = authenticated(service.login(login(new)).await?)?;
@@ -2299,6 +2318,7 @@ async fn exercise_password_change_with_mfa(store: Arc<dyn AuthStore>) -> Result<
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             })
             .await?,
     )?;
@@ -2347,6 +2367,7 @@ async fn exercise_password_change_with_mfa(store: Arc<dyn AuthStore>) -> Result<
                 .trusted_device_grant
                 .map(|d| SecretString::new(d.token.expose_secret())),
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     let challenge = second_factor(outcome)?;
@@ -2755,6 +2776,7 @@ where
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             })
             .await?,
     )?;
@@ -2785,6 +2807,7 @@ fn password_login(realm_id: RealmId, trusted_device_token: Option<&str>) -> Logi
         remember_me: false,
         trusted_device_token: trusted_device_token.map(SecretString::new),
         device: DeviceContext::default(),
+        device_token: None,
     }
 }
 
@@ -3084,6 +3107,7 @@ async fn password_reset_revokes_sessions_and_is_single_use() -> Result<(), AuthE
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     let login = authenticated(login)?;
@@ -3127,6 +3151,7 @@ async fn legacy_import_preserves_uuid_but_requires_verification_and_password_res
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await;
     assert_eq!(
@@ -3158,6 +3183,7 @@ async fn legacy_import_preserves_uuid_but_requires_verification_and_password_res
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -3267,6 +3293,7 @@ async fn login_rate_limit_blocks_repeated_unknown_credentials() -> Result<(), Au
                         network_hash: Some("network:limited".to_owned()),
                         user_agent: None,
                     },
+                    device_token: None,
                 })
                 .await,
         );
@@ -3322,6 +3349,7 @@ async fn exercise_successful_logins_keep_network_budget(
                     network_hash: Some("network:success".to_owned()),
                     user_agent: None,
                 },
+                device_token: None,
             })
             .await?;
         assert!(matches!(outcome, LoginOutcome::Authenticated(_)));
@@ -3349,6 +3377,7 @@ async fn email_verification_lifecycle_is_single_use_and_non_enumerating() -> Res
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await;
     assert_eq!(
@@ -3409,6 +3438,7 @@ async fn session_management_revokes_only_owned_sessions() -> Result<(), AuthErro
             remember_me: true,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     let second = authenticated(second)?;
@@ -3611,6 +3641,7 @@ async fn wrong_and_unknown_accounts_share_public_error() -> Result<(), AuthError
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await;
     let unknown = service
@@ -3621,6 +3652,7 @@ async fn wrong_and_unknown_accounts_share_public_error() -> Result<(), AuthError
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await;
     assert_eq!(

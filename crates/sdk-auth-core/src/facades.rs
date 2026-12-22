@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use sdk_auth_error::AuthError;
 use sdk_auth_types::{
     AuditRecord, AuthEvent, EventId, OutboxClaimId, RealmId, SecretString, Session, SessionId,
-    TrustedDevice, UserId,
+    TrustedDevice, User, UserId,
 };
 
 use crate::{
@@ -168,6 +168,16 @@ impl AuthenticationService {
         request: CompleteEmailOtpRequest,
     ) -> Result<Authentication, AuthError> {
         self.service.complete_email_otp(request).await
+    }
+
+    /// A token for the browser where `user` just signed in; see
+    /// [`AuthService::issue_device_token`].
+    pub fn issue_device_token(
+        &self,
+        realm_id: RealmId,
+        user: &User,
+    ) -> Result<Option<SecretString>, AuthError> {
+        self.service.issue_device_token(realm_id, user)
     }
 
     /// Verifies a primary credential and returns authentication or an MFA challenge.
@@ -407,7 +417,8 @@ impl IdentityService {
         self.service.disable_account(realm_id, user_id).await
     }
 
-    /// Lifts a block or cancels a deletion. Trusted administrative code only.
+    /// Lifts a block or cancels a deletion, and starts the count of wrong
+    /// passwords in a row again. Trusted administrative code only.
     pub async fn enable(&self, realm_id: RealmId, user_id: UserId) -> Result<bool, AuthError> {
         self.service.enable_account(realm_id, user_id).await
     }

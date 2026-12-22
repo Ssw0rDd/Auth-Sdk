@@ -196,6 +196,7 @@ async fn password_session(
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     let LoginOutcome::Authenticated(authentication) = outcome else {
@@ -254,6 +255,7 @@ async fn enrolled(
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     let LoginOutcome::Authenticated(authentication) = outcome else {

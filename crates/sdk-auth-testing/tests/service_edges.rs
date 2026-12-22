@@ -62,6 +62,7 @@ fn login_request(realm_id: RealmId, email: &str) -> LoginRequest {
         remember_me: false,
         device: DeviceContext::default(),
         trusted_device_token: None,
+        device_token: None,
     }
 }
 

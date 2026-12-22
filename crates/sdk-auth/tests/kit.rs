@@ -38,6 +38,7 @@ async fn login(auth: &AuthKit, realm: RealmId, email: &str) -> Result<Authentica
             remember_me: false,
             device: device(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?
     {
@@ -443,6 +444,7 @@ mod hashing_queue {
                 remember_me: false,
                 device: device(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await
     }

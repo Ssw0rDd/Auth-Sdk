@@ -589,6 +589,7 @@ where
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         }
     }
 
@@ -729,6 +730,7 @@ async fn an_outdated_hash_is_not_upgraded_without_the_rehash_port() -> Result<()
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await;
 
@@ -960,6 +962,7 @@ async fn a_breached_password_needs_the_account_status_port() -> Result<(), AuthE
         remember_me: false,
         device: DeviceContext::default(),
         trusted_device_token: None,
+        device_token: None,
     };
     assert!(matches!(
         partial.login(login()).await?,
@@ -1040,6 +1043,7 @@ async fn a_failed_revocation_is_tried_again_in_the_worker_and_never_by_a_refused
         remember_me: false,
         device: DeviceContext::default(),
         trusted_device_token: None,
+        device_token: None,
     };
     let sign_in = |realm_id: RealmId| {
         let partial = &partial;

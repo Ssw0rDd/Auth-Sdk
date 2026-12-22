@@ -20,6 +20,9 @@ pub enum ErrorCode {
     /// The password was right, but it is known to be breached: the account
     /// gets no session until the password is replaced (by reset).
     PasswordChangeRequired,
+    /// Password sign-in for the account stopped after too many wrong
+    /// passwords in a row; only a reset opens it again.
+    PasswordResetRequired,
     /// The account is disabled by an administrator or pending deletion.
     AccountDisabled,
     /// A supplied MFA proof is invalid without exposing factor state.
@@ -74,6 +77,7 @@ impl ErrorCode {
             Self::InvalidCredentials => "INVALID_CREDENTIALS",
             Self::AccountUnverified => "ACCOUNT_UNVERIFIED",
             Self::PasswordChangeRequired => "PASSWORD_CHANGE_REQUIRED",
+            Self::PasswordResetRequired => "PASSWORD_RESET_REQUIRED",
             Self::AccountDisabled => "ACCOUNT_DISABLED",
             Self::SecondFactorInvalid => "SECOND_FACTOR_INVALID",
             Self::MfaNotEnrolled => "MFA_NOT_ENROLLED",
@@ -116,7 +120,10 @@ impl ErrorCode {
             | Self::TokenReused
             | Self::AuthenticatorCompromised
             | Self::SessionRevoked => 401,
-            Self::AccountUnverified | Self::PasswordChangeRequired | Self::PermissionDenied => 403,
+            Self::AccountUnverified
+            | Self::PasswordChangeRequired
+            | Self::PasswordResetRequired
+            | Self::PermissionDenied => 403,
             Self::MfaNotEnrolled | Self::Conflict | Self::OutboxClaimInvalid => 409,
             Self::RateLimited => 429,
             Self::RealmNotInitialized
@@ -319,6 +326,19 @@ impl AuthError {
         )
     }
 
+    /// Creates the refusal of any password for an address with too many wrong
+    /// ones in a row, with `PASSWORD_RESET_REQUIRED` (HTTP `403`). The
+    /// password is not checked, and an address without an account gets the
+    /// same answer.
+    #[must_use]
+    pub const fn password_reset_required() -> Self {
+        Self::new(
+            ErrorCode::PasswordResetRequired,
+            "too many wrong passwords; reset the password to sign in with it",
+            false,
+        )
+    }
+
     /// Creates the refusal, in `strict` mode, of a request that needed a
     /// breach lookup while the process already ran as many as it allows:
     /// `POOL_EXHAUSTED`, retryable, answered as busy like a full hashing
@@ -445,6 +465,10 @@ mod tests {
         assert_eq!(AuthError::hashing_busy().code(), ErrorCode::PoolExhausted);
         assert!(AuthError::hashing_busy().retryable());
         assert_eq!(ErrorCode::Internal.http_status(), 500);
+        let reset = AuthError::password_reset_required();
+        assert_eq!(reset.code().as_str(), "PASSWORD_RESET_REQUIRED");
+        assert_eq!(reset.code().http_status(), 403);
+        assert!(!reset.retryable());
         let change = AuthError::password_change_required();
         assert_eq!(change.code().as_str(), "PASSWORD_CHANGE_REQUIRED");
         assert_eq!(change.code().http_status(), 403);
@@ -482,6 +506,8 @@ mod tests {
             ErrorCode::InvalidCredentials,
             ErrorCode::AccountUnverified,
             ErrorCode::AccountDisabled,
+            ErrorCode::PasswordChangeRequired,
+            ErrorCode::PasswordResetRequired,
             ErrorCode::SecondFactorInvalid,
             ErrorCode::MfaNotEnrolled,
             ErrorCode::Conflict,

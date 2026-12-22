@@ -78,6 +78,7 @@ async fn login(service: &AuthService, realm_id: RealmId) -> Result<Authenticatio
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?
     {
@@ -619,6 +620,7 @@ pub async fn exercise_purge_expired(store: Arc<dyn AuthStore>) -> Result<(), Aut
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await;
     assert!(wrong.is_err());

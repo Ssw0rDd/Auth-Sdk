@@ -53,6 +53,7 @@ async fn main() -> Result<(), AuthError> {
                 ..DeviceContext::default()
             },
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     let LoginOutcome::Authenticated(session) = outcome else {

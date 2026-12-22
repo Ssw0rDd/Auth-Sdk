@@ -229,6 +229,7 @@ pub async fn replay(store: Arc<dyn AuthStore>, steps: &[Step]) -> Result<Vec<Str
                             network_hash: Some("model-network".to_owned()),
                             user_agent: None,
                         },
+                        device_token: None,
                     })
                     .await;
                 match result {

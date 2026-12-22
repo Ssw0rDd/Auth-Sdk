@@ -1877,6 +1877,7 @@ impl NodeAuthService {
                 remember_me,
                 device: device.map_or_else(DeviceContext::default, node_device),
                 trusted_device_token: trusted_device_token.map(SecretString::new),
+                device_token: None,
             })
             .await
             .map_err(node_error)?;
@@ -1908,6 +1909,7 @@ impl NodeAuthService {
                     remember_me,
                     device: device.map_or_else(DeviceContext::default, node_device),
                     trusted_device_token: None,
+                    device_token: None,
                 },
                 AuthFlowId::parse(&flow_id).map_err(node_error)?,
                 u64::from(expected_revision),
@@ -1939,6 +1941,7 @@ impl NodeAuthService {
                         .device
                         .map_or_else(DeviceContext::default, node_device),
                     trusted_device_token: None,
+                    device_token: None,
                 },
                 AuthFlowId::parse(&request.flow_id).map_err(node_error)?,
                 u64::from(request.expected_revision),

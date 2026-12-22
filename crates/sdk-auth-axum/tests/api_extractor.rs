@@ -157,6 +157,7 @@ async fn signed_in(api: &Api, email: &str) -> TestResult<SecretString> {
             remember_me: false,
             device: Default::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     match outcome {

@@ -96,6 +96,7 @@ impl Fixture {
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?;
         let LoginOutcome::Authenticated(session) = outcome else {
@@ -403,6 +404,7 @@ async fn linking_needs_a_verified_account() -> Result<(), AuthError> {
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     let LoginOutcome::Authenticated(session) = outcome else {
@@ -440,6 +442,7 @@ async fn a_federated_only_account_has_no_password_to_guess() -> Result<(), AuthE
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await;
         assert_eq!(

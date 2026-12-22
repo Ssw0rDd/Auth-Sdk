@@ -220,6 +220,7 @@ where
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             },
             service_flow.id(),
             0,
@@ -256,6 +257,7 @@ where
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     };
     let first = auth
         .login_in_flow_idempotent(
@@ -403,6 +405,7 @@ where
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             },
             rejected_flow.id(),
             0,
@@ -496,6 +499,7 @@ where
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     };
     let first_mfa = auth
         .login_in_flow_idempotent(
@@ -602,6 +606,7 @@ where
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             },
             unavailable_flow.id(),
             0,
@@ -629,6 +634,7 @@ where
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?,
         LoginOutcome::SecondFactorRequired(_)
@@ -705,6 +711,7 @@ where
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             },
             recovery_flow.id(),
             0,
@@ -1403,6 +1410,7 @@ where
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             },
             plain_flow.id(),
             0,
@@ -1425,6 +1433,7 @@ where
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     };
     let first_conditional = auth
         .login_in_flow_idempotent(

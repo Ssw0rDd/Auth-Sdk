@@ -27,8 +27,8 @@ pub use breach::{
     RevokePause,
 };
 pub use config::{
-    AuthConfig, EmailOtpMode, LOGIN_FAILURE_FLOOR_MS, LoginAttemptPolicy, SessionOverrides,
-    SessionPreset, SessionTimes,
+    AuthConfig, CONSECUTIVE_FAILURES, EmailOtpMode, LOGIN_FAILURE_FLOOR_MS, LoginAttemptPolicy,
+    SessionOverrides, SessionPreset, SessionTimes,
 };
 pub use export::{
     AccountDataExport, EXPORT_AUDIT_LIMIT, ExportedAccount, ExportedAuditRecord, ExportedDevice,
