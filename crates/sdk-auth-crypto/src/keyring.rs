@@ -510,6 +510,14 @@ impl RootKeyring {
         Ok(Some(kcv))
     }
 
+    /// The root key of `generation`, for the Node binding: its host derives
+    /// the purposes only it uses. Everything else takes a subkey.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn expose_root(&self, generation: Generation) -> Option<&[u8]> {
+        self.root(generation).map(|root| &root.material[..])
+    }
+
     /// Whether this keyring holds the published test roots.
     #[doc(hidden)]
     #[must_use]

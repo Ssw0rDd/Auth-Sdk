@@ -30,7 +30,7 @@ napi.workspace = true
 napi-derive.workspace = true
 sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.9.0" }
 sdk-auth-core = { path = "../sdk-auth-core", version = "=0.9.0" }
-sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.9.0", features = ["tokio"] }
+sdk-auth-crypto = { path = "../sdk-auth-crypto", version = "=0.9.0", features = ["keyring-file", "tokio"] }
 sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
 sdk-auth-postgres = { path = "../sdk-auth-postgres", version = "=0.9.0" }
 sdk-auth-redis = { path = "../sdk-auth-redis", version = "=0.9.0" }

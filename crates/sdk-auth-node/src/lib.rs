@@ -34,7 +34,8 @@ use sdk_auth_core::{
     VerifiedFederatedClaims,
 };
 use sdk_auth_crypto::{
-    Argon2PasswordEngine, Blake3EmailOtpEngine, OsTokenGenerator, VaultKey, XChaCha20Vault,
+    Argon2PasswordEngine, Blake3EmailOtpEngine, Generation, OsTokenGenerator, Purpose, RootKeyring,
+    VaultKey, XChaCha20Vault,
 };
 use sdk_auth_error::AuthError;
 use sdk_auth_postgres::{PostgresAuthStore, PostgresConfig, PostgresMigrator};
@@ -60,12 +61,214 @@ pub struct NodeVaultKey {
     pub material: Uint8Array,
 }
 
+/// One generation of the root key, from which every other key is derived.
+#[napi(object)]
+pub struct NodeRootKey {
+    /// 1 to 32767, unique.
+    pub generation: u32,
+    /// Exactly 32 random bytes.
+    pub material: Uint8Array,
+}
+
+/// One root key of a parsed keyring document.
+#[napi(object)]
+pub struct NodeKeyringKey {
+    /// 1 to 32767.
+    pub generation: u32,
+    /// `active`, `standby` or `retired`.
+    pub state: String,
+    /// The 32 bytes of the root key. Fill it with zeros after use.
+    pub material: Uint8Array,
+}
+
+/// A parsed keyring document.
+#[napi(object)]
+pub struct NodeKeyring {
+    /// Generation that seals; 0 when the per-purpose keys stay active.
+    pub active: u32,
+    /// Generation that derives the keys which find data by value; 0 when
+    /// the per-purpose keys stay active.
+    pub lookup: u32,
+    /// In ascending order of generation.
+    pub keys: Vec<NodeKeyringKey>,
+}
+
+/// Reads a keyring document in format 1 (`SDK_AUTH_KEYRING`). A refusal
+/// carries a fixed message that quotes nothing from the document.
+#[napi]
+pub fn parse_keyring(document: String) -> Result<NodeKeyring> {
+    let document = SecretString::new(document);
+    let keyring = RootKeyring::from_json(document.expose_secret()).map_err(node_error)?;
+    let number = |generation: Option<Generation>| generation.map_or(0, |n| u32::from(n.get()));
+    Ok(NodeKeyring {
+        active: number(keyring.active()),
+        lookup: number(keyring.lookup()),
+        keys: keyring
+            .generations()
+            .map(|(generation, state)| NodeKeyringKey {
+                generation: u32::from(generation.get()),
+                state: state.as_str().to_owned(),
+                material: Uint8Array::from(
+                    keyring.expose_root(generation).unwrap_or_default().to_vec(),
+                ),
+            })
+            .collect(),
+    })
+}
+
 // Never carry a JavaScript-backed Uint8Array into an async PostgreSQL task.
 // Its N-API reference keeps the JS object alive, but does not make its bytes
 // independently owned by Rust.
-struct OwnedNodeVaultKey {
-    key_id: String,
-    material: SecretBytes,
+fn own(material: &Uint8Array) -> SecretBytes {
+    SecretBytes::new(material.to_vec())
+}
+
+/// The keys of a service, copied off JavaScript memory and checked before
+/// anything connects.
+struct NodeKeys {
+    vault: XChaCha20Vault,
+    keyring: Option<RootKeyring>,
+}
+
+/// The key options every constructor takes.
+struct NodeKeyOptions {
+    active_key_id: Option<String>,
+    vault_keys: Option<Vec<NodeVaultKey>>,
+    root_keys: Option<Vec<NodeRootKey>>,
+    active_generation: Option<u32>,
+    lookup_generation: Option<u32>,
+}
+
+impl NodeKeys {
+    /// An active root seals and every vault key only opens. Without one,
+    /// `activeKeyId` names the vault key that seals and the roots only open.
+    fn new(options: NodeKeyOptions) -> Result<Self> {
+        let keyring = root_keyring(
+            options.root_keys,
+            options.active_generation,
+            options.lookup_generation,
+        )?;
+        let (root_id, mut keys) = match &keyring {
+            Some(keyring) => keyring.vault_keys(Purpose::Vault).map_err(node_error)?,
+            None => (None, Vec::new()),
+        };
+        let active_id = match (root_id, options.active_key_id) {
+            (Some(_), Some(_)) => {
+                return Err(misconfigured(
+                    "activeKeyId must be absent while a root key is active",
+                ));
+            }
+            (Some(id), None) => id,
+            (None, Some(id)) if options.vault_keys.is_some() => id,
+            (None, _) => {
+                return Err(misconfigured(
+                    "activeKeyId and vaultKeys are required unless a root key is active",
+                ));
+            }
+        };
+        for key in options.vault_keys.unwrap_or_default() {
+            let material = own(&key.material);
+            distinct(keyring.as_ref(), &material, "vaultKeys")?;
+            keys.push(VaultKey::new(key.key_id, material).map_err(node_error)?);
+        }
+        Ok(Self {
+            vault: XChaCha20Vault::new(active_id, keys).map_err(node_error)?,
+            keyring,
+        })
+    }
+
+    /// The key given for one purpose, or the one derived from the active root.
+    fn purpose(
+        &self,
+        given: Option<&Uint8Array>,
+        purpose: Purpose,
+        option: &str,
+    ) -> Result<SecretBytes> {
+        if let Some(given) = given {
+            let given = own(given);
+            distinct(self.keyring.as_ref(), &given, option)?;
+            return Ok(given);
+        }
+        self.keyring
+            .as_ref()
+            .map(|keyring| keyring.active_subkey(purpose))
+            .transpose()
+            .map_err(node_error)?
+            .flatten()
+            .ok_or_else(|| {
+                misconfigured(&format!("{option} is required unless a root key is active"))
+            })
+    }
+}
+
+impl NodeKeys {
+    fn email_pepper(&self, given: Option<&Uint8Array>) -> Result<SecretBytes> {
+        self.purpose(given, Purpose::EmailOtp, "emailOtp.pepper")
+    }
+
+    fn redis_privacy_key(&self, given: Option<&Uint8Array>) -> Result<SecretBytes> {
+        self.purpose(given, Purpose::RedisPrivacy, "redisRateLimit.privacyKey")
+    }
+}
+
+fn distinct(keyring: Option<&RootKeyring>, key: &SecretBytes, option: &str) -> Result<()> {
+    if keyring.is_some_and(|keyring| keyring.matches(key.expose_secret())) {
+        return Err(misconfigured(&format!(
+            "{option} must differ from every root key"
+        )));
+    }
+    Ok(())
+}
+
+fn root_keyring(
+    keys: Option<Vec<NodeRootKey>>,
+    active: Option<u32>,
+    lookup: Option<u32>,
+) -> Result<Option<RootKeyring>> {
+    let generation = |value: u32| u16::try_from(value).ok().and_then(Generation::new);
+    let Some(keys) = keys else {
+        if active.is_some() || lookup.is_some() {
+            return Err(misconfigured(
+                "activeGeneration and lookupGeneration need rootKeys",
+            ));
+        }
+        return Ok(None);
+    };
+    let active = match active {
+        None => {
+            return Err(misconfigured(
+                "activeGeneration is required with rootKeys (0 while the vault keys stay active)",
+            ));
+        }
+        Some(0) => None,
+        Some(active) => {
+            Some(generation(active).ok_or_else(|| {
+                misconfigured("activeGeneration must be 0 or one of the rootKeys")
+            })?)
+        }
+    };
+    let lookup = lookup
+        .map(|lookup| {
+            generation(lookup)
+                .ok_or_else(|| misconfigured("lookupGeneration must be one of the rootKeys"))
+        })
+        .transpose()?;
+    let keys = keys
+        .iter()
+        .map(|key| {
+            let generation = generation(key.generation)
+                .ok_or_else(|| misconfigured("rootKeys: a generation is 1 to 32767"))?;
+            Ok((generation, own(&key.material)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RootKeyring::from_roots(
+        keys.iter()
+            .map(|(generation, material)| (*generation, material.expose_secret())),
+        active,
+        lookup,
+    )
+    .map(Some)
+    .map_err(|error| misconfigured(&format!("rootKeys: {}", error.message())))
 }
 
 struct OwnedNodeEmailOtpOptions {
@@ -73,20 +276,18 @@ struct OwnedNodeEmailOtpOptions {
     pepper: SecretBytes,
 }
 
-fn own_vault_keys(keys: Vec<NodeVaultKey>) -> Vec<OwnedNodeVaultKey> {
-    keys.into_iter()
-        .map(|key| OwnedNodeVaultKey {
-            key_id: key.key_id,
-            material: SecretBytes::new(key.material.to_vec()),
+fn own_email_otp(
+    options: Option<NodeEmailOtpOptions>,
+    keys: &NodeKeys,
+) -> Result<Option<OwnedNodeEmailOtpOptions>> {
+    options
+        .map(|options| {
+            Ok(OwnedNodeEmailOtpOptions {
+                pepper: keys.email_pepper(options.pepper.as_ref())?,
+                mode: options.mode,
+            })
         })
-        .collect()
-}
-
-fn own_email_otp(options: Option<NodeEmailOtpOptions>) -> Option<OwnedNodeEmailOtpOptions> {
-    options.map(|options| OwnedNodeEmailOtpOptions {
-        mode: options.mode,
-        pepper: SecretBytes::new(options.pepper.to_vec()),
-    })
+        .transpose()
 }
 
 /// The session floor: an RFC 3339 instant with an offset, at most five
@@ -164,10 +365,21 @@ fn argon2_engine(options: Option<NodeArgon2Options>) -> Result<Argon2PasswordEng
 pub struct NodeAuthOptions {
     /// Path to a database already migrated with [`migrate_sqlite`].
     pub sqlite_path: String,
-    /// Key used for newly sealed MFA secrets.
-    pub active_key_id: String,
-    /// Active and retained decryption keys.
-    pub vault_keys: Vec<NodeVaultKey>,
+    /// Key used for newly sealed MFA secrets. Required without an active root
+    /// key, refused with one.
+    pub active_key_id: Option<String>,
+    /// Active and retained decryption keys. Required without an active root
+    /// key; with one they only open what they sealed.
+    pub vault_keys: Option<Vec<NodeVaultKey>>,
+    /// 1 to 32 generations of the root key. The vault key, and the pepper and
+    /// privacy key left out below, are derived from it.
+    pub root_keys: Option<Vec<NodeRootKey>>,
+    /// Required with `rootKeys`: the generation that seals, or 0 while the
+    /// vault keys stay active and the roots only open.
+    pub active_generation: Option<u32>,
+    /// The generation that derives the pepper and the privacy key while a root
+    /// is being rotated. Default: `activeGeneration`.
+    pub lookup_generation: Option<u32>,
     /// Optional exact-origin WebAuthn relying parties, one per SDK realm.
     pub webauthn_realms: Option<Vec<NodeWebAuthnRealmOptions>>,
     /// Optional passwordless email-code policy and private pepper.
@@ -223,10 +435,21 @@ pub struct NodePostgresAuthOptions {
     pub database_url: String,
     /// Permits plaintext PostgreSQL only when the URL targets loopback.
     pub allow_insecure_localhost: Option<bool>,
-    /// Key used for newly sealed MFA secrets.
-    pub active_key_id: String,
-    /// Active and retained decryption keys.
-    pub vault_keys: Vec<NodeVaultKey>,
+    /// Key used for newly sealed MFA secrets. Required without an active root
+    /// key, refused with one.
+    pub active_key_id: Option<String>,
+    /// Active and retained decryption keys. Required without an active root
+    /// key; with one they only open what they sealed.
+    pub vault_keys: Option<Vec<NodeVaultKey>>,
+    /// 1 to 32 generations of the root key. The vault key, and the pepper and
+    /// privacy key left out below, are derived from it.
+    pub root_keys: Option<Vec<NodeRootKey>>,
+    /// Required with `rootKeys`: the generation that seals, or 0 while the
+    /// vault keys stay active and the roots only open.
+    pub active_generation: Option<u32>,
+    /// The generation that derives the pepper and the privacy key while a root
+    /// is being rotated. Default: `activeGeneration`.
+    pub lookup_generation: Option<u32>,
     /// Optional exact-origin WebAuthn relying parties, one per SDK realm.
     pub webauthn_realms: Option<Vec<NodeWebAuthnRealmOptions>>,
     /// Optional dedicated Redis rate limiter. PostgreSQL is used when absent.
@@ -333,8 +556,9 @@ pub struct NodePostgresPoolStatus {
 pub struct NodeEmailOtpOptions {
     /// `existing_users_only` or `sign_in_or_sign_up`.
     pub mode: String,
-    /// Dedicated 32-byte secret used only to digest email codes.
-    pub pepper: Uint8Array,
+    /// Dedicated 32-byte secret used only to digest email codes. Derived when
+    /// left out with an active root key.
+    pub pepper: Option<Uint8Array>,
 }
 
 /// Dedicated distributed throttling options for the Node composition root.
@@ -343,7 +567,8 @@ pub struct NodeRedisRateLimitOptions {
     /// Redis URL. Production endpoints require TLS through `rediss://`.
     pub redis_url: String,
     /// Exactly 32 secret bytes used to hide email/network bucket subjects.
-    pub privacy_key: Uint8Array,
+    /// Derived when left out with an active root key.
+    pub privacy_key: Option<Uint8Array>,
     /// Optional deployment namespace. Defaults to `sdk-auth`.
     pub namespace: Option<String>,
     /// Permits plaintext Redis only when the URL targets loopback.
@@ -1172,16 +1397,22 @@ impl NodeAuthService {
             options.compromised_password.as_deref(),
             options.breach_recheck_days,
         )?;
+        let keys = NodeKeys::new(NodeKeyOptions {
+            active_key_id: options.active_key_id,
+            vault_keys: options.vault_keys,
+            root_keys: options.root_keys,
+            active_generation: options.active_generation,
+            lookup_generation: options.lookup_generation,
+        })?;
         let store = Arc::new(SqliteAuthStore::open(options.sqlite_path).map_err(node_error)?);
         build_node_service(
             store,
             None,
             NodeServiceInputs {
-                active_key_id: options.active_key_id,
-                vault_keys: own_vault_keys(options.vault_keys),
+                email_otp: own_email_otp(options.email_otp, &keys)?,
+                vault: keys.vault,
                 webauthn_realms: options.webauthn_realms,
                 rate_limit_store: None,
-                email_otp: own_email_otp(options.email_otp),
                 session_issued_after: parse_session_floor(options.session_issued_after)?,
                 hashing: hash_executor(
                     options.max_concurrent_hashes,
@@ -1215,8 +1446,14 @@ impl NodeAuthService {
     ) -> Result<PromiseRaw<'env, NodeAuthService>> {
         // Snapshot every JS-backed secret on the calling thread, before the
         // future can be polled on a Tokio worker or cross a database await.
-        let vault_keys = own_vault_keys(options.vault_keys);
-        let email_otp = own_email_otp(options.email_otp);
+        let keys = NodeKeys::new(NodeKeyOptions {
+            active_key_id: options.active_key_id,
+            vault_keys: options.vault_keys,
+            root_keys: options.root_keys,
+            active_generation: options.active_generation,
+            lookup_generation: options.lookup_generation,
+        })?;
+        let email_otp = own_email_otp(options.email_otp, &keys)?;
         let session_issued_after = parse_session_floor(options.session_issued_after)?;
         let hashing = hash_executor(options.max_concurrent_hashes, options.hash_queue_timeout_ms)?;
         let password_policy = password_policy(
@@ -1242,17 +1479,21 @@ impl NodeAuthService {
         let mut postgres_config = PostgresConfig::new(SecretString::new(options.database_url));
         postgres_config.allow_insecure_localhost =
             options.allow_insecure_localhost.unwrap_or(false);
-        let redis_config = options.redis_rate_limit.map(|redis| {
-            let mut config = RedisRateLimitConfig::new(
-                SecretString::new(redis.redis_url),
-                SecretBytes::new(redis.privacy_key.to_vec()),
-            );
-            if let Some(namespace) = redis.namespace {
-                config.namespace = namespace;
-            }
-            config.allow_insecure_localhost = redis.allow_insecure_localhost.unwrap_or(false);
-            config
-        });
+        let redis_config = options
+            .redis_rate_limit
+            .map(|redis| {
+                let mut config = RedisRateLimitConfig::new(
+                    SecretString::new(redis.redis_url),
+                    keys.redis_privacy_key(redis.privacy_key.as_ref())?,
+                );
+                if let Some(namespace) = redis.namespace {
+                    config.namespace = namespace;
+                }
+                config.allow_insecure_localhost = redis.allow_insecure_localhost.unwrap_or(false);
+                Ok::<_, Error>(config)
+            })
+            .transpose()?;
+        let vault = keys.vault;
         env.spawn_future(async move {
             let postgres_store = Arc::new(
                 PostgresAuthStore::connect(postgres_config)
@@ -1272,8 +1513,7 @@ impl NodeAuthService {
                 Arc::clone(&postgres_store),
                 Some(postgres_store),
                 NodeServiceInputs {
-                    active_key_id: options.active_key_id,
-                    vault_keys,
+                    vault,
                     webauthn_realms: options.webauthn_realms,
                     rate_limit_store,
                     email_otp,
@@ -3265,8 +3505,7 @@ impl NodeAuthService {
 
 /// Host-owned material already copied off JavaScript memory.
 struct NodeServiceInputs {
-    active_key_id: String,
-    vault_keys: Vec<OwnedNodeVaultKey>,
+    vault: XChaCha20Vault,
     webauthn_realms: Option<Vec<NodeWebAuthnRealmOptions>>,
     rate_limit_store: Option<Arc<dyn RateLimitStore>>,
     email_otp: Option<OwnedNodeEmailOtpOptions>,
@@ -3359,8 +3598,7 @@ where
     T: SdkStore + PasskeyStore + EmailOtpStore + 'static,
 {
     let NodeServiceInputs {
-        active_key_id,
-        vault_keys,
+        vault,
         webauthn_realms,
         rate_limit_store,
         email_otp,
@@ -3370,11 +3608,6 @@ where
         password_engine,
         auth_config,
     } = inputs;
-    let mut keys = Vec::with_capacity(vault_keys.len());
-    for key in vault_keys {
-        keys.push(VaultKey::new(key.key_id, key.material).map_err(node_error)?);
-    }
-    let vault = XChaCha20Vault::new(active_key_id, keys).map_err(node_error)?;
     let mut auth_config = AuthConfig {
         session_issued_after,
         password_policy,
@@ -4165,6 +4398,8 @@ mod auth_flow_binding_tests {
 
 #[cfg(test)]
 mod config_option_tests {
+    use sdk_auth_crypto::SecretVault as _;
+
     use super::*;
 
     fn misconfigured_message<T>(result: Result<T>) -> Option<String> {
@@ -4172,6 +4407,40 @@ mod config_option_tests {
             .err()
             .map(|error| error.reason.clone())
             .filter(|reason| reason.starts_with("MISCONFIGURED:"))
+    }
+
+    /// Another host of the same database derives the same keys, so a wrong
+    /// purpose here would only show when the two meet.
+    #[test]
+    fn a_root_gives_each_option_the_key_of_its_purpose() -> Result<()> {
+        let root = [0x42; 32];
+        let first = Generation::new(1).ok_or_else(invalid_input)?;
+        let expected =
+            RootKeyring::from_roots([(first, &root[..])], Some(first), None).map_err(node_error)?;
+        let keys = NodeKeys::new(NodeKeyOptions {
+            active_key_id: None,
+            vault_keys: None,
+            root_keys: Some(vec![NodeRootKey {
+                generation: 1,
+                material: Uint8Array::from(root.to_vec()),
+            }]),
+            active_generation: Some(1),
+            lookup_generation: None,
+        })?;
+        for (key, purpose) in [
+            (keys.email_pepper(None)?, Purpose::EmailOtp),
+            (keys.redis_privacy_key(None)?, Purpose::RedisPrivacy),
+        ] {
+            let subkey = expected.active_subkey(purpose).map_err(node_error)?;
+            assert!(subkey.is_some_and(|subkey| subkey.expose_secret() == key.expose_secret()));
+        }
+        let (id, vault_keys) = expected.vault_keys(Purpose::Vault).map_err(node_error)?;
+        let vault = XChaCha20Vault::new(id.unwrap_or_default(), vault_keys).map_err(node_error)?;
+        let sealed = keys.vault.seal(b"seed", b"aad").map_err(node_error)?;
+        assert_eq!(sealed.key_id(), "root:1");
+        let opened = vault.open(&sealed, b"aad").map_err(node_error)?;
+        assert_eq!(opened.expose_secret(), b"seed");
+        Ok(())
     }
 
     #[test]
