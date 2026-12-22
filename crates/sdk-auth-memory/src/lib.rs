@@ -2993,7 +2993,8 @@ impl MfaStore for MemoryAuthStore {
         if current.id != factor.id || current.sealed_seed.key_id() != expected_key_id {
             return Ok(false);
         }
-        *current = factor;
+        current.sealed_seed = factor.sealed_seed;
+        current.updated_at = factor.updated_at;
         Ok(true)
     }
 }

@@ -3686,8 +3686,8 @@ impl MfaStore for SqliteAuthStore {
         self.run(move |connection| {
             connection
                 .execute(
-                    "UPDATE mfa_totp_factors SET format_version=?,algorithm=?,key_id=?,nonce=?,ciphertext=?,last_accepted_counter=?,updated_at=? WHERE realm_id=? AND user_id=? AND id=? AND key_id=?",
-                    params![factor.sealed_seed.format_version(), factor.sealed_seed.algorithm().as_str(), factor.sealed_seed.key_id(), factor.sealed_seed.nonce().as_slice(), factor.sealed_seed.ciphertext(), factor.last_accepted_counter.map(counter_to_sql).transpose()?, ts(factor.updated_at), factor.realm_id.to_string(), factor.user_id.to_string(), factor.id.to_string(), expected_key_id],
+                    "UPDATE mfa_totp_factors SET format_version=?,algorithm=?,key_id=?,nonce=?,ciphertext=?,updated_at=? WHERE realm_id=? AND user_id=? AND id=? AND key_id=?",
+                    params![factor.sealed_seed.format_version(), factor.sealed_seed.algorithm().as_str(), factor.sealed_seed.key_id(), factor.sealed_seed.nonce().as_slice(), factor.sealed_seed.ciphertext(), ts(factor.updated_at), factor.realm_id.to_string(), factor.user_id.to_string(), factor.id.to_string(), expected_key_id],
                 )
                 .map(|changed| changed == 1)
                 .map_err(storage)

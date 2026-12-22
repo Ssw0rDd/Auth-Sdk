@@ -46,7 +46,7 @@ de navegador que não consegue abrir.
 
    | Chave | Antes de remover | O que acontece ao remover |
    |---|---|---|
-   | `SDK_AUTH_VAULT_KEY_B64` | rode `rewrap_mfa_secrets` em cada realm até devolver 0 | nada; sem o passo anterior, os segundos fatores antigos param de abrir |
+   | `SDK_AUTH_VAULT_KEY_B64` | rode `sdk-auth-server reseal` (num host próprio, `rewrap_mfa_secrets` em cada realm até devolver 0) | nada; sem o passo anterior, os segundos fatores antigos param de abrir |
    | `SDK_AUTH_BFF_KEY_B64` | espere o fim da sessão mais longa | quem ainda tem um registro antigo entra de novo |
    | `SDK_AUTH_BFF_INDEX_KEY_B64` | nada | todos os navegadores saem uma vez |
    | `SDK_AUTH_NETWORK_HASH_KEY_B64` | nada | as contagens por rede zeram, e o aviso de dispositivo novo sai mais uma vez |
@@ -58,8 +58,20 @@ de navegador que não consegue abrir.
 - Com a raiz em standby, é só remover as três variáveis.
 - Depois de ativa, uma versão anterior não abre `root:N`. Volte primeiro para
   `SDK_AUTH_ROOT_KEY_STATE=standby` com as chaves antigas, rode
-  `rewrap_mfa_secrets` até devolver 0, espere o fim da sessão mais longa e só
-  então troque a versão.
+  `sdk-auth-server reseal`, espere o fim da sessão mais longa e só então troque
+  a versão.
+
+## Recifrar o segundo fator não mexe no contador (Rust)
+
+**O que muda.** `MfaStore::update_rewrapped_factor` gravava também o
+`last_accepted_counter` que tinha lido antes. Se alguém entrasse com um código
+TOTP entre a leitura e a gravação, o contador voltava e o mesmo código valia de
+novo até expirar. Agora só o segredo cifrado e o `updated_at` são gravados, na
+memória, no SQLite e no PostgreSQL.
+
+**Quem é afetado e o que fazer.** Quem escreveu um store próprio: não grave
+`last_accepted_counter` nesse método. O contrato
+`sdk_auth_testing::contracts` (`exercise_vault_rewrap`) confere isso.
 
 ## Segundo fator e provas com senha vazada (BFF TypeScript)
 

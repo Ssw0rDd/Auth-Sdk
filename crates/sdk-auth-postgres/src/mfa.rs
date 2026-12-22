@@ -845,10 +845,10 @@ impl MfaStore for PostgresAuthStore {
     ) -> Result<bool, AuthError> {
         let format_version = i16::try_from(factor.sealed_seed.format_version())
             .map_err(|_| AuthError::storage_unavailable())?;
-        let changed = sqlx::query("UPDATE mfa_totp_factors SET format_version=$1,algorithm=$2,key_id=$3,nonce=$4,ciphertext=$5,last_accepted_counter=$6,updated_at=$7 WHERE realm_id=$8 AND user_id=$9 AND id=$10 AND key_id=$11")
+        let changed = sqlx::query("UPDATE mfa_totp_factors SET format_version=$1,algorithm=$2,key_id=$3,nonce=$4,ciphertext=$5,updated_at=$6 WHERE realm_id=$7 AND user_id=$8 AND id=$9 AND key_id=$10")
             .bind(format_version).bind(factor.sealed_seed.algorithm().as_str()).bind(factor.sealed_seed.key_id())
             .bind(factor.sealed_seed.nonce().as_slice()).bind(factor.sealed_seed.ciphertext())
-            .bind(factor.last_accepted_counter.map(counter_to_sql).transpose()?).bind(factor.updated_at)
+            .bind(factor.updated_at)
             .bind(factor.realm_id.as_uuid()).bind(factor.user_id.as_uuid()).bind(factor.id.as_uuid()).bind(expected_key_id)
             .execute(&self.pool).await.map_err(mapping::storage)?.rows_affected();
         Ok(changed == 1)

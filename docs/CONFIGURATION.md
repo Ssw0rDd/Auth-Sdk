@@ -142,8 +142,9 @@ previous one sealed would stop opening. Move to the document, with both keys:
 2. Set `"active": 2` and `"lookup": 1`, and deploy again. The new key seals.
    `lookup` keeps the keys that find data by value (browser sessions, network
    and Redis counters) on generation 1, so nobody is signed out.
-3. Run `rewrap_mfa_secrets` (`rewrapMfaSecrets` in Node) until it returns 0,
-   for every realm.
+3. Run `sdk-auth-server reseal` once, next to the running servers. In a host of
+   your own, call `rewrap_mfa_secrets` (`rewrapMfaSecrets` in Node) for every
+   realm until it returns 0.
 4. When the longest session has ended, drop `lookup` and generation 1. Dropping
    `lookup` signs every browser out once and restarts the counters.
 
@@ -166,7 +167,7 @@ sealed, and the others win over the derived key while they are set.
 | `SDK_AUTH_NETWORK_HASH_KEY_B64` | Key for `networkHash(address, key)` in the BFF `device` hook, so raw client addresses are never stored. Required by `sdk-auth-server` unless the public origin is `http` on loopback (development). |
 | `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | Keys BLAKE3 fingerprints so rate-limit keys are not plain PII. |
 | `SDK_AUTH_EMAIL_OTP_KEY_B64` | Dedicated keyed-digest pepper for eight-digit email OTP values. (Older docs called it `SDK_AUTH_EMAIL_OTP_PEPPER_B64`; the SDK always read `SDK_AUTH_EMAIL_OTP_KEY_B64`.) |
-| `SDK_AUTH_RETIRED_VAULT_KEY_B64` / `SDK_AUTH_RETIRED_VAULT_KEY_ID` | Previous vault key, kept until `rewrap_mfa_secrets` finishes. |
+| `SDK_AUTH_RETIRED_VAULT_KEY_B64` / `SDK_AUTH_RETIRED_VAULT_KEY_ID` | Previous vault key, kept until `sdk-auth-server reseal` (or `rewrap_mfa_secrets`) finishes. |
 
 Critical constraints:
 

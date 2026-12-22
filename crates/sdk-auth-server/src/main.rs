@@ -15,6 +15,8 @@ usage: sdk-auth-server <command>
 commands:
   serve               run the server (configuration from the environment)
   migrate             apply the store's schema migrations and exit
+  reseal              seal again, with the key in use, what older keys sealed;
+                      run it before removing an older key
   keygen --out <dir> [--legacy]
                       write a fresh root key to <dir>, and the webhook
                       secret; prints the *_FILE lines, never a key.
@@ -27,6 +29,7 @@ Variables: docs/config/env.schema.json";
 enum Command {
     Serve,
     Migrate,
+    Reseal,
     Keygen { dir: PathBuf, legacy: bool },
     Health,
     Version,
@@ -37,6 +40,7 @@ fn parse(args: &[String]) -> Option<Command> {
     match args {
         [command] if command == "serve" => Some(Command::Serve),
         [command] if command == "migrate" => Some(Command::Migrate),
+        [command] if command == "reseal" => Some(Command::Reseal),
         [command] if command == "health" => Some(Command::Health),
         [command] if command == "--version" || command == "-V" => Some(Command::Version),
         [command] if command == "--help" || command == "-h" || command == "help" => {
@@ -91,6 +95,12 @@ async fn run(command: Command) -> Result<(), AuthError> {
         Command::Migrate => {
             sdk_auth::env::migrate(&ProcessEnv).await?;
             println!("migrations applied");
+            Ok(())
+        }
+        Command::Reseal => {
+            let config = ServerConfig::from_env(&ProcessEnv)?;
+            let moved = app::reseal(&ProcessEnv, &config).await?;
+            println!("resealed {moved} second factors");
             Ok(())
         }
         Command::Health => {
@@ -177,6 +187,7 @@ mod tests {
         assert!(matches!(parse(&args("serve")), Some(Command::Serve)));
         assert!(matches!(parse(&args("migrate")), Some(Command::Migrate)));
         assert!(matches!(parse(&args("health")), Some(Command::Health)));
+        assert!(matches!(parse(&args("reseal")), Some(Command::Reseal)));
         assert!(matches!(
             parse(&args("keygen --out keys")),
             Some(Command::Keygen { dir, legacy: false }) if dir.as_os_str() == "keys"

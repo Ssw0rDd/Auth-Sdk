@@ -2222,6 +2222,10 @@ pub trait MfaStore: Send + Sync {
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError>;
     /// Replaces one factor ciphertext if its expected key still matches.
+    ///
+    /// Only the sealed seed and `updated_at` are written. The stored
+    /// `last_accepted_counter` stays: a sign-in may have moved it since the
+    /// factor was read, and taking it back would accept a used code again.
     async fn update_rewrapped_factor(
         &self,
         factor: StoredTotpFactor,

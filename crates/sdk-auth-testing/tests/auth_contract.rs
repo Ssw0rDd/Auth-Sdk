@@ -1212,6 +1212,25 @@ pub async fn exercise_vault_rewrap(store: Arc<dyn AuthStore>) -> Result<(), Auth
         .await?;
     drop(old_service);
 
+    // A sign-in may accept a code between the read and the write of a rewrap.
+    // The counter it stored stays, or that code would work a second time.
+    let mut stale = store
+        .factors_needing_rewrap(realm_id, "new-v2", 10)
+        .await?
+        .pop()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let user_id = stale.user_id;
+    let accepted = stale.last_accepted_counter.take();
+    assert!(accepted.is_some());
+    assert!(store.update_rewrapped_factor(stale, "old-v1").await?);
+    assert_eq!(
+        store
+            .find_totp_factor(realm_id, user_id)
+            .await?
+            .and_then(|factor| factor.last_accepted_counter),
+        accepted
+    );
+
     let rotated_service = service_with_vault(
         store,
         Arc::clone(&clock),

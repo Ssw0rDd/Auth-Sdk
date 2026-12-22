@@ -42,6 +42,8 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 pub const MEMORY_RECORDS: usize = 100_000;
 /// Interval of the expired-session purge.
 pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(900);
+/// Second factors [`reseal`] moves at a time.
+const RESEAL_BATCH: u32 = 500;
 
 fn not_found() -> Response {
     problem(StatusCode::NOT_FOUND, "not_found")
@@ -287,6 +289,27 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), AuthError> {
     start(env, config, shutdown).await?.wait().await
+}
+
+/// Seals again, with the key that seals now, every second factor of the
+/// realm still under an older key, and returns how many. After it the older
+/// key opens nothing that lasts. Safe next to running servers.
+pub async fn reseal(env: &dyn EnvSource, config: &ServerConfig) -> Result<u64, AuthError> {
+    let kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone())
+        .await?
+        .build()
+        .await?;
+    let mut total = 0;
+    loop {
+        let moved = kit
+            .mfa()
+            .rewrap_mfa_secrets(config.realm_id, RESEAL_BATCH)
+            .await?;
+        if moved == 0 {
+            return Ok(total);
+        }
+        total += u64::from(moved);
+    }
 }
 
 /// Warnings about the Argon2 cost at startup; refuses nothing.
