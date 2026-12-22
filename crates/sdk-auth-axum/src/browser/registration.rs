@@ -266,14 +266,24 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
         };
     }
     let mut response = empty(StatusCode::NO_CONTENT);
-    if let Some(id) = state.cookie(&parts.headers, &state.cookies.session) {
-        if retire(&state, &id).await.is_err() {
-            tracing::debug!("browser session record left to expire after reset");
-        }
-        state.end_browser_session(&mut response);
-    }
-    drop_ceremonies(&state, &parts.headers, &mut response).await;
+    drop_local_access(&state, &parts.headers, &mut response).await;
     response
+}
+
+/// The core ended every session of the account; this browser may hold one of
+/// them, so its cookies go at once.
+pub(super) async fn drop_local_access(
+    state: &State,
+    headers: &axum::http::HeaderMap,
+    response: &mut Response,
+) {
+    if let Some(id) = state.cookie(headers, &state.cookies.session) {
+        if retire(state, &id).await.is_err() {
+            tracing::debug!("browser session record left to expire");
+        }
+        state.end_browser_session(response);
+    }
+    drop_ceremonies(state, headers, response).await;
 }
 
 /// Drops the sign-in steps this browser has under way (a pending second

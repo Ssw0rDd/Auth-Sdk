@@ -9,6 +9,7 @@
 
 mod account;
 mod http;
+mod lifecycle;
 mod manage;
 mod password;
 mod registration;
@@ -417,6 +418,24 @@ pub fn router(
             "/password/reset/complete",
             only(post(registration::complete_reset), "POST"),
         )
+        .route(
+            "/account/email/change",
+            only(post(lifecycle::request_email_change), "POST"),
+        )
+        .route(
+            "/account/email/confirm",
+            only(post(lifecycle::confirm_email_change), "POST"),
+        )
+        .route(
+            "/account/email/revert",
+            only(post(lifecycle::revert_email_change), "POST"),
+        )
+        .route(
+            "/account/delete",
+            only(post(lifecycle::request_deletion), "POST"),
+        )
+        .route("/account/restore", only(post(lifecycle::restore), "POST"))
+        .route("/account/export", only(post(lifecycle::export), "POST"))
         .fallback(|| async { not_found_response() })
         .with_state(state);
     let routes = match hsts {

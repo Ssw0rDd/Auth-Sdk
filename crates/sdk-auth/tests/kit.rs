@@ -399,6 +399,76 @@ async fn maintenance_refuses_unsafe_settings_and_stops_on_drop() -> Result<(), A
 }
 
 #[cfg(all(feature = "memory", feature = "tokio"))]
+#[tokio::test]
+async fn the_account_purge_deletes_only_what_is_due() -> Result<(), AuthError> {
+    use sdk_auth::types::{RealmId, SecretString};
+
+    const PASSWORD: &str = "a long and unique passphrase 42";
+    let realm = RealmId::new();
+    let every = std::time::Duration::from_millis(10);
+    for (grace, survives) in [
+        (chrono::Duration::zero(), false),
+        (chrono::Duration::days(14), true),
+    ] {
+        let auth = AuthKit::builder()
+            .breach_check_off()
+            .ephemeral_dev_keys()
+            .store(sdk_auth::storage::memory())
+            .configure(|config| config.account_deletion_grace = grace)
+            .build()
+            .await?;
+        assert!(
+            auth.spawn_account_purge(std::time::Duration::ZERO).is_err(),
+            "a zero interval would spin"
+        );
+        let purge = auth.spawn_account_purge(every)?;
+        let account = || sdk_auth::RegisterRequest {
+            realm_id: realm,
+            email: "owner@example.com".to_owned(),
+            password: SecretString::new(PASSWORD),
+            device: Default::default(),
+        };
+        let registered = auth.identity().register(account()).await?;
+        auth.identity()
+            .verify_email(
+                realm,
+                &SecretString::new(registered.verification.token.expose_secret()),
+            )
+            .await?;
+        let login = auth
+            .authentication()
+            .login(sdk_auth::LoginRequest {
+                realm_id: realm,
+                email: "owner@example.com".to_owned(),
+                password: SecretString::new(PASSWORD),
+                remember_me: false,
+                device: Default::default(),
+                trusted_device_token: None,
+                device_token: None,
+            })
+            .await?;
+        let sdk_auth::LoginOutcome::Authenticated(session) = login else {
+            return Err(AuthError::invalid_credentials());
+        };
+        auth.identity()
+            .request_deletion(sdk_auth::AccountDeletionRequest {
+                realm_id: realm,
+                access_token: SecretString::new(session.tokens.access_token.expose_secret()),
+                proof: sdk_auth::AuthenticatorManagementProof::Password {
+                    password: SecretString::new(PASSWORD),
+                    second_factor: None,
+                },
+            })
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        purge.stop();
+        // The address is free again only once the account is gone.
+        assert_eq!(auth.identity().register(account()).await.is_err(), survives);
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "memory", feature = "tokio"))]
 mod hashing_queue {
     use super::*;
     use std::sync::{Arc, Mutex, mpsc};

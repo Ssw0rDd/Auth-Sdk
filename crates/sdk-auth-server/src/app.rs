@@ -40,7 +40,7 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// Browser records kept by the in-process store (single replica only).
 pub const MEMORY_RECORDS: usize = 100_000;
-/// Interval of the expired-session purge.
+/// Interval of the purge of expired sessions and deleted accounts.
 pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(900);
 /// Second factors [`reseal`] moves at a time.
 const RESEAL_BATCH: u32 = 1_000;
@@ -192,7 +192,9 @@ pub fn browser_config(config: &ServerConfig) -> Result<BrowserConfig, AuthError>
         } else {
             sender
         };
-        browser = browser.delivery(Arc::new(WebhookDelivery::with_sender(sender)));
+        browser = browser.delivery(Arc::new(
+            WebhookDelivery::with_sender(sender).extra_kinds(target.extra_kinds.clone()),
+        ));
     }
     Ok(browser)
 }
@@ -425,7 +427,12 @@ pub async fn start(
     }
     let kit = Arc::new(kit.build().await?);
     let retention = chrono::Duration::days(7).max(kit.sessions().minimum_purge_retention());
-    let maintenance = kit.spawn_maintenance(MAINTENANCE_EVERY, retention)?;
+    // Runs whether or not deletion is on now: an owner who asked was told
+    // the date.
+    let maintenance = (
+        kit.spawn_maintenance(MAINTENANCE_EVERY, retention)?,
+        kit.spawn_account_purge(MAINTENANCE_EVERY)?,
+    );
     let (store, store_probe) = blob_store(&config).await?;
 
     let probed = Arc::clone(&kit);

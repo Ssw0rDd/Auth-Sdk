@@ -117,6 +117,26 @@ ou não, até uma redefinição. Um navegador que já entrou na conta guarda o c
 - **Backend próprio no BFF:** nada é obrigatório. `BackendSession.deviceToken` e
   `PasswordResetRequiredError` são opcionais.
 
+## Rotas de conta no servidor Rust
+
+**O que muda.** O `sdk-auth-axum` e o `sdk-auth-server` passam a atender a troca
+de e-mail, a exclusão e a restauração da conta e a exportação dos dados.
+
+**Quem é afetado e o que fazer.**
+
+- **Exportação:** `POST /account/export` já nasce ligada e pede prova recente.
+  Se o seu proxy libera rota por rota, decida se quer liberar essa.
+- **Troca de e-mail e exclusão:** continuam respondendo `404` até você dizer que
+  entrega os links. No servidor, crie os modelos no seu serviço de e-mail e
+  defina `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS`. Com `Delivery` próprio,
+  implemente `supports`.
+- **Contas com a exclusão vencida:** o `sdk-auth-server` agora apaga de vez, a
+  cada 15 minutos, as contas cujo prazo de arrependimento terminou, mesmo com a
+  rota desligada. Se outro serviço no mesmo banco agenda exclusões e você
+  precisa guardar algo antes, faça isso antes de atualizar. Quem monta o
+  próprio servidor com o `sdk-auth-axum` chama `AuthKit::spawn_account_purge`
+  ou `purge_deleted`; sem isso, os dados ficam no banco.
+
 ## Recifrar o segundo fator não mexe no contador (Rust)
 
 **O que muda.** `MfaStore::update_rewrapped_factor` gravava também o

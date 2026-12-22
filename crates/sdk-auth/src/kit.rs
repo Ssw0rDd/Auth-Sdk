@@ -229,8 +229,8 @@ impl AuthKit {
     }
 }
 
-/// Background purge started by [`AuthKit::spawn_maintenance`]. Dropping it
-/// stops the task.
+/// Background task started by [`AuthKit::spawn_maintenance`] or
+/// [`AuthKit::spawn_account_purge`]. Dropping it stops the task.
 #[cfg(feature = "tokio")]
 #[derive(Debug)]
 pub struct MaintenanceHandle {
@@ -282,6 +282,43 @@ impl AuthKit {
                     match sessions.purge_expired(retention, 1_000).await {
                         Ok(report) if report.total() > 0 => tokio::task::yield_now().await,
                         _ => break,
+                    }
+                }
+            }
+        });
+        Ok(MaintenanceHandle { task })
+    }
+
+    /// Deletes for good, every `every`, the accounts whose grace period
+    /// ended ([`IdentityService::purge_deleted`](sdk_auth_core::IdentityService::purge_deleted)).
+    /// A host that lets people delete their account needs this or a schedule
+    /// of its own: nothing else removes the data. Errors wait for the next
+    /// pass.
+    ///
+    /// Fails with `InvalidInput` outside a Tokio runtime or for a zero interval.
+    pub fn spawn_account_purge(
+        &self,
+        every: std::time::Duration,
+    ) -> Result<MaintenanceHandle, AuthError> {
+        if every.is_zero() {
+            return Err(AuthError::invalid_input());
+        }
+        let identity = self.sdk.identity().clone();
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| AuthError::invalid_input())?;
+        let task = runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                for _ in 0..100 {
+                    match identity.purge_deleted(100).await {
+                        Ok(deleted) if deleted > 0 => tokio::task::yield_now().await,
+                        Ok(_) => break,
+                        Err(error) => {
+                            tracing::warn!(code = ?error.code(), "account purge failed");
+                            break;
+                        }
                     }
                 }
             }

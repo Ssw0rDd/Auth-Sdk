@@ -459,6 +459,7 @@ to files and prints the `*_FILE` lines, an alternative to `openssl rand`. The
 | `SDK_AUTH_TRUSTED_PROXY_HOPS` | `0`–`8`: proxies in front that append to `X-Forwarded-For`. The client address is that many entries from the right; `0` uses the TCP peer. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_URL` / `SDK_AUTH_DELIVERY_WEBHOOK_SECRET` | Signed (Standard Webhooks) receiver of verification and reset links. Without it, sign-up, verification and reset answer `404`. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://127.0.0.1` or `http://[::1]` receiver (local mail catcher). Development only. |
+| `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS` | Messages the receiver handles beyond those two, separated by commas: `email_change,email_change_revert` turns on `/account/email/*`, `account_restore` turns on `/account/delete` and `/account/restore`. Without it those routes answer `404`. |
 | `SDK_AUTH_RETIRED_BFF_KEY_B64` / `SDK_AUTH_RETIRED_BFF_KEY_ID` | Previous record key while rotating `SDK_AUTH_BFF_KEY_B64`. |
 | `SDK_AUTH_LOG` / `SDK_AUTH_LOG_JSON` | Log level (`error`, `warn`, `info`, `debug`, `off`) and JSON lines. |
 

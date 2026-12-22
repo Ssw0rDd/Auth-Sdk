@@ -74,6 +74,14 @@ line when they close a gap; each one below has upgrade steps in
   `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` sets it (10 to 100, 0 for none).
   In the core: `AuthConfig::max_consecutive_failures`,
   `LoginRequest::device_token`, `issue_device_token` and `DeviceTokenKey`.
+- More of the browser contract in `sdk-auth-axum` and `sdk-auth-server`:
+  - `/account/email/change`, `/account/email/confirm` and
+    `/account/email/revert`, `/account/delete` and `/account/restore`: on when
+    the delivery says it sends their links (`Delivery::supports`,
+    `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS` in the server), `404` otherwise.
+  - `/account/export`: always on.
+- `AuthKit::spawn_account_purge`: deletes for good the accounts whose grace
+  period ended. `sdk-auth-server` runs it every 15 minutes.
 - `RecoveryService::request_password_reset_for_challenge` (and the same method
   on `AuthService`): the reset link for a pending second-factor sign-in whose
   password was found breached, under the reset limits. It answers `None` unless

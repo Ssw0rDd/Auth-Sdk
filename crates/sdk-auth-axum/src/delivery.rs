@@ -16,15 +16,32 @@ pub enum DeliveryKind {
     EmailVerification,
     /// Lets the account owner choose a new password.
     PasswordReset,
+    /// Confirms, at the new address, that the account moves there.
+    EmailChange,
+    /// Lets the previous address undo the move.
+    EmailChangeRevert,
+    /// Lets the owner undo a scheduled deletion.
+    AccountRestore,
 }
 
 impl DeliveryKind {
+    /// The kinds a delivery sends only when it says so
+    /// ([`Delivery::supports`]).
+    pub const OPTIONAL: &'static [Self] = &[
+        Self::EmailChange,
+        Self::EmailChangeRevert,
+        Self::AccountRestore,
+    ];
+
     /// Stable name for logs and templates.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::EmailVerification => "email_verification",
             Self::PasswordReset => "password_reset",
+            Self::EmailChange => "email_change",
+            Self::EmailChangeRevert => "email_change_revert",
+            Self::AccountRestore => "account_restore",
         }
     }
 }
@@ -58,6 +75,18 @@ pub trait Delivery: Send + Sync + 'static {
     /// Sends one message. Errors are logged by kind only; the browser has
     /// already received its answer.
     async fn deliver(&self, message: OutboundMessage) -> Result<(), AuthError>;
+
+    /// Whether this delivery has a message for `kind`. The routes that need
+    /// one it lacks answer `404` and stay out of `/capabilities`:
+    /// changing the address needs both `EmailChange` kinds, deleting the
+    /// account needs `AccountRestore`. Verification and password reset are
+    /// never asked about, every delivery sends them.
+    fn supports(&self, kind: DeliveryKind) -> bool {
+        matches!(
+            kind,
+            DeliveryKind::EmailVerification | DeliveryKind::PasswordReset
+        )
+    }
 }
 
 /// Starts a delivery without waiting for it.

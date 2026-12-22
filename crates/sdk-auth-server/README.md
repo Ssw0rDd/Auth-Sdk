@@ -248,7 +248,13 @@ its libraries and the `whsec_` secret before trusting the body.
 }
 ```
 
-- **`type`:** `email_verification` or `password_reset`.
+- **`type`:** `email_verification` or `password_reset`, plus the ones you list in
+  `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS` once your mailer has their templates:
+  - `email_change` and `email_change_revert`, always together: the first goes to
+    the new address, the second gives the previous one a way back. They turn on
+    `/auth/account/email/*`.
+  - `account_restore`: undoes a scheduled deletion. It turns on
+    `/auth/account/delete` and `/auth/account/restore`.
 - **`token`:** a single-use bearer secret. Put it in the link and never log it.
 - **Delivery:** the URL must be `https` at a public address. Redirects and
   proxies are never followed.

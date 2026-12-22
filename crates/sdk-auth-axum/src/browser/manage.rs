@@ -66,7 +66,7 @@ fn strong_proof(body: &JsonObject) -> Option<MfaManagementProof> {
 }
 
 /// The `proof` object of `/password/set`, as the TypeScript BFF reads it.
-fn management_proof(fields: Fields<'_>) -> Option<AuthenticatorManagementProof> {
+pub(super) fn management_proof(fields: Fields<'_>) -> Option<AuthenticatorManagementProof> {
     if !fields.only(&["kind", "password", "secondFactorMethod", "secondFactor"]) {
         return None;
     }
@@ -100,12 +100,12 @@ fn management_proof(fields: Fields<'_>) -> Option<AuthenticatorManagementProof> 
 }
 
 /// A copy of the session's access token for one core request.
-fn access(opened: &Opened) -> SecretString {
+pub(super) fn access(opened: &Opened) -> SecretString {
     SecretString::new(opened.session.access.expose_secret())
 }
 
 /// Reads a mutation's body after the origin and CSRF checks.
-async fn mutation_body(
+pub(super) async fn mutation_body(
     state: &State,
     request: Request,
 ) -> Result<(HeaderMap, JsonObject), Response> {

@@ -18,7 +18,7 @@ use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::webhook::{WebhookEndpoint, WebhookSecret};
 use sdk_auth::{AuthError, ErrorCode};
 use sdk_auth_axum::browser::{DEFAULT_HSTS_MAX_AGE_SECONDS, MAX_HSTS_MAX_AGE_SECONDS};
-use sdk_auth_axum::{BffKeys, BrowserConfig, ClearSiteData};
+use sdk_auth_axum::{BffKeys, BrowserConfig, ClearSiteData, DeliveryKind};
 
 /// Public listener address.
 pub const LISTEN_ADDR_ENV: &str = "SDK_AUTH_LISTEN_ADDR";
@@ -54,6 +54,8 @@ pub const DELIVERY_URL_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_URL";
 pub const DELIVERY_SECRET_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_SECRET";
 /// `1` accepts an `http://127.0.0.1` or `http://[::1]` receiver (development).
 pub const DELIVERY_INSECURE_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST";
+/// Messages the receiver handles beyond verification and password reset.
+pub const DELIVERY_EXTRA_KINDS_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS";
 /// Log level.
 pub const LOG_ENV: &str = "SDK_AUTH_LOG";
 /// `1` writes one JSON object per log line.
@@ -94,6 +96,8 @@ pub struct DeliveryTarget {
     pub endpoint: WebhookEndpoint,
     /// The receiver is a plain-`http` loopback address (development only).
     pub loopback: bool,
+    /// Kinds sent beyond verification and password reset.
+    pub extra_kinds: Vec<DeliveryKind>,
 }
 
 /// Where Redis-backed browser state lives.
@@ -384,12 +388,45 @@ fn network(
     Ok(Some(NetworkConfig { key, proxy_hops }))
 }
 
+fn delivery_extra_kinds(env: &dyn EnvSource) -> Result<Vec<DeliveryKind>, AuthError> {
+    let mut kinds = Vec::new();
+    let Some(value) = plain_var(env, DELIVERY_EXTRA_KINDS_ENV) else {
+        return Ok(kinds);
+    };
+    for name in value.split(',').map(str::trim) {
+        let kind = DeliveryKind::OPTIONAL
+            .iter()
+            .copied()
+            .find(|kind| kind.as_str() == name)
+            .ok_or_else(|| {
+                misconfigured(
+                    "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS accepts email_change, email_change_revert and account_restore, separated by commas",
+                )
+            })?;
+        kinds.push(kind);
+    }
+    // Without the undo link the previous owner has no way back, so the
+    // routes would stay off without saying why.
+    if kinds.contains(&DeliveryKind::EmailChange)
+        != kinds.contains(&DeliveryKind::EmailChangeRevert)
+    {
+        return Err(misconfigured(
+            "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS needs email_change and email_change_revert together",
+        ));
+    }
+    Ok(kinds)
+}
+
 fn delivery(env: &dyn EnvSource) -> Result<Option<DeliveryTarget>, AuthError> {
     let url = secret_var(env, DELIVERY_URL_ENV)?;
     let secret = secret_var(env, DELIVERY_SECRET_ENV)?;
     let loopback = flag_var(env, DELIVERY_INSECURE_ENV)?;
+    let extra_kinds = delivery_extra_kinds(env)?;
     match (url, secret) {
-        (None, None) => Ok(None),
+        (None, None) if extra_kinds.is_empty() => Ok(None),
+        (None, None) => Err(misconfigured(
+            "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS needs SDK_AUTH_DELIVERY_WEBHOOK_URL",
+        )),
         (Some(url), Some(secret)) => {
             let secret = WebhookSecret::parse(&secret).map_err(|_| {
                 misconfigured(
@@ -411,7 +448,11 @@ fn delivery(env: &dyn EnvSource) -> Result<Option<DeliveryTarget>, AuthError> {
                     )
                 })?
             };
-            Ok(Some(DeliveryTarget { endpoint, loopback }))
+            Ok(Some(DeliveryTarget {
+                endpoint,
+                loopback,
+                extra_kinds,
+            }))
         }
         _ => Err(misconfigured(
             "SDK_AUTH_DELIVERY_WEBHOOK_URL and SDK_AUTH_DELIVERY_WEBHOOK_SECRET go together",
@@ -702,6 +743,39 @@ mod tests {
             ]))
             .is_ok_and(|config| config.delivery.is_some_and(|target| target.loopback))
         );
+    }
+
+    #[test]
+    fn extra_delivery_kinds_are_named_exactly() -> Result<(), AuthError> {
+        let secret = "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let with = |kinds: &'static str| {
+            ServerConfig::from_env(&env(&[
+                (DELIVERY_URL_ENV, "https://mailer.example/"),
+                (DELIVERY_SECRET_ENV, secret),
+                (DELIVERY_EXTRA_KINDS_ENV, kinds),
+            ]))
+            .map(|config| config.delivery.map(|target| target.extra_kinds))
+        };
+        assert_eq!(
+            with("account_restore, email_change,email_change_revert")?,
+            Some(vec![
+                DeliveryKind::AccountRestore,
+                DeliveryKind::EmailChange,
+                DeliveryKind::EmailChangeRevert,
+            ])
+        );
+        for refused in [
+            "email_change",
+            "email_change_revert",
+            "password_reset",
+            "*",
+            "a,",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
+        let alone = env(&[(DELIVERY_EXTRA_KINDS_ENV, "account_restore")]);
+        assert!(ServerConfig::from_env(&alone).is_err());
+        Ok(())
     }
 
     #[test]

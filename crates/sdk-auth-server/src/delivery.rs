@@ -27,13 +27,14 @@ use async_trait::async_trait;
 use rand_core::{OsRng, RngCore as _};
 use sdk_auth::webhook::{DeliveryFailure, WebhookEndpoint, WebhookSender};
 use sdk_auth::{AuthError, ErrorCode};
-use sdk_auth_axum::{Delivery, OutboundMessage};
+use sdk_auth_axum::{Delivery, DeliveryKind, OutboundMessage};
 use zeroize::Zeroizing;
 
 /// Sends [`OutboundMessage`]s to one webhook receiver.
 pub struct WebhookDelivery {
     sender: WebhookSender,
     retry_waits: Vec<Duration>,
+    extra_kinds: Vec<DeliveryKind>,
 }
 
 impl fmt::Debug for WebhookDelivery {
@@ -42,6 +43,7 @@ impl fmt::Debug for WebhookDelivery {
             .debug_struct("WebhookDelivery")
             .field("sender", &self.sender)
             .field("retry_waits", &self.retry_waits)
+            .field("extra_kinds", &self.extra_kinds)
             .finish()
     }
 }
@@ -59,7 +61,16 @@ impl WebhookDelivery {
         Self {
             sender,
             retry_waits: vec![Duration::from_secs(2), Duration::from_secs(10)],
+            extra_kinds: Vec::new(),
         }
+    }
+
+    /// Kinds the receiver handles beyond verification and password reset
+    /// (default none). Each turns on the routes that need it.
+    #[must_use]
+    pub fn extra_kinds(mut self, kinds: Vec<DeliveryKind>) -> Self {
+        self.extra_kinds = kinds;
+        self
     }
 
     /// Waits before each retry (at most 5 retries).
@@ -92,6 +103,10 @@ fn message_id() -> Result<String, AuthError> {
 
 #[async_trait]
 impl Delivery for WebhookDelivery {
+    fn supports(&self, kind: DeliveryKind) -> bool {
+        !DeliveryKind::OPTIONAL.contains(&kind) || self.extra_kinds.contains(&kind)
+    }
+
     async fn deliver(&self, message: OutboundMessage) -> Result<(), AuthError> {
         let id = message_id()?;
         let body = Zeroizing::new(

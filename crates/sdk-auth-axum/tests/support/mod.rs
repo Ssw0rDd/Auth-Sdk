@@ -50,11 +50,16 @@ const SECURITY_HEADERS: [(&str, &str); 7] = [
 
 pub type Sent = (DeliveryKind, String, String);
 
-/// Delivers every link to a channel the test reads.
-pub struct Outbox(pub mpsc::UnboundedSender<Sent>);
+/// Delivers every link to a channel the test reads; the flag says whether
+/// the optional kinds are among them.
+pub struct Outbox(pub mpsc::UnboundedSender<Sent>, pub bool);
 
 #[async_trait]
 impl Delivery for Outbox {
+    fn supports(&self, kind: DeliveryKind) -> bool {
+        self.1 || !DeliveryKind::OPTIONAL.contains(&kind)
+    }
+
     async fn deliver(&self, message: OutboundMessage) -> Result<(), AuthError> {
         self.0
             .send((
@@ -158,6 +163,8 @@ pub struct Setup {
     pub loopback: bool,
     pub base: &'static str,
     pub delivery: Option<Arc<dyn Delivery>>,
+    /// The outbox also takes the kinds a delivery opts into.
+    pub optional_kinds: bool,
     pub store: Option<Arc<dyn AtomicBlobStore>>,
     pub auth: fn(&mut AuthConfig),
     pub browser: fn(BrowserConfig) -> Result<BrowserConfig, AuthError>,
@@ -176,6 +183,7 @@ impl Default for Setup {
             loopback: false,
             base: "/auth",
             delivery: None,
+            optional_kinds: false,
             store: None,
             auth: |_| {},
             browser: |config| Ok(config.generic_response_floor(Duration::ZERO)),
@@ -225,7 +233,7 @@ pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
     };
     let delivery = setup
         .delivery
-        .unwrap_or_else(|| Arc::new(Outbox(sender)) as Arc<dyn Delivery>);
+        .unwrap_or_else(|| Arc::new(Outbox(sender, setup.optional_kinds)) as Arc<dyn Delivery>);
     let config = (setup.browser)(config.delivery(delivery).base_path(setup.base)?)?;
     let keys = BffKeys::new(
         VaultKey::new("bff-1", SecretBytes::new(vec![7; 32]))?,
