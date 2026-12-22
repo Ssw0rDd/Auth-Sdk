@@ -1246,12 +1246,7 @@ impl IdentityStore for SqliteAuthStore {
             if !active {
                 return Err(AuthError::account_disabled());
             }
-            let session_active: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?)",
-                params![realm, user, session_id.to_string(), ts(event.created_at)],
-                |row| row.get(0),
-            ).map_err(storage)?;
-            if !session_active {
+            if !session_is_live(&tx, realm_id, challenge.user_id, session_id, event.created_at)? {
                 return Err(AuthError::invalid_credentials());
             }
             close_email_change(&tx, &realm, &user, event.created_at)?;
@@ -1361,6 +1356,9 @@ impl IdentityStore for SqliteAuthStore {
     async fn set_initial_password(&self, command: SetInitialPassword) -> Result<bool, AuthError> {
         self.run(move |connection| {
             let tx = immediate(connection)?;
+            if !session_is_live(&tx, command.realm_id, command.user_id, command.session_id, command.at)? {
+                return Err(AuthError::invalid_credentials());
+            }
             let changed = tx.execute(
                 "UPDATE users SET password_hash=?1,updated_at=?2,password_revision=password_revision+1 WHERE realm_id=?3 AND id=?4 AND password_hash IS NULL AND disabled_at IS NULL",
                 params![command.password_hash, ts(command.at), command.realm_id.to_string(), command.user_id.to_string()],
@@ -5142,6 +5140,22 @@ fn schema_version(connection: &Connection) -> Result<u32, AuthError> {
     connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(storage)
+}
+
+/// Whether the session that asked still stands.
+fn session_is_live(
+    tx: &Connection,
+    realm_id: RealmId,
+    user_id: UserId,
+    session_id: SessionId,
+    now: DateTime<Utc>,
+) -> Result<bool, AuthError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?)",
+        params![realm_id.to_string(), user_id.to_string(), session_id.to_string(), ts(now)],
+        |row| row.get(0),
+    )
+    .map_err(storage)
 }
 
 /// Closes the email change still waiting for its confirmation. Undo links stay.

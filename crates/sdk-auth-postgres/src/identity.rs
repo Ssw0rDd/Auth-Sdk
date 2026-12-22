@@ -388,17 +388,15 @@ impl IdentityStore for PostgresAuthStore {
         if active != Some(true) {
             return Err(AuthError::account_disabled());
         }
-        let session_active: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=$1 AND user_id=$2 AND id=$3 AND revoked_at IS NULL AND expires_at>$4)",
+        if !session_is_live(
+            &mut tx,
+            realm_id,
+            challenge.user_id,
+            session_id,
+            event.created_at,
         )
-        .bind(realm_id.as_uuid())
-        .bind(challenge.user_id.as_uuid())
-        .bind(session_id.as_uuid())
-        .bind(event.created_at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(mapping::storage)?;
-        if !session_active {
+        .await?
+        {
             return Err(AuthError::invalid_credentials());
         }
         close_email_change(&mut tx, realm_id, challenge.user_id, event.created_at).await?;
@@ -603,6 +601,17 @@ impl IdentityStore for PostgresAuthStore {
         let mut tx = self.pool.begin().await.map_err(mapping::storage)?;
         if !lock_account(&mut tx, command.realm_id, command.user_id).await? {
             return Ok(false);
+        }
+        if !session_is_live(
+            &mut tx,
+            command.realm_id,
+            command.user_id,
+            command.session_id,
+            command.at,
+        )
+        .await?
+        {
+            return Err(AuthError::invalid_credentials());
         }
         let changed = sqlx::query(
             "UPDATE users SET password_hash=$1,updated_at=$2,password_revision=password_revision+1 WHERE realm_id=$3 AND id=$4 AND password_hash IS NULL AND disabled_at IS NULL",
@@ -924,6 +933,27 @@ impl ChallengeStore for PostgresAuthStore {
         transaction.commit().await.map_err(mapping::storage)?;
         Ok(OneTimeOutcome::Consumed(user_id))
     }
+}
+
+/// Whether the session that asked still stands. Read it with the user locked:
+/// whoever ends the sessions of an account locks the user first.
+async fn session_is_live(
+    tx: &mut PgConnection,
+    realm_id: RealmId,
+    user_id: UserId,
+    session_id: SessionId,
+    now: DateTime<Utc>,
+) -> Result<bool, AuthError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=$1 AND user_id=$2 AND id=$3 AND revoked_at IS NULL AND expires_at>$4)",
+    )
+    .bind(realm_id.as_uuid())
+    .bind(user_id.as_uuid())
+    .bind(session_id.as_uuid())
+    .bind(now)
+    .fetch_one(tx)
+    .await
+    .map_err(mapping::storage)
 }
 
 /// Takes the address lock and then the user lock, as password and email OTP
