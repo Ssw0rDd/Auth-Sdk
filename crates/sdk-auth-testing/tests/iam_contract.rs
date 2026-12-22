@@ -577,6 +577,84 @@ where
     Ok(())
 }
 
+/// Rotating a key again never gives the retired one more time than its first
+/// rotation did, and a key already past its deadline cannot be rotated.
+pub async fn exercise_rotation_keeps_the_first_deadline<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 7, 29, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let sdk = sdk(store, Arc::clone(&clock))?;
+    let admin = enrolled_admin(&sdk, Arc::clone(&clock)).await?;
+    sdk.iam().bootstrap_realm(admin.proof()?).await?;
+    let scope = PermissionKey::parse("iam.audit:read")?;
+    let issued = sdk
+        .iam()
+        .create_api_key(
+            admin.proof()?,
+            PrincipalId::User(admin.user_id),
+            "personal",
+            vec![scope.clone()],
+            None,
+        )
+        .await?;
+    let works = async |key: &str| {
+        sdk.authorization()
+            .authorize(AuthorizeRequest::new(
+                admin.realm_id,
+                AuthorizationCredential::ApiKey(SecretString::new(key)),
+                scope.clone(),
+            ))
+            .await
+            .is_ok()
+    };
+    let first = issued.credential.expose_secret();
+    let rotate = async |grace| {
+        sdk.iam()
+            .rotate_api_key(admin.proof()?, issued.key.id(), grace, None)
+            .await
+    };
+    rotate(Duration::hours(1)).await?;
+    // The answer of the first rotation was lost: a second one still works.
+    let replacement = rotate(Duration::hours(24)).await?;
+    assert!(works(first).await);
+    clock.advance(Duration::hours(1) + Duration::seconds(1))?;
+    assert!(!works(first).await);
+    assert!(works(replacement.credential.expose_secret()).await);
+    assert_eq!(
+        rotate(Duration::hours(24))
+            .await
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    assert!(!works(first).await);
+    Ok(())
+}
+
+macro_rules! iam_tests {
+    ($($memory:ident, $sqlite:ident => $exercise:ident;)+) => {$(
+        #[tokio::test]
+        async fn $memory() -> Result<(), AuthError> {
+            $exercise(Arc::new(MemoryAuthStore::new())).await
+        }
+
+        #[tokio::test]
+        async fn $sqlite() -> Result<(), AuthError> {
+            $exercise(Arc::new(SqliteAuthStore::in_memory()?)).await
+        }
+    )+};
+}
+
+iam_tests! {
+    memory_rotation_keeps_the_first_deadline, sqlite_rotation_keeps_the_first_deadline
+        => exercise_rotation_keeps_the_first_deadline;
+}
+
 #[tokio::test]
 async fn memory_blocked_owner_key() -> Result<(), AuthError> {
     exercise_blocked_owner_key(Arc::new(MemoryAuthStore::new())).await

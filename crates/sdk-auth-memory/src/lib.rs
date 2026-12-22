@@ -3886,6 +3886,14 @@ impl IamStore for MemoryAuthStore {
         {
             return Err(AuthError::invalid_credentials());
         }
+        let grace = command
+            .previous_grace_expires_at
+            .min(previous.key.expires_at());
+        // A second rotation never gives a retired key more time.
+        let grace = previous
+            .key
+            .grace_expires_at()
+            .map_or(grace, |earlier| grace.min(earlier));
         let updated_previous = ApiKey::from_parts(
             realm_id,
             previous.key.id(),
@@ -3894,11 +3902,7 @@ impl IamStore for MemoryAuthStore {
             previous.key.scopes().to_vec(),
             previous.key.created_at(),
             previous.key.expires_at(),
-            Some(
-                command
-                    .previous_grace_expires_at
-                    .min(previous.key.expires_at()),
-            ),
+            Some(grace),
             previous.key.revoked_at(),
         )?;
         state.api_keys.insert(

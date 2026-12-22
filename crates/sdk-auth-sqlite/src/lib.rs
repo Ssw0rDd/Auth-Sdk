@@ -4693,6 +4693,8 @@ impl IamStore for SqliteAuthStore {
                 || previous.key.revoked_at().is_some()
             { return Err(AuthError::invalid_credentials()); }
             let grace = command.previous_grace_expires_at.min(previous.key.expires_at());
+            // A second rotation never gives a retired key more time.
+            let grace = previous.key.grace_expires_at().map_or(grace, |earlier| grace.min(earlier));
             transaction.execute(
                 "UPDATE iam_api_keys SET grace_expires_at=? WHERE realm_id=? AND id=? AND revoked_at IS NULL",
                 params![ts(grace), realm_id.to_string(), command.previous_id.to_string()],

@@ -1039,7 +1039,12 @@ impl IamService {
         self.require_actor_permission(admin.realm_id, actor, required)
             .await?;
         let now = self.clock.now();
-        if previous.revoked_at().is_some() || previous.expires_at() <= now {
+        if previous.revoked_at().is_some()
+            || previous.expires_at() <= now
+            || previous
+                .grace_expires_at()
+                .is_some_and(|deadline| deadline <= now)
+        {
             return Err(AuthError::invalid_credentials());
         }
         let generated = generate_api_key(self.token_generator.as_ref())?;

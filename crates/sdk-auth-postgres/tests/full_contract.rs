@@ -152,6 +152,9 @@ contract_tests! {
     iam => |store, database| iam_contract::exercise(store);
     iam_blocked_owner_key => |store, database| iam_contract::exercise_blocked_owner_key(store);
     iam_bootstrap_race => |store, database| iam_contract::bootstrap_race(store);
+    iam_rotation_keeps_the_first_deadline => |store, database| {
+        iam_contract::exercise_rotation_keeps_the_first_deadline(store)
+    };
     passkey => |store, database| passkey_contract::exercise(store);
     email_otp_ends_unproven_totp => |store, database| {
         auth_contract::exercise_email_otp_ends_unproven_totp(store.clone(), store)

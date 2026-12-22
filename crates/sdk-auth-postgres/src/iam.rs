@@ -602,6 +602,11 @@ impl IamStore for PostgresAuthStore {
         let grace = command
             .previous_grace_expires_at
             .min(previous.key.expires_at());
+        // A second rotation never gives a retired key more time.
+        let grace = previous
+            .key
+            .grace_expires_at()
+            .map_or(grace, |earlier| grace.min(earlier));
         sqlx::query(
             "UPDATE iam_api_keys SET grace_expires_at=$1 WHERE realm_id=$2 AND id=$3 AND revoked_at IS NULL",
         )

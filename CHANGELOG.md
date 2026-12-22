@@ -173,6 +173,8 @@ line when they close a gap; each one below has upgrade steps in
   account held before: password, sessions, trusted devices, passkeys and pending
   challenges. Whoever registered the address first kept a working password on
   the owner's account.
+- Rotating an API key twice no longer gives the first secret more time: its
+  deadline only moves earlier, and a key past its deadline cannot be rotated.
 - `/passkey/login/start` answered with a deadline read after the lookup, or, for
   an address without a passkey, a made-up one. It is now read before the lookup
   in both cases, in the Rust router and in the TypeScript BFF.
