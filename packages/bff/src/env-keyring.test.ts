@@ -226,6 +226,14 @@ describe('browser sessions', () => {
 })
 
 describe('a root key on standby', () => {
+  it('is wiped when the start is refused', async () => {
+    const { native } = binding()
+    const read = vi.spyOn(native as Required<NativeModule>, 'parseKeyring')
+    await expect(createSdkAuthFromEnv({ ...site, SDK_AUTH_KEYRING: document(0) }, { native })).rejects.toThrow('SDK_AUTH_VAULT_KEY_B64')
+    const { keys } = read.mock.results[0]?.value as { keys: Array<{ material: Uint8Array }> }
+    expect(keys.map(({ material }) => text(material))).toEqual(keys.map(() => text(bytes(0))))
+  })
+
   it('changes nothing the per-purpose keys do', async () => {
     const { native, options } = binding()
     for (const env of [standby, { SDK_AUTH_KEYRING: document(0) }]) {

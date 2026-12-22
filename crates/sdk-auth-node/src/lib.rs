@@ -123,6 +123,16 @@ fn own(material: &Uint8Array) -> SecretBytes {
     SecretBytes::new(material.to_vec())
 }
 
+/// The refusal for a missing key. On standby it never hints at activating the
+/// root: that would leave behind what the lost key sealed.
+fn required(keyring: Option<&RootKeyring>, option: &str) -> Error {
+    misconfigured(&if keyring.is_some() {
+        format!("{option} is required while the root key is on standby; restore the key in use")
+    } else {
+        format!("{option} is required unless a root key is active")
+    })
+}
+
 /// The keys of a service, copied off JavaScript memory and checked before
 /// anything connects.
 struct NodeKeys {
@@ -159,10 +169,20 @@ impl NodeKeys {
                 ));
             }
             (Some(id), None) => id,
-            (None, Some(id)) if options.vault_keys.is_some() => id,
+            // Named among the given keys: `root:N` would seal with a root on
+            // standby, which the other instances cannot open yet.
+            (None, Some(id))
+                if options
+                    .vault_keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.iter().any(|key| key.key_id == id)) =>
+            {
+                id
+            }
             (None, _) => {
-                return Err(misconfigured(
-                    "activeKeyId and vaultKeys are required unless a root key is active",
+                return Err(required(
+                    keyring.as_ref(),
+                    "activeKeyId, naming one of vaultKeys,",
                 ));
             }
         };
@@ -195,9 +215,7 @@ impl NodeKeys {
             .transpose()
             .map_err(node_error)?
             .flatten()
-            .ok_or_else(|| {
-                misconfigured(&format!("{option} is required unless a root key is active"))
-            })
+            .ok_or_else(|| required(self.keyring.as_ref(), option))
     }
 }
 

@@ -141,6 +141,7 @@ function key(env: Env, name: Name): Uint8Array | undefined {
         ? `${bytes.toString('base64url')}=`
         : bytes.toString('base64url')
   if (bytes === undefined || bytes.byteLength !== 32 || canonical !== value) {
+    bytes?.fill(0)
     return fail(name, 'must be base64 of 32 random bytes')
   }
   const material = new Uint8Array(bytes)
@@ -156,8 +157,9 @@ interface Roots {
 }
 
 /** Reads the root key once, with the rules of `keyring_from_env` in Rust. */
-async function rootKeys(env: Env, loadModule: () => Promise<NativeModule>): Promise<Roots | undefined> {
+async function rootKeys(env: Env, loadModule: () => Promise<NativeModule>, wipe: Uint8Array[]): Promise<Roots | undefined> {
   const root = key(env, 'SDK_AUTH_ROOT_KEY_B64')
+  if (root !== undefined) wipe.push(root)
   const document = secret(env, 'SDK_AUTH_KEYRING')
   const generation = integer(env, 'SDK_AUTH_ROOT_KEY_GENERATION', 1, 32_767)
   const state = plain(env, 'SDK_AUTH_ROOT_KEY_STATE')
@@ -181,12 +183,25 @@ async function rootKeys(env: Env, loadModule: () => Promise<NativeModule>): Prom
     return { active, lookup: active, keys: [{ generation: generation as number, material: root }] }
   }
   try {
-    return parseKeyring(document as string)
+    const roots = parseKeyring(document as string)
+    wipe.push(...roots.keys.map(({ material }) => material))
+    return roots
   } catch (error) {
     // The binding's refusals are fixed texts that quote nothing of the document.
     const text = /^MISCONFIGURED:([\x20-\x7e]{1,200})$/u.exec(error instanceof Error ? error.message : '')?.[1]
     return fail('SDK_AUTH_KEYRING', text ?? 'is not a valid keyring document')
   }
+}
+
+/** The key of one purpose. At module level, so no closure of a running host keeps `env` and its secrets reachable. */
+function purposeKey(env: Env, name: Name, roots: Roots | undefined): Uint8Array | undefined {
+  const material = key(env, name)
+  // It would undo the separation the root exists for.
+  if (material !== undefined && roots?.keys.some((root) => Buffer.compare(root.material, material) === 0)) {
+    material.fill(0)
+    fail(name, 'must differ from every root key')
+  }
+  return material
 }
 
 /** The refusal for a missing key. On standby it never hints at activating the root: that would leave behind what the lost key sealed. */
@@ -504,8 +519,7 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
 
   let loaded: NativeModule | undefined
   const loadModule = async (): Promise<NativeModule> => (loaded ??= options.native ?? (await loadNative()))
-  const roots = await rootKeys(env, loadModule)
-  wipe.push(...(roots?.keys ?? []).map(({ material }) => material))
+  const roots = await rootKeys(env, loadModule, wipe)
   const active = roots !== undefined && roots.active !== 0
   const derived = new Map<number, BffKeys>()
   for (const { generation, material } of roots?.keys ?? []) {
@@ -518,33 +532,28 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
   }
   // Of a derived key that finds data by value, on standby none.
   const lookup = active ? derived.get(roots.lookup) : undefined
-  const purposeKey = (name: Name): Uint8Array | undefined => {
-    const material = key(env, name)
-    // It would undo the separation the root exists for.
-    if (material !== undefined && roots?.keys.some((root) => Buffer.compare(root.material, material) === 0)) {
-      fail(name, 'must differ from every root key')
-    }
-    return material
-  }
 
   // With an active root the vault keys only open what they sealed.
   const vaultKeys: Array<{ keyId: string; material: Uint8Array }> = []
-  const vaultKey = purposeKey('SDK_AUTH_VAULT_KEY_B64')
+  const vaultKey = purposeKey(env, 'SDK_AUTH_VAULT_KEY_B64', roots)
   if (vaultKey === undefined && !active) keyRequired('SDK_AUTH_VAULT_KEY_B64', roots)
   const vaultKeyId = keyId(env, 'SDK_AUTH_VAULT_KEY_ID', KEY_ID) ?? 'auth-v1'
-  if (vaultKey !== undefined) vaultKeys.push({ keyId: vaultKeyId, material: vaultKey })
-  const retired = purposeKey('SDK_AUTH_RETIRED_VAULT_KEY_B64')
+  if (vaultKey !== undefined) {
+    wipe.push(vaultKey)
+    vaultKeys.push({ keyId: vaultKeyId, material: vaultKey })
+  }
+  const retired = purposeKey(env, 'SDK_AUTH_RETIRED_VAULT_KEY_B64', roots)
   if (retired !== undefined) {
+    wipe.push(retired)
     const retiredId = keyId(env, 'SDK_AUTH_RETIRED_VAULT_KEY_ID', KEY_ID)
     if (retiredId === undefined) fail('SDK_AUTH_RETIRED_VAULT_KEY_ID', 'is required with SDK_AUTH_RETIRED_VAULT_KEY_B64')
     else if (vaultKey !== undefined && retiredId === vaultKeyId) fail('SDK_AUTH_RETIRED_VAULT_KEY_ID', 'must differ from SDK_AUTH_VAULT_KEY_ID')
     vaultKeys.push({ keyId: retiredId as string, material: retired })
   }
-  wipe.push(...vaultKeys.map(({ material }) => material))
 
   const totpIssuer = text(env, 'SDK_AUTH_TOTP_ISSUER', 80)
   const appName = text(env, 'SDK_AUTH_APP_NAME', 256) ?? totpIssuer
-  const emailOtpKey = purposeKey('SDK_AUTH_EMAIL_OTP_KEY_B64')
+  const emailOtpKey = purposeKey(env, 'SDK_AUTH_EMAIL_OTP_KEY_B64', roots)
   if (emailOtpKey !== undefined) wipe.push(emailOtpKey)
   if (emailOtpKey !== undefined && options.deliverEmailOtp === undefined) {
     fail('SDK_AUTH_EMAIL_OTP_KEY_B64', 'needs the deliverEmailOtp option: without it no code can be sent')
@@ -589,7 +598,7 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
       : { emailOtp: { mode: 'existing_users_only', ...(emailOtpKey === undefined ? {} : { pepper: emailOtpKey }) } }),
   }
   const redisUrl = url(env, 'SDK_AUTH_REDIS_URL', ['redis', 'rediss'])
-  const redisKey = purposeKey('SDK_AUTH_REDIS_PRIVACY_KEY_B64')
+  const redisKey = purposeKey(env, 'SDK_AUTH_REDIS_PRIVACY_KEY_B64', roots)
   if (redisKey !== undefined) wipe.push(redisKey)
   if (redisUrl === undefined && redisKey !== undefined) fail('SDK_AUTH_REDIS_PRIVACY_KEY_B64', 'needs SDK_AUTH_REDIS_URL')
   if (redisUrl !== undefined) {
@@ -608,7 +617,7 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
   }
   const sqlitePath = plain(env, 'SDK_AUTH_SQLITE_PATH')
 
-  const networkKey = purposeKey('SDK_AUTH_NETWORK_HASH_KEY_B64') ?? lookup?.networkHashKey
+  const networkKey = purposeKey(env, 'SDK_AUTH_NETWORK_HASH_KEY_B64', roots) ?? lookup?.networkHashKey
   const hops = integer(env, 'SDK_AUTH_TRUSTED_PROXY_HOPS', 0, 8) ?? 0
   if (networkKey === undefined && hops > 0) {
     fail('SDK_AUTH_TRUSTED_PROXY_HOPS', 'needs SDK_AUTH_NETWORK_HASH_KEY_B64')
@@ -620,10 +629,10 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
     (options.onWarn ?? console.warn)('sdk-auth: SDK_AUTH_NETWORK_HASH_KEY_B64 is not set, so the per-network limits are off and the lockout covers the whole account; set it before production')
   }
 
-  const bffKey = purposeKey('SDK_AUTH_BFF_KEY_B64')
+  const bffKey = purposeKey(env, 'SDK_AUTH_BFF_KEY_B64', roots)
   const bffKeyId = keyId(env, 'SDK_AUTH_BFF_KEY_ID', BFF_KEY_ID) ?? 'bff-v1'
-  const bffIndex = purposeKey('SDK_AUTH_BFF_INDEX_KEY_B64') ?? lookup?.indexKey
-  const retiredBff = purposeKey('SDK_AUTH_RETIRED_BFF_KEY_B64')
+  const bffIndex = purposeKey(env, 'SDK_AUTH_BFF_INDEX_KEY_B64', roots) ?? lookup?.indexKey
+  const retiredBff = purposeKey(env, 'SDK_AUTH_RETIRED_BFF_KEY_B64', roots)
   const retiredBffId = keyId(env, 'SDK_AUTH_RETIRED_BFF_KEY_ID', BFF_KEY_ID)
   if (retiredBff !== undefined && retiredBffId === undefined) {
     fail('SDK_AUTH_RETIRED_BFF_KEY_ID', 'is required with SDK_AUTH_RETIRED_BFF_KEY_B64')

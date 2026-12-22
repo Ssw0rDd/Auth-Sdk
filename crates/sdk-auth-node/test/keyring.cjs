@@ -33,6 +33,8 @@ async function exercise(database) {
   const active = { sqlitePath: database, rootKeys, activeGeneration: 1 };
   const mode = 'existing_users_only';
 
+  const noActive = 'activeKeyId, naming one of vaultKeys, is required unless a root key is active';
+  const standbyLost = 'is required while the root key is on standby; restore the key in use';
   const rootId = 'root:N key identifiers belong to keys derived from a root key';
   const refusals = [
     [{ ...active, rootKeys: undefined }, 'activeGeneration and lookupGeneration need rootKeys'],
@@ -50,13 +52,17 @@ async function exercise(database) {
     [{ ...active, rootKeys: [{ generation: 1, material: Buffer.alloc(32) }] }, 'rootKeys: '],
     [{ ...active, rootKeys: [{ generation: 1, material: Buffer.from([...Array(32).keys()]) }] }, 'rootKeys: '],
     [{ ...active, activeKeyId: 'auth-v1', vaultKeys }, 'activeKeyId must be absent while a root key is active'],
-    [{ ...standby, activeKeyId: undefined }, 'activeKeyId and vaultKeys are required unless a root key is active'],
-    [{ ...standby, vaultKeys: undefined }, 'activeKeyId and vaultKeys are required unless a root key is active'],
-    [{ sqlitePath: database }, 'activeKeyId and vaultKeys are required unless a root key is active'],
+    [{ ...standby, activeKeyId: undefined }, `activeKeyId, naming one of vaultKeys, ${standbyLost}`],
+    [{ ...standby, vaultKeys: undefined }, `activeKeyId, naming one of vaultKeys, ${standbyLost}`],
+    // A root on standby never seals, not even by name.
+    [{ ...standby, activeKeyId: 'root:1' }, `activeKeyId, naming one of vaultKeys, ${standbyLost}`],
+    [{ ...standby, activeKeyId: 'root:1', vaultKeys: [] }, `activeKeyId, naming one of vaultKeys, ${standbyLost}`],
+    [{ ...legacy, activeKeyId: 'auth-v2' }, noActive],
+    [{ sqlitePath: database }, noActive],
     [{ ...active, vaultKeys: [{ keyId: 'auth-v1', material: root }] }, 'vaultKeys must differ from every root key'],
     [{ ...active, vaultKeys: [{ keyId: 'root:1', material: randomBytes(32) }] }, rootId],
     [{ ...active, emailOtp: { mode, pepper: root } }, 'emailOtp.pepper must differ from every root key'],
-    [{ ...standby, emailOtp: { mode } }, 'emailOtp.pepper is required unless a root key is active'],
+    [{ ...standby, emailOtp: { mode } }, `emailOtp.pepper ${standbyLost}`],
     [{ ...legacy, emailOtp: { mode } }, 'emailOtp.pepper is required unless a root key is active'],
   ];
   const forms = [root.toString('base64'), root.toString('hex'), [...root].join(',')];
