@@ -12,7 +12,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use sdk_auth::AuthError;
 use sdk_auth::types::SecretString;
-use sdk_auth::{AccountDeletionRequest, RequestEmailChangeRequest};
+use sdk_auth::{AccountDeletionRequest, ErrorCode, RequestEmailChangeRequest};
 use serde::Serialize;
 use tokio::time::Instant;
 
@@ -210,6 +210,10 @@ pub(super) async fn request_deletion(
     };
     let scheduled = match state.kit.identity().request_deletion(request).await {
         Ok(scheduled) => scheduled,
+        // Without it nobody could administer the realm any more.
+        Err(error) if error.code() == ErrorCode::Conflict => {
+            return problem(StatusCode::CONFLICT, "last_realm_owner");
+        }
         Err(error) => return answer(&error),
     };
     send(delivery, DeliveryKind::AccountRestore, &scheduled.restore);

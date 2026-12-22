@@ -10,11 +10,11 @@ use chrono::{Duration, TimeZone as _, Utc};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sdk_auth_authorization::{PermissionDefinition, PermissionKey, PrincipalId, Role, RoleKey};
 use sdk_auth_core::{
-    ApplicationPermissionSpec, AuthConfig, AuthorizationCredential, AuthorizeRequest,
-    BeginTotpEnrollmentRequest, BootstrapIam, ClaimEventsRequest, Clock,
-    ConfirmTotpEnrollmentRequest, IamAdminProof, ImportLegacyUserRequest, LoginOutcome,
-    LoginRequest, MfaManagementProof, ReconcileApplicationRole, RegisterRequest, SdkAuth, SdkStore,
-    SecondFactorProof,
+    AccountDeletionRequest, ApplicationPermissionSpec, AuthConfig, AuthenticatorManagementProof,
+    AuthorizationCredential, AuthorizeRequest, BeginTotpEnrollmentRequest, BootstrapIam,
+    ClaimEventsRequest, Clock, ConfirmTotpEnrollmentRequest, IamAdminProof,
+    ImportLegacyUserRequest, LoginOutcome, LoginRequest, MfaManagementProof,
+    ReconcileApplicationRole, RegisterRequest, SdkAuth, SdkStore, SecondFactorProof,
 };
 use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -781,6 +781,89 @@ where
     Ok(())
 }
 
+/// The last owner who can still sign in neither deletes their account nor
+/// gives the role up; a blocked co-owner does not count.
+pub async fn exercise_last_owner_stays<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 7, 29, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let sdk = sdk(store, Arc::clone(&clock))?;
+    let owner = enrolled_admin(&sdk, Arc::clone(&clock)).await?;
+    let realm_id = owner.realm_id;
+    let second = enrolled_user(&sdk, Arc::clone(&clock), realm_id, "second@example.com").await?;
+    sdk.iam().bootstrap_realm(owner.proof()?).await?;
+    let accounts = sdk.compatibility_auth_service();
+    let leave = async || {
+        clock.advance(Duration::seconds(30))?;
+        accounts
+            .request_account_deletion(AccountDeletionRequest {
+                realm_id,
+                access_token: SecretString::new(&owner.access_token),
+                proof: AuthenticatorManagementProof::Password {
+                    password: SecretString::new("correct horse battery staple"),
+                    second_factor: Some(SecondFactorProof::Totp(SecretString::new(test_totp(
+                        &owner.totp_seed,
+                        clock.now().timestamp(),
+                    )?))),
+                },
+            })
+            .await
+    };
+    let conflict = Some(ErrorCode::Conflict);
+    assert_eq!(leave().await.err().map(|error| error.code()), conflict);
+
+    let owner_role = sdk
+        .iam()
+        .list_roles(owner.proof()?)
+        .await?
+        .into_iter()
+        .find(Role::reserved)
+        .ok_or_else(AuthError::storage_unavailable)?;
+    sdk.iam()
+        .set_principal_role(
+            owner.proof()?,
+            PrincipalId::User(second.user_id),
+            owner_role.id(),
+            true,
+        )
+        .await?;
+    assert!(accounts.disable_account(realm_id, second.user_id).await?);
+    assert_eq!(leave().await.err().map(|error| error.code()), conflict);
+    let resigned = sdk
+        .iam()
+        .set_principal_role(
+            owner.proof()?,
+            PrincipalId::User(owner.user_id),
+            owner_role.id(),
+            false,
+        )
+        .await;
+    assert_eq!(resigned.err().map(|error| error.code()), conflict);
+
+    // The blocked owner's role can still be taken away and given back.
+    for granted in [false, true] {
+        assert!(
+            sdk.iam()
+                .set_principal_role(
+                    owner.proof()?,
+                    PrincipalId::User(second.user_id),
+                    owner_role.id(),
+                    granted,
+                )
+                .await?
+        );
+    }
+
+    assert!(accounts.enable_account(realm_id, second.user_id).await?);
+    leave().await?;
+    Ok(())
+}
+
 macro_rules! iam_tests {
     ($($memory:ident, $sqlite:ident => $exercise:ident;)+) => {$(
         #[tokio::test]
@@ -800,6 +883,7 @@ iam_tests! {
         => exercise_rotation_keeps_the_first_deadline;
     memory_reserved_permissions_need_a_holder, sqlite_reserved_permissions_need_a_holder
         => exercise_reserved_permissions_need_a_holder;
+    memory_last_owner_stays, sqlite_last_owner_stays => exercise_last_owner_stays;
 }
 
 #[tokio::test]

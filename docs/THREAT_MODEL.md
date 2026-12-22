@@ -1017,7 +1017,8 @@ isolamento entre realms.
 - permissão administrativa revalidada dentro da transação da mutação;
 - ninguém concede, retira ou liga uma permissão do papel reservado que não tem:
   gerir papéis ou atribuições não basta para virar dono do realm;
-- proteção atômica do bootstrap e do último owner humano;
+- proteção atômica do bootstrap e do último owner humano com a conta ativa,
+  também contra a exclusão da própria conta;
 - outbox `FOR UPDATE SKIP LOCKED`, lease limitado e acknowledgement claim-bound;
 - schema checksummed, conjunto de tabelas validado e import status fail-closed;
 - `unsafe` proibido no código próprio, exceto código gerado pela fronteira N-API;

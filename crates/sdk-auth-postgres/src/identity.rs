@@ -182,6 +182,13 @@ impl IdentityStore for PostgresAuthStore {
             event,
         } = command;
         let mut tx = self.pool.begin().await.map_err(mapping::storage)?;
+        if delete_after.is_some() {
+            // ADR 0019: the realm's advisory lock comes before the account.
+            crate::iam::lock_realm(&mut tx, realm_id).await?;
+            if crate::iam::is_last_owner(&mut tx, realm_id, user_id.as_uuid()).await? {
+                return Err(crate::iam::last_owner());
+            }
+        }
         if !lock_account(&mut tx, realm_id, user_id).await? {
             return Ok(false);
         }

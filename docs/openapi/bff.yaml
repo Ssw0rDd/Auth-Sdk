@@ -236,6 +236,7 @@ paths:
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
         '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
+        '409': { description: The account is the realm's last owner (last_realm_owner). }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /account/restore:
@@ -1759,7 +1760,7 @@ components:
         error:
           type: string
           description: Clients branch on this code; unknown future codes must be treated as a generic failure.
-          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_change_required, password_compromised, password_rejected, password_reset_required, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, last_realm_owner, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_change_required, password_compromised, password_rejected, password_reset_required, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
         reason:
           description: >-
             Only with password_rejected, and with password_compromised (always compromised) for one

@@ -422,6 +422,29 @@ mesma transação e antes de criar a sessão nova. Os contratos são
 `exercise_email_otp_ends_unproven_access` e
 `exercise_email_otp_ends_unproven_passkey`.
 
+## Papéis reservados e último dono do realm
+
+**O que muda.** Vale para todos os stores, e um store próprio precisa fazer o
+mesmo dentro da transação de cada operação:
+
+- **Chave pessoal.** Uma chave de API de pessoa não autoriza enquanto a conta
+  estiver bloqueada ou com exclusão agendada.
+- **Rotação.** O prazo da chave antiga é o menor entre o novo, a expiração dela
+  e o prazo que ela já tinha. Chave com prazo vencido não gira mais.
+- **Permissões do papel reservado.** Para conceder, retirar, ligar ou desligar
+  uma delas (direto num papel, ou por um papel que a contém), quem faz a mudança
+  precisa tê-la. Senão, `PERMISSION_DENIED`. Permissões da sua aplicação não
+  entram nessa regra.
+- **Último dono.** O último dono com a conta ativa não agenda a própria exclusão
+  nem deixa o papel: `CONFLICT`, que as rotas respondem como
+  `409 last_realm_owner`. Um dono bloqueado não conta. Bloquear pela
+  administração (`disable_account`) continua permitido.
+
+**O que fazer.** Se você delega `iam.roles:manage` ou `iam.assignments:manage`,
+conceda também as permissões `iam.*` que essa pessoa deve poder repassar. Trate
+`last_realm_owner` onde você já trata `last_access_method`. Os contratos ficam em
+`sdk_auth_testing::contracts::iam`.
+
 ## A mensagem do `AuthError` pertence ao erro (Rust)
 
 **O que muda.** `AuthError` guarda a mensagem como `Cow<'static, str>`, e

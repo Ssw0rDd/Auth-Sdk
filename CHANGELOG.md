@@ -47,6 +47,9 @@ line when they close a gap; each one below has upgrade steps in
 - An administrator who manages roles or assignments without holding the
   permission at stake now gets `PERMISSION_DENIED` for the permissions of the
   reserved role. Application permissions are unaffected.
+- `POST /account/delete` can answer `409 last_realm_owner`, and
+  `AccountConstraintError.code` can be `last_realm_owner`: an exhaustive
+  `switch` over either needs the new case.
 - `PurgeExpired`, the command of a custom store, has a new field,
   `attempts_before`: the cutoff of the attempt counters, now older than the one
   of the other rows.
@@ -181,6 +184,10 @@ line when they close a gap; each one below has upgrade steps in
 - `iam.roles:manage` or `iam.assignments:manage` alone was enough to become the
   owner of a realm. Nobody hands out, takes away or switches a permission of
   the reserved role that they do not hold themselves.
+- The last owner of a realm who can still sign in cannot schedule the deletion
+  of their account or give up the role. A blocked co-owner counted as an owner,
+  and the deletion was not checked, so a realm could end with nobody able to
+  administer it.
 - `/passkey/login/start` answered with a deadline read after the lookup, or, for
   an address without a passkey, a made-up one. It is now read before the lookup
   in both cases, in the Rust router and in the TypeScript BFF.

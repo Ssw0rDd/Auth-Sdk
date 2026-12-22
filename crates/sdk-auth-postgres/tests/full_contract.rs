@@ -158,6 +158,7 @@ contract_tests! {
     iam_reserved_permissions_need_a_holder => |store, database| {
         iam_contract::exercise_reserved_permissions_need_a_holder(store)
     };
+    iam_last_owner_stays => |store, database| iam_contract::exercise_last_owner_stays(store);
     passkey => |store, database| passkey_contract::exercise(store);
     email_otp_ends_unproven_totp => |store, database| {
         auth_contract::exercise_email_otp_ends_unproven_totp(store.clone(), store)

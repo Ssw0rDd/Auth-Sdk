@@ -429,6 +429,7 @@ export type BffErrorCode =
   | 'invalid_oauth_response'
   | 'invalid_request'
   | 'last_access_method'
+  | 'last_realm_owner'
   | 'method_not_allowed'
   | 'password_change_required'
   | 'password_reset_required'

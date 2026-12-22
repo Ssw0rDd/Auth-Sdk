@@ -1196,6 +1196,9 @@ impl IdentityStore for SqliteAuthStore {
             let DisableAccount { realm_id, user_id, at, delete_after, restore, event } = command;
             let realm = realm_id.to_string();
             let user = user_id.to_string();
+            if delete_after.is_some() && is_last_owner(&tx, &realm, &user)? {
+                return Err(conflict(LAST_OWNER));
+            }
             let changed = tx.execute(
                 "UPDATE users SET disabled_at=COALESCE(disabled_at,?1),deletion_scheduled_at=?2,updated_at=?1 WHERE realm_id=?3 AND id=?4",
                 params![ts(at), delete_after.map(ts), realm, user],
@@ -4525,12 +4528,8 @@ impl IamStore for SqliteAuthStore {
                     params![realm_id.to_string(), kind, id, role_id.to_string(), ts(event.created_at)],
                 ).map_err(storage)?
             } else {
-                if reserved == 1 {
-                    let owners: usize = transaction.query_row(
-                        "SELECT COUNT(*) FROM iam_principal_roles WHERE realm_id=? AND principal_kind='user' AND role_id=?",
-                        params![realm_id.to_string(), role_id.to_string()], |row| row.get(0),
-                    ).map_err(storage)?;
-                    if owners <= 1 { return Err(conflict("the last human realm owner cannot be removed")); }
+                if reserved == 1 && is_last_owner(&transaction, &realm_id.to_string(), &id)? {
+                    return Err(conflict(LAST_OWNER));
                 }
                 transaction.execute(
                     "DELETE FROM iam_principal_roles WHERE realm_id=? AND principal_kind=? AND principal_id=? AND role_id=?",
@@ -4792,6 +4791,7 @@ fn effective_permissions(
 const ROLE_KEYS: &str = "SELECT p.key FROM iam_role_permissions rp JOIN iam_permissions p ON p.realm_id=rp.realm_id AND p.id=rp.permission_id WHERE rp.realm_id=?1 AND rp.role_id=?2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=rp.realm_id AND o.permission_id=rp.permission_id AND r.reserved=1)";
 /// The key of one permission, when the reserved role has it.
 const PERMISSION_KEY: &str = "SELECT p.key FROM iam_permissions p WHERE p.realm_id=?1 AND p.id=?2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=p.realm_id AND o.permission_id=p.id AND r.reserved=1)";
+const LAST_OWNER: &str = "the last realm owner cannot be removed";
 
 /// Nobody hands out or takes away a permission of the reserved role that they
 /// do not hold: managing roles or assignments alone must not be enough to own
@@ -4822,6 +4822,18 @@ fn ensure_holds(
     } else {
         Err(permission_denied())
     }
+}
+
+/// Whether the user holds the reserved role and no other enabled account does.
+fn is_last_owner(connection: &Connection, realm: &str, user: &str) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM iam_principal_roles pr JOIN iam_roles r ON r.realm_id=pr.realm_id AND r.id=pr.role_id WHERE pr.realm_id=?1 AND pr.principal_kind='user' AND pr.principal_id=?2 AND r.reserved=1)
+             AND NOT EXISTS(SELECT 1 FROM iam_principal_roles pr JOIN iam_roles r ON r.realm_id=pr.realm_id AND r.id=pr.role_id JOIN users u ON u.realm_id=pr.realm_id AND u.id=pr.principal_id WHERE pr.realm_id=?1 AND pr.principal_kind='user' AND pr.principal_id<>?2 AND r.reserved=1 AND u.disabled_at IS NULL)",
+            params![realm, user],
+            |row| row.get(0),
+        )
+        .map_err(storage)
 }
 
 fn ensure_actor(

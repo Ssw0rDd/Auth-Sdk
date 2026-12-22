@@ -674,6 +674,9 @@ impl IdentityStore for MemoryAuthStore {
         if !state.user_emails.contains_key(&(realm_id, user_id)) {
             return Ok(false);
         }
+        if delete_after.is_some() && is_last_owner(&state, realm_id, PrincipalId::User(user_id)) {
+            return Err(conflict(LAST_OWNER));
+        }
         let status = state.account_states.entry((realm_id, user_id)).or_default();
         status.disabled_at.get_or_insert(at);
         status.deletion_scheduled_at = delete_after;
@@ -3715,19 +3718,8 @@ impl IamStore for MemoryAuthStore {
             }
             return Ok(changed);
         }
-        if role.reserved() && state.principal_roles.contains(&key) {
-            let owners = state
-                .principal_roles
-                .iter()
-                .filter(|(candidate_realm, candidate, candidate_role)| {
-                    *candidate_realm == realm_id
-                        && *candidate_role == role_id
-                        && matches!(candidate, PrincipalId::User(_))
-                })
-                .count();
-            if owners <= 1 {
-                return Err(conflict("the last human realm owner cannot be removed"));
-            }
+        if role.reserved() && is_last_owner(&state, realm_id, principal) {
+            return Err(conflict(LAST_OWNER));
         }
         let changed = state.principal_roles.remove(&key);
         if changed {
@@ -4049,6 +4041,8 @@ fn principal_active(state: &State, realm_id: RealmId, principal: PrincipalId) ->
     }
 }
 
+const LAST_OWNER: &str = "the last realm owner cannot be removed";
+
 fn is_reserved_role(state: &State, realm_id: RealmId, role_id: RoleId) -> bool {
     state
         .roles
@@ -4085,6 +4079,23 @@ fn ensure_holds(
     } else {
         Ok(())
     }
+}
+
+/// Whether the principal holds the reserved role and no other enabled account does.
+fn is_last_owner(state: &State, realm_id: RealmId, principal: PrincipalId) -> bool {
+    let holds = |candidate: PrincipalId| {
+        state.principal_roles.iter().any(|(realm, holder, role)| {
+            *realm == realm_id && *holder == candidate && is_reserved_role(state, realm_id, *role)
+        })
+    };
+    holds(principal)
+        && !state.principal_roles.iter().any(|(realm, other, _)| {
+            *realm == realm_id
+                && *other != principal
+                && matches!(other, PrincipalId::User(_))
+                && holds(*other)
+                && principal_active(state, realm_id, *other)
+        })
 }
 
 fn ensure_actor(
