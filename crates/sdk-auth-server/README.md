@@ -52,6 +52,38 @@ it needs the containerd image store (the default in recent Docker Desktop), or
 a registry (`--push`). Without either, use the single-platform command. On a
 small builder, add `--build-arg BUILD_JOBS=2` to limit parallel compiler jobs.
 
+### Run it
+
+Keys go into a volume, and the container reads them from there. This tries the
+server on `http://localhost:8080` with the in-memory store (`SDK_AUTH_STORE=memory`
+is for trying it out only; use PostgreSQL or SQLite for anything else):
+
+```sh
+docker volume create sdk-auth-keys
+docker run --rm --network none -v sdk-auth-keys:/var/lib/sdk-auth sdk-auth-server \
+  keygen --out /var/lib/sdk-auth/keys > sdk-auth.env
+
+cat >> sdk-auth.env <<'EOF'
+SDK_AUTH_PUBLIC_ORIGIN=http://localhost:8080
+SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1
+SDK_AUTH_STORE=memory
+EOF
+
+docker run --rm -p 127.0.0.1:8080:8080 --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true -v sdk-auth-keys:/var/lib/sdk-auth:ro \
+  --env-file sdk-auth.env sdk-auth-server
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+`sdk-auth.env` holds paths and the realm id, never a key. Sign-up needs the
+delivery webhook ([below](#delivery-webhook)): uncomment the
+`SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE` line `keygen` printed and set
+`SDK_AUTH_DELIVERY_WEBHOOK_URL`. [`scripts/smoke/first-login.sh`](../../scripts/smoke/first-login.sh)
+runs all of this from a clean clone, with a throwaway mail catcher as the
+webhook, and walks sign-up, email verification, sign-in and `/auth/session` with
+`curl`, printing the seconds each stage takes; CI runs it as the `first-login` job.
+The compose example below adds PostgreSQL and Redis.
+
 A container that connects to PostgreSQL or Redis outside its own network
 namespace (for example `host.docker.internal`, or another host) must use TLS:
 the server refuses plaintext off loopback and reports only
