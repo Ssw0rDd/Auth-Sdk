@@ -38,6 +38,9 @@ line when they close a gap; each one below has upgrade steps in
   `password_revision`, and `SessionStore` a new required method,
   `revoke_compromised_password_access`, with no default. The memory, SQLite and
   PostgreSQL stores implement both.
+- Custom stores: `IdentityStore::replace_email_change` takes the `session_id`
+  that asked for the change and refuses it (`INVALID_CREDENTIALS`) when that
+  session is no longer alive.
 - `PurgeExpired`, the command of a custom store, has a new field,
   `attempts_before`: the cutoff of the attempt counters, now older than the one
   of the other rows.
@@ -159,6 +162,10 @@ line when they close a gap; each one below has upgrade steps in
 
 - A personal API key stops working while its owner is blocked or waiting for
   deletion. The block ended every session, but the keys kept their access.
+- A new password (changed, reset, or forced by a breach) also closes the
+  account's pending email change. Someone who had used the old password could
+  still confirm a move to their own address afterwards, which marks it verified
+  and ends the owner's sessions. Undo links keep working.
 - `/passkey/login/start` answered with a deadline read after the lookup, or, for
   an address without a passkey, a made-up one. It is now read before the lookup
   in both cases, in the Rust router and in the TypeScript BFF.

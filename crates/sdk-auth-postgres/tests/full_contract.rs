@@ -43,6 +43,9 @@ contract_tests! {
     account_block => |store, database| account_contract::exercise_account_block(shared(store));
     account_deletion => |store, database| account_contract::exercise_account_deletion(shared(store));
     email_change => |store, database| account_contract::exercise_email_change(shared(store));
+    new_password_closes_email_change => |store, database| {
+        account_contract::exercise_new_password_closes_email_change(shared(store))
+    };
     security_events => |store, database| account_contract::exercise_security_events(shared(store));
     passwordless_account => |store, database| {
         account_contract::exercise_passwordless_account(store.clone(), store)

@@ -1153,6 +1153,7 @@ impl IdentityStore for SqliteAuthStore {
                 params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string(), challenge_name(ChallengeKind::PasswordReset)]).map_err(storage)?;
             tx.execute("UPDATE email_otp_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
                 params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string()]).map_err(storage)?;
+            close_email_change(&tx, &c.realm_id.to_string(), &c.user_id.to_string(), c.now)?;
             insert_event(&tx, &c.event)?;
             tx.commit().map_err(storage)?;
             Ok(true)
@@ -1333,6 +1334,7 @@ impl IdentityStore for SqliteAuthStore {
     async fn replace_email_change(
         &self,
         realm_id: RealmId,
+        session_id: SessionId,
         challenge: EmailChangeChallenge,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -1348,10 +1350,15 @@ impl IdentityStore for SqliteAuthStore {
             if !active {
                 return Err(AuthError::account_disabled());
             }
-            tx.execute(
-                "UPDATE email_change_challenges SET consumed_at=? WHERE realm_id=? AND user_id=? AND kind='confirm' AND consumed_at IS NULL",
-                params![ts(event.created_at), realm, user],
+            let session_active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?)",
+                params![realm, user, session_id.to_string(), ts(event.created_at)],
+                |row| row.get(0),
             ).map_err(storage)?;
+            if !session_active {
+                return Err(AuthError::invalid_credentials());
+            }
+            close_email_change(&tx, &realm, &user, event.created_at)?;
             tx.execute(
                 "INSERT INTO email_change_challenges(realm_id,digest,user_id,kind,old_email,new_email,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
                 params![realm, challenge.digest.as_bytes().as_slice(), user, challenge.kind.as_str(), challenge.old_email.as_str(), challenge.new_email.as_str(), ts(challenge.expires_at), ts(event.created_at)],
@@ -2304,6 +2311,7 @@ impl SessionStore for SqliteAuthStore {
                 "UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
                 params![ts(now), realm, user],
             ).map_err(storage)?;
+            close_email_change(&transaction, &realm, &user, now)?;
             if sessions > 0 {
                 insert_audit(&transaction, &audit)?;
             }
@@ -2461,6 +2469,7 @@ impl ChallengeStore for SqliteAuthStore {
                 "UPDATE email_otp_challenges SET consumed_at=? WHERE realm_id=? AND user_id=? AND consumed_at IS NULL",
                 params![ts(now),realm_id.to_string(),user_id.to_string()],
             ).map_err(storage)?;
+            close_email_change(&transaction, &realm_id.to_string(), &user_id.to_string(), now)?;
             event.user_id = user_id;
             insert_event(&transaction,&event)?;
             transaction.commit().map_err(storage)?;
@@ -5367,6 +5376,21 @@ fn schema_version(connection: &Connection) -> Result<u32, AuthError> {
     connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(storage)
+}
+
+/// Closes the email change still waiting for its confirmation. Undo links stay.
+fn close_email_change(
+    tx: &Connection,
+    realm: &str,
+    user: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    tx.execute(
+        "UPDATE email_change_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND kind='confirm' AND consumed_at IS NULL",
+        params![ts(now), realm, user],
+    )
+    .map(|_| ())
+    .map_err(storage)
 }
 
 /// Revokes sessions and trusted devices and closes every pending challenge of

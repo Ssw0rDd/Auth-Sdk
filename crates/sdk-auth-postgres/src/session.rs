@@ -329,6 +329,7 @@ impl SessionStore for PostgresAuthStore {
         .await
         .map_err(mapping::storage)?
         .rows_affected();
+        crate::identity::close_email_change(&mut transaction, realm_id, user_id, now).await?;
         if sessions > 0 {
             mapping::insert_audit(&mut transaction, &audit).await?;
         }

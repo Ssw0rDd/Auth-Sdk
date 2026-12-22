@@ -793,7 +793,9 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   endereço novo. A confirmação revoga todas as sessões e todos os desafios de
   reset e verificação. O endereço antigo recebe um link de desfazer por 7 dias;
   desfazer também revoga os dispositivos confiáveis. Se o endereço novo já
-  existe, o pedido não envia nada, e a resposta é igual.
+  existe, o pedido não envia nada, e a resposta é igual. Trocar ou redefinir a
+  senha fecha a confirmação pendente, e um pedido cuja sessão acabou no caminho
+  não grava nada: quem tinha a senha antiga não leva a conta depois.
 - **Token velho de reset ou verificação.** Mudar o e-mail consome os desafios
   pendentes. Um link enviado ao endereço antigo deixa de valer.
 - **Senha em conta só social.** Definir senha exige login recente e falha se a

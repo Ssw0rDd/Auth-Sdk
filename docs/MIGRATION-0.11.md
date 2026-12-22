@@ -385,6 +385,25 @@ própria:
 - **Para manter o comportamento antigo:** não há. Revogar só as sessões, fora
   de transação, era o que a 0.10 fazia, e é a falha que esta versão fecha.
 
+## Senha nova fecha a troca de e-mail pendente
+
+**O que muda.** Trocar ou redefinir a senha, ou descobrir que ela vazou, também
+consome a confirmação de troca de e-mail que estiver pendente. Os links de
+desfazer continuam valendo. Quem tinha pedido a troca pede de novo.
+
+**Store próprio.** `IdentityStore::replace_email_change` recebe o `session_id`
+de quem pediu, entre `realm_id` e `challenge`. Na mesma transação, com a conta
+travada:
+
+- em `replace_email_change`, recuse com `INVALID_CREDENTIALS` se a sessão foi
+  revogada ou expirou;
+- em `change_password`, `reset_password` e `revoke_compromised_password_access`,
+  consuma os desafios de confirmação (`EmailChangeKind::Confirm`) da conta. Não
+  os some em `RevokedAccess::challenges`.
+
+O contrato é `exercise_new_password_closes_email_change`, em
+`sdk_auth_testing::contracts::account`.
+
 ## A mensagem do `AuthError` pertence ao erro (Rust)
 
 **O que muda.** `AuthError` guarda a mensagem como `Cow<'static, str>`, e
