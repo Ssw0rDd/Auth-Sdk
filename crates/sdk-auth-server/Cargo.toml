@@ -19,7 +19,7 @@ name = "sdk-auth-server"
 path = "src/main.rs"
 
 [features]
-default = ["postgres", "sqlite", "redis", "memory"]
+default = ["postgres", "sqlite", "redis", "memory", "oauth"]
 # Stores the server can be pointed at (`SDK_AUTH_STORE`).
 postgres = ["sdk-auth/postgres"]
 sqlite = ["sdk-auth/sqlite"]
@@ -28,6 +28,8 @@ sqlite = ["sdk-auth/sqlite"]
 memory = ["sdk-auth/memory"]
 # Shared rate limits and browser state across replicas (`SDK_AUTH_REDIS_URL`).
 redis = ["sdk-auth/redis", "sdk-auth-axum/redis"]
+# Signing in with Google and GitHub (`SDK_AUTH_GOOGLE_*`, `SDK_AUTH_GITHUB_*`).
+oauth = ["sdk-auth/google", "sdk-auth/github", "sdk-auth-axum/oauth"]
 # Passkeys (`SDK_AUTH_PASSKEY_RP_ID`). Links the system OpenSSL.
 passkey = ["sdk-auth/passkey"]
 # The same, with OpenSSL built from source (needs a C compiler and Perl).

@@ -58,6 +58,14 @@ pub const DELIVERY_INSECURE_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECUR
 pub const DELIVERY_EXTRA_KINDS_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS";
 /// Domain the passkeys belong to; naming it turns them on.
 pub const PASSKEY_RP_ID_ENV: &str = "SDK_AUTH_PASSKEY_RP_ID";
+/// OAuth client of "Sign in with Google"; naming it turns it on.
+pub const GOOGLE_CLIENT_ID_ENV: &str = "SDK_AUTH_GOOGLE_CLIENT_ID";
+/// Its secret.
+pub const GOOGLE_CLIENT_SECRET_ENV: &str = "SDK_AUTH_GOOGLE_CLIENT_SECRET";
+/// OAuth app of "Sign in with GitHub"; naming it turns it on.
+pub const GITHUB_CLIENT_ID_ENV: &str = "SDK_AUTH_GITHUB_CLIENT_ID";
+/// Its secret.
+pub const GITHUB_CLIENT_SECRET_ENV: &str = "SDK_AUTH_GITHUB_CLIENT_SECRET";
 /// Log level.
 pub const LOG_ENV: &str = "SDK_AUTH_LOG";
 /// `1` writes one JSON object per log line.
@@ -142,6 +150,14 @@ impl LogSettings {
     }
 }
 
+/// This site's client at an external sign-in provider.
+pub struct OAuthClient {
+    /// Client id.
+    pub id: String,
+    /// Client secret.
+    pub secret: SecretString,
+}
+
 /// Everything `serve` needs besides the `AuthKit`.
 pub struct ServerConfig {
     /// Public listener.
@@ -166,6 +182,10 @@ pub struct ServerConfig {
     pub totp_issuer: Option<String>,
     /// Domain the passkeys belong to, when they are on.
     pub passkey_rp_id: Option<String>,
+    /// "Sign in with Google", when it is on.
+    pub google: Option<OAuthClient>,
+    /// "Sign in with GitHub", when it is on.
+    pub github: Option<OAuthClient>,
     /// Realm of every account the routes create or sign in.
     pub realm_id: RealmId,
     /// Root keyring, read once and shared with the `AuthKit`; `None` when
@@ -195,6 +215,8 @@ impl fmt::Debug for ServerConfig {
             .field("clear_site_data", &self.clear_site_data)
             .field("base_path", &self.base_path)
             .field("totp_issuer", &self.totp_issuer)
+            .field("google", &self.google.is_some())
+            .field("github", &self.github.is_some())
             .field("realm_id", &self.realm_id)
             .field("keyring", &self.keyring)
             .field("network", &self.network.is_some())
@@ -287,6 +309,18 @@ impl ServerConfig {
             base_path: plain_var(env, BASE_PATH_ENV),
             totp_issuer: totp_issuer(env)?,
             passkey_rp_id,
+            google: oauth_client(
+                env,
+                GOOGLE_CLIENT_ID_ENV,
+                GOOGLE_CLIENT_SECRET_ENV,
+                "SDK_AUTH_GOOGLE_CLIENT_ID and SDK_AUTH_GOOGLE_CLIENT_SECRET go together",
+            )?,
+            github: oauth_client(
+                env,
+                GITHUB_CLIENT_ID_ENV,
+                GITHUB_CLIENT_SECRET_ENV,
+                "SDK_AUTH_GITHUB_CLIENT_ID and SDK_AUTH_GITHUB_CLIENT_SECRET go together",
+            )?,
             realm_id,
             keyring,
             keys,
@@ -392,6 +426,25 @@ fn network(
         return Ok(None);
     };
     Ok(Some(NetworkConfig { key, proxy_hops }))
+}
+
+fn oauth_client(
+    env: &dyn EnvSource,
+    id: &'static str,
+    secret: &'static str,
+    incomplete: &'static str,
+) -> Result<Option<OAuthClient>, AuthError> {
+    match (plain_var(env, id), secret_var(env, secret)?) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) if !cfg!(feature = "oauth") => Err(misconfigured(
+            "sign-in with a provider is not compiled in (feature oauth)",
+        )),
+        (Some(id), Some(secret)) => Ok(Some(OAuthClient {
+            id,
+            secret: SecretString::new(secret.as_str()),
+        })),
+        _ => Err(misconfigured(incomplete)),
+    }
 }
 
 fn passkey_rp_id(env: &dyn EnvSource, origin: &str) -> Result<Option<String>, AuthError> {
@@ -766,6 +819,24 @@ mod tests {
             ]))
             .is_ok_and(|config| config.delivery.is_some_and(|target| target.loopback))
         );
+    }
+
+    #[test]
+    fn a_provider_needs_its_id_and_its_secret() {
+        for (id, secret) in [
+            (GOOGLE_CLIENT_ID_ENV, GOOGLE_CLIENT_SECRET_ENV),
+            (GITHUB_CLIENT_ID_ENV, GITHUB_CLIENT_SECRET_ENV),
+        ] {
+            assert!(ServerConfig::from_env(&env(&[(id, "client")])).is_err());
+            assert!(ServerConfig::from_env(&env(&[(secret, "hush")])).is_err());
+            let both = ServerConfig::from_env(&env(&[(id, "client"), (secret, "hush")]));
+            assert_eq!(both.is_ok(), cfg!(feature = "oauth"));
+            if let Ok(config) = both {
+                assert_eq!(config.google.is_some(), id == GOOGLE_CLIENT_ID_ENV);
+                assert_eq!(config.github.is_some(), id == GITHUB_CLIENT_ID_ENV);
+                assert!(!format!("{config:?}").contains("hush"));
+            }
+        }
     }
 
     #[test]

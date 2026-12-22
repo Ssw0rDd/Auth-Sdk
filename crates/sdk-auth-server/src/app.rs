@@ -414,6 +414,20 @@ pub async fn start(
         );
         kit = kit.compromised_password(sdk_auth::CompromisedPasswordPolicy::Flag);
     }
+    #[cfg(feature = "oauth")]
+    {
+        let secret = |client: &crate::config::OAuthClient| {
+            sdk_auth::types::SecretString::new(client.secret.expose_secret())
+        };
+        if let Some(client) = &config.google {
+            let callback = browser_config.oauth_callback_url("google");
+            kit = kit.google(&client.id, secret(client), callback);
+        }
+        if let Some(client) = &config.github {
+            let callback = browser_config.oauth_callback_url("github");
+            kit = kit.github(&client.id, secret(client), callback, "sdk-auth-server");
+        }
+    }
     #[cfg(feature = "passkey")]
     if let Some(rp_id) = &config.passkey_rp_id {
         let origin = config.public_origin.parse().map_err(|_| {

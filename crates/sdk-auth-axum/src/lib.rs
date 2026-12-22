@@ -21,6 +21,8 @@ mod sealed;
 pub mod store;
 
 pub use api::{ApiAuth, AuthUser};
+#[cfg(feature = "oauth")]
+pub use browser::OAuthPaths;
 pub use browser::{BrowserConfig, ClearSiteData, DeviceHook};
 pub use delivery::{Delivery, DeliveryKind, OutboundMessage};
 #[cfg(feature = "redis")]

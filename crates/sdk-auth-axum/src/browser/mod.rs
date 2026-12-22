@@ -10,8 +10,11 @@
 mod account;
 mod email_code;
 mod http;
+mod identities;
 mod lifecycle;
 mod manage;
+#[cfg(feature = "oauth")]
+mod oauth;
 mod passkeys;
 mod password;
 mod registration;
@@ -41,6 +44,34 @@ use crate::store::AtomicBlobStore;
 /// from a header the client controls, and hash it with a key.
 pub type DeviceHook = Arc<dyn Fn(&Parts) -> DeviceContext + Send + Sync>;
 
+/// Pages of this origin the provider callback sends the browser to.
+#[cfg(feature = "oauth")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthPaths {
+    /// Signed in (default `/`).
+    pub post_login: String,
+    /// The provider or the SDK refused (default `/login?error=oauth`).
+    pub error: String,
+    /// An account already uses the address: sign in to it, then link
+    /// (default `/login?flow=link`).
+    pub link_required: String,
+    /// No account, and sign-up with a provider is off (default
+    /// `/register?flow=federated`).
+    pub registration_required: String,
+}
+
+#[cfg(feature = "oauth")]
+impl Default for OAuthPaths {
+    fn default() -> Self {
+        Self {
+            post_login: "/".to_owned(),
+            error: "/login?error=oauth".to_owned(),
+            link_required: "/login?flow=link".to_owned(),
+            registration_required: "/register?flow=federated".to_owned(),
+        }
+    }
+}
+
 /// Settings of the browser routes.
 pub struct BrowserConfig {
     origin: String,
@@ -56,6 +87,8 @@ pub struct BrowserConfig {
     delivery: Option<Arc<dyn Delivery>>,
     totp_issuer: String,
     passkey_rp_id: String,
+    #[cfg(feature = "oauth")]
+    oauth_paths: OAuthPaths,
     hsts: Option<HeaderValue>,
     clear_site_data: Option<HeaderValue>,
 }
@@ -113,6 +146,8 @@ impl BrowserConfig {
             device: None,
             delivery: None,
             passkey_rp_id: host.clone(),
+            #[cfg(feature = "oauth")]
+            oauth_paths: OAuthPaths::default(),
             // A host has no control characters; the longest are cut to fit.
             totp_issuer: host.chars().take(80).collect(),
             hsts: hsts_allowed
@@ -195,6 +230,46 @@ impl BrowserConfig {
         }
         issuer.clone_into(&mut self.totp_issuer);
         Ok(self)
+    }
+
+    /// Pages the provider callback redirects to. Each is a path of the public
+    /// origin; anything that would leave it is refused.
+    #[cfg(feature = "oauth")]
+    pub fn oauth_paths(mut self, paths: OAuthPaths) -> Result<Self, AuthError> {
+        let origin =
+            Url::parse(&self.origin).map_err(|_| misconfigured("invalid public origin"))?;
+        let local = |path: &String| {
+            path.starts_with('/')
+                && origin
+                    .join(path)
+                    .is_ok_and(|url| url.origin() == origin.origin())
+        };
+        if ![
+            &paths.post_login,
+            &paths.error,
+            &paths.link_required,
+            &paths.registration_required,
+        ]
+        .into_iter()
+        .all(local)
+        {
+            return Err(misconfigured(
+                "provider callback pages must be paths of the public origin",
+            ));
+        }
+        self.oauth_paths = paths;
+        Ok(self)
+    }
+
+    /// Where `provider` sends the browser back: the redirect URI to register
+    /// with it and to give the `AuthKit`. Set [`Self::base_path`] first.
+    #[cfg(feature = "oauth")]
+    #[must_use]
+    pub fn oauth_callback_url(&self, provider: &str) -> String {
+        format!(
+            "{}{}/oauth/{provider}/callback",
+            self.origin, self.base_path
+        )
     }
 
     /// Domain the passkeys belong to (default the host of the public origin):
@@ -319,6 +394,10 @@ struct CookieNames {
     trusted_device: String,
     device: String,
     auth_flow: String,
+    #[cfg(feature = "oauth")]
+    flow: String,
+    #[cfg(feature = "oauth")]
+    link: String,
 }
 
 impl CookieNames {
@@ -331,6 +410,10 @@ impl CookieNames {
             trusted_device: format!("{prefix}trusted"),
             device: format!("{prefix}device"),
             auth_flow: format!("{prefix}auth-flow"),
+            #[cfg(feature = "oauth")]
+            flow: format!("{prefix}flow"),
+            #[cfg(feature = "oauth")]
+            link: format!("{prefix}link"),
         }
     }
 }
@@ -342,6 +425,10 @@ struct State {
     sessions: Records<session::StoredSession>,
     pending: Records<password::PendingSecondFactor>,
     ceremonies: Records<passkeys::PendingCeremony>,
+    #[cfg(feature = "oauth")]
+    transactions: Records<oauth::Transaction>,
+    #[cfg(feature = "oauth")]
+    links: Records<oauth::PendingLink>,
     trusted: Records<password::StoredTrustedDevice>,
 }
 
@@ -371,6 +458,10 @@ pub fn router(
         sessions: Records::new(Arc::clone(&store), Arc::clone(&keys), "session"),
         pending: Records::new(Arc::clone(&store), Arc::clone(&keys), "pending"),
         ceremonies: Records::new(Arc::clone(&store), Arc::clone(&keys), "ceremony"),
+        #[cfg(feature = "oauth")]
+        transactions: Records::new(Arc::clone(&store), Arc::clone(&keys), "oauth"),
+        #[cfg(feature = "oauth")]
+        links: Records::new(Arc::clone(&store), Arc::clone(&keys), "link"),
         trusted: Records::new(store, keys, "trusted"),
         config,
     });
@@ -476,6 +567,8 @@ pub fn router(
             "/passkey/register/complete",
             only(post(passkeys::registration_complete), "POST"),
         )
+        .route("/identities", only(get(identities::list), "GET"))
+        .route("/identities/unlink", only(post(identities::unlink), "POST"))
         .route("/passkeys", only(get(passkeys::list), "GET"))
         .route("/passkeys/rename", only(post(passkeys::rename), "POST"))
         .route("/passkeys/revoke", only(post(passkeys::revoke), "POST"))
@@ -486,7 +579,16 @@ pub fn router(
         .route(
             "/email-otp/complete",
             only(post(email_code::complete), "POST"),
+        );
+    #[cfg(feature = "oauth")]
+    let routes = routes
+        .route("/oauth/{provider}/start", only(post(oauth::start), "POST"))
+        .route(
+            "/oauth/{provider}/callback",
+            only(get(oauth::callback).post(oauth::callback_form), "GET, POST"),
         )
+        .route("/link/complete", only(post(oauth::complete_link), "POST"));
+    let routes = routes
         .fallback(|| async { not_found_response() })
         .with_state(state);
     let routes = match hsts {

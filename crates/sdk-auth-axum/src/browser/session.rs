@@ -160,8 +160,15 @@ pub(super) async fn csrf(Extract(state): Extract<Shared>) -> Response {
 pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
     let linked = state.config.delivery.is_some();
     let passkeys = state.kit.passkeys().is_some();
+    // Without the feature `oauth` no route signs in with a provider.
+    let mut providers: Vec<&str> = if cfg!(feature = "oauth") {
+        state.kit.methods().providers().collect()
+    } else {
+        Vec::new()
+    };
+    providers.sort_unstable();
     let body = serde_json::json!({
-        "providers": [],
+        "providers": providers,
         "passkeys": passkeys,
         "emailOtp": state.email_code().is_some(),
         "registration": linked,
@@ -178,7 +185,7 @@ pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
             "dataExport": true,
             "mfa": true,
             "passkeys": passkeys,
-            "identities": false,
+            "identities": true,
         },
         "humanVerification": null,
         "passwordBreachCheck": state.kit.recovery().breach_check_counts().is_some(),

@@ -87,6 +87,12 @@ line when they close a gap; each one below has upgrade steps in
     kit has a passkey relying party. In the server, `SDK_AUTH_PASSKEY_RP_ID`
     names it, in a build with the feature `passkey` (native OpenSSL; not in the
     default build or image).
+  - `/oauth/{provider}/*`, `/link/complete` (feature `oauth`) and
+    `/identities*`: sign-in with the providers of the kit, linked to an account
+    that already uses the address only after its owner proves control. The
+    server takes `SDK_AUTH_GOOGLE_CLIENT_ID`/`_SECRET` and
+    `SDK_AUTH_GITHUB_CLIENT_ID`/`_SECRET`.
+- `BrowserConfig::oauth_paths` and `oauth_callback_url`.
 - `AuthKitBuilder::passkey_engine` (a WebAuthn verifier of your own) and
   `BrowserConfig::passkey_rp_id`.
 - `AuthKit::spawn_account_purge`: deletes for good the accounts whose grace

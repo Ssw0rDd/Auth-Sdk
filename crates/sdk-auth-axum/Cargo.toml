@@ -18,6 +18,8 @@ readme = "README.md"
 default = []
 # Shares browser sessions, pending flows and their leases across replicas.
 redis = ["dep:redis"]
+# Signing in with an external provider (`/oauth/*`, `/link/complete`).
+oauth = ["sdk-auth/oauth"]
 
 [dependencies]
 async-trait.workspace = true

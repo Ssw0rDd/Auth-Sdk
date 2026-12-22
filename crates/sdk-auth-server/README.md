@@ -271,6 +271,24 @@ reports them off. For a mail catcher on your machine,
 `http://127.0.0.1` or `http://[::1]` URL. It never opens any other host:
 development only.
 
+## Sign in with Google and GitHub
+
+Create an OAuth client at the provider with the redirect URI
+`https://app.example/auth/oauth/google/callback` (or `github`), then set
+`SDK_AUTH_GOOGLE_CLIENT_ID` and `SDK_AUTH_GOOGLE_CLIENT_SECRET` (or
+`SDK_AUTH_GITHUB_*`). `GET /auth/capabilities` lists what is on. The callback
+sends the browser to one of these pages of the site:
+
+| Page | When |
+|---|---|
+| `/` | signed in |
+| `/login?error=oauth` | the provider or the server refused |
+| `/login?flow=link` | an account already uses the address: sign in to it, then `POST /auth/link/complete` |
+| `/register?flow=federated` | the provider vouches for no address, so there is no account to open |
+
+A server that needs other pages, or Microsoft, Apple or LinkedIn, composes
+`sdk-auth-axum` with its own `AuthKit` (`BrowserConfig::oauth_paths`).
+
 ## Passkeys
 
 Passkeys need a server built with OpenSSL, which the default build and the

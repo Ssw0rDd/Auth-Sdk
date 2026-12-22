@@ -307,6 +307,8 @@ pub(super) async fn drop_ceremonies(
         }
         state.clear_pending_cookie(response);
     }
+    #[cfg(feature = "oauth")]
+    super::oauth::drop_link(state, headers, response).await;
     if state.cookie(headers, &state.cookies.auth_flow).is_some() {
         state.clear_cookie(
             response,

@@ -121,7 +121,8 @@ ou não, até uma redefinição. Um navegador que já entrou na conta guarda o c
 
 **O que muda.** O `sdk-auth-axum` e o `sdk-auth-server` passam a atender a troca
 de e-mail, a exclusão e a restauração da conta, a exportação dos dados, a
-entrada com código por e-mail e as passkeys.
+entrada com código por e-mail, as passkeys, a entrada com Google e GitHub e as
+identidades vinculadas.
 
 **Quem é afetado e o que fazer.**
 
@@ -131,6 +132,10 @@ entrada com código por e-mail e as passkeys.
   até você dizer que entrega as mensagens. No servidor, crie os modelos no seu serviço de e-mail e
   defina `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS`. Com `Delivery` próprio,
   implemente `supports`.
+- **Entrada com Google e GitHub:** desligada até você definir
+  `SDK_AUTH_GOOGLE_CLIENT_ID` e `SDK_AUTH_GOOGLE_CLIENT_SECRET` (ou
+  `SDK_AUTH_GITHUB_*`). Com o Google ligado, o servidor consulta a configuração
+  OpenID dele ao iniciar e não sobe sem rede.
 - **Passkeys:** desligadas até você definir `SDK_AUTH_PASSKEY_RP_ID` num servidor
   compilado com a feature `passkey`, ou ligar o WebAuthn no `AuthKit`. O domínio
   é definitivo: passkeys criadas para um não servem em outro.

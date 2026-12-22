@@ -167,6 +167,12 @@ pub struct Setup {
     pub optional_kinds: bool,
     /// Turns passkeys on, with this verifier.
     pub passkeys: Option<Arc<dyn WebAuthnEngine>>,
+    /// External sign-in providers.
+    #[cfg(feature = "oauth")]
+    pub providers: Vec<(
+        sdk_auth::oauth::ProviderDescriptor,
+        Arc<dyn sdk_auth::oauth::ProviderAdapter>,
+    )>,
     pub store: Option<Arc<dyn AtomicBlobStore>>,
     pub auth: fn(&mut AuthConfig),
     pub browser: fn(BrowserConfig) -> Result<BrowserConfig, AuthError>,
@@ -187,6 +193,8 @@ impl Default for Setup {
             delivery: None,
             optional_kinds: false,
             passkeys: None,
+            #[cfg(feature = "oauth")]
+            providers: Vec::new(),
             store: None,
             auth: |_| {},
             browser: |config| Ok(config.generic_response_floor(Duration::ZERO)),
@@ -235,6 +243,13 @@ pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
         Some(engine) => builder.passkey_engine(engine),
         None => builder,
     };
+    #[cfg(feature = "oauth")]
+    let builder = setup
+        .providers
+        .into_iter()
+        .fold(builder, |builder, (descriptor, adapter)| {
+            builder.provider(descriptor, adapter)
+        });
     let kit = Arc::new(builder.build().await?);
     let realm = RealmId::new();
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -427,6 +442,21 @@ impl Browser {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, self.cookie_header())
             .body(Body::from(serde_json::to_vec(body)?))?;
+        let reply = call(app, request).await?;
+        self.absorb(&reply.headers);
+        Ok(reply)
+    }
+
+    /// A form a provider's page posts here.
+    pub async fn post_form(&mut self, app: &Router, path: &str, form: &str) -> TestResult<Reply> {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}{path}", self.base))
+            .header(header::ORIGIN, "https://provider.example")
+            .header("sec-fetch-site", "cross-site")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, self.cookie_header())
+            .body(Body::from(form.to_owned()))?;
         let reply = call(app, request).await?;
         self.absorb(&reply.headers);
         Ok(reply)

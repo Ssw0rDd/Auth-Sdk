@@ -616,7 +616,12 @@ describe('the variables env.ts reads match docs/config/env.schema.json', () => {
     expect(left).toEqual([...SERVER_ONLY_VARIABLES].sort())
     // `_FILE` is accepted for exactly the server-only secrets the schema marks as files.
     const files = schema.variables.filter((variable) => left.includes(variable.name) && variable.file).map((variable) => variable.name)
-    expect(files.sort()).toEqual(['SDK_AUTH_DELIVERY_WEBHOOK_SECRET', 'SDK_AUTH_DELIVERY_WEBHOOK_URL'])
+    expect(files.sort()).toEqual([
+      'SDK_AUTH_DELIVERY_WEBHOOK_SECRET',
+      'SDK_AUTH_DELIVERY_WEBHOOK_URL',
+      'SDK_AUTH_GITHUB_CLIENT_SECRET',
+      'SDK_AUTH_GOOGLE_CLIENT_SECRET',
+    ])
   })
 })
 
