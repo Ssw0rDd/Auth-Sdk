@@ -1559,7 +1559,7 @@ pub trait IdentityStore: Send + Sync {
 
     /// The next `limit` accounts of the realm that have a password, by id and
     /// after `after`, each with its stored hash. The default is for stores
-    /// whose host never seals passwords.
+    /// whose host uses no root key: `reseal_passwords` reads them with one.
     async fn password_hashes(
         &self,
         _realm_id: RealmId,

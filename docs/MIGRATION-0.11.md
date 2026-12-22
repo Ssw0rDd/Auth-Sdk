@@ -80,7 +80,8 @@ que tire o selo.
   versão:
   1. volte para `SDK_AUTH_ROOT_KEY_STATE=standby` com as chaves antigas (com o
      documento, `"active": 0` e sem `lookup`) em todas as instâncias;
-  2. rode `sdk-auth-server reseal` e confira que a linha cita a chave antiga;
+  2. rode `sdk-auth-server reseal` e confira que a linha cita a chave antiga (se
+     ele falhar por haver senha selada, pare: não há volta);
   3. espere o prazo da tabela para os registros de navegador, ou apague no Redis
      as chaves do BFF: todos entram de novo. No BFF TypeScript da 0.10, um
      registro de dispositivo confiável que não abre responde `503` ao login

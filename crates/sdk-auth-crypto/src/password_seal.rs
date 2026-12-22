@@ -29,6 +29,8 @@ pub enum PasswordSealMode {
 /// not have the root key, opens nothing.
 pub struct PasswordSealer {
     vault: XChaCha20Vault,
+    /// On standby the vault has to name a key, and never seals with it.
+    active: bool,
     mode: PasswordSealMode,
 }
 
@@ -44,12 +46,13 @@ impl PasswordSealer {
                 false,
             ));
         }
-        // On standby the vault has to name a key, and never seals with it.
+        let is_active = active.is_some();
         let Some(key_id) = active.or_else(|| keys.first().map(|key| key.id().to_owned())) else {
             return Ok(None);
         };
         Ok(Some(Self {
             vault: XChaCha20Vault::new(key_id, keys)?,
+            active: is_active,
             mode,
         }))
     }
@@ -60,10 +63,11 @@ impl PasswordSealer {
         !matches!(self.mode, PasswordSealMode::OpenOnly)
     }
 
-    /// How a hash sealed with the active key starts.
+    /// How a hash sealed with the active key starts. `None` on standby.
     #[must_use]
-    pub fn active_prefix(&self) -> String {
-        Self::prefix(self.vault.active_key_id())
+    pub fn active_prefix(&self) -> Option<String> {
+        self.active
+            .then(|| Self::prefix(self.vault.active_key_id()))
     }
 
     /// How a hash sealed under `key_id` (`root:N`) starts.
@@ -173,7 +177,9 @@ mod tests {
         let (realm, user) = (RealmId::new(), UserId::new());
         let ours = sealer(1, KeyState::Active, PasswordSealMode::Require)?;
         let sealed = ours.seal(realm, user, PHC.to_owned())?;
-        assert!(PasswordSealer::is_sealed(&sealed) && sealed.starts_with(&ours.active_prefix()));
+        assert!(PasswordSealer::is_sealed(&sealed));
+        let prefix = ours.active_prefix();
+        assert!(prefix.is_some_and(|prefix| sealed.starts_with(&prefix)));
         assert!(!sealed.contains("argon2"));
         let opened = ours.open(realm, user, &sealed);
         assert!(opened.is_some_and(|it| it.phc.expose_secret() == PHC && !it.outdated));
@@ -202,6 +208,7 @@ mod tests {
             assert!(sealer(1, KeyState::Standby, mode).is_err());
         }
         let standby = sealer(1, KeyState::Standby, PasswordSealMode::OpenOnly)?;
+        assert_eq!(standby.active_prefix(), None);
         assert_eq!(standby.seal(realm, user, PHC.to_owned())?, PHC);
         for stored in [PHC, &sealed] {
             let opened = standby.open(realm, user, stored);

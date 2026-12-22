@@ -2330,8 +2330,8 @@ impl AuthService {
     /// Seals every password hash of the realm with the active root key: those
     /// without a seal, unless this service requires one, and those under an
     /// older generation. A service that does not seal moves none, and fails
-    /// with `Misconfigured` if one is under an older generation: that key could
-    /// not be removed.
+    /// with `Misconfigured` if one is under a generation that is not active:
+    /// that key cannot be removed.
     ///
     /// It hashes no password, is safe next to running servers, and can be
     /// called again after a failure. It vouches for what is stored: a hash
@@ -2357,7 +2357,10 @@ impl AuthService {
             };
             after = Some(*last);
             for (user_id, stored) in page {
-                if stored.starts_with(&prefix) {
+                if prefix
+                    .as_ref()
+                    .is_some_and(|prefix| stored.starts_with(prefix))
+                {
                     continue;
                 }
                 let sealed = PasswordSealer::is_sealed(&stored);
@@ -2365,7 +2368,7 @@ impl AuthService {
                     if sealed {
                         return Err(AuthError::new(
                             ErrorCode::Misconfigured,
-                            "passwords are still sealed under an older root key, and this service does not seal: set SDK_AUTH_PASSWORD_SEAL",
+                            "passwords are sealed under a root key that is not active, and this service does not seal: activate the root key and set SDK_AUTH_PASSWORD_SEAL",
                             false,
                         ));
                     }

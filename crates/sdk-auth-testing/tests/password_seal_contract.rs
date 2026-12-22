@@ -427,8 +427,11 @@ pub async fn exercise_sealed_passwords_follow_the_key<S: AuthStore + RootKeyStor
     );
     // A service that does not seal cannot tell the operator that all is done.
     let idle = Host::new(&store, Some(&both(2)?), None)?;
-    let refused = idle.service.reseal_passwords(realm).await;
-    assert_eq!(code(&refused), Some(ErrorCode::Misconfigured));
+    let standby = Host::new(&store, Some(&root(1, KeyState::Standby)?), None)?;
+    for host in [&idle, &standby] {
+        let refused = host.service.reseal_passwords(realm).await;
+        assert_eq!(code(&refused), Some(ErrorCode::Misconfigured));
+    }
     let host = Host::new(&store, Some(&both(2)?), legacy())?;
     check_root_keys(store.as_ref(), Some(&both(2)?), now).await?;
     assert_eq!(host.service.reseal_passwords(realm).await?.moved, 2);
