@@ -2,7 +2,7 @@
   "browser": { "file": "packages/browser/dist/index.js", "maxGzipBytes": 4340 },
   "bff": { "file": "packages/bff/dist/index.js", "platform": "node", "maxGzipBytes": 14220 },
   "bff/node": { "file": "packages/bff/dist/node.js", "platform": "node", "maxGzipBytes": 5870 },
-  "bff/env": { "file": "packages/bff/dist/env.js", "platform": "node", "includeLazy": true, "maxGzipBytes": 24610 },
+  "bff/env": { "file": "packages/bff/dist/env.js", "platform": "node", "includeLazy": true, "maxGzipBytes": 24740 },
   "bff/stores": { "file": "packages/bff/dist/stores.js", "platform": "node", "maxGzipBytes": 3880 },
   "bff/adapters": { "file": "packages/bff/dist/adapters.js", "platform": "node", "maxGzipBytes": 1620 },
   "bff/keyring": { "file": "packages/bff/dist/keyring.js", "platform": "node", "maxGzipBytes": 850 },

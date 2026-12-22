@@ -38,7 +38,8 @@ use crate::probe::{Probe, Readiness};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long in-flight requests get after a shutdown signal.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
-/// Browser records kept by the in-process store (single replica only).
+/// Browser records of each kind kept by the in-process store (single replica
+/// only).
 pub const MEMORY_RECORDS: usize = 100_000;
 /// Interval of the purge of expired sessions and deleted accounts.
 pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(900);

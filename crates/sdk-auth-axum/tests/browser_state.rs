@@ -355,10 +355,8 @@ async fn totp_through_the_sdk(
 
 #[tokio::test]
 async fn a_trusted_device_that_cannot_be_stored_ends_the_new_session() -> TestResult {
-    // Room for one record: the pending challenge, then the session; the
-    // trusted-device grant finds the store full.
     let harness = harness_with(Setup {
-        store: Some(Arc::new(MemoryBlobStore::new(1)) as Arc<dyn AtomicBlobStore>),
+        store: Some(Tampering::without_trusted_devices()),
         ..Setup::default()
     })
     .await?;
@@ -465,9 +463,8 @@ async fn a_refused_sign_in_still_replaces_the_pending_challenge() -> TestResult 
 
 #[tokio::test]
 async fn trusting_this_device_fails_closed_when_its_grant_cannot_be_kept() -> TestResult {
-    // The browser session takes the only record; the grant finds no room.
     let harness = harness_with(Setup {
-        store: Some(Arc::new(MemoryBlobStore::new(1)) as Arc<dyn AtomicBlobStore>),
+        store: Some(Tampering::without_trusted_devices()),
         ..Setup::default()
     })
     .await?;
@@ -588,13 +585,28 @@ async fn a_store_outage_is_never_taken_for_a_sign_out() -> TestResult {
 }
 
 /// A store whose reads come back altered: mode 1 flips the record format
-/// byte, mode 2 a bit of the authentication tag.
+/// byte, mode 2 a bit of the authentication tag. In mode 3 it takes no
+/// trusted device.
 struct Tampering {
     inner: MemoryBlobStore,
     mode: AtomicU8,
 }
 
 impl Tampering {
+    fn without_trusted_devices() -> Arc<dyn AtomicBlobStore> {
+        Arc::new(Self {
+            inner: MemoryBlobStore::new(64),
+            mode: AtomicU8::new(3),
+        })
+    }
+
+    fn takes(&self, key: &str) -> Result<(), AuthError> {
+        if self.mode.load(Ordering::SeqCst) == 3 && key.starts_with("ska:trusted:") {
+            return Err(AuthError::storage_unavailable());
+        }
+        Ok(())
+    }
+
     fn altered(&self, value: Option<Vec<u8>>) -> Option<Vec<u8>> {
         let mode = self.mode.load(Ordering::SeqCst);
         value.map(|mut bytes| {
@@ -619,6 +631,7 @@ impl AtomicBlobStore for Tampering {
         value: Vec<u8>,
         expires_at: DateTime<Utc>,
     ) -> Result<bool, AuthError> {
+        self.takes(key)?;
         self.inner.put_if_absent(key, value, expires_at).await
     }
 
@@ -628,6 +641,7 @@ impl AtomicBlobStore for Tampering {
         value: Vec<u8>,
         expires_at: DateTime<Utc>,
     ) -> Result<(), AuthError> {
+        self.takes(key)?;
         self.inner.set(key, value, expires_at).await
     }
 

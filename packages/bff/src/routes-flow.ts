@@ -1,4 +1,4 @@
-import { PROVIDER_PATTERN, clearAuthFlow, clearLink, clearPending, cookie, hasOnlyKeys, isRecord, json, problem, randomToken, rateLimited, readCookie, readDeviceToken, readJson, unavailable, validMutation, validateBackendSession, validatePasswordOutcome, withDeviceCookie } from './core.js'
+import { PROVIDER_PATTERN, clearAuthFlow, clearLink, clearPending, cookie, endIssuedSession, hasOnlyKeys, isRecord, json, problem, randomToken, rateLimited, readCookie, readDeviceToken, readJson, unavailable, validMutation, validateBackendSession, validatePasswordOutcome, withDeviceCookie } from './core.js'
 import { AuthenticationRejectedError, PasswordChangeRequiredError, PasswordResetRequiredError, RateLimitedError } from './errors.js'
 import { AUTH_FLOW_ID_PATTERN, TOKEN_PATTERN, parseSecondFactorMethod, validateAuthFlowBinding } from './flow-binding.js'
 import type { AuthFlowIntent, AuthFlowStep, BackendSession, PrimaryAuthMethod, PublicAuthFlow, ResolvedConfig, SecondFactorMethod, StoredPendingFlow } from './core.js'
@@ -37,7 +37,10 @@ export async function cancelPendingFlow(config: ResolvedConfig, request: Request
         }
         preserveCancelledBinding = safe.status === 'pending' || safe.status === 'cancelled'
       }
-      if (!preserveCancelledBinding) await tx.delete()
+      if (!preserveCancelledBinding) {
+        await endIssuedSession(config, binding, readCookie(request, config.cookieNames.session))
+        await tx.delete()
+      }
     })
   } else {
     const binding = await readAuthFlowBinding(config, request)

@@ -760,6 +760,12 @@ impl PasskeyService {
         registration_outcome(outcome)
     }
 
+    /// How long a ceremony lasts (`AuthConfig::passkey_ceremony_ttl`).
+    #[must_use]
+    pub const fn ceremony_ttl(&self) -> chrono::Duration {
+        self.config.passkey_ceremony_ttl
+    }
+
     /// Starts username-first, UV-required passkey authentication.
     #[tracing::instrument(name = "sdk_auth.passkey.begin_login", skip_all)]
     pub async fn begin_login(

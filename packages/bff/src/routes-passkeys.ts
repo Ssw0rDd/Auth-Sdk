@@ -174,6 +174,8 @@ export async function passkeyLoginStart(config: ResolvedConfig, request: Request
   }
 
   const discoveryStartedAt = performance.now()
+  // Read before the lookup, so the deadline says nothing about its result.
+  const latest = Date.now() + Math.min(config.transactionTtlSeconds, 300) * 1_000
   let decoy = false
   try {
     const device = await requestDevice(config, request)
@@ -202,10 +204,7 @@ export async function passkeyLoginStart(config: ResolvedConfig, request: Request
     validateBearerExpiry(started.ceremonyToken, started.expiresAt)
     validatePasskeyOptions(started.publicKey, config.maxJsonBytes)
     const publicKey = privatePasskeyDiscoveryOptions(config, started.publicKey)
-    const expiresAt = Math.min(
-      Date.parse(started.expiresAt),
-      Date.now() + Math.min(config.transactionTtlSeconds, 300) * 1_000,
-    )
+    const expiresAt = Math.min(Date.parse(started.expiresAt), latest)
     const pendingId = randomToken()
     await config.pendingFlows.put(pendingId, {
       kind: 'passkey_login',

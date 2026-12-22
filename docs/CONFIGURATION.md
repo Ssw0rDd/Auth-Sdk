@@ -741,6 +741,8 @@ A exclusão definitiva roda em `AuthService::purge_deleted_accounts(limit)` (ou
 `identity().purge_deleted(limit)`), num processo de manutenção. Ela apaga a
 conta e tudo que depende dela e limpa os metadados de auditoria e o payload do
 outbox da conta. As linhas de auditoria ficam, sem dados pessoais.
+O `sdk-auth-server` já roda isso sozinho, ao iniciar e a cada 15 minutos, em
+todos os realms do banco. Não rode outro processo para isso.
 
 ### Limpeza
 

@@ -82,18 +82,34 @@ async fn a_code_signs_in_once() -> TestResult {
 #[tokio::test]
 async fn an_unknown_address_answers_the_same_and_gets_no_code() -> TestResult {
     let harness = coded().await?;
-    let mut browser = Browser::ready(&harness).await?;
-    let ask = json!({ "email": "nobody@example.com" });
-    let reply = browser
-        .post(&harness.app, "/email-otp/request", &ask)
-        .await?;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let mut answers = Vec::new();
+    for email in [EMAIL, "nobody@example.com", "not an address"] {
+        let mut browser = Browser::ready(&harness).await?;
+        let asked = browser
+            .post(
+                &harness.app,
+                "/email-otp/request",
+                &json!({ "email": email }),
+            )
+            .await?;
+        assert_eq!(asked.status, StatusCode::NO_CONTENT, "{email}");
+        if email == EMAIL {
+            harness.next_message().await?;
+        }
+        let guess = json!({ "email": email, "code": "00000000" });
+        let guessed = browser
+            .post(&harness.app, "/email-otp/complete", &guess)
+            .await?;
+        assert_eq!(guessed.status, StatusCode::UNAUTHORIZED, "{email}");
+        answers.push([asked, guessed].map(|reply| {
+            let mut headers = reply.headers;
+            headers.remove("date");
+            (reply.status, reply.body, headers)
+        }));
+    }
     assert!(harness.no_message().await?);
-    let guess = json!({ "email": "nobody@example.com", "code": "12345678" });
-    let reply = browser
-        .post(&harness.app, "/email-otp/complete", &guess)
-        .await?;
-    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0], answers[2]);
     Ok(())
 }
 

@@ -579,7 +579,7 @@ pub(super) async fn second_factor(Extract(state): Extract<Shared>, request: Requ
     }
 }
 
-async fn cancel_bound(state: &State, selector: &str) -> Result<(), AuthError> {
+async fn cancel_bound(state: &State, headers: &HeaderMap, selector: &str) -> Result<(), AuthError> {
     let _lease = state.flows.lease(selector, LEASE).await?;
     let Some((binding, flow)) = state.bound_flow(selector).await? else {
         return Ok(());
@@ -598,7 +598,16 @@ async fn cancel_bound(state: &State, selector: &str) -> Result<(), AuthError> {
             .await
             .map(|_| ()),
         AuthFlowStatus::Cancelled => Ok(()),
-        _ => state.flows.delete(selector).await,
+        _ => {
+            // A session this browser never learned of ends; its own stays.
+            if let Some(attempt) = &binding.password
+                && state.cookie(headers, &state.cookies.session).as_ref()
+                    != Some(&attempt.session_id)
+            {
+                drop_flow_session(state, &attempt.session_id, binding.flow_id).await?;
+            }
+            state.flows.delete(selector).await
+        }
     }
 }
 
@@ -609,7 +618,7 @@ pub(super) async fn cancel(Extract(state): Extract<Shared>, headers: HeaderMap) 
         return request_rejected();
     }
     if let Some(selector) = state.cookie(&headers, &state.cookies.auth_flow)
-        && cancel_bound(&state, &selector).await.is_err()
+        && cancel_bound(&state, &headers, &selector).await.is_err()
     {
         return unavailable();
     }
@@ -621,22 +630,24 @@ pub(super) async fn cancel(Extract(state): Extract<Shared>, headers: HeaderMap) 
 
 /// Drops this browser's flow and the session it may have opened without the
 /// browser ever learning of it.
-pub(super) async fn drop_flow(state: &State, headers: &HeaderMap, response: &mut Response) {
+pub(super) async fn end_flow(state: &State, headers: &HeaderMap) -> Result<(), AuthError> {
     let Some(selector) = state.cookie(headers, &state.cookies.auth_flow) else {
-        return;
+        return Ok(());
     };
-    let dropped = async {
-        let _lease = state.flows.lease(&selector, LEASE).await?;
-        if let Some(binding) = state.flows.get(&selector).await? {
-            if let Some(attempt) = &binding.password {
-                drop_flow_session(state, &attempt.session_id, binding.flow_id).await?;
-            }
-            state.flows.delete(&selector).await?;
+    let _lease = state.flows.lease(&selector, LEASE).await?;
+    if let Some(binding) = state.flows.get(&selector).await? {
+        if let Some(attempt) = &binding.password {
+            drop_flow_session(state, &attempt.session_id, binding.flow_id).await?;
         }
-        Ok::<(), AuthError>(())
+        state.flows.delete(&selector).await?;
     }
-    .await;
-    if dropped.is_err() {
+    Ok(())
+}
+
+/// [`end_flow`] after a change that already committed: a failure leaves the
+/// record to expire.
+pub(super) async fn drop_flow(state: &State, headers: &HeaderMap, response: &mut Response) {
+    if end_flow(state, headers).await.is_err() {
         tracing::debug!("auth flow record left to expire");
     }
     state.clear_flow_cookie(response);

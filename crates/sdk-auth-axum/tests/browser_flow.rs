@@ -294,3 +294,45 @@ async fn start_takes_only_an_intent_the_site_offers() -> TestResult {
     assert_eq!(foreign.status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+#[tokio::test]
+async fn leaving_ends_a_session_whose_answer_was_lost() -> TestResult {
+    for path in ["/logout", "/flow/cancel"] {
+        let harness = planned().await?;
+        let mut browser = Browser::ready(&harness).await?;
+        begin(&harness, &mut browser).await?;
+        let mut lost = browser.clone();
+        let mut replay = browser.clone();
+        let done = browser
+            .post(&harness.app, "/flow/password", &credentials(PASSWORD))
+            .await?;
+        assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
+
+        let left = lost.post(&harness.app, path, &json!({})).await?;
+        assert_eq!(left.status, StatusCode::NO_CONTENT, "{path}");
+        assert!(!browser.authenticated(&harness.app).await?, "{path}");
+        let repeated = replay
+            .post(&harness.app, "/flow/password", &credentials(PASSWORD))
+            .await?;
+        conflict(&repeated, "no_pending_flow");
+        assert!(session(&replay).is_none(), "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_finished_flow_keeps_the_session_it_opened_here() -> TestResult {
+    let harness = planned().await?;
+    let mut browser = Browser::ready(&harness).await?;
+    begin(&harness, &mut browser).await?;
+    let done = browser
+        .post(&harness.app, "/flow/password", &credentials(PASSWORD))
+        .await?;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
+    let cancelled = browser
+        .post(&harness.app, "/flow/cancel", &json!({}))
+        .await?;
+    assert_eq!(cancelled.status, StatusCode::NO_CONTENT);
+    assert!(browser.authenticated(&harness.app).await?);
+    Ok(())
+}

@@ -254,7 +254,9 @@ its libraries and the `whsec_` secret before trusting the body.
     the new address, the second gives the previous one a way back. They turn on
     `/auth/account/email/*`.
   - `account_restore`: undoes a scheduled deletion. It turns on
-    `/auth/account/delete` and `/auth/account/restore`.
+    `/auth/account/delete` and `/auth/account/restore`. The server deletes for
+    good the accounts whose 14 days ended, at start and every 15 minutes, in
+    every realm of the database, also when this kind is off.
   - `email_otp`: here `token` is an eight-digit code the person types. It turns
     on `/auth/email-otp/*`, for accounts that exist and have no second factor.
 - **`token`:** a single-use bearer secret. Put it in the link and never log it.
@@ -276,8 +278,14 @@ development only.
 Create an OAuth client at the provider with the redirect URI
 `https://app.example/auth/oauth/google/callback` (or `github`), then set
 `SDK_AUTH_GOOGLE_CLIENT_ID` and `SDK_AUTH_GOOGLE_CLIENT_SECRET` (or
-`SDK_AUTH_GITHUB_*`). `GET /auth/capabilities` lists what is on. The callback
-sends the browser to one of these pages of the site:
+`SDK_AUTH_GITHUB_*`). `GET /auth/capabilities` lists what is on.
+
+**This opens sign-up:** anyone with an account at the provider and an address it
+vouches for gets an account here on the first visit. There is no variable to
+turn that off; a server for existing accounts only needs its own `AuthKit` with
+`FederationConfig::allow_registration` set to `false`.
+
+The callback sends the browser to one of these pages of the site:
 
 | Page | When |
 |---|---|

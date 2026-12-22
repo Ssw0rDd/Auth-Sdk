@@ -575,6 +575,10 @@ describe('authenticated account management', () => {
     expect([breached.status, await breached.json()]).toEqual([403, { error: 'password_change_required' }])
     expect(breached.headers.get('set-cookie')).toBeNull()
     expect(await sessions.get(id)).not.toBeNull()
+    // Too many wrong ones from this session: the reset is the way out, not another try.
+    vi.mocked(management.changePassword!).mockRejectedValueOnce(new PasswordResetRequiredError())
+    const stopped = await handle(post('/auth/password/change', input, issued.token, withPending))
+    expect([stopped.status, await stopped.json()]).toEqual([403, { error: 'password_reset_required' }])
     // A new password outside the policy is the request's fault, not a refused proof.
     vi.mocked(management.changePassword!).mockRejectedValueOnce(new InvalidInputError())
     const weak = await handle(post('/auth/password/change', input, issued.token, withPending))
@@ -1135,6 +1139,31 @@ describe('createAuthBff', () => {
     expect(await sessions.get(sessionId)).toBeNull()
     expect(backend.revoke).toHaveBeenCalled()
     expect((await handle(post('/auth/flow/password', credentials, owner.token, cookies))).status).toBe(409)
+  })
+
+  it('ends a session whose answer was lost when the finished Flow is cancelled, never the one in use', async () => {
+    const credentials = { email: 'owner@example.com', password: 'correct password' }
+    for (const arrived of [true, false]) {
+      const flows = new FakeIdempotentFlows()
+      const backend = new FakeBackend()
+      const sessions = new MemoryBrowserSessionStore()
+      const handle = createAuthBff({
+        publicOrigin: origin, providers: {}, backend, flows,
+        transactions: new MemoryOAuthTransactionStore(), sessions,
+        pendingFlows: new MemoryPendingFlowStore(),
+      })
+      const owner = await csrf(handle)
+      const started = await handle(post('/auth/flow', { intent: 'sign_in' }, owner.token, owner.cookie))
+      const cookies = `${owner.cookie}; __Host-ska-auth-flow=${cookieValue(started, '__Host-ska-auth-flow')}`
+      const login = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+      const sessionId = cookieValue(login, '__Host-ska-session')
+      const cancelled = await handle(post(
+        '/auth/flow/cancel', {}, owner.token, arrived ? `${cookies}; __Host-ska-session=${sessionId}` : cookies,
+      ))
+      expect(cancelled.status).toBe(204)
+      expect(await sessions.get(sessionId) !== null).toBe(arrived)
+      expect(backend.revoke).toHaveBeenCalledTimes(arrived ? 0 : 1)
+    }
   })
 
   it('requires an opaque browser binding to read or cancel a public Flow ID', async () => {
@@ -2230,6 +2259,21 @@ describe('createAuthBff', () => {
       ceremonyToken: 'ceremony_0123456789abcdefghijklmnopqrstuvwxyzABCDE',
       responseJson: expect.stringContaining('credential-id'),
     })
+  })
+
+  it('gives a made-up passkey ceremony the deadline of a real one, however long the lookup took', async () => {
+    const { handle, passkeys } = createFixture()
+    const issued = await csrf(handle)
+    passkeys.beginLogin.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      throw new AuthenticationRejectedError()
+    })
+    const before = Date.now()
+    const started = await handle(
+      post('/auth/passkey/login/start', { email: 'missing@example.com' }, issued.token, issued.cookie),
+    )
+    const { expiresAt } = await started.json() as { expiresAt: string }
+    expect(Date.parse(expiresAt) - before).toBeLessThan(300_000 + 300)
   })
 
   it('does not reveal whether an email has a passkey during ceremony discovery', async () => {

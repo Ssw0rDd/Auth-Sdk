@@ -373,10 +373,13 @@ pub(super) async fn retire(state: &State, id: &str) -> Result<(), AuthError> {
 }
 
 /// `POST /logout`: the local session goes even when upstream revocation is
-/// unavailable.
+/// unavailable, and with it the one a flow opened if its answer was lost.
 pub(super) async fn logout(Extract(state): Extract<Shared>, headers: HeaderMap) -> Response {
     if !state.valid_mutation(&headers) {
         return request_rejected();
+    }
+    if super::flow::end_flow(&state, &headers).await.is_err() {
+        return unavailable();
     }
     if let Some(id) = state.cookie(&headers, &state.cookies.session)
         && retire(&state, &id).await.is_err()

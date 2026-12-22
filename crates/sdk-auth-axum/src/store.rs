@@ -85,21 +85,30 @@ pub trait AtomicBlobStore: Send + Sync + 'static {
 }
 
 type Entries = HashMap<String, (Vec<u8>, DateTime<Utc>)>;
+
+/// What precedes the last `:` of a key names the kind of record.
+fn kind(key: &str) -> String {
+    key.rsplit_once(':')
+        .map_or_else(String::new, |(kind, _)| kind.to_owned())
+}
 type Leases = Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>;
 
 /// In-process store for a single server instance, tests and development.
 ///
-/// It is bounded: when full, expired entries are purged, and a write that
-/// still finds no room fails instead of growing without limit. Leases only
-/// exclude holders in this process.
+/// It is bounded for each kind of record (what precedes the last `:` of a
+/// key), so records anyone can create before a sign-in never take the room of
+/// the sessions. When a kind is full its expired entries are purged, and a
+/// write that still finds no room fails instead of growing without limit.
+/// Leases only exclude holders in this process.
 pub struct MemoryBlobStore {
-    entries: Mutex<Entries>,
+    entries: Mutex<HashMap<String, Entries>>,
     leases: Leases,
     max_entries: usize,
 }
 
 impl MemoryBlobStore {
-    /// Creates a store that holds at most `max_entries` live values.
+    /// Creates a store that holds at most `max_entries` live values of each
+    /// kind.
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
         Self {
@@ -114,12 +123,13 @@ impl MemoryBlobStore {
     pub(crate) fn snapshot(&self) -> Result<Vec<(String, Vec<u8>)>, AuthError> {
         Ok(self
             .entries()?
-            .iter()
+            .values()
+            .flatten()
             .map(|(key, (value, _))| (key.clone(), value.clone()))
             .collect())
     }
 
-    fn entries(&self) -> Result<std::sync::MutexGuard<'_, Entries>, AuthError> {
+    fn entries(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Entries>>, AuthError> {
         self.entries
             .lock()
             .map_err(|_| AuthError::storage_unavailable())
@@ -172,11 +182,12 @@ impl AtomicBlobStore for MemoryBlobStore {
         value: Vec<u8>,
         expires_at: DateTime<Utc>,
     ) -> Result<bool, AuthError> {
-        let mut entries = self.entries()?;
-        if Self::live(&mut entries, key) {
+        let mut kinds = self.entries()?;
+        let entries = kinds.entry(kind(key)).or_default();
+        if Self::live(entries, key) {
             return Ok(false);
         }
-        Self::insert(&mut entries, self.max_entries, key, value, expires_at)?;
+        Self::insert(entries, self.max_entries, key, value, expires_at)?;
         Ok(true)
     }
 
@@ -186,28 +197,33 @@ impl AtomicBlobStore for MemoryBlobStore {
         value: Vec<u8>,
         expires_at: DateTime<Utc>,
     ) -> Result<(), AuthError> {
-        let mut entries = self.entries()?;
-        Self::insert(&mut entries, self.max_entries, key, value, expires_at)
+        let mut kinds = self.entries()?;
+        let entries = kinds.entry(kind(key)).or_default();
+        Self::insert(entries, self.max_entries, key, value, expires_at)
     }
 
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AuthError> {
-        let mut entries = self.entries()?;
-        if !Self::live(&mut entries, key) {
+        let mut kinds = self.entries()?;
+        let entries = kinds.entry(kind(key)).or_default();
+        if !Self::live(entries, key) {
             return Ok(None);
         }
         Ok(entries.get(key).map(|(value, _)| value.clone()))
     }
 
     async fn take(&self, key: &str) -> Result<Option<Vec<u8>>, AuthError> {
-        let mut entries = self.entries()?;
-        if !Self::live(&mut entries, key) {
+        let mut kinds = self.entries()?;
+        let entries = kinds.entry(kind(key)).or_default();
+        if !Self::live(entries, key) {
             return Ok(None);
         }
         Ok(entries.remove(key).map(|(value, _)| value))
     }
 
     async fn delete(&self, key: &str) -> Result<(), AuthError> {
-        self.entries()?.remove(key);
+        if let Some(entries) = self.entries()?.get_mut(&kind(key)) {
+            entries.remove(key);
+        }
         Ok(())
     }
 
@@ -268,6 +284,11 @@ mod tests {
         assert!(store.set("d", vec![], later(60)).await.is_err());
         // Replacing an existing key needs no room.
         store.set("a", vec![1], later(60)).await?;
+        // A full kind leaves the others their room.
+        store.set("ska:flow:a", vec![], later(60)).await?;
+        store.set("ska:flow:b", vec![], later(60)).await?;
+        assert!(store.set("ska:flow:c", vec![], later(60)).await.is_err());
+        store.set("ska:session:a", vec![], later(60)).await?;
         Ok(())
     }
 

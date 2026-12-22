@@ -38,6 +38,9 @@ line when they close a gap; each one below has upgrade steps in
   `password_revision`, and `SessionStore` a new required method,
   `revoke_compromised_password_access`, with no default. The memory, SQLite and
   PostgreSQL stores implement both.
+- `PurgeExpired`, the command of a custom store, has a new field,
+  `attempts_before`: the cutoff of the attempt counters, now older than the one
+  of the other rows.
 - `AuthError::message()` returns `&str` borrowed from the error instead of
   `&'static str`: the error now owns its message. Borrow the error
   (`result.as_ref().err().map(AuthError::message)`) or copy the text
@@ -104,6 +107,7 @@ line when they close a gap; each one below has upgrade steps in
   `BrowserConfig::passkey_rp_id`.
 - `AuthKit::spawn_account_purge`: deletes for good the accounts whose grace
   period ended. `sdk-auth-server` runs it every 15 minutes.
+- `PasskeyService::ceremony_ttl`.
 - `RecoveryService::request_password_reset_for_challenge` (and the same method
   on `AuthService`): the reset link for a pending second-factor sign-in whose
   password was found breached, under the reset limits. It answers `None` unless
@@ -127,8 +131,18 @@ line when they close a gap; each one below has upgrade steps in
   re-authentication; under `require_change`, completing a second factor reads
   one mark, and a recent sign-in with a second factor used as proof reads the
   account and one mark.
+- `MemoryBlobStore::new(max_entries)` bounds each kind of record, not all of
+  them together: sign-in steps started by strangers no longer take the room of
+  the sessions.
 
 ### Security
+
+- `/passkey/login/start` answered with a deadline read after the lookup, or, for
+  an address without a passkey, a made-up one. It is now read before the lookup
+  in both cases, in the Rust router and in the TypeScript BFF.
+- `/flow/cancel` of a sign-in that finished, when its answer never reached the
+  browser, ends the session it opened (TypeScript BFF). It stayed alive with no
+  browser holding it.
 
 - A refused password sign-in takes at least 250 ms, or a quarter more than the
   slowest of the last 32 refusals. After a change of Argon2 cost, the time of

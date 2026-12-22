@@ -67,9 +67,16 @@ pub(super) struct PendingCeremony {
 }
 
 impl State {
-    /// How long a ceremony lasts here.
+    /// How long a ceremony lasts here, never longer than in the core.
     fn ceremony_ttl(&self) -> Duration {
-        self.config.transaction_ttl.min(MAX_CEREMONY)
+        let core = self
+            .kit
+            .passkeys()
+            .and_then(|passkeys| passkeys.ceremony_ttl().to_std().ok());
+        self.config
+            .transaction_ttl
+            .min(MAX_CEREMONY)
+            .min(core.unwrap_or(MAX_CEREMONY))
     }
 
     /// Stores `pending` and points this browser's pending cookie at it.
@@ -151,6 +158,9 @@ pub(super) async fn login_start(Extract(state): Extract<Shared>, request: Reques
         return invalid_request();
     };
     let started = Instant::now();
+    // Read before the lookup, so the deadline says nothing about its result.
+    let ttl = state.ceremony_ttl();
+    let latest = Utc::now() + TimeDelta::from_std(ttl).unwrap_or_else(|_| TimeDelta::zero());
     let begun = passkeys
         .begin_login(BeginPasskeyLoginRequest {
             realm_id: state.config.realm_id,
@@ -159,8 +169,6 @@ pub(super) async fn login_start(Extract(state): Extract<Shared>, request: Reques
             device,
         })
         .await;
-    let ttl = state.ceremony_ttl();
-    let latest = Utc::now() + TimeDelta::from_std(ttl).unwrap_or_else(|_| TimeDelta::zero());
     let (token, challenge, expires_at, decoy) = match begun {
         Ok(begun) => {
             let challenge = public_key(&begun.request_options_json).and_then(|options| {
@@ -184,7 +192,8 @@ pub(super) async fn login_start(Extract(state): Extract<Shared>, request: Reques
             )
         }
         Err(error) => match failure(&error) {
-            Failure::Rejected => {
+            // An address no account can have is answered as one without a key.
+            Failure::Rejected | Failure::InvalidInput => {
                 let (Ok(token), Ok(challenge)) = (random_token(), random_token()) else {
                     return unavailable();
                 };

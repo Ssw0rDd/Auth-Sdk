@@ -152,11 +152,12 @@ pub(super) async fn send_reset_link_for_challenge(state: &State, challenge_token
 pub(super) fn login_failure(error: &AuthError) -> Response {
     match failure(error) {
         Failure::RateLimited => rate_limited(1),
-        Failure::Rejected => authentication_failed(),
+        // No account has a malformed address, so it fails as an unknown one.
+        Failure::Rejected | Failure::InvalidInput => authentication_failed(),
         Failure::PasswordChangeRequired => super::password_change_required(),
         Failure::PasswordResetRequired => super::password_reset_required(),
         Failure::Busy => busy(),
-        Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
+        Failure::Unavailable | Failure::SourceDown => unavailable(),
     }
 }
 

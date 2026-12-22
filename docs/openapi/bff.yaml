@@ -1822,7 +1822,9 @@ components:
         (password_change_required): it proves nothing, and only a reset replaces it. The answer
         comes before the second factor is checked, so the code is not spent. The session stays,
         no link is sent, and nothing is recorded; the client starts the reset
-        (/password/reset/request). A wrong password is still 401.
+        (/password/reset/request). A wrong password is still 401, until this session gives as many
+        wrong ones in a row as the sign-in allows (password_reset_required): then the password is
+        not checked for it any more.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }

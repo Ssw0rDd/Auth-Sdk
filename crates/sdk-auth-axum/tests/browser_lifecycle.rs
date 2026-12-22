@@ -128,13 +128,21 @@ async fn an_address_change_ends_the_sessions_and_the_old_address_can_undo_it() -
 async fn an_address_in_use_answers_the_same_and_gets_no_message() -> TestResult {
     let harness = linked().await?;
     harness.account("taken@example.com").await?;
-    let mut browser = harness.signed_in(EMAIL).await?;
-    let change = json!({ "newEmail": "taken@example.com", "proof": proof(PASSWORD) });
-    let reply = browser
-        .post(&harness.app, "/account/email/change", &change)
-        .await?;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let mut answers = Vec::new();
+    for new_email in ["free@example.com", "taken@example.com"] {
+        let mut browser = harness.signed_in(EMAIL).await?;
+        let change = json!({ "newEmail": new_email, "proof": proof(PASSWORD) });
+        let reply = browser
+            .post(&harness.app, "/account/email/change", &change)
+            .await?;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{new_email}");
+        if new_email == "free@example.com" {
+            harness.next_message().await?;
+        }
+        answers.push((reply.body, reply.headers));
+    }
     assert!(harness.no_message().await?);
+    assert_eq!(answers[0], answers[1]);
     Ok(())
 }
 

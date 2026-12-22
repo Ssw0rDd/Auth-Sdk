@@ -7,6 +7,7 @@ mod support;
 use std::sync::Arc;
 
 use axum::http::{StatusCode, header};
+use sdk_auth::chrono::{DateTime, TimeDelta, Utc};
 use sdk_auth::types::{RealmId, UserId};
 use sdk_auth::{
     AuthError, VersionedPasskeyCredential, WebAuthnAuthenticationResult, WebAuthnCeremony,
@@ -270,15 +271,36 @@ fn shape(reply: &Reply) -> (StatusCode, Value, Vec<String>) {
 
 #[tokio::test]
 async fn an_address_without_a_passkey_cannot_be_told_apart() -> TestResult {
-    let harness = keyed().await?;
+    // The core's ceremonies are the shorter ones here: the made-up ones must
+    // not outlive them.
+    let harness = harness_with(Setup {
+        passkeys: Some(Arc::new(Verifier)),
+        auth: |config| config.passkey_ceremony_ttl = TimeDelta::minutes(1),
+        ..Setup::default()
+    })
+    .await?;
+    harness.account(EMAIL).await?;
     let mut owner = harness.signed_in(EMAIL).await?;
     add(&harness, &mut owner).await?;
     harness.account("password-only@example.com").await?;
     let mut answers = Vec::new();
-    for email in [EMAIL, "password-only@example.com", "nobody@example.com"] {
+    for email in [
+        EMAIL,
+        "password-only@example.com",
+        "nobody@example.com",
+        "not an address",
+    ] {
         let mut browser = Browser::ready(&harness).await?;
         let started = std::time::Instant::now();
-        let mut replies = vec![shape(&start_sign_in(&harness, &mut browser, email).await?)];
+        let before = Utc::now();
+        let reply = start_sign_in(&harness, &mut browser, email).await?;
+        let expires_at = reply.body["expiresAt"].as_str().ok_or("expiresAt")?;
+        let lasts = DateTime::parse_from_rfc3339(expires_at)?.to_utc() - before;
+        assert!(
+            (55_000..=65_000).contains(&lasts.num_milliseconds()),
+            "{email}: {lasts}"
+        );
+        let mut replies = vec![shape(&reply)];
         assert!(started.elapsed() >= std::time::Duration::from_millis(75));
         let pending = browser.cookie_header();
         // One try, then the ceremony is over, also when the cookie is replayed.
@@ -297,6 +319,7 @@ async fn an_address_without_a_passkey_cannot_be_told_apart() -> TestResult {
     }
     assert_eq!(answers[0], answers[1]);
     assert_eq!(answers[0], answers[2]);
+    assert_eq!(answers[0], answers[3]);
     assert_eq!(answers[0][1].0, StatusCode::UNAUTHORIZED);
     assert_eq!(answers[0][2].0, StatusCode::CONFLICT);
     Ok(())

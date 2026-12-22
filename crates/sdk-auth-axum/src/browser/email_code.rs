@@ -68,10 +68,9 @@ pub(super) async fn request(Extract(state): Extract<Shared>, request: Request) -
         }
         Err(error) => match failure(&error) {
             Failure::RateLimited => rate_limited(1),
-            Failure::Rejected => empty(StatusCode::NO_CONTENT),
+            Failure::Rejected | Failure::InvalidInput => empty(StatusCode::NO_CONTENT),
             Failure::Busy => busy(),
-            Failure::InvalidInput
-            | Failure::Unavailable
+            Failure::Unavailable
             | Failure::SourceDown
             | Failure::PasswordChangeRequired
             | Failure::PasswordResetRequired => unavailable(),

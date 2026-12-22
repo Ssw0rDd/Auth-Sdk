@@ -1987,6 +1987,8 @@ export async function withManagementSession(
       // The password given is right but breached: it proves nothing, and the
       // session stays. No link goes out here; the client starts the reset.
       if (error instanceof PasswordChangeRequiredError) return problem(403, 'password_change_required')
+      // This session gave too many wrong passwords in a row.
+      if (error instanceof PasswordResetRequiredError) return problem(403, 'password_reset_required')
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
         : unavailable(error)
@@ -2155,6 +2157,25 @@ function publicSessionView(session: PublicSession): PublicSession {
   }
 }
 
+/** Ends the session a flow opened, unless it is `current`, the one this browser holds. */
+export async function endIssuedSession(
+  config: ResolvedConfig,
+  binding: StoredAuthFlowBinding,
+  current: string | null,
+): Promise<void> {
+  const issuedId = binding.secondFactorAttempt?.browserSessionId ??
+    binding.passwordAttempt?.browserSessionId
+  if (issuedId === undefined || issuedId === current) return
+  await config.sessions.runExclusive(issuedId, async () => {
+    const issued = await config.sessions.get(issuedId)
+    if (issued !== null && issued.sourceFlowId !== binding.flowId) {
+      throw new Error('browser session ID collision')
+    }
+    await config.sessions.delete(issuedId)
+    if (issued !== null) await config.backend.revoke(issued.backend).catch(() => {})
+  })
+}
+
 async function logout(config: ResolvedConfig, request: Request): Promise<Response> {
   if (!validMutation(config, request)) return problem(403, 'request_rejected')
   const selector = readCookie(request, config.cookieNames.authFlow)
@@ -2164,18 +2185,7 @@ async function logout(config: ResolvedConfig, request: Request): Promise<Respons
         const binding = await tx.get()
         if (binding === null) return
         validateAuthFlowBinding(binding)
-        const issuedId = binding.secondFactorAttempt?.browserSessionId ??
-          binding.passwordAttempt?.browserSessionId
-        if (issuedId !== undefined) {
-          await config.sessions.runExclusive(issuedId, async () => {
-            const issued = await config.sessions.get(issuedId)
-            if (issued !== null && issued.sourceFlowId !== binding.flowId) {
-              throw new Error('browser session ID collision')
-            }
-            await config.sessions.delete(issuedId)
-            if (issued !== null) await config.backend.revoke(issued.backend).catch(() => {})
-          })
-        }
+        await endIssuedSession(config, binding, null)
         await tx.delete()
       })
     } else {
