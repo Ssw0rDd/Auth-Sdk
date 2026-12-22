@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use sdk_auth_core::{
     AuthConfig, AuthorizationConfig, BreachCheckMode, Clock, EmailOtpMode, EmailOtpStore,
-    FederationConfig, PasskeyStore, PasswordBreachChecker, RateLimitStore, SdkAuth, SdkAuthBuilder,
-    SdkStore, SecondFactorMethod, WebAuthnEngine,
+    FederationConfig, PasskeyStore, PasswordBreachChecker, RateLimitStore, RootKeyStore, SdkAuth,
+    SdkAuthBuilder, SdkStore, SecondFactorMethod, WebAuthnEngine,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Argon2Settings, DeviceTokenKey, OsTokenGenerator, PasswordEngine,
@@ -79,6 +79,7 @@ pub struct AuthKit {
     sdk: SdkAuth,
     methods: EnabledMethods,
     health: Vec<HealthProbe>,
+    key_checks: Arc<dyn RootKeyStore>,
     counters: Arc<sdk_auth_core::AtomicSecurityCounters>,
     #[cfg(feature = "oauth")]
     providers: sdk_auth_oauth::ProviderRegistry,
@@ -165,6 +166,18 @@ impl Drop for LoginBreachTasks {
 }
 
 impl AuthKit {
+    /// Records that `backup` holds the root key `generation`, so start-up
+    /// stops warning about it. See [`sdk_auth_core::verify_root_key_backup`].
+    pub async fn verify_root_key_backup(
+        &self,
+        backup: &RootKeyring,
+        generation: sdk_auth_crypto::Generation,
+    ) -> Result<(), AuthError> {
+        let now = chrono::Utc::now();
+        sdk_auth_core::verify_root_key_backup(self.key_checks.as_ref(), backup, generation, now)
+            .await
+    }
+
     /// Starts a builder with secure defaults.
     pub fn builder() -> AuthKitBuilder {
         AuthKitBuilder::default()
@@ -412,6 +425,7 @@ type ApplyStore = Box<dyn FnOnce(SdkAuthBuilder) -> SdkAuthBuilder + Send>;
 
 struct StoreParts {
     apply: ApplyStore,
+    key_checks: Arc<dyn RootKeyStore>,
     email_otp: Option<Arc<dyn EmailOtpStore>>,
     passkey: Option<Arc<dyn PasskeyStore>>,
 }
@@ -568,6 +582,7 @@ impl AuthKitBuilder {
         let email_otp: Arc<dyn EmailOtpStore> = store.clone();
         let passkey: Arc<dyn PasskeyStore> = store.clone();
         self.store = Some(StoreParts {
+            key_checks: store.clone(),
             apply: Box::new(move |builder| builder.store(store)),
             email_otp: Some(email_otp),
             passkey: Some(passkey),
@@ -584,6 +599,7 @@ impl AuthKitBuilder {
         T: SdkStore + 'static,
     {
         self.store = Some(StoreParts {
+            key_checks: store.clone(),
             apply: Box::new(move |builder| builder.store(store)),
             email_otp: None,
             passkey: None,
@@ -971,7 +987,9 @@ impl AuthKitBuilder {
 
     /// Validates the configuration, discovers OIDC providers and composes the SDK.
     ///
-    /// Provider discovery performs network requests; every other step is local.
+    /// Provider discovery performs network requests. With a root keyring, the
+    /// store is asked whether it knows these root keys, and a different key
+    /// under a known generation fails with `Misconfigured`.
     pub async fn build(self) -> Result<AuthKit, AuthError> {
         if let Some(error) = self.deferred_error {
             return Err(error);
@@ -1004,6 +1022,11 @@ impl AuthKitBuilder {
             if same {
                 return Err(misconfigured("every key must differ from the root keys"));
             }
+            let now = self
+                .clock
+                .as_ref()
+                .map_or_else(chrono::Utc::now, |clock| clock.now());
+            sdk_auth_core::check_root_keys(store.key_checks.as_ref(), keyring, now).await?;
         }
         let configured = match (self.active_vault_key, &root_key_id, self.dev_keys) {
             (Some(key), _, _) => Some(key),
@@ -1258,6 +1281,7 @@ impl AuthKitBuilder {
             sdk,
             counters,
             health: self.health,
+            key_checks: store.key_checks,
             methods: EnabledMethods {
                 primary,
                 second_factors: vec![SecondFactorMethod::Totp, SecondFactorMethod::RecoveryCode],

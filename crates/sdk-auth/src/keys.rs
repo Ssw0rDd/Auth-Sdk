@@ -161,8 +161,8 @@ pub fn keyring_from_env(env: &dyn EnvSource) -> Result<Option<Arc<RootKeyring>>,
     let mut checks = Vec::new();
     for (generation, state) in keyring.generations() {
         states.push(format!("{generation}:{}", state.as_str()));
-        if let Some(kcv) = keyring.kcv(generation)? {
-            checks.push(format!("{generation}:{:08x}", u32::from_be_bytes(kcv)));
+        if let Some([a, b, c, d, ..]) = keyring.kcv(generation)? {
+            checks.push(format!("{generation}:{a:02x}{b:02x}{c:02x}{d:02x}"));
         }
     }
     // Two instances that differ only here find different sessions and counters.

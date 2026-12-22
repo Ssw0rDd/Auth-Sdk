@@ -503,16 +503,17 @@ impl RootKeyring {
         Ok(Some(SecretBytes::new(self.subkey(root, purpose)?.to_vec())))
     }
 
-    /// Key check value of a generation: the first 4 bytes of its
-    /// [`Purpose::KeyCheck`] subkey, for start-up logs that compare
-    /// instances. `None` for a generation outside the keyring.
-    pub fn kcv(&self, generation: Generation) -> Result<Option<[u8; 4]>, AuthError> {
+    /// Key check value of a generation: the first 16 bytes of its
+    /// [`Purpose::KeyCheck`] subkey. The store keeps it to recognize the key;
+    /// start-up logs show its first 4 bytes, to compare instances. `None` for
+    /// a generation outside the keyring.
+    pub fn kcv(&self, generation: Generation) -> Result<Option<[u8; 16]>, AuthError> {
         let Some(root) = self.root(generation) else {
             return Ok(None);
         };
         let check = self.subkey(root, Purpose::KeyCheck)?;
-        let mut kcv = [0_u8; 4];
-        kcv.copy_from_slice(&check[..4]);
+        let mut kcv = [0_u8; 16];
+        kcv.copy_from_slice(&check[..16]);
         Ok(Some(kcv))
     }
 

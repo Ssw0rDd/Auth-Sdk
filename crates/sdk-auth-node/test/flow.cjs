@@ -35,7 +35,7 @@ function totp(base32Secret) {
 async function main(database) {
   let service;
   try {
-    assert.equal(migrateSqlite(database).to, 14);
+    assert.equal(migrateSqlite(database).to, 15);
     const realmId = randomUUID();
     service = new NodeAuthService({
       sqlitePath: database,

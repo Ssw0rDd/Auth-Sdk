@@ -4,7 +4,7 @@
 //! the same atomic contract as persistent adapters and is suitable for tests.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -23,20 +23,21 @@ use sdk_auth_core::{
     EmailOtpLookup, EmailOtpStore, EnableAccount, EventStore, FederatedIdentity,
     FederatedIdentityKey, FederatedLinkResolution, FederatedRegistrationResolution,
     FederatedResolution, FederationStore, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
-    FlowBoundPasswordLogin, FlowReceiptOperation, IamStore, IdentityStore, LeasedEventStore,
-    LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore,
-    MutateAuthFlow, OneTimeChallenge, OneTimeOutcome, PasskeyAuthenticationOutcome,
-    PasskeyCeremonyKind, PasskeyCeremonyLookup, PasskeyRegistrationOutcome, PasskeyStore,
-    PendingFederatedLink, PendingPasskeyCeremony, PendingTotpEnrollment, PurgeExpired, PurgeReport,
-    RateLimitStore, RefreshRotation, RegisterFederatedUser, RevokeCompromisedPasswordAccess,
-    RevokedAccess, RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
+    FlowBoundPasswordLogin, FlowReceiptOperation, IamStore, IdentityStore, KeyCheck,
+    LeasedEventStore, LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome,
+    MfaEnrollmentOutcome, MfaStore, MutateAuthFlow, OneTimeChallenge, OneTimeOutcome,
+    PasskeyAuthenticationOutcome, PasskeyCeremonyKind, PasskeyCeremonyLookup,
+    PasskeyRegistrationOutcome, PasskeyStore, PendingFederatedLink, PendingPasskeyCeremony,
+    PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
+    RegisterFederatedUser, RevokeCompromisedPasswordAccess, RevokedAccess, RootKeyStore,
+    RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
     SetInitialPassword, StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt,
     StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
     UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
     UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
     refreshed_last_seen_at, within_refresh_reuse_grace,
 };
-use sdk_auth_crypto::TokenDigest;
+use sdk_auth_crypto::{Generation, TokenDigest};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{
     ApiKeyId, AuditActor, AuditRecord, AuthEvent, AuthFlowId, AuthenticationMethod, EventId,
@@ -65,8 +66,52 @@ impl UnitOfWorkStore for MemoryAuthStore {
     }
 }
 
+#[async_trait]
+impl RootKeyStore for MemoryAuthStore {
+    async fn key_checks(&self) -> Result<Vec<KeyCheck>, AuthError> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .key_checks
+            .values()
+            .copied()
+            .collect())
+    }
+
+    async fn record_key_check(
+        &self,
+        generation: Generation,
+        kcv: [u8; 16],
+        _now: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        state.key_checks.entry(generation).or_insert(KeyCheck {
+            generation,
+            kcv,
+            backup_verified_at: None,
+        });
+        Ok(())
+    }
+
+    async fn mark_key_backup(
+        &self,
+        generation: Generation,
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        let check = state
+            .key_checks
+            .get_mut(&generation)
+            .ok_or_else(AuthError::invalid_input)?;
+        check.backup_verified_at = Some(now);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct State {
+    key_checks: BTreeMap<Generation, KeyCheck>,
     password_revisions: HashMap<(RealmId, UserId), u64>,
     auth_flows: HashMap<(RealmId, AuthFlowId), AuthFlow>,
     flow_receipts: HashMap<(RealmId, AuthFlowId, FlowReceiptOperation), StoredFlowReceipt>,

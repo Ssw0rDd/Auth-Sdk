@@ -22,6 +22,8 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get};
 use sdk_auth::env::EnvSource;
+use sdk_auth::keys::{KeyState, RootKeyring, secret_from_base64};
+use sdk_auth::types::SecretString;
 use sdk_auth::{AuthError, AuthKit, AuthKitBuilder, ErrorCode};
 use sdk_auth_axum::response::{json, problem};
 use sdk_auth_axum::{AtomicBlobStore, BrowserConfig, DeliveryKind, MemoryBlobStore, browser};
@@ -320,6 +322,37 @@ pub async fn reseal(
         }
         total += u64::from(moved);
     }
+}
+
+/// Checks that `backup`, the text of a root key file or of a keyring
+/// document, holds the root key in use, and records it in the database.
+/// Returns that key's id.
+pub async fn verify_backup(
+    env: &dyn EnvSource,
+    config: &ServerConfig,
+    backup: &SecretString,
+) -> Result<String, AuthError> {
+    let active = config.keyring.as_ref().and_then(|keyring| keyring.active());
+    let active = active.ok_or_else(|| {
+        AuthError::new(
+            ErrorCode::Misconfigured,
+            "no root key is active, so there is no backup to verify",
+            false,
+        )
+    })?;
+    let text = backup.expose_secret().trim();
+    let keyring = if text.starts_with('{') {
+        RootKeyring::from_json(text)?
+    } else {
+        let root = secret_from_base64(text)?;
+        RootKeyring::from_root(root.expose_secret(), active, KeyState::Standby)?
+    };
+    let kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone())
+        .await?
+        .build()
+        .await?;
+    kit.verify_root_key_backup(&keyring, active).await?;
+    Ok(active.key_id())
 }
 
 /// Warnings about the Argon2 cost at startup; refuses nothing.

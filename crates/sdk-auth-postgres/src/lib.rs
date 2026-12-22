@@ -12,6 +12,7 @@ mod flow;
 mod iam;
 mod identity;
 mod journal;
+mod key_check;
 mod mapping;
 mod mfa;
 mod migrate;
@@ -35,6 +36,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "auth_flow_receipts",
     "auth_flow_receipt_tombstones",
     "challenges",
+    "crypto_key_checks",
     "email_otp_challenges",
     "federated_identities",
     "federated_link_challenges",

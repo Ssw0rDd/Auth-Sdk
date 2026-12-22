@@ -43,7 +43,9 @@ de navegador que não consegue abrir.
 3. Confira no log de cada uma a linha `keyring ... generations=[1:standby]` com o
    mesmo `kcv`. Num kit Rust próprio, ela exige um subscriber do `tracing`.
 4. Remova `SDK_AUTH_ROOT_KEY_STATE` e implante de novo. A raiz passa a selar.
-   Ninguém sai, e nenhum contador zera.
+   Ninguém sai, e nenhum contador zera. O banco passa a reconhecer essa chave: outra
+   chave com o mesmo número impede o início. Guarde uma cópia fora do banco e do
+   host e confira com `sdk-auth-server verify-backup <arquivo>`.
 5. As chaves antigas podem ficar. Para remover cada uma, espere **todas** as
    instâncias passarem do passo 4 e então:
 
@@ -55,6 +57,10 @@ de navegador que não consegue abrir.
    | `SDK_AUTH_NETWORK_HASH_KEY_B64` | nada | as contagens por rede zeram, e o aviso de dispositivo novo sai mais uma vez |
    | `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | nada | as contagens e bloqueios no Redis zeram, e as marcas de senha vazada são refeitas no login seguinte |
    | `SDK_AUTH_EMAIL_OTP_KEY_B64` | nada | os códigos pendentes deixam de valer |
+
+**Esquema v15.** Só acrescenta a tabela `crypto_key_checks`. Rode a migração antes
+de implantar. A 0.10 continua lendo e gravando no mesmo banco. Loja própria em
+Rust: implemente `RootKeyStore`.
 
 **Para voltar atrás.**
 

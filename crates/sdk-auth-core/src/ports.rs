@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use sdk_auth_crypto::{KeyedFingerprint, SealedSecret, TokenDigest};
+use sdk_auth_crypto::{Generation, KeyedFingerprint, SealedSecret, TokenDigest};
 use sdk_auth_error::AuthError;
 use sdk_auth_types::{
     AuditOutcome, AuditRecord, AuthEvent, AuthEventKind, AuthFlowId, AuthenticationMethod,
@@ -2081,6 +2081,45 @@ impl UnitOfWorkCapabilities {
 pub trait UnitOfWorkStore: Send + Sync {
     /// Declares the adapter's transaction guarantees for composition checks.
     fn unit_of_work_capabilities(&self) -> UnitOfWorkCapabilities;
+}
+
+/// Check value of one generation of the root key, as the store recorded it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCheck {
+    /// Generation of the root key.
+    pub generation: Generation,
+    /// Check value ([`sdk_auth_crypto::RootKeyring::kcv`]). It recognizes the
+    /// key and tells nothing about it.
+    pub kcv: [u8; 16],
+    /// When the operator last showed that a backup holds this generation.
+    pub backup_verified_at: Option<DateTime<Utc>>,
+}
+
+/// Check values of the root key generations that have served this database.
+///
+/// They tell at start-up that the keyring belongs to another deployment or
+/// that a generation number was used twice, before anything is sealed or
+/// refused under the wrong key. See [`crate::check_root_keys`].
+#[async_trait]
+pub trait RootKeyStore: Send + Sync {
+    /// Every recorded check value, by generation.
+    async fn key_checks(&self) -> Result<Vec<KeyCheck>, AuthError>;
+
+    /// Records the check value of a generation that starts to serve. One
+    /// already recorded must stay as it is, also under concurrent calls.
+    async fn record_key_check(
+        &self,
+        generation: Generation,
+        kcv: [u8; 16],
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError>;
+
+    /// Sets [`KeyCheck::backup_verified_at`] of a recorded generation.
+    async fn mark_key_backup(
+        &self,
+        generation: Generation,
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError>;
 }
 
 /// MFA enrollment, proof-consumption, and trusted-device operations.

@@ -936,6 +936,17 @@ const TABLES: &[TableSpec] = &[
             Kind::OptionalUuid,
         ],
     ),
+    table(
+        "crypto_key_checks",
+        &["generation", "kcv", "activated_at", "backup_verified_at"],
+        &["generation", "kcv", "activated_at", "backup_verified_at"],
+        &[
+            Kind::I16,
+            Kind::Bytes,
+            Kind::Timestamp,
+            Kind::OptionalTimestamp,
+        ],
+    ),
 ];
 
 struct Arguments {

@@ -45,6 +45,8 @@ pub mod contracts {
     pub mod flow_password;
     #[path = "iam_contract.rs"]
     pub mod iam;
+    #[path = "key_check_contract.rs"]
+    pub mod key_check;
     #[path = "model_contract.rs"]
     pub mod model;
     #[path = "passkey_contract.rs"]

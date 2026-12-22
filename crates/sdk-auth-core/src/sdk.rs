@@ -14,8 +14,8 @@ use crate::{
     BlockingExecutor, BreachCheckMode, Clock, EmailOtpStore, FederationConfig, FederationService,
     FederationStore, IamService, IamStore, IdentityService, LeasedEventStore, LoginBreachCheck,
     OutboxService, PasskeyService, PasskeyStore, PasswordBreachChecker, RateLimitStore,
-    RecoveryService, SecuritySignals, SessionService, SystemClock, UnitOfWorkCapabilities,
-    UnitOfWorkStore, WebAuthnEngine,
+    RecoveryService, RootKeyStore, SecuritySignals, SessionService, SystemClock,
+    UnitOfWorkCapabilities, UnitOfWorkStore, WebAuthnEngine,
 };
 
 /// Composite adapter implemented by production and test storage crates.
@@ -27,6 +27,7 @@ pub trait SdkStore:
     + AuditStore
     + LeasedEventStore
     + UnitOfWorkStore
+    + RootKeyStore
 {
 }
 
@@ -38,6 +39,7 @@ impl<T> SdkStore for T where
         + AuditStore
         + LeasedEventStore
         + UnitOfWorkStore
+        + RootKeyStore
 {
 }
 

@@ -98,7 +98,7 @@ fn the_published_test_roots_derive_the_published_subkeys() -> TestResult {
             );
             if purpose == Purpose::KeyCheck {
                 let kcv = keyring.kcv(generation(active)?)?.ok_or("no kcv")?;
-                assert_eq!(hex(&kcv), text(entry, root)?[..8]);
+                assert_eq!(hex(&kcv), text(entry, root)?[..32]);
             }
         }
     }

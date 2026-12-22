@@ -18,6 +18,9 @@ Vale para o Rust, o `sdk-auth-server`, o `@sdk-auth/node` e o
     em standby nunca sela, nem pelo nome.
   - Raiz igual a uma chave de finalidade, raiz de zeros e raiz de teste
     publicada impedem o início. A comparação é em tempo constante no Rust.
+  - O banco guarda 16 bytes de conferência de cada geração que já esteve ativa.
+    Outra chave com o mesmo número impede o início, antes de selar algo. Uma raiz
+    em standby é conferida e nunca gravada: uma errada não toma o número.
   - No Unix, o arquivo da raiz legível por outros usuários é recusado.
   - Um binding antigo, que ignoraria a raiz sem avisar, é recusado pelo BFF.
   - As cópias em memória são zeradas depois do uso, também quando o início é
@@ -26,8 +29,10 @@ Vale para o Rust, o `sdk-auth-server`, o `@sdk-auth/node` e o
   - Quem lê a memória do processo ou o arquivo da raiz tem todas as chaves. A
     raiz concentra o que antes eram seis segredos, que quase sempre moravam no
     mesmo lugar.
-  - Trocar o valor da raiz sem trocar a geração não é detectado no início. O
-    `kcv` do log serve para comparar instâncias.
+  - A conferência da raiz com o banco pega engano de operação, não um invasor
+    que escreve no banco: ele pode apagar a linha de `crypto_key_checks`. Um BFF
+    TypeScript sem o `@sdk-auth/node` não tem banco, e só o `kcv` do log serve
+    para comparar as instâncias.
   - No Windows, o arquivo herda a ACL do diretório, e o modo não é conferido.
 
 ## Atualização 2026-12-15 — 0.11 (senha vazada não serve de prova)

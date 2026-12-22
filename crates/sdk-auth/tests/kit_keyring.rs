@@ -369,6 +369,8 @@ async fn the_published_test_keyring_is_announced() -> TestResult {
         .await?;
     assert_eq!(warnings(), 0);
     let published = RootKeyring::published_test_keyring(Generation::new(1), None)?;
+    // A database of its own: the first one knows generation 1 by another key.
+    let site = Site::new();
     site.start(AuthKit::builder().keyring(Arc::new(published)))
         .await?;
     assert_eq!(warnings(), 1);

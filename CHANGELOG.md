@@ -41,6 +41,9 @@ line when they close a gap; each one below has upgrade steps in
 - `PurgeExpired`, the command of a custom store, has a new field,
   `attempts_before`: the cutoff of the attempt counters, now older than the one
   of the other rows.
+- Schema v15 (PostgreSQL and SQLite): run the migrations before deploying. It
+  adds one table, and 0.10 can still read and write the database. A custom
+  store implements the new `RootKeyStore`.
 - `AuthError::message()` returns `&str` borrowed from the error instead of
   `&'static str`: the error now owns its message. Borrow the error
   (`result.as_ref().err().map(AuthError::message)`) or copy the text
@@ -57,6 +60,10 @@ line when they close a gap; each one below has upgrade steps in
 
 ### Added
 
+- The database recognizes its root keys: a different key under a known
+  generation number stops the start with `MISCONFIGURED`, in the server, the
+  Rust kit and the Node binding. `sdk-auth-server verify-backup <file>` checks a
+  copy of the key in use; until it has run, every start logs a warning.
 - One root key for the server, the Rust kit and the Node binding:
   `SDK_AUTH_ROOT_KEY_B64` with `SDK_AUTH_ROOT_KEY_GENERATION`, or a JSON
   document with several generations for rotation. The vault, BFF record, index,

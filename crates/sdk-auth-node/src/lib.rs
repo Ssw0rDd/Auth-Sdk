@@ -150,6 +150,16 @@ struct NodeKeyOptions {
 }
 
 impl NodeKeys {
+    /// Whether the database knows these root keys; see `check_root_keys`.
+    async fn check(&self, store: &impl sdk_auth_core::RootKeyStore) -> Result<()> {
+        let Some(keyring) = &self.keyring else {
+            return Ok(());
+        };
+        sdk_auth_core::check_root_keys(store, keyring, chrono::Utc::now())
+            .await
+            .map_err(node_error)
+    }
+
     /// An active root seals and every vault key only opens. Without one,
     /// `activeKeyId` names the vault key that seals and the roots only open.
     fn new(options: NodeKeyOptions) -> Result<Self> {
@@ -1458,6 +1468,7 @@ impl NodeAuthService {
             lookup_generation: options.lookup_generation,
         })?;
         let store = Arc::new(SqliteAuthStore::open(options.sqlite_path).map_err(node_error)?);
+        napi::bindgen_prelude::block_on(keys.check(store.as_ref()))?;
         build_node_service(
             store,
             None,
@@ -1552,13 +1563,14 @@ impl NodeAuthService {
                 Ok::<_, Error>(config)
             })
             .transpose()?;
-        let vault = keys.vault;
         env.spawn_future(async move {
             let postgres_store = Arc::new(
                 PostgresAuthStore::connect(postgres_config)
                     .await
                     .map_err(node_error)?,
             );
+            keys.check(postgres_store.as_ref()).await?;
+            let vault = keys.vault;
             let rate_limit_store = if let Some(config) = redis_config {
                 Some(Arc::new(
                     RedisRateLimitStore::connect(config)

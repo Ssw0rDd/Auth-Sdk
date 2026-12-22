@@ -14,6 +14,7 @@ mod federation;
 mod flow;
 mod iam;
 mod identity;
+mod key_check;
 mod model;
 mod ports;
 mod sdk;
@@ -57,6 +58,7 @@ pub use iam::{
     ReconcileApplicationRole, ReconciledApplicationRole, RotateApiKey, StoredApiKey,
 };
 pub use identity::{IdentityFacts, IdentityPolicy, IdentityResolution, IdentityResolver};
+pub use key_check::{check_root_keys, verify_root_key_backup};
 pub use model::{
     AccessTokenRecord, AccessValidation, AccountDeletionRequest, AccountSecurityState,
     Authentication, BeginTotpEnrollmentRequest, BeginTotpReplacementRequest, ChallengeDispatch,
@@ -78,16 +80,17 @@ pub use ports::{
     CreateTrustedDevice, CreateUser, DeleteAccount, DisableAccount, EmailChangeChallenge,
     EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore,
     EnableAccount, EventStore, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
-    FlowBoundPasswordLogin, FlowReceiptGrant, FlowReceiptOperation, IdentityStore,
+    FlowBoundPasswordLogin, FlowReceiptGrant, FlowReceiptOperation, IdentityStore, KeyCheck,
     LeasedEventStore, MAX_CLOCK_SKEW, MfaChallengeLookup, MfaCompletionOutcome,
     MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge,
     OneTimeOutcome, PasswordBreachChecker, PasswordLoginCommit, PasswordLoginGrant,
     PasswordLoginGuard, PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore,
-    RefreshRotation, RehashPassword, RevokeCompromisedPasswordAccess, RevokedAccess, RotateRefresh,
-    RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword, StoredEmailOtpChallenge,
-    StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasswordUser, StoredTotpFactor, StoredUser,
-    SystemClock, TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore,
-    VerifiedManagementProof, VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
+    RefreshRotation, RehashPassword, RevokeCompromisedPasswordAccess, RevokedAccess, RootKeyStore,
+    RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword,
+    StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasswordUser,
+    StoredTotpFactor, StoredUser, SystemClock, TrustedLoginOutcome, UnitOfWorkCapabilities,
+    UnitOfWorkStore, VerifiedManagementProof, VerifiedMfaProof, refreshed_last_seen_at,
+    within_refresh_reuse_grace,
 };
 pub use sdk::{SdkAuth, SdkAuthBuilder, SdkStore};
 pub use sdk_auth_crypto::{BlockingExecutor, BlockingFuture, BlockingJob};

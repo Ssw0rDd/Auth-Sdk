@@ -74,10 +74,10 @@ um segundo parser para divergir.
   banco.
 - Uma raiz perdida não tem volta: os segundos fatores não abrem e os
   navegadores entram de novo.
-- **Limite conhecido.** Trocar o valor da raiz sem trocar a geração não é
-  detectado no início. O log mostra um prefixo de conferência de cada geração
-  (`kcv`), para comparar instâncias. A conferência contra o banco vem com a
-  tabela de KCV.
+- O banco guarda um valor de conferência de cada geração que já esteve ativa
+  (`crypto_key_checks`), e outra chave com o mesmo número impede o início. Uma
+  geração em standby é conferida e nunca gravada, para que uma errada não tome o
+  número. O log mostra um prefixo desse valor (`kcv`), para comparar instâncias.
 - Voltar para uma versão sem a raiz pede uma ordem própria, descrita em
   [MIGRATION-0.11](../MIGRATION-0.11.md#uma-chave-raiz).
 - Uma raiz embrulhada por um KMS tem os campos `kek` e `wrapped` reservados no

@@ -123,6 +123,18 @@ echo "SDK_AUTH_ROOT_KEY_GENERATION=1"
 [MIGRATION-0.11](MIGRATION-0.11.md#uma-chave-raiz). Keep the old keys and go
 through `standby` first.
 
+**The database knows its keys.** The first start with an active generation
+records a check value of its key (it tells nothing about the key). From then
+on, another key under the same number stops the start with `MISCONFIGURED`,
+before anything is sealed under it: bring the right key back, or give a new key
+a new number. A generation on standby is compared and never recorded.
+
+**Backup.** Losing the root key loses what it seals. Keep a copy outside the
+database and outside the host, and check it with
+`sdk-auth-server verify-backup <file>`, with the variables of `serve`. The file
+is a copy of the root key file or of the keyring document. Until that is done
+for the key in use, every start logs a warning.
+
 **Rotating it.** Never replace the value of `SDK_AUTH_ROOT_KEY_B64`: what the
 previous one sealed would stop opening. Move to the document, with both keys:
 
