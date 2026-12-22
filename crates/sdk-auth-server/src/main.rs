@@ -99,8 +99,8 @@ async fn run(command: Command) -> Result<(), AuthError> {
         }
         Command::Reseal => {
             let config = ServerConfig::from_env(&ProcessEnv)?;
-            let moved = app::reseal(&ProcessEnv, &config).await?;
-            println!("resealed {moved} second factors");
+            let (moved, key) = app::reseal(&ProcessEnv, &config).await?;
+            println!("resealed {moved} second factors under {key}");
             Ok(())
         }
         Command::Health => {

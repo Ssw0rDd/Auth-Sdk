@@ -28,7 +28,9 @@ gerar a raiz.
 sem a raiz não abre o que ela selou, e o `sdk-auth-server` **apaga** o registro
 de navegador que não consegue abrir.
 
-1. Gere a raiz num diretório novo e guarde uma cópia fora do banco.
+1. Gere a raiz num diretório novo (`sdk-auth-server keygen --out <dir>`) e guarde
+   uma cópia fora do banco. Use só o arquivo da raiz: o `SDK_AUTH_REALM_ID` que o
+   comando imprime é para uma instalação nova, e trocar o seu esconde as contas.
 2. Em **todas** as instâncias, acrescente a raiz em standby e mantenha as chaves
    atuais:
 
@@ -38,17 +40,18 @@ de navegador que não consegue abrir.
    SDK_AUTH_ROOT_KEY_STATE=standby
    ```
 
-3. Confira no log de cada uma a linha `keyring source=env generations=[1:standby]`
-   com o mesmo `kcv`.
+3. Confira no log de cada uma a linha `keyring ... generations=[1:standby]` com o
+   mesmo `kcv`. Num kit Rust próprio, ela exige um subscriber do `tracing`.
 4. Remova `SDK_AUTH_ROOT_KEY_STATE` e implante de novo. A raiz passa a selar.
    Ninguém sai, e nenhum contador zera.
-5. As chaves antigas podem ficar. Para remover cada uma:
+5. As chaves antigas podem ficar. Para remover cada uma, espere **todas** as
+   instâncias passarem do passo 4 e então:
 
    | Chave | Antes de remover | O que acontece ao remover |
    |---|---|---|
-   | `SDK_AUTH_VAULT_KEY_B64` | rode `sdk-auth-server reseal` (num host próprio, `rewrap_mfa_secrets` em cada realm até devolver 0) | nada; sem o passo anterior, os segundos fatores antigos param de abrir |
-   | `SDK_AUTH_BFF_KEY_B64` | espere o fim da sessão mais longa | quem ainda tem um registro antigo entra de novo |
-   | `SDK_AUTH_BFF_INDEX_KEY_B64` | nada | todos os navegadores saem uma vez |
+   | `SDK_AUTH_VAULT_KEY_B64` | rode `sdk-auth-server reseal` em cada realm (num host próprio, `rewrap_mfa_secrets` até devolver 0); 10 minutos depois, rode de novo e confira `resealed 0 ... under root:1` | nada; sem o passo anterior, os segundos fatores antigos param de abrir |
+   | `SDK_AUTH_BFF_KEY_B64` | espere 30 dias, ou o maior prazo que você configurou para "lembrar de mim" e dispositivo confiável | quem ainda tem um registro antigo entra de novo, com o segundo fator |
+   | `SDK_AUTH_BFF_INDEX_KEY_B64` | nada | todos os navegadores saem uma vez e deixam de ser dispositivos confiáveis; durante a implantação gradual, podem sair mais de uma vez |
    | `SDK_AUTH_NETWORK_HASH_KEY_B64` | nada | as contagens por rede zeram, e o aviso de dispositivo novo sai mais uma vez |
    | `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | nada | as contagens e bloqueios no Redis zeram, e as marcas de senha vazada são refeitas no login seguinte |
    | `SDK_AUTH_EMAIL_OTP_KEY_B64` | nada | os códigos pendentes deixam de valer |
@@ -56,10 +59,39 @@ de navegador que não consegue abrir.
 **Para voltar atrás.**
 
 - Com a raiz em standby, é só remover as três variáveis.
-- Depois de ativa, uma versão anterior não abre `root:N`. Volte primeiro para
-  `SDK_AUTH_ROOT_KEY_STATE=standby` com as chaves antigas, rode
-  `sdk-auth-server reseal`, espere o fim da sessão mais longa e só então troque
-  a versão.
+- Depois de ativa, uma versão anterior não abre `root:N`. Antes de trocar a
+  versão:
+  1. volte para `SDK_AUTH_ROOT_KEY_STATE=standby` com as chaves antigas (com o
+     documento, `"active": 0` e sem `lookup`) em todas as instâncias;
+  2. rode `sdk-auth-server reseal` e confira que a linha cita a chave antiga;
+  3. espere o prazo da tabela para os registros de navegador, ou apague no Redis
+     as chaves do BFF: todos entram de novo. No BFF TypeScript da 0.10, um
+     registro de dispositivo confiável que não abre responde `503` ao login
+     daquele navegador, então não pule este passo;
+  4. remova as variáveis da raiz junto com a troca: o Node 0.10 recusa uma
+     variável `SDK_AUTH_*` que não conhece.
+
+## Piso de tempo nas falhas de login
+
+**O que muda.** Um login por senha recusado (senha errada, conta inexistente,
+não verificada ou desativada) demora pelo menos 250 ms, ou 1,25 vez a mais lenta
+das últimas 32 recusas (no máximo 5 s). Fecha a janela descrita na migração da 0.10: depois de trocar o custo do
+Argon2, o tempo da resposta dizia se a conta existia. O login certo, o
+`password_change_required`, o bloqueio por tentativas e a fila de hash cheia não
+esperam.
+
+**Quem é afetado e o que fazer.**
+
+- Servidor Rust, `AuthKit` e Node: nada. Para mudar o mínimo, use
+  `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` (0 a 5000), `loginFailureFloorMs` ou
+  `AuthConfig::login_failure_floor`. Testes com muitas senhas erradas ficam mais
+  lentos: use 0 neles.
+- `AuthConfig` ganhou o campo `login_failure_floor`: um literal sem
+  `..AuthConfig::default()` deixa de compilar.
+- Quem monta o próprio runtime do Tokio precisa do timer (`enable_all` ou
+  `enable_time`): sem ele, a espera de uma falha entra em pânico.
+- Um `BlockingExecutor` próprio compila sem mudanças, mas fica sem o piso até
+  implementar `wait_until`.
 
 ## Recifrar o segundo fator não mexe no contador (Rust)
 
@@ -67,7 +99,10 @@ de navegador que não consegue abrir.
 `last_accepted_counter` que tinha lido antes. Se alguém entrasse com um código
 TOTP entre a leitura e a gravação, o contador voltava e o mesmo código valia de
 novo até expirar. Agora só o segredo cifrado e o `updated_at` são gravados, na
-memória, no SQLite e no PostgreSQL.
+memória, no SQLite e no PostgreSQL. Um segundo fator que nenhuma chave
+configurada abre também não para mais os outros: `rewrap_mfa_secrets` move o que
+abre e só falha (`CRYPTO_FAILURE`) quando restam apenas os que não abrem,
+citando a chave que falta.
 
 **Quem é afetado e o que fazer.** Quem escreveu um store próprio: não grave
 `last_accepted_counter` nesse método. O contrato

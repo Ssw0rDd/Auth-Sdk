@@ -1,6 +1,6 @@
 //! Port for CPU-heavy work that must not run on async worker threads.
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, time::Instant};
 
 use sdk_auth_error::AuthError;
 
@@ -20,4 +20,11 @@ pub type BlockingFuture = Pin<Box<dyn Future<Output = Result<(), AuthError>> + S
 pub trait BlockingExecutor: Send + Sync {
     /// Runs `job` to completion. An error means the job did not finish.
     fn execute(&self, job: BlockingJob) -> BlockingFuture;
+
+    /// Completes at `deadline`, or at once when it has passed. Failed password
+    /// sign-ins wait here, so their duration does not tell whether the account
+    /// exists. This default has no timer and does not wait.
+    fn wait_until(&self, _deadline: Instant) -> BlockingFuture {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }

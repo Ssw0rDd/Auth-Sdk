@@ -142,11 +142,16 @@ previous one sealed would stop opening. Move to the document, with both keys:
 2. Set `"active": 2` and `"lookup": 1`, and deploy again. The new key seals.
    `lookup` keeps the keys that find data by value (browser sessions, network
    and Redis counters) on generation 1, so nobody is signed out.
-3. Run `sdk-auth-server reseal` once, next to the running servers. In a host of
-   your own, call `rewrap_mfa_secrets` (`rewrapMfaSecrets` in Node) for every
-   realm until it returns 0.
-4. When the longest session has ended, drop `lookup` and generation 1. Dropping
-   `lookup` signs every browser out once and restarts the counters.
+3. When every instance runs with `"active": 2`, run `sdk-auth-server reseal`
+   with the same variables, next to the running servers, one run at a time and
+   once per realm. It prints the key it sealed with (`root:2`), and its log has
+   the `keyring` line: the `kcv` must be the servers' own. In a host of your
+   own, call `rewrap_mfa_secrets` (`rewrapMfaSecrets` in Node) for every realm
+   until it returns 0.
+4. After 30 days, or the longest remember-me and trusted-device time you set,
+   run `reseal` again, see it move 0, and drop `lookup` and generation 1.
+   Dropping `lookup` signs every browser out once, forgets trusted devices,
+   voids pending email codes and restarts the counters.
 
 ### Per-purpose keys
 
@@ -503,6 +508,21 @@ logins wait without holding a thread, up to `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`
 (100 to 30000, default 2000 ms), then fail with the retryable `POOL_EXHAUSTED`
 (`503` with `Retry-After: 1`). `SDK_AUTH_MAX_CONCURRENT_HASHES` (1 to 256)
 sets the cap from the environment.
+
+### Failed sign-ins
+
+A refused password sign-in takes at least 250 ms, or a quarter more than the
+slowest of the last 32 refusals, up to 5 s. An unknown, unverified or disabled
+account, a wrong password and a hash of an older Argon2 cost then answer in the
+same time, as they already answer with the same `401`. `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` (0 to
+5000), `AuthConfig::login_failure_floor` or `loginFailureFloorMs` in Node sets
+the minimum; 0 leaves only the part that follows recent refusals. The wait
+holds no hashing slot, thread or database connection. Successes,
+`password_change_required`, rate limits and a full hashing queue are not held.
+
+The wait uses the `BlockingExecutor` of the core, which the kit and the Node
+binding set. A host that builds `AuthService` without one, or whose own
+executor does not implement `wait_until`, has no floor.
 
 ### Argon2id cost
 

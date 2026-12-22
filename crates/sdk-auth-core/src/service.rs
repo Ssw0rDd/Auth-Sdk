@@ -1,6 +1,6 @@
 //! Authentication and MFA use-case orchestration.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_crypto::{
@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::breach::{
     BreachGuard, BreachMetrics, LoginBreachCheck, LoginBreachWorker, LoginStage, ProofStage,
 };
+use crate::failure_floor::FailureFloor;
 use crate::flow::{FlowOperation, warn_if_clock_behind};
 use crate::signals::{
     LoginFailureMethod, LoginFailureReason, NoSecuritySignals, RateLimitScope, SecondFactorKind,
@@ -102,6 +103,7 @@ pub struct AuthService {
     secret_vault: Arc<dyn SecretVault>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
+    failure_floor: FailureFloor,
     breach: Option<Arc<BreachGuard>>,
     login_breach: Option<Arc<LoginStage>>,
     signals: Arc<dyn SecuritySignals>,
@@ -1046,8 +1048,29 @@ impl AuthService {
         flow: Option<(AuthFlowId, u64)>,
         receipt: Option<PendingFlowReceipt>,
     ) -> Result<LoginOutcome, AuthError> {
+        // Only an executor can wait; without one the clock is not read either.
+        let timed = self
+            .blocking
+            .as_ref()
+            .map(|executor| (executor, Instant::now()));
         let result = self.login_attempt(request, flow, receipt).await;
-        self.note_refusal(result, Some(LoginFailureMethod::Password), false)
+        let result = self.note_refusal(result, Some(LoginFailureMethod::Password), false);
+        if let (Err(error), Some((executor, started))) = (&result, timed)
+            // A route answers these alike. An unheld one would be a quick
+            // refusal that says the password was right.
+            && matches!(
+                error.code(),
+                ErrorCode::InvalidCredentials
+                    | ErrorCode::AccountUnverified
+                    | ErrorCode::AccountDisabled
+                    | ErrorCode::Conflict
+            )
+        {
+            let hold = self.failure_floor.hold(started.elapsed());
+            // The refusal stands even when the wait is cut short.
+            let _ = executor.wait_until(started + hold).await;
+        }
+        result
     }
 
     async fn login_attempt(
@@ -2137,7 +2160,12 @@ impl AuthService {
             .await
     }
 
-    /// Re-encrypts a bounded batch of factors with the active vault key.
+    /// Re-encrypts a bounded batch of factors with the active vault key and
+    /// returns how many moved: call it until it returns 0.
+    ///
+    /// A factor that no configured key opens stays as it is and does not stop
+    /// the others. When only such factors are left in the batch, the call
+    /// fails with `CRYPTO_FAILURE` and names the keys they are sealed under.
     #[tracing::instrument(name = "sdk_auth.rewrap_mfa_secrets", skip_all)]
     pub async fn rewrap_mfa_secrets(
         &self,
@@ -2152,10 +2180,16 @@ impl AuthService {
             .factors_needing_rewrap(realm_id, self.secret_vault.active_key_id(), limit)
             .await?;
         let mut updated = 0_u32;
+        let mut unopened = 0_u32;
+        let mut unopened_keys = BTreeSet::new();
         for mut factor in factors {
             let previous_key = factor.sealed_seed.key_id().to_owned();
             let aad = factor_aad(factor.realm_id, factor.user_id, factor.id);
-            let seed = self.secret_vault.open(&factor.sealed_seed, &aad)?;
+            let Ok(seed) = self.secret_vault.open(&factor.sealed_seed, &aad) else {
+                unopened += 1;
+                unopened_keys.insert(previous_key);
+                continue;
+            };
             factor.sealed_seed = self.secret_vault.seal(seed.expose_secret(), &aad)?;
             factor.updated_at = self.clock.now();
             if self
@@ -2166,7 +2200,24 @@ impl AuthService {
                 updated = updated.saturating_add(1);
             }
         }
+        if updated == 0 && unopened > 0 {
+            let keys: Vec<_> = unopened_keys.into_iter().collect();
+            return Err(AuthError::with_message(
+                ErrorCode::CryptoFailure,
+                format!(
+                    "{unopened} second factors do not open with the configured keys; sealed under {}",
+                    keys.join(", ")
+                ),
+                false,
+            ));
+        }
         Ok(updated)
+    }
+
+    /// Identifier of the vault key that seals now.
+    #[must_use]
+    pub fn active_vault_key_id(&self) -> &str {
+        self.secret_vault.active_key_id()
     }
 
     /// Rotates a single-use refresh token and detects replay.
@@ -4260,6 +4311,12 @@ impl AuthServiceBuilder {
             email_otp_store: self.email_otp_store,
             secret_vault: self.secret_vault.ok_or_else(misconfigured)?,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+            failure_floor: FailureFloor::new(
+                config
+                    .login_failure_floor
+                    .to_std()
+                    .map_err(|_| misconfigured())?,
+            ),
             config,
             breach,
             login_breach,

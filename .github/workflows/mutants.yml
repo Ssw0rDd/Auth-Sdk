@@ -34,7 +34,7 @@ jobs:
           - name: core
             package: sdk-auth-core
             test-package: sdk-auth-testing
-            functions: "check_password|check_new_password|reset_password|set_password|change_password"
+            functions: "check_password|check_new_password|reset_password|set_password|change_password|login_internal"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

@@ -26,6 +26,7 @@ import {
 } from './env.js'
 import { hibpBreachChecker } from './guards.js'
 import { deriveBffKeys, type BffKeys } from './keyring.js'
+import { deriveSubkey } from './subkeys.js'
 import {
   createNodeAuthBackend,
   createNodeEmailOtpBackend,
@@ -522,13 +523,21 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
   const roots = await rootKeys(env, loadModule, wipe)
   const active = roots !== undefined && roots.active !== 0
   const derived = new Map<number, BffKeys>()
-  for (const { generation, material } of roots?.keys ?? []) {
-    try {
-      derived.set(generation, await deriveBffKeys(material, generation))
-    } catch (error) {
-      // Fixed texts: a root of zeros, or a published one.
-      fail('SDK_AUTH_ROOT_KEY_B64', error instanceof Error ? error.message : 'is not usable')
+  if (roots !== undefined) {
+    const states: string[] = []
+    const checks: string[] = []
+    for (const { generation, material } of roots.keys) {
+      try {
+        derived.set(generation, await deriveBffKeys(material, generation))
+      } catch (error) {
+        // Fixed texts: a root of zeros, or a published one.
+        fail('SDK_AUTH_ROOT_KEY_B64', error instanceof Error ? error.message : 'is not usable')
+      }
+      states.push(`${generation}:${generation === roots.active ? 'active' : generation > roots.active ? 'standby' : 'retired'}`)
+      checks.push(`${generation}:${Buffer.from(await deriveSubkey(material, 'key-check')).toString('hex', 0, 4)}`)
     }
+    // As the Rust server logs it: hosts that differ here do not open what the others seal.
+    console.info(`sdk-auth: keyring generations=[${states}] lookup=${active ? roots.lookup : 'none'} kcv=[${checks}]`)
   }
   // Of a derived key that finds data by value, on standby none.
   const lookup = active ? derived.get(roots.lookup) : undefined
@@ -589,6 +598,7 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
     touchIntervalSeconds: integer(env, 'SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS', 1, 900),
     maxConcurrentHashes: integer(env, 'SDK_AUTH_MAX_CONCURRENT_HASHES', 1, 256),
     hashQueueTimeoutMs: integer(env, 'SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', 100, 30_000),
+    loginFailureFloorMs: integer(env, 'SDK_AUTH_LOGIN_FAILURE_FLOOR_MS', 0, 5_000),
     passwordMinLength: integer(env, 'SDK_AUTH_PASSWORD_MIN_LENGTH', 8, 64),
     passwordContextWords: contextWords(env),
     appName,

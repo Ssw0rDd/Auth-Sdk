@@ -9,6 +9,7 @@ mod breach;
 mod config;
 mod export;
 mod facades;
+mod failure_floor;
 mod federation;
 mod flow;
 mod iam;
@@ -26,7 +27,8 @@ pub use breach::{
     RevokePause,
 };
 pub use config::{
-    AuthConfig, EmailOtpMode, LoginAttemptPolicy, SessionOverrides, SessionPreset, SessionTimes,
+    AuthConfig, EmailOtpMode, LOGIN_FAILURE_FLOOR_MS, LoginAttemptPolicy, SessionOverrides,
+    SessionPreset, SessionTimes,
 };
 pub use export::{
     AccountDataExport, EXPORT_AUDIT_LIMIT, ExportedAccount, ExportedAuditRecord, ExportedDevice,

@@ -420,7 +420,13 @@ export function createEncryptedBffStores(options: EncryptedBffStoresOptions): En
     },
     trustedDevices: {
       put: (id, value) => trustedDevices.set(id, value),
-      get: (id) => trustedDevices.get(id),
+      // A device whose record no longer opens (its key was removed) is a device not
+      // remembered: the person gives the second factor again. An error here would
+      // refuse every sign-in from that browser for as long as the cookie lasts.
+      get: (id) => trustedDevices.get(id).catch((error: unknown) => {
+        if (error instanceof SealedRecordUnreadableError) return null
+        throw error
+      }),
       delete: (id) => trustedDevices.delete(id),
       runExclusive: (id, operation) => trustedDevices.runExclusive(id, operation),
     },

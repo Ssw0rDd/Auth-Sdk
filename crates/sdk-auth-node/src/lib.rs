@@ -409,6 +409,9 @@ pub struct NodeAuthOptions {
     /// Milliseconds a login waits for a hashing slot, 100 to 30000 (default 2000).
     /// Past it the call fails with the retryable `POOL_EXHAUSTED`.
     pub hash_queue_timeout_ms: Option<u32>,
+    /// Least milliseconds a failed password sign-in takes, 0 to 5000 (default
+    /// 250), so its duration does not tell whether the account exists.
+    pub login_failure_floor_ms: Option<u32>,
     /// Fewest characters a new password may have, 8 to 64 (default 12).
     pub password_min_length: Option<u32>,
     /// Words a new password must not be, such as product, company or brand
@@ -481,6 +484,9 @@ pub struct NodePostgresAuthOptions {
     /// Milliseconds a login waits for a hashing slot, 100 to 30000 (default 2000).
     /// Past it the call fails with the retryable `POOL_EXHAUSTED`.
     pub hash_queue_timeout_ms: Option<u32>,
+    /// Least milliseconds a failed password sign-in takes, 0 to 5000 (default
+    /// 250), so its duration does not tell whether the account exists.
+    pub login_failure_floor_ms: Option<u32>,
     /// Fewest characters a new password may have, 8 to 64 (default 12).
     pub password_min_length: Option<u32>,
     /// Words a new password must not be, such as product, company or brand
@@ -1451,6 +1457,7 @@ impl NodeAuthService {
                         options.idle_timeout_seconds,
                         options.touch_interval_seconds,
                     ],
+                    options.login_failure_floor_ms,
                 )?,
             },
         )
@@ -1489,6 +1496,7 @@ impl NodeAuthService {
                 options.idle_timeout_seconds,
                 options.touch_interval_seconds,
             ],
+            options.login_failure_floor_ms,
         )?;
         check_login_breach(
             options.compromised_password.as_deref(),
@@ -3539,7 +3547,11 @@ struct NodeServiceInputs {
 /// checked against the preset's limits by the core (the message names the
 /// option, never the value). `times` is access, session, remember-me, idle
 /// (`0` is off) and touch, in seconds.
-fn session_config(preset: Option<String>, times: [Option<u32>; 5]) -> Result<AuthConfig> {
+fn session_config(
+    preset: Option<String>,
+    times: [Option<u32>; 5],
+    login_failure_floor_ms: Option<u32>,
+) -> Result<AuthConfig> {
     let preset = match preset.as_deref() {
         None => sdk_auth_core::SessionPreset::Aal1,
         Some(text) => sdk_auth_core::SessionPreset::parse(text)
@@ -3553,9 +3565,16 @@ fn session_config(preset: Option<String>, times: [Option<u32>; 5]) -> Result<Aut
         idle_timeout: times[3].map(|idle| (idle > 0).then(|| Duration::seconds(i64::from(idle)))),
         touch_interval: seconds(times[4]),
     };
-    AuthConfig::default()
+    let mut config = AuthConfig::default()
         .with_session(preset, overrides)
-        .map_err(node_error)
+        .map_err(node_error)?;
+    if let Some(millis) = login_failure_floor_ms.map(i64::from) {
+        if !sdk_auth_core::LOGIN_FAILURE_FLOOR_MS.contains(&millis) {
+            return Err(misconfigured("loginFailureFloorMs must be 0 to 5000"));
+        }
+        config.login_failure_floor = Duration::milliseconds(millis);
+    }
+    Ok(config)
 }
 
 /// The default password policy with the host's minimum, context words and

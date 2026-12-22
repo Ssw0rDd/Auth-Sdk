@@ -137,7 +137,7 @@ and Redis under Docker Compose.
 |---|---|
 | `serve` | Validates the configuration, connects the store and Redis, then listens. Stops on `SIGTERM` or Ctrl-C, giving requests in flight 20 s. |
 | `migrate` | Applies the store's schema migrations and exits. Run it before deploying a new version. Idempotent. |
-| `reseal` | Seals again, with the key in use, every second factor still under an older key. Run it before removing a vault key or an older root key. Same variables as `serve`, safe next to running servers, idempotent. |
+| `reseal` | Seals again, with the key in use, every second factor still under an older key. Run it before removing a vault key or an older root key. It covers the realm of the environment and prints the key it sealed with. Same variables as `serve`, safe next to running servers, one run at a time. |
 | `keygen --out <dir>` | Writes a fresh [root key](../../docs/CONFIGURATION.md#root-key) and the webhook secret to `<dir>` (directory `0700`, files `0600` on Unix). Refuses to overwrite: one existing key file, of either format, stops it before anything is written. |
 | `keygen --out <dir> --legacy` | One key per purpose instead of the root key. |
 | `health` | Exits `0` when the local server answers `GET /readyz` with `200`. For container health checks, no curl needed. |

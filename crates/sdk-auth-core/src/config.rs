@@ -1,8 +1,14 @@
 //! Security policy configuration.
 
+use std::ops::RangeInclusive;
+
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_validation::PasswordPolicy;
+
+/// [`AuthConfig::login_failure_floor`] values a host may configure, in
+/// milliseconds.
+pub const LOGIN_FAILURE_FLOOR_MS: RangeInclusive<i64> = 0..=5_000;
 
 /// Sliding-window attempt policy for one throttling key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +255,12 @@ pub struct AuthConfig {
     /// New accounts created from one network, by password sign-up or by a
     /// first federated login. Skipped when the host supplies no network.
     pub signup_network_attempts: LoginAttemptPolicy,
+    /// Least time a refused password sign-in takes (default 250 ms, at most
+    /// 5 s). The core raises it by itself while refusals run slower, so an
+    /// unknown, unverified or disabled account, a wrong password and a hash of
+    /// an older cost answer alike; zero leaves only that. It needs a
+    /// [`crate::BlockingExecutor`] with a timer: without one nothing waits.
+    pub login_failure_floor: Duration,
     /// Password validation policy.
     pub password_policy: PasswordPolicy,
     /// Maximum number of Unicode characters in a device label.
@@ -343,6 +355,7 @@ impl Default for AuthConfig {
                 lockout: Duration::hours(1),
                 progressive: false,
             },
+            login_failure_floor: Duration::milliseconds(250),
             password_policy: PasswordPolicy::recommended(),
             max_device_name_chars: 80,
             max_device_metadata_bytes: 512,
@@ -541,6 +554,8 @@ impl AuthConfig {
             || self.email_change_ttl > Duration::hours(24)
             || self.email_change_revert_ttl < Duration::hours(1)
             || self.email_change_revert_ttl > Duration::days(30)
+            || self.login_failure_floor < Duration::zero()
+            || self.login_failure_floor > Duration::milliseconds(*LOGIN_FAILURE_FLOOR_MS.end())
             || self.max_device_name_chars == 0
             || self.max_device_metadata_bytes < 64
             || self.max_mfa_attempts == 0

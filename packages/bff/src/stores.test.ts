@@ -182,6 +182,18 @@ describe('encrypted BFF stores', () => {
     await expect(stores.sessions.get('session-a')).rejects.toThrow(SealedRecordUnreadableError)
   })
 
+  it('forgets a trusted device whose key was removed, and still reports a store that fails', async () => {
+    const blobs = new FakeBlobs()
+    const stores = (id: string, fill: number) => createEncryptedBffStores({
+      blobs, prefix: 'prod-auth', activeKeyId: id, keys: { [id]: new Uint8Array(32).fill(fill) }, indexKey: new Uint8Array(32).fill(4),
+    })
+    await stores('k1', 3).trustedDevices.put('device-a', { token: 'device-token', backendId: 'grant-a', expiresAt: Date.now() + 60_000 })
+    await expect(stores('k1', 3).trustedDevices.get('device-a')).resolves.toMatchObject({ token: 'device-token' })
+    await expect(stores('k2', 5).trustedDevices.get('device-a')).resolves.toBeNull()
+    blobs.get = async () => { throw new Error('store unavailable') }
+    await expect(stores('k2', 5).trustedDevices.get('device-a')).rejects.toThrow('store unavailable')
+  })
+
   it('uses Redis NX/PXAT and GETDEL primitives instead of process-local locks', async () => {
     const commands: string[][] = []
     const redis = createRedisAtomicBlobStore({

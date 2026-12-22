@@ -9,6 +9,7 @@ import { networkHash } from './core.js'
 import { MisconfiguredError, createSdkAuthFromEnv, type NativeModule, type SdkAuthFromEnvOptions } from './env.js'
 import { deriveBffKeys } from './keyring.js'
 import { createEncryptedBffStores, type AtomicBlobStore } from './stores.js'
+import { deriveSubkey } from './subkeys.js'
 
 const bytes = (byte: number) => new Uint8Array(32).fill(byte)
 const text = (value: Uint8Array) => Buffer.from(value).toString('base64')
@@ -160,6 +161,23 @@ describe('an active root key', () => {
       SDK_AUTH_RETIRED_BFF_KEY_B64: text(bytes(3)), SDK_AUTH_RETIRED_BFF_KEY_ID: 'bff-v1',
     }, { native, blobs: memoryBlobs().blobs })
     expect(options().vaultKeys).toEqual([{ keyId: 'auth-v1', material: text(bytes(2)) }])
+  })
+
+  it('logs the state and the check value of each generation, as the Rust server does', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined)
+    const check = async (key: Uint8Array) => Buffer.from(await deriveSubkey(key, 'key-check')).toString('hex').slice(0, 8)
+    const [first, second] = [await check(ROOT), await check(NEXT)]
+    const { native } = binding()
+    for (const [env, line] of [
+      [legacy, undefined],
+      [{ ...standby, ...legacy }, `generations=[1:standby] lookup=none kcv=[1:${first}]`],
+      [root, `generations=[1:active] lookup=1 kcv=[1:${first}]`],
+      [{ SDK_AUTH_KEYRING: document(2, { lookup: 1 }) }, `generations=[1:retired,2:active] lookup=1 kcv=[1:${first},2:${second}]`],
+    ] as Array<[Env, string | undefined]>) {
+      info.mockClear()
+      await start(env, { native })
+      expect(info.mock.calls).toEqual(line === undefined ? [] : [[`sdk-auth: keyring ${line}`]])
+    }
   })
 
   it('derives the network key, unless one is set', async () => {

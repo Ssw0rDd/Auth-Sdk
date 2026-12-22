@@ -296,6 +296,7 @@ describe('createSdkAuthFromEnv', () => {
       SDK_AUTH_APP_NAME: 'Acme Auth',
       SDK_AUTH_MAX_CONCURRENT_HASHES: '4',
       SDK_AUTH_HASH_QUEUE_TIMEOUT_MS: '500',
+      SDK_AUTH_LOGIN_FAILURE_FLOOR_MS: '0',
       SDK_AUTH_SESSION_ISSUED_AFTER: '2026-12-08T07:00:00-03:00',
     }
     await createSdkAuthFromEnv(env, { native })
@@ -309,6 +310,7 @@ describe('createSdkAuthFromEnv', () => {
       appName: 'Acme Auth',
       maxConcurrentHashes: 4,
       hashQueueTimeoutMs: 500,
+      loginFailureFloorMs: 0,
       sessionIssuedAfter: '2026-12-08T07:00:00-03:00',
     })
     const wiped = (call?.options.vaultKeys as Array<{ material: Uint8Array }>).map((entry) => entry.material)
@@ -401,6 +403,7 @@ describe('createSdkAuthFromEnv', () => {
     ['SDK_AUTH_MAX_CONCURRENT_HASHES', '257'],
     ['SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', '99'],
     ['SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', '30001'],
+    ['SDK_AUTH_LOGIN_FAILURE_FLOOR_MS', '5001'],
     ['SDK_AUTH_SESSION_ISSUED_AFTER', '2026-12-08T10:00:00'],
     ['SDK_AUTH_SESSION_ISSUED_AFTER', 'yesterday'],
     ['SDK_AUTH_SESSION_ISSUED_AFTER', '2999-01-01T00:00:00Z'],

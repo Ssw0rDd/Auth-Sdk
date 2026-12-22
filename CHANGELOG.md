@@ -43,12 +43,29 @@ line when they close a gap; each one below has upgrade steps in
   (`result.as_ref().err().map(AuthError::message)`) or copy the text
   (`.to_owned()`) where the message outlived it. `AuthError::new` is unchanged,
   and so are the text and the JSON shape of every error.
+- `sdk-auth-server keygen` writes one root key and the webhook secret instead
+  of one key per purpose; `--legacy` writes the old set. Keys already in use
+  keep working, and nothing requires the root key.
+- `AuthConfig` has a new field, `login_failure_floor`. A runtime built by hand
+  needs Tokio's timer (`enable_all`) for the wait below.
 - `BreachCheckCounts` and `BreachMetrics` are `#[non_exhaustive]`, so a new
   counter no longer breaks code that builds them. Outside the SDK, start from
   `Default::default()` and set the fields, and add `..` to patterns.
 
 ### Added
 
+- One root key for the server, the Rust kit and the Node binding:
+  `SDK_AUTH_ROOT_KEY_B64` with `SDK_AUTH_ROOT_KEY_GENERATION`, or a JSON
+  document with several generations for rotation. The vault, BFF record, index,
+  network, Redis and email-code keys are derived from it
+  ([ADR 0021](docs/adr/0021-root-key-and-derived-keys.md)). A key of its own
+  still wins or keeps opening what it sealed, so adoption is gradual.
+- `sdk-auth-server reseal`: seals every second factor again with the key in
+  use, before an older key is removed, and prints that key.
+- `createSdkAuthFromEnv` logs the state and check value of each root key at
+  start (`console.info`), as the Rust server does, to compare instances.
+- `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` (`loginFailureFloorMs` in Node, 0 to 5000,
+  default 250) and `BlockingExecutor::wait_until`.
 - `RecoveryService::request_password_reset_for_challenge` (and the same method
   on `AuthService`): the reset link for a pending second-factor sign-in whose
   password was found breached, under the reset limits. It answers `None` unless
@@ -75,6 +92,12 @@ line when they close a gap; each one below has upgrade steps in
 
 ### Security
 
+- A refused password sign-in takes at least 250 ms, or a quarter more than the
+  slowest of the last 32 refusals. After a change of Argon2 cost, the time of
+  the answer told whether an account existed.
+- Moving a second factor to another key no longer writes back the TOTP counter
+  it had read. A sign-in in between had its counter undone, and the same code
+  worked a second time.
 - A second factor completed after the password was found breached opens no
   session: the core reads the mark of the challenge's password before checking
   the proof, so a TOTP code or a recovery code is not spent. In 0.10 the
@@ -90,6 +113,11 @@ line when they close a gap; each one below has upgrade steps in
 
 ### Fixed
 
+- TypeScript BFF: a trusted-device record that no longer opens, because its key
+  was removed, counts as no trusted device. It made every password sign-in from
+  that browser answer `503` until the cookie expired.
+- `rewrap_mfa_secrets` moves the factors that open even when another one is
+  sealed under a key that is gone; before, the first of those stopped the rest.
 - `sdk-auth`: a refused secret file (`<NAME>_FILE`) no longer leaks its error
   message. A host that retried `from_env` in a loop kept a few bytes per
   failure.

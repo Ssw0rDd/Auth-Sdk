@@ -255,13 +255,21 @@ impl AuthenticatorService {
         self.service.revoke_trusted_device(request).await
     }
 
-    /// Re-encrypts a bounded batch with the active vault key.
+    /// Re-encrypts a bounded batch with the active vault key and returns how
+    /// many factors moved: call it until it returns 0. It fails when only
+    /// factors that no configured key opens are left.
     pub async fn rewrap_mfa_secrets(
         &self,
         realm_id: RealmId,
         limit: u32,
     ) -> Result<u32, AuthError> {
         self.service.rewrap_mfa_secrets(realm_id, limit).await
+    }
+
+    /// Identifier of the vault key that seals now, such as `root:1`.
+    #[must_use]
+    pub fn active_vault_key_id(&self) -> &str {
+        self.service.active_vault_key_id()
     }
 }
 

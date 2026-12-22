@@ -212,6 +212,15 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `busy_hashing_never_counts_as_a_failed_attempt`) e
   `sdk-auth-axum/tests/browser_routes.rs`
   (`a_full_hashing_queue_answers_503_with_retry_after`).
+- **Tempo da falha de login como oráculo.** Depois de trocar o custo do Argon2,
+  a senha errada de uma conta antiga demora mais ou menos que a de uma conta
+  inexistente. Toda recusa do login por senha que as rotas respondem com o mesmo
+  `401` (senha errada, conta inexistente, não verificada ou desativada) espera
+  até um prazo comum: 250 ms, ou 1,25 vez a mais lenta das últimas 32, no
+  máximo 5 s. Limites: a primeira falha mais lenta que o prazo aparece uma vez,
+  e um host sem `BlockingExecutor` com timer fica sem o piso. Prova:
+  `sdk-auth-testing/tests/login_failure_floor.rs` e os testes de
+  `sdk-auth-core/src/failure_floor.rs`.
 - **Chave de assinatura OIDC rotacionada ou provedor fora do ar.** O cache do
   JWKS:
   - vive pelo `max-age`, entre 5 min e 24 h (padrão 1 h);

@@ -44,6 +44,7 @@ export const ENV_VARIABLES = {
   SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS: ['integer', false],
   SDK_AUTH_MAX_CONCURRENT_HASHES: ['integer', false],
   SDK_AUTH_HASH_QUEUE_TIMEOUT_MS: ['integer', false],
+  SDK_AUTH_LOGIN_FAILURE_FLOOR_MS: ['integer', false],
   SDK_AUTH_ARGON2_MEMORY_KIB: ['integer', false],
   SDK_AUTH_ARGON2_ITERATIONS: ['integer', false],
   SDK_AUTH_ARGON2_PARALLELISM: ['integer', false],
@@ -115,6 +116,8 @@ export interface NativeModule {
 
 export interface NativeService {
   close?(): Promise<void>
+  /** Seals up to `limit` (1 to 1000) second factors again with the key in use. Call it until it returns 0 before removing a key. */
+  rewrapMfaSecrets?(realmId: string, limit: number): Promise<number>
 }
 
 export type FullService = NodeAuthServiceLike &

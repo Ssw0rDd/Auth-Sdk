@@ -20,6 +20,7 @@ async function exercise(database) {
   for (const extra of [{ maxConcurrentHashes: 0 }, { maxConcurrentHashes: 257 }]) {
     assert.throws(() => new NodeAuthService({ ...options, ...extra }), /maxConcurrentHashes/);
   }
+  assert.throws(() => new NodeAuthService({ ...options, loginFailureFloorMs: 5001 }), /loginFailureFloorMs/);
   for (const extra of [{ hashQueueTimeoutMs: 99 }, { hashQueueTimeoutMs: 30001 }]) {
     assert.throws(() => new NodeAuthService({ ...options, ...extra }), /hashQueueTimeoutMs/);
   }

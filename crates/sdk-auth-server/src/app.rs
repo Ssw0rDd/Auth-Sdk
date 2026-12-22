@@ -43,7 +43,7 @@ pub const MEMORY_RECORDS: usize = 100_000;
 /// Interval of the expired-session purge.
 pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(900);
 /// Second factors [`reseal`] moves at a time.
-const RESEAL_BATCH: u32 = 500;
+const RESEAL_BATCH: u32 = 1_000;
 
 fn not_found() -> Response {
     problem(StatusCode::NOT_FOUND, "not_found")
@@ -292,9 +292,13 @@ pub async fn serve(
 }
 
 /// Seals again, with the key that seals now, every second factor of the
-/// realm still under an older key, and returns how many. After it the older
-/// key opens nothing that lasts. Safe next to running servers.
-pub async fn reseal(env: &dyn EnvSource, config: &ServerConfig) -> Result<u64, AuthError> {
+/// realm still under an older key, and returns how many and under which key.
+/// After it the older key opens nothing that lasts. Safe next to running
+/// servers, one run at a time.
+pub async fn reseal(
+    env: &dyn EnvSource,
+    config: &ServerConfig,
+) -> Result<(u64, String), AuthError> {
     let kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone())
         .await?
         .build()
@@ -306,7 +310,7 @@ pub async fn reseal(env: &dyn EnvSource, config: &ServerConfig) -> Result<u64, A
             .rewrap_mfa_secrets(config.realm_id, RESEAL_BATCH)
             .await?;
         if moved == 0 {
-            return Ok(total);
+            return Ok((total, kit.mfa().active_vault_key_id().to_owned()));
         }
         total += u64::from(moved);
     }

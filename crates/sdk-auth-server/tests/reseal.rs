@@ -147,7 +147,10 @@ async fn adopt(database: &str) -> TestResult {
         "the factor opened without the key it is under"
     );
 
-    for expected in ["resealed 1 second factors", "resealed 0 second factors"] {
+    for expected in [
+        "resealed 1 second factors under root:1",
+        "resealed 0 second factors under root:1",
+    ] {
         let output = reseal(&env)?;
         assert!(
             output.status.success(),

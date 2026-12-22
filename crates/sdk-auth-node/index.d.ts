@@ -603,6 +603,11 @@ export interface NodeAuthOptions {
    * Past it the call fails with the retryable `POOL_EXHAUSTED`.
    */
   hashQueueTimeoutMs?: number
+  /**
+   * Least milliseconds a failed password sign-in takes, 0 to 5000 (default
+   * 250), so its duration does not tell whether the account exists.
+   */
+  loginFailureFloorMs?: number
   /** Fewest characters a new password may have, 8 to 64 (default 12). */
   passwordMinLength?: number
   /**
@@ -1012,6 +1017,11 @@ export interface NodePostgresAuthOptions {
    * Past it the call fails with the retryable `POOL_EXHAUSTED`.
    */
   hashQueueTimeoutMs?: number
+  /**
+   * Least milliseconds a failed password sign-in takes, 0 to 5000 (default
+   * 250), so its duration does not tell whether the account exists.
+   */
+  loginFailureFloorMs?: number
   /** Fewest characters a new password may have, 8 to 64 (default 12). */
   passwordMinLength?: number
   /**

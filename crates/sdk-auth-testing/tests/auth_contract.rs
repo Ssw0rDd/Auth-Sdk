@@ -120,10 +120,19 @@ pub async fn register_verify_login(
     service: &AuthService,
     realm_id: RealmId,
 ) -> Result<sdk_auth_core::Authentication, AuthError> {
+    register_verify_login_as(service, realm_id, "User@example.com", "user@EXAMPLE.com").await
+}
+
+async fn register_verify_login_as(
+    service: &AuthService,
+    realm_id: RealmId,
+    registered: &str,
+    typed: &str,
+) -> Result<sdk_auth_core::Authentication, AuthError> {
     let registration = service
         .register(RegisterRequest {
             realm_id,
-            email: "User@example.com".to_owned(),
+            email: registered.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             device: Default::default(),
         })
@@ -137,7 +146,7 @@ pub async fn register_verify_login(
     let outcome = service
         .login(LoginRequest {
             realm_id,
-            email: "user@EXAMPLE.com".to_owned(),
+            email: typed.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             remember_me: false,
             trusted_device_token: None,
@@ -2909,6 +2918,65 @@ async fn memory_adapter_rewraps_mfa_vault_keys() -> Result<(), AuthError> {
 #[tokio::test]
 async fn sqlite_adapter_rewraps_mfa_vault_keys() -> Result<(), AuthError> {
     exercise_vault_rewrap(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+#[tokio::test]
+async fn a_factor_under_a_lost_key_does_not_stop_the_others() -> Result<(), AuthError> {
+    let store: Arc<dyn AuthStore> = Arc::new(MemoryAuthStore::new());
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let realm_id = RealmId::new();
+    for (key_id, fill, email) in [
+        ("lost-v0", 0x10, "first@example.com"),
+        ("old-v1", 0x11, "second@example.com"),
+    ] {
+        let service = service_with_vault(
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            rotating_vault(key_id, &[(key_id, fill)])?,
+        )?;
+        let session = register_verify_login_as(&service, realm_id, email, email).await?;
+        let access = || SecretString::new(session.tokens.access_token.expose_secret());
+        let enrollment = service
+            .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+                realm_id,
+                access_token: access(),
+                password: SecretString::new("correct horse battery staple"),
+                issuer: "SDK Auth Rewrap".to_owned(),
+            })
+            .await?;
+        let code = test_totp(
+            enrollment.base32_secret.expose_secret(),
+            clock.now().timestamp(),
+        )?;
+        service
+            .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+                realm_id,
+                access_token: access(),
+                enrollment_id: enrollment.id,
+                code: SecretString::new(code),
+                trust_current_device: false,
+            })
+            .await?;
+        clock.advance(Duration::seconds(1))?;
+    }
+    let rotated = service_with_vault(
+        store,
+        clock,
+        rotating_vault("new-v2", &[("old-v1", 0x11), ("new-v2", 0x22)])?,
+    )?;
+    assert_eq!(rotated.active_vault_key_id(), "new-v2");
+    assert_eq!(rotated.rewrap_mfa_secrets(realm_id, 10).await?, 1);
+    let error = rotated
+        .rewrap_mfa_secrets(realm_id, 10)
+        .await
+        .err()
+        .ok_or_else(AuthError::crypto_failure)?;
+    assert_eq!(error.code(), ErrorCode::CryptoFailure);
+    assert_eq!(
+        error.message(),
+        "1 second factors do not open with the configured keys; sealed under lost-v0"
+    );
+    Ok(())
 }
 
 #[tokio::test]

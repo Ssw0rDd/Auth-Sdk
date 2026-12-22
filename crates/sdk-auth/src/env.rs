@@ -25,6 +25,7 @@
 //! | `SDK_AUTH_SESSION_ISSUED_AFTER` | RFC 3339 instant; sessions created earlier are refused (after a restore or a key compromise) |
 //! | `SDK_AUTH_MAX_CONCURRENT_HASHES` | password hashes at once, 1 to 256 (feature `tokio`) |
 //! | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` | wait for a hashing slot, 100 to 30000, default 2000 (feature `tokio`) |
+//! | `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` | least time a failed password sign-in takes, 0 to 5000, default 250 (feature `tokio`) |
 //! | `SDK_AUTH_ARGON2_MEMORY_KIB`, `SDK_AUTH_ARGON2_ITERATIONS`, `SDK_AUTH_ARGON2_PARALLELISM` | Argon2id cost: all three or none, default 19456, 2, 1; must sit on the OWASP equivalence table, at most 1 GiB, 10 passes and 8 lanes |
 //! | `SDK_AUTH_PASSWORD_MIN_LENGTH` | fewest characters a new password may have, 8 to 64, default 12 |
 //! | `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | comma-separated words a new password must not be (product, company, brand): at most 100, each of 3 to 64 characters |
@@ -90,6 +91,8 @@ const MAX_SESSION_FLOOR_LEAD_MINUTES: i64 = 5;
 pub const MAX_CONCURRENT_HASHES_ENV: &str = "SDK_AUTH_MAX_CONCURRENT_HASHES";
 /// Longest wait for a hashing slot in milliseconds, 100 to 30000.
 pub const HASH_QUEUE_TIMEOUT_MS_ENV: &str = "SDK_AUTH_HASH_QUEUE_TIMEOUT_MS";
+/// Least time a failed password sign-in takes in milliseconds, 0 to 5000.
+pub const LOGIN_FAILURE_FLOOR_MS_ENV: &str = "SDK_AUTH_LOGIN_FAILURE_FLOOR_MS";
 /// Argon2id memory in KiB; set with the two variables below, or none of the three.
 pub const ARGON2_MEMORY_KIB_ENV: &str = "SDK_AUTH_ARGON2_MEMORY_KIB";
 /// Argon2id iterations.
@@ -971,6 +974,14 @@ fn with_hashing(
             .ok_or_else(|| misconfigured("SDK_AUTH_HASH_QUEUE_TIMEOUT_MS must be 100 to 30000"))?;
         builder = builder.hash_queue_timeout(std::time::Duration::from_millis(millis));
     }
+    if let Some(value) = plain(env, LOGIN_FAILURE_FLOOR_MS_ENV) {
+        let millis = digits::<i64>(&value)
+            .filter(|millis| sdk_auth_core::LOGIN_FAILURE_FLOOR_MS.contains(millis))
+            .ok_or_else(|| misconfigured("SDK_AUTH_LOGIN_FAILURE_FLOOR_MS must be 0 to 5000"))?;
+        builder = builder.configure(|config| {
+            config.login_failure_floor = chrono::Duration::milliseconds(millis);
+        });
+    }
     Ok(builder)
 }
 
@@ -978,9 +989,10 @@ fn with_hashing(
 fn with_hashing(builder: AuthKitBuilder, env: &dyn EnvSource) -> Result<AuthKitBuilder, AuthError> {
     if plain(env, MAX_CONCURRENT_HASHES_ENV).is_some()
         || plain(env, HASH_QUEUE_TIMEOUT_MS_ENV).is_some()
+        || plain(env, LOGIN_FAILURE_FLOOR_MS_ENV).is_some()
     {
         return Err(misconfigured(
-            "the hashing queue is not compiled in (feature tokio)",
+            "the hashing queue and the login failure floor are not compiled in (feature tokio)",
         ));
     }
     Ok(builder)
@@ -1565,6 +1577,8 @@ mod tests {
             (HASH_QUEUE_TIMEOUT_MS_ENV, "99"),
             (HASH_QUEUE_TIMEOUT_MS_ENV, "30001"),
             (HASH_QUEUE_TIMEOUT_MS_ENV, "2s"),
+            (LOGIN_FAILURE_FLOOR_MS_ENV, "5001"),
+            (LOGIN_FAILURE_FLOOR_MS_ENV, "-1"),
         ] {
             let (code, text) =
                 message(&[(name, value)]).unwrap_or((ErrorCode::Internal, String::new()));
@@ -1577,10 +1591,12 @@ mod tests {
             &[
                 (MAX_CONCURRENT_HASHES_ENV, "1"),
                 (HASH_QUEUE_TIMEOUT_MS_ENV, "100"),
+                (LOGIN_FAILURE_FLOOR_MS_ENV, "0"),
             ][..],
             &[
                 (MAX_CONCURRENT_HASHES_ENV, "256"),
                 (HASH_QUEUE_TIMEOUT_MS_ENV, "30000"),
+                (LOGIN_FAILURE_FLOOR_MS_ENV, "5000"),
             ][..],
             &[(MAX_CONCURRENT_HASHES_ENV, " 4 ")][..],
         ] {
@@ -1591,11 +1607,9 @@ mod tests {
     #[cfg(not(feature = "tokio"))]
     #[test]
     fn hashing_limits_need_the_tokio_feature() {
-        let result = with_hashing(
-            AuthKitBuilder::default(),
-            &env(&[(MAX_CONCURRENT_HASHES_ENV, "4")]),
-        );
-        assert!(result.is_err());
+        for name in [MAX_CONCURRENT_HASHES_ENV, LOGIN_FAILURE_FLOOR_MS_ENV] {
+            assert!(with_hashing(AuthKitBuilder::default(), &env(&[(name, "4")])).is_err());
+        }
     }
 
     #[test]
