@@ -51,6 +51,10 @@
       "types": "./dist/adapters.d.ts",
       "import": "./dist/adapters.js"
     },
+    "./keyring": {
+      "types": "./dist/keyring.d.ts",
+      "import": "./dist/keyring.js"
+    },
     "./env": {
       "types": "./dist/env.d.ts",
       "import": "./dist/env.js"

@@ -14,6 +14,7 @@ import type {
   StoredTrustedDevice,
   TrustedDeviceStore,
 } from './index.js'
+import { isRootKeyId } from './subkeys.js'
 
 /**
  * Minimal distributed-store port. `putIfAbsent` and `getAndDelete` must be
@@ -33,7 +34,10 @@ export interface EncryptedBffStoresOptions {
   /** Deployment-specific namespace; changing it cryptographically separates records. */
   prefix: string
   activeKeyId: string
-  /** Active and retained 32-byte AES-256 keys, normally loaded from KMS/secret storage. */
+  /**
+   * Active and retained 32-byte AES-256 keys, normally loaded from KMS/secret
+   * storage or derived from the root key (`deriveBffKeys`, identifier `root:N`).
+   */
   keys: Readonly<Record<string, Uint8Array>>
   /**
    * 32-byte HMAC key that turns record IDs (cookie values, OAuth state) into
@@ -302,18 +306,19 @@ interface Envelope {
 }
 
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/u
+const isKeyId = (id: string): boolean => IDENTIFIER.test(id) || isRootKeyId(id)
 
 /**
  * Creates AEAD-sealed stores. AES-GCM authenticates the deployment prefix,
  * record type, record key and envelope version as associated data.
  */
 export function createEncryptedBffStores(options: EncryptedBffStoresOptions): EncryptedBffStores {
-  if (!IDENTIFIER.test(options.prefix) || !IDENTIFIER.test(options.activeKeyId)) {
+  if (!IDENTIFIER.test(options.prefix) || !isKeyId(options.activeKeyId)) {
     throw new Error('invalid encrypted store identifier')
   }
   const rawKeys = new Map<string, Uint8Array>()
   for (const [keyId, material] of Object.entries(options.keys)) {
-    if (!IDENTIFIER.test(keyId) || material.byteLength !== 32) {
+    if (!isKeyId(keyId) || material.byteLength !== 32) {
       throw new Error('invalid encrypted store key')
     }
     rawKeys.set(keyId, Uint8Array.from(material))
@@ -621,7 +626,7 @@ function isEnvelope(value: unknown): value is Envelope {
   return (
     envelope.version === 1 &&
     typeof envelope.keyId === 'string' &&
-    IDENTIFIER.test(envelope.keyId) &&
+    isKeyId(envelope.keyId) &&
     typeof envelope.iv === 'string' &&
     typeof envelope.ciphertext === 'string'
   )
