@@ -2001,6 +2001,8 @@ fn compromised_access(
 }
 
 async fn breached_login_events(store: &dyn AuthStore, user: UserId) -> Result<usize, AuthError> {
+    // Compared as JSON: a `jsonb` column does not keep the order of the keys.
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
     Ok(store
         .pending_events(1_000)
         .await?
@@ -2008,7 +2010,7 @@ async fn breached_login_events(store: &dyn AuthStore, user: UserId) -> Result<us
         .filter(|event| {
             event.kind == AuthEventKind::SessionsRevoked
                 && event.user_id == user
-                && event.payload == BREACHED_LOGIN
+                && json(&event.payload) == json(BREACHED_LOGIN)
         })
         .count())
 }
