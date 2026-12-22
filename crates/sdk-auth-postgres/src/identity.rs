@@ -969,6 +969,49 @@ pub(crate) async fn close_email_change(
     .map_err(mapping::storage)
 }
 
+/// Ends what an account opened before anyone proved its address: the mailbox
+/// owner is signing in, and the rest may belong to whoever registered it.
+/// Password-reset links stay, because they go to the same mailbox. The caller
+/// holds the user row.
+pub(crate) async fn end_unproven_access(
+    tx: &mut PgConnection,
+    realm_id: RealmId,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    for statement in [
+        "UPDATE users SET password_hash=NULL,password_revision=password_revision+1,updated_at=$1 WHERE realm_id=$2 AND id=$3",
+        "UPDATE sessions SET revoked_at=$1 WHERE realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
+        "UPDATE trusted_devices SET revoked_at=$1 WHERE realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
+        "UPDATE passkey_credentials SET revoked_at=$1 WHERE realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
+        "UPDATE mfa_login_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL",
+        "UPDATE passkey_ceremonies SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL",
+        "UPDATE federated_link_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL",
+    ] {
+        sqlx::query(statement)
+            .bind(now)
+            .bind(realm_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(mapping::storage)?;
+    }
+    // The core refuses an account with TOTP, but one may be confirmed since.
+    for statement in [
+        "DELETE FROM mfa_enrollments WHERE realm_id=$1 AND user_id=$2",
+        "DELETE FROM mfa_totp_factors WHERE realm_id=$1 AND user_id=$2",
+        "DELETE FROM mfa_recovery_codes WHERE realm_id=$1 AND user_id=$2",
+    ] {
+        sqlx::query(statement)
+            .bind(realm_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(mapping::storage)?;
+    }
+    close_email_change(tx, realm_id, user_id, now).await
+}
+
 /// Revokes sessions and trusted devices and closes every pending challenge.
 async fn end_account_access(
     tx: &mut PgConnection,

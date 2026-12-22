@@ -250,6 +250,15 @@ impl EmailOtpStore for PostgresAuthStore {
             }
             stored.user
         };
+        if !user.email_verified {
+            crate::identity::end_unproven_access(
+                &mut transaction,
+                command.realm_id,
+                user.id,
+                command.now,
+            )
+            .await?;
+        }
         user.email_verified = true;
         user.updated_at = command.now;
         let updated = sqlx::query(

@@ -60,6 +60,9 @@ contract_tests! {
     password_reset_retires_email_otp => |store, database| {
         auth_contract::exercise_password_reset_retires_email_otp(store.clone(), store)
     };
+    email_otp_ends_unproven_access => |store, database| {
+        auth_contract::exercise_email_otp_ends_unproven_access(store.clone(), store)
+    };
     password_change_retires_email_otp => |store, database| {
         auth_contract::exercise_password_change_retires_email_otp(store.clone(), store)
     };
@@ -103,6 +106,12 @@ contract_tests! {
     iam_blocked_owner_key => |store, database| iam_contract::exercise_blocked_owner_key(store);
     iam_bootstrap_race => |store, database| iam_contract::bootstrap_race(store);
     passkey => |store, database| passkey_contract::exercise(store);
+    email_otp_ends_unproven_totp => |store, database| {
+        auth_contract::exercise_email_otp_ends_unproven_totp(store.clone(), store)
+    };
+    email_otp_ends_unproven_passkey => |store, database| {
+        passkey_contract::exercise_email_otp_ends_unproven_passkey(store)
+    };
     throttle_pair_lock_spares_other_networks => |store, database| {
         throttle_contract::exercise_pair_lock_spares_other_networks(shared(store))
     };
