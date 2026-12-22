@@ -535,8 +535,11 @@ impl IamService {
             }
         }
 
-        let mut catalog = self.store.list_permissions(admin.realm_id).await?;
+        // Built whole before the first durable write: a malformed intent leaves
+        // nothing behind.
+        let catalog = self.store.list_permissions(admin.realm_id).await?;
         let mut resolved = Vec::with_capacity(desired.permissions.len());
+        let mut missing = Vec::new();
         for specification in desired.permissions {
             if let Some(existing) = catalog
                 .iter()
@@ -563,22 +566,7 @@ impl IamService {
                 now,
                 now,
             )?;
-            self.store
-                .create_permission(CreatePermission {
-                    actor_user_id: actor,
-                    required_permission: permission_key(PERMISSION_CATALOG_MANAGE)?,
-                    permission: permission.clone(),
-                    event: iam_event(
-                        admin.realm_id,
-                        actor,
-                        AuthEventKind::IamPermissionChanged,
-                        "created",
-                        permission.id(),
-                        now,
-                    ),
-                })
-                .await?;
-            catalog.push(permission.clone());
+            missing.push(permission.clone());
             resolved.push(permission);
         }
 
@@ -628,27 +616,8 @@ impl IamService {
             role
         };
 
-        for permission in &resolved {
-            let now = self.clock.now();
-            self.store
-                .set_role_permission(
-                    admin.realm_id,
-                    actor,
-                    permission_key(ROLE_MANAGE)?,
-                    role.id(),
-                    permission.id(),
-                    true,
-                    iam_event(
-                        admin.realm_id,
-                        actor,
-                        AuthEventKind::IamRoleChanged,
-                        "permission_granted",
-                        role.id(),
-                        now,
-                    ),
-                )
-                .await?;
-        }
+        // Before the permissions: the store refuses an actor who lacks a reserved
+        // permission this role already carries, and nothing was written yet.
         for principal in desired.principals {
             let now = self.clock.now();
             self.store
@@ -664,6 +633,47 @@ impl IamService {
                         actor,
                         AuthEventKind::IamAssignmentChanged,
                         "granted",
+                        role.id(),
+                        now,
+                    ),
+                )
+                .await?;
+        }
+
+        for permission in missing {
+            let now = self.clock.now();
+            self.store
+                .create_permission(CreatePermission {
+                    actor_user_id: actor,
+                    required_permission: permission_key(PERMISSION_CATALOG_MANAGE)?,
+                    permission: permission.clone(),
+                    event: iam_event(
+                        admin.realm_id,
+                        actor,
+                        AuthEventKind::IamPermissionChanged,
+                        "created",
+                        permission.id(),
+                        now,
+                    ),
+                })
+                .await?;
+        }
+
+        for permission in &resolved {
+            let now = self.clock.now();
+            self.store
+                .set_role_permission(
+                    admin.realm_id,
+                    actor,
+                    permission_key(ROLE_MANAGE)?,
+                    role.id(),
+                    permission.id(),
+                    true,
+                    iam_event(
+                        admin.realm_id,
+                        actor,
+                        AuthEventKind::IamRoleChanged,
+                        "permission_granted",
                         role.id(),
                         now,
                     ),

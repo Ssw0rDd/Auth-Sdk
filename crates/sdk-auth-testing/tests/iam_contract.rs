@@ -730,36 +730,53 @@ where
             Some(ErrorCode::PermissionDenied)
         );
     }
-    // A reconciliation is refused before it writes anything.
-    let reconciled = iam
-        .reconcile_application_role(
-            helper.proof()?,
-            ReconcileApplicationRole {
-                role_key: RoleKey::parse("operations")?,
-                name: "Operations".to_owned(),
-                description: "Application role".to_owned(),
-                permissions: vec![
-                    ApplicationPermissionSpec {
-                        key: PermissionKey::parse("orders:read")?,
-                        description: "Read orders".to_owned(),
-                    },
-                    ApplicationPermissionSpec {
-                        key: PermissionKey::parse("iam.audit:read")?,
-                        description: "Read the audit".to_owned(),
-                    },
-                ],
-                principals: vec![me],
-            },
-        )
-        .await;
-    assert_eq!(
-        reconciled.err().map(|error| error.code()),
-        Some(ErrorCode::PermissionDenied)
-    );
-    assert_eq!(
-        iam.list_permissions(owner.proof()?).await?.len(),
-        catalog.len()
-    );
+    // A reconciliation is refused before it writes anything, whether the
+    // reserved permission is asked for or the role already carries it.
+    let inspector = role("inspector").await?;
+    iam.set_role_permission(
+        owner.proof()?,
+        inspector.id(),
+        reserved("iam.audit:read")?,
+        true,
+    )
+    .await?;
+    let refused: [(&str, &[&str]); 2] = [
+        ("operations", &["orders:read", "iam.audit:read"]),
+        ("inspector", &["orders:read"]),
+    ];
+    for (key, permissions) in refused {
+        let permissions = permissions
+            .iter()
+            .map(|key| {
+                Ok(ApplicationPermissionSpec {
+                    key: PermissionKey::parse(*key)?,
+                    description: "Contract permission".to_owned(),
+                })
+            })
+            .collect::<Result<_, AuthError>>()?;
+        let reconciled = iam
+            .reconcile_application_role(
+                helper.proof()?,
+                ReconcileApplicationRole {
+                    role_key: RoleKey::parse(key)?,
+                    name: "Application".to_owned(),
+                    description: "Application role".to_owned(),
+                    permissions,
+                    principals: vec![me],
+                },
+            )
+            .await;
+        assert_eq!(
+            reconciled.err().map(|error| error.code()),
+            Some(ErrorCode::PermissionDenied),
+            "{key}"
+        );
+        assert_eq!(
+            iam.list_permissions(owner.proof()?).await?.len(),
+            catalog.len(),
+            "{key}"
+        );
+    }
     assert!(
         iam.list_roles(owner.proof()?)
             .await?
@@ -815,7 +832,10 @@ where
             .await
     };
     let conflict = Some(ErrorCode::Conflict);
-    assert_eq!(leave().await.err().map(|error| error.code()), conflict);
+    let refused = leave().await.err();
+    assert_eq!(refused.as_ref().map(AuthError::code), conflict);
+    // The Node adapter tells this conflict from others by its text.
+    assert!(refused.is_some_and(|error| error.message().contains("last realm owner")));
 
     let owner_role = sdk
         .iam()

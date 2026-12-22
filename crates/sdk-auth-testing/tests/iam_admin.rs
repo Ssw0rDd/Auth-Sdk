@@ -618,7 +618,7 @@ async fn reconciliation_refuses_malformed_or_conflicting_intent() -> Result<(), 
         "refused intents create no catalog entry"
     );
 
-    // A failure after the catalog step converges when retried.
+    // A refused name writes nothing either, and converges when retried.
     let unnamed = desired("report_viewer", " ", vec![reports()?], vec![admin])?;
     assert_eq!(
         code(
