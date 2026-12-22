@@ -58,7 +58,9 @@ pub use iam::{
     ReconcileApplicationRole, ReconciledApplicationRole, RotateApiKey, StoredApiKey,
 };
 pub use identity::{IdentityFacts, IdentityPolicy, IdentityResolution, IdentityResolver};
-pub use key_check::{check_root_keys, verify_root_key_backup};
+pub use key_check::{
+    PasswordSeal, ResealedPasswords, check_root_keys, password_sealer, verify_root_key_backup,
+};
 pub use model::{
     AccessTokenRecord, AccessValidation, AccountDeletionRequest, AccountSecurityState,
     Authentication, BeginTotpEnrollmentRequest, BeginTotpReplacementRequest, ChallengeDispatch,

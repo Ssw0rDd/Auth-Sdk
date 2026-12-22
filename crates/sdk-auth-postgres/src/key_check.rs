@@ -54,6 +54,23 @@ impl RootKeyStore for PostgresAuthStore {
         Ok(())
     }
 
+    async fn has_password_prefix(&self, prefix: &str) -> Result<bool, AuthError> {
+        // It reads every account when the answer is no, which on a large table
+        // takes longer than a request may.
+        let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        sqlx::query("SET LOCAL statement_timeout='60s'")
+            .execute(&mut *transaction)
+            .await
+            .map_err(mapping::storage)?;
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE left(password_hash,length($1::text))=$1::text)",
+        )
+        .bind(prefix)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(mapping::storage)
+    }
+
     async fn mark_key_backup(
         &self,
         generation: Generation,

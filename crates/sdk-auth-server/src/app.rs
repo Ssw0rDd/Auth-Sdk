@@ -300,28 +300,60 @@ pub async fn serve(
 }
 
 /// Seals again, with the key that seals now, every second factor of the
-/// realm still under an older key, and returns how many and under which key.
-/// After it the older key opens nothing that lasts. Safe next to running
+/// realm still under an older key, and every password when the server seals
+/// them, and returns how many of each and under which key. After it the
+/// older key opens nothing that lasts. Safe next to running
 /// servers, one run at a time.
 pub async fn reseal(
     env: &dyn EnvSource,
     config: &ServerConfig,
-) -> Result<(u64, String), AuthError> {
+) -> Result<(u64, u64, String), AuthError> {
     let kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone())
         .await?
         .build()
         .await?;
-    let mut total = 0;
-    loop {
-        let moved = kit
-            .mfa()
-            .rewrap_mfa_secrets(config.realm_id, RESEAL_BATCH)
-            .await?;
-        if moved == 0 {
-            return Ok((total, kit.mfa().active_vault_key_id().to_owned()));
+    let mfa = kit.mfa();
+    let factors = async {
+        let mut total = 0;
+        loop {
+            let moved = mfa
+                .rewrap_mfa_secrets(config.realm_id, RESEAL_BATCH)
+                .await?;
+            if moved == 0 {
+                return Ok::<_, AuthError>(total);
+            }
+            total += u64::from(moved);
         }
-        total += u64::from(moved);
     }
+    .await;
+    // A factor whose key is lost must not keep the passwords from their seal.
+    let passwords = mfa.reseal_passwords(config.realm_id).await;
+    let (factors, passwords) = (factors?, passwords?);
+    let left = |count: u64, why: &str| {
+        let message = format!("{count} {why}; the others are sealed");
+        Err(AuthError::with_message(
+            ErrorCode::CryptoFailure,
+            message,
+            false,
+        ))
+    };
+    if passwords.unopened > 0 {
+        return left(
+            passwords.unopened,
+            "passwords do not open with the root keys in use (the log names the accounts)",
+        );
+    }
+    if passwords.unsealed > 0 {
+        return left(
+            passwords.unsealed,
+            "passwords have no seal, which SDK_AUTH_PASSWORD_SEAL=require refuses: seal them under accept-legacy, or have those accounts reset them",
+        );
+    }
+    Ok((
+        factors,
+        passwords.moved,
+        mfa.active_vault_key_id().to_owned(),
+    ))
 }
 
 /// Checks that `backup`, the text of a root key file or of a keyring

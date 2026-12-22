@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sdk_auth_crypto::{
     CryptoProvider, CryptoProviderMetadata, DeviceTokenKey, EmailOtpCodeEngine, PasswordEngine,
-    SecretVault, TokenGenerator,
+    PasswordSealer, SecretVault, TokenGenerator,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 
@@ -223,6 +223,7 @@ pub struct SdkAuthBuilder {
     blocking: Option<Arc<dyn BlockingExecutor>>,
     token_generator: Option<Arc<dyn TokenGenerator>>,
     device_tokens: Option<Arc<DeviceTokenKey>>,
+    password_sealer: Option<Arc<PasswordSealer>>,
     email_otp_engine: Option<Arc<dyn EmailOtpCodeEngine>>,
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
     secret_vault: Option<Arc<dyn SecretVault>>,
@@ -331,6 +332,13 @@ impl SdkAuthBuilder {
     #[must_use]
     pub fn token_generator(mut self, value: Arc<dyn TokenGenerator>) -> Self {
         self.token_generator = Some(value);
+        self
+    }
+
+    /// Opens, and by its mode writes, password hashes sealed to their account.
+    #[must_use]
+    pub fn password_sealer(mut self, sealer: Arc<PasswordSealer>) -> Self {
+        self.password_sealer = Some(sealer);
         self
     }
 
@@ -476,6 +484,9 @@ impl SdkAuthBuilder {
             .config(auth_config.clone());
         if let Some(executor) = self.blocking {
             authentication_builder = authentication_builder.blocking_executor(executor);
+        }
+        if let Some(sealer) = self.password_sealer {
+            authentication_builder = authentication_builder.password_sealer(sealer);
         }
         if let Some(key) = self.device_tokens {
             authentication_builder = authentication_builder.device_token_key(key);

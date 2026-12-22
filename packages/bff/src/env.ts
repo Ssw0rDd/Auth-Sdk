@@ -46,6 +46,8 @@ export const ENV_VARIABLES = {
   SDK_AUTH_HASH_QUEUE_TIMEOUT_MS: ['integer', false],
   SDK_AUTH_LOGIN_FAILURE_FLOOR_MS: ['integer', false],
   SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES: ['integer', false],
+  SDK_AUTH_PASSWORD_SEAL: ['enum', false],
+  SDK_AUTH_PASSWORD_SEAL_UNTIL: ['rfc3339', false],
   SDK_AUTH_ARGON2_MEMORY_KIB: ['integer', false],
   SDK_AUTH_ARGON2_ITERATIONS: ['integer', false],
   SDK_AUTH_ARGON2_PARALLELISM: ['integer', false],
@@ -125,6 +127,8 @@ export interface NativeService {
   close?(): Promise<void>
   /** Seals up to `limit` (1 to 1000) second factors again with the key in use. Call it until it returns 0 before removing a key. */
   rewrapMfaSecrets?(realmId: string, limit: number): Promise<number>
+  /** Seals every password hash of the realm with the root key in use, under `SDK_AUTH_PASSWORD_SEAL`. Call it before `require` and before removing a root key. `unopened` and `unsealed` hashes stay as they are. */
+  resealPasswords?(realmId: string): Promise<{ moved: number; unopened: number; unsealed: number }>
 }
 
 export type FullService = NodeAuthServiceLike &

@@ -130,6 +130,9 @@ pub enum SecuritySignal {
         /// The limit that refused it.
         scope: RateLimitScope,
     },
+    /// A stored password hash that is not what this service wrote for the
+    /// account: its seal does not open, or it has none where one is required.
+    PasswordHashRejected,
 }
 
 impl SecuritySignal {
@@ -142,6 +145,7 @@ impl SecuritySignal {
             Self::LoginFailure { .. } => "login_failed",
             Self::SecondFactorFailure { .. } => "second_factor_failed",
             Self::RateLimited { .. } => "rate_limited",
+            Self::PasswordHashRejected => "password_hash_rejected",
         }
     }
 }
@@ -188,7 +192,9 @@ pub(crate) fn raise(sink: &Arc<dyn SecuritySignals>, signal: SecuritySignal) {
             outcome = "failed",
             scope = scope.as_str(),
         ),
-        SecuritySignal::RefreshTokenReuse | SecuritySignal::TrustedDeviceReplay => {
+        SecuritySignal::RefreshTokenReuse
+        | SecuritySignal::TrustedDeviceReplay
+        | SecuritySignal::PasswordHashRejected => {
             tracing::warn!(
                 target: "sdk_auth::audit",
                 kind = signal.event(),
@@ -218,7 +224,7 @@ struct Series {
     labels: &'static [(&'static str, &'static str)],
 }
 
-const SERIES: [Series; 9] = [
+const SERIES: [Series; 10] = [
     Series {
         name: "sdk_auth_refresh_token_reuse_total",
         labels: &[],
@@ -255,6 +261,10 @@ const SERIES: [Series; 9] = [
         name: "sdk_auth_rate_limited_total",
         labels: &[("scope", "second_factor")],
     },
+    Series {
+        name: "sdk_auth_integrity_failures_total",
+        labels: &[("table", "users.password_hash")],
+    },
 ];
 
 type Labels = &'static [(&'static str, &'static str)];
@@ -289,6 +299,7 @@ const fn slot(signal: SecuritySignal) -> usize {
             RateLimitScope::Account => 7,
             RateLimitScope::SecondFactor => 8,
         },
+        SecuritySignal::PasswordHashRejected => 9,
     }
 }
 
@@ -520,6 +531,11 @@ mod counter_tests {
                 "sdk_auth_login_failures_total",
                 "passkey",
             ),
+            (
+                SecuritySignal::PasswordHashRejected,
+                "sdk_auth_integrity_failures_total",
+                "users.password_hash",
+            ),
         ];
         for (signal, name, label) in pairs {
             let counters = AtomicSecurityCounters::new();
@@ -538,7 +554,7 @@ mod counter_tests {
             .filter(|line| line.starts_with("# TYPE"))
             .count();
         let series = text.lines().filter(|line| !line.starts_with('#')).count();
-        assert_eq!(types, 7);
+        assert_eq!(types, 8);
         assert_eq!(series, SERIES.len() + 2 + 6);
         assert!(text.contains("sdk_auth_login_failures_total{method=\"password\"} 0\n"));
         assert!(

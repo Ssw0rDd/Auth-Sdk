@@ -150,9 +150,29 @@ async fn adopt(database: &str) -> TestResult {
         "the factor opened without the key it is under"
     );
 
+    let until = chrono::Utc::now() + chrono::Duration::days(30);
+    env.insert(
+        "SDK_AUTH_PASSWORD_SEAL".to_owned(),
+        "accept-legacy".to_owned(),
+    );
+    env.insert(
+        "SDK_AUTH_PASSWORD_SEAL_UNTIL".to_owned(),
+        until.to_rfc3339(),
+    );
+    // A factor whose key is gone is reported, and the passwords still move.
+    let mut lost = root_only.clone();
+    for name in ["SDK_AUTH_PASSWORD_SEAL", "SDK_AUTH_PASSWORD_SEAL_UNTIL"] {
+        lost.insert(name.to_owned(), env[name].clone());
+    }
+    let output = server(&lost, &["reseal"])?;
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success() && error.contains("1 second factors do not open"),
+        "{error}"
+    );
     for expected in [
-        "resealed 1 second factors under root:1",
-        "resealed 0 second factors under root:1",
+        "resealed 1 second factors and 0 passwords under root:1",
+        "resealed 0 second factors and 0 passwords under root:1",
     ] {
         let output = server(&env, &["reseal"])?;
         assert!(
@@ -162,6 +182,8 @@ async fn adopt(database: &str) -> TestResult {
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
     }
+    let mut root_only = root_only;
+    root_only.insert("SDK_AUTH_PASSWORD_SEAL".to_owned(), "require".to_owned());
     second_factor(&kit(&root_only).await?, realm_id, &seed).await
 }
 

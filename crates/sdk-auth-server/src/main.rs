@@ -109,8 +109,8 @@ async fn run(command: Command) -> Result<(), AuthError> {
         }
         Command::Reseal => {
             let config = ServerConfig::from_env(&ProcessEnv)?;
-            let (moved, key) = app::reseal(&ProcessEnv, &config).await?;
-            println!("resealed {moved} second factors under {key}");
+            let (factors, passwords, key) = app::reseal(&ProcessEnv, &config).await?;
+            println!("resealed {factors} second factors and {passwords} passwords under {key}");
             Ok(())
         }
         Command::VerifyBackup { file } => {

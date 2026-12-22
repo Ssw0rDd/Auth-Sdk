@@ -283,7 +283,10 @@ fn only_the_xchacha_purposes_have_vault_keys() -> TestResult {
     let mut refused = 0;
     for purpose in Purpose::ALL {
         let result = keyring.vault_keys(purpose);
-        if matches!(purpose, Purpose::Vault | Purpose::BffRecordXChaCha) {
+        if matches!(
+            purpose,
+            Purpose::Vault | Purpose::BffRecordXChaCha | Purpose::PasswordSeal
+        ) {
             let (active, keys) = result?;
             assert_eq!(active.as_deref(), Some("root:2"), "{}", purpose.label());
             assert_eq!(
@@ -296,14 +299,16 @@ fn only_the_xchacha_purposes_have_vault_keys() -> TestResult {
             refused += 1;
             assert_eq!(
                 refusal(result),
-                misconfigured("only the vault and bff-record/xchacha purposes have vault keys"),
+                misconfigured(
+                    "only the vault, bff-record/xchacha and password-seal purposes have vault keys"
+                ),
                 "{}",
                 purpose.label()
             );
         }
     }
-    assert_eq!(refused, 13);
-    assert_eq!(keyring.derivations(), 4);
+    assert_eq!(refused, 12);
+    assert_eq!(keyring.derivations(), 6);
     Ok(())
 }
 

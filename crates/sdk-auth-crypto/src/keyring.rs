@@ -465,15 +465,19 @@ impl RootKeyring {
 
     /// Vault keys of `purpose` for every generation, with `root:N` ids, and
     /// the id that seals (`None` on standby). Only for the purposes that seal
-    /// with XChaCha20-Poly1305, [`Purpose::Vault`] and
-    /// [`Purpose::BffRecordXChaCha`]; every other purpose is refused.
+    /// with XChaCha20-Poly1305, [`Purpose::Vault`],
+    /// [`Purpose::BffRecordXChaCha`] and [`Purpose::PasswordSeal`]; every
+    /// other purpose is refused.
     pub fn vault_keys(
         &self,
         purpose: Purpose,
     ) -> Result<(Option<String>, Vec<VaultKey>), AuthError> {
-        if !matches!(purpose, Purpose::Vault | Purpose::BffRecordXChaCha) {
+        if !matches!(
+            purpose,
+            Purpose::Vault | Purpose::BffRecordXChaCha | Purpose::PasswordSeal
+        ) {
             return Err(misconfigured(
-                "only the vault and bff-record/xchacha purposes have vault keys",
+                "only the vault, bff-record/xchacha and password-seal purposes have vault keys",
             ));
         }
         let mut keys = Vec::with_capacity(self.roots.len());

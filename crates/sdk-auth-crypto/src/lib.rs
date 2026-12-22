@@ -6,6 +6,7 @@ mod executor;
 mod keyring;
 #[cfg(feature = "tokio")]
 mod offload;
+mod password_seal;
 pub use device::DeviceTokenKey;
 pub use executor::{BlockingExecutor, BlockingFuture, BlockingJob};
 pub use keyring::{Generation, KeyState, Purpose, RootKeyring};
@@ -16,6 +17,7 @@ pub use offload::OffloadedPasswordEngine;
 pub use offload::{
     CONCURRENT_HASHES, DEFAULT_HASH_QUEUE_TIMEOUT, HASH_QUEUE_TIMEOUT_MS, TokioBlockingExecutor,
 };
+pub use password_seal::{OpenedPassword, PasswordSealMode, PasswordSealer};
 
 use argon2::{
     Algorithm, Argon2, Params, Version,

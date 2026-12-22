@@ -48,12 +48,12 @@ pub async fn exercise_root_keys_are_recognized<S: RootKeyStore>(
     let now = start()?;
     let store = store.as_ref();
     // A standby key claims nothing, so a wrong one cannot take the number.
-    check_root_keys(store, &root(&OTHER, 1, KeyState::Standby)?, now).await?;
+    check_root_keys(store, Some(&root(&OTHER, 1, KeyState::Standby)?), now).await?;
     assert_eq!(store.key_checks().await?, []);
 
     let ours = root(&OURS, 1, KeyState::Active)?;
     for _start in 0..2 {
-        check_root_keys(store, &ours, now).await?;
+        check_root_keys(store, Some(&ours), now).await?;
     }
     let recorded = store.key_checks().await?;
     assert_eq!(recorded.len(), 1);
@@ -63,7 +63,7 @@ pub async fn exercise_root_keys_are_recognized<S: RootKeyStore>(
 
     for state in [KeyState::Active, KeyState::Standby] {
         refused(
-            check_root_keys(store, &root(&OTHER, 1, state)?, now).await,
+            check_root_keys(store, Some(&root(&OTHER, 1, state)?), now).await,
             1,
         );
     }
@@ -81,12 +81,12 @@ pub async fn exercise_root_keys_are_recognized<S: RootKeyStore>(
             None,
         )
     };
-    check_root_keys(store, &both(1)?, now).await?;
+    check_root_keys(store, Some(&both(1)?), now).await?;
     assert_eq!(store.key_checks().await?.len(), 1);
-    check_root_keys(store, &both(2)?, now).await?;
+    check_root_keys(store, Some(&both(2)?), now).await?;
     assert_eq!(store.key_checks().await?.len(), 2);
     refused(
-        check_root_keys(store, &root(&OURS, 2, KeyState::Active)?, now).await,
+        check_root_keys(store, Some(&root(&OURS, 2, KeyState::Active)?), now).await,
         2,
     );
     Ok(())
@@ -101,8 +101,8 @@ pub async fn exercise_one_key_wins_a_generation<S: RootKeyStore>(
         root(&OTHER, 1, KeyState::Active)?,
     );
     let (first, second) = tokio::join!(
-        check_root_keys(store.as_ref(), &ours, now),
-        check_root_keys(store.as_ref(), &other, now),
+        check_root_keys(store.as_ref(), Some(&ours), now),
+        check_root_keys(store.as_ref(), Some(&other), now),
     );
     assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
     // A write that comes late changes nothing either.
@@ -125,7 +125,7 @@ pub async fn exercise_backups_are_verified<S: RootKeyStore>(
             .is_err(),
         "the generation never served here"
     );
-    check_root_keys(store, &ours, now).await?;
+    check_root_keys(store, Some(&ours), now).await?;
     for wrong in [
         root(&OTHER, 1, KeyState::Standby)?,
         root(&OURS, 2, KeyState::Standby)?,
@@ -139,7 +139,7 @@ pub async fn exercise_backups_are_verified<S: RootKeyStore>(
     }
     let later = now + Duration::hours(1);
     verify_root_key_backup(store, &root(&OURS, 1, KeyState::Standby)?, first, later).await?;
-    check_root_keys(store, &ours, later + Duration::hours(1)).await?;
+    check_root_keys(store, Some(&ours), later + Duration::hours(1)).await?;
     assert_eq!(store.key_checks().await?[0].backup_verified_at, Some(later));
     Ok(())
 }

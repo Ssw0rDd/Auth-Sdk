@@ -1348,11 +1348,12 @@ pub struct ChangePassword {
     pub user_id: UserId,
     /// Session that must still be active at commit.
     pub session_id: SessionId,
-    /// PHC string whose password was verified; compare-and-swap guard.
-    pub expected_password_hash: String,
+    /// Password revision that was verified; compare-and-swap guard. A new seal
+    /// or a rehash of the same password does not change it.
+    pub expected_revision: u64,
     /// MFA configuration whose proof was checked.
     pub expected_factor_id: Option<MfaFactorId>,
-    /// Replacement PHC string. Never log this command.
+    /// Replacement hash, as it is stored. Never log this command.
     pub new_password_hash: String,
     /// Trusted operation time.
     pub now: DateTime<Utc>,
@@ -1461,6 +1462,7 @@ pub trait IdentityStore: Send + Sync {
     ) -> Result<Option<StoredUser>, AuthError>;
     /// Legacy unconditional write, retained for adapter source compatibility.
     /// Never use for login rehash: it can overwrite a concurrent password change.
+    /// It stores what it is given, so a host that seals passwords must not call it.
     async fn update_password_hash(
         &self,
         realm_id: RealmId,
@@ -1552,6 +1554,18 @@ pub trait IdentityStore: Send + Sync {
     /// Sets the password only when the account has none, bumping the password
     /// revision. Returns false when it already has one or does not exist.
     async fn set_initial_password(&self, _command: SetInitialPassword) -> Result<bool, AuthError> {
+        Err(AuthError::storage_unavailable())
+    }
+
+    /// The next `limit` accounts of the realm that have a password, by id and
+    /// after `after`, each with its stored hash. The default is for stores
+    /// whose host never seals passwords.
+    async fn password_hashes(
+        &self,
+        _realm_id: RealmId,
+        _after: Option<UserId>,
+        _limit: u32,
+    ) -> Result<Vec<(UserId, String)>, AuthError> {
         Err(AuthError::storage_unavailable())
     }
 }
@@ -2113,6 +2127,10 @@ pub trait RootKeyStore: Send + Sync {
         kcv: [u8; 16],
         now: DateTime<Utc>,
     ) -> Result<(), AuthError>;
+
+    /// Whether any account of any realm has a stored password hash that
+    /// starts with `prefix`.
+    async fn has_password_prefix(&self, prefix: &str) -> Result<bool, AuthError>;
 
     /// Sets [`KeyCheck::backup_verified_at`] of a recorded generation.
     async fn mark_key_backup(

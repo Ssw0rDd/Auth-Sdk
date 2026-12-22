@@ -140,6 +140,34 @@ describe('an active root key', () => {
     expect((calls[0]?.given.rootKeys as Array<{ material: Uint8Array }>)[0]?.material).toEqual(new Uint8Array(32))
   })
 
+  it('seals passwords when asked, with an end to the transition', async () => {
+    const { native, options } = binding()
+    const MODE = 'SDK_AUTH_PASSWORD_SEAL'
+    const UNTIL = 'SDK_AUTH_PASSWORD_SEAL_UNTIL'
+    const days = (count: number) => new Date(Date.now() + count * 86_400_000).toISOString()
+    await start(root, { native })
+    expect(options()).not.toHaveProperty('passwordSeal')
+    await start({ ...root, [MODE]: 'require' }, { native })
+    expect(options()).toMatchObject({ passwordSeal: 'require' })
+    const until = days(30)
+    const onWarn = vi.fn()
+    await start({ ...root, [MODE]: 'accept-legacy', [UNTIL]: until }, { native, onWarn })
+    expect(options()).toMatchObject({ passwordSeal: 'accept-legacy', passwordSealUntil: until })
+    expect(onWarn).toHaveBeenCalledWith(expect.stringContaining(until))
+    for (const [env, reason] of [
+      [{ ...root, [MODE]: 'on' }, 'must be'],
+      [{ ...legacy, [MODE]: 'require' }, 'active root key'],
+      [{ ...root, [MODE]: 'require', [UNTIL]: until }, 'goes only with'],
+      [{ ...root, [UNTIL]: until }, 'goes only with'],
+      [{ ...root, [MODE]: 'accept-legacy' }, 'is required'],
+      [{ ...root, [MODE]: 'accept-legacy', [UNTIL]: '2027-01-01' }, 'RFC 3339'],
+      [{ ...root, [MODE]: 'accept-legacy', [UNTIL]: days(-1) }, 'is over'],
+      [{ ...root, [MODE]: 'accept-legacy', [UNTIL]: days(91) }, '90 days'],
+    ] as const) {
+      await expect(start(env, { native })).rejects.toThrow(reason)
+    }
+  })
+
   it('limits wrong passwords in a row only where the owner has a way out', async () => {
     const { native, options } = binding()
     const LIMIT = 'SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES'

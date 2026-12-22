@@ -60,10 +60,21 @@ de navegador que não consegue abrir.
 
 **Esquema v15.** Só acrescenta a tabela `crypto_key_checks`. Rode a migração antes
 de implantar. A 0.10 continua lendo e gravando no mesmo banco. Loja própria em
-Rust: implemente `RootKeyStore`.
+Rust: implemente `RootKeyStore` e, para selar senhas,
+`IdentityStore::password_hashes`. `ChangePassword::expected_password_hash` virou
+`expected_revision`: compare a revisão da senha, não o texto guardado.
+Para importar de SQLite para PostgreSQL, importe **antes** do primeiro início com
+a raiz ativa: ele grava uma linha, e o importador só aceita um banco vazio.
+
+**Senha selada (opcional).** Com a raiz ativa em todas as instâncias,
+`SDK_AUTH_PASSWORD_SEAL` prende cada hash de senha à sua conta. Os passos estão
+em [CONFIGURATION](CONFIGURATION.md#sealed-passwords). Só ligue depois de decidir
+ficar na 0.11, e em **todos** os processos que usam o banco: **uma versão anterior não lê uma senha selada**, e não há comando
+que tire o selo.
 
 **Para voltar atrás.**
 
+- Com `SDK_AUTH_PASSWORD_SEAL` já usado, não há volta para uma versão anterior.
 - Com a raiz em standby, é só remover as três variáveis.
 - Depois de ativa, uma versão anterior não abre `root:N`. Antes de trocar a
   versão:

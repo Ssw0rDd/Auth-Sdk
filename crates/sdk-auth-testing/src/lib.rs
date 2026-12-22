@@ -53,6 +53,8 @@ pub mod contracts {
     pub mod passkey;
     #[path = "password_rehash_race.rs"]
     pub mod password_rehash;
+    #[path = "password_seal_contract.rs"]
+    pub mod password_seal;
     #[path = "session_contract.rs"]
     pub mod session;
     #[path = "throttle_contract.rs"]

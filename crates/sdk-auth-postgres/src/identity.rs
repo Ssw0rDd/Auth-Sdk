@@ -87,6 +87,8 @@ impl IdentityStore for PostgresAuthStore {
     }
 
     async fn change_password(&self, c: sdk_auth_core::ChangePassword) -> Result<bool, AuthError> {
+        let revision =
+            i64::try_from(c.expected_revision).map_err(|_| AuthError::storage_unavailable())?;
         let mut tx = self.pool.begin().await.map_err(mapping::storage)?;
         // The email-OTP completion locks the address, then the user. Take the
         // address lock first so this transaction cannot deadlock with it.
@@ -104,12 +106,12 @@ impl IdentityStore for PostgresAuthStore {
         // Do not take the factor/session snapshot before waiting for this lock.
         mfa::lock_user(&mut tx, c.realm_id, c.user_id).await?;
         let changed = sqlx::query(
-            "UPDATE users SET password_hash=$1,updated_at=$2,password_revision=password_revision+1 WHERE realm_id=$3 AND id=$4 AND password_hash=$5
+            "UPDATE users SET password_hash=$1,updated_at=$2,password_revision=password_revision+1 WHERE realm_id=$3 AND id=$4 AND password_hash IS NOT NULL AND password_revision=$5
              AND EXISTS(SELECT 1 FROM sessions WHERE realm_id=$3 AND user_id=$4 AND id=$6 AND revoked_at IS NULL AND expires_at>$2)
              AND (SELECT id FROM mfa_totp_factors WHERE realm_id=$3 AND user_id=$4) IS NOT DISTINCT FROM $7::uuid",
         )
         .bind(c.new_password_hash).bind(c.now).bind(c.realm_id.as_uuid()).bind(c.user_id.as_uuid())
-        .bind(c.expected_password_hash).bind(c.session_id.as_uuid())
+        .bind(revision).bind(c.session_id.as_uuid())
         .bind(c.expected_factor_id.map(|id| id.as_uuid()))
         .execute(&mut *tx).await.map_err(mapping::storage)?.rows_affected();
         if changed != 1 {
@@ -718,6 +720,27 @@ impl IdentityStore for PostgresAuthStore {
         .map_err(mapping::storage)?
         .rows_affected();
         Ok(changed == 1)
+    }
+
+    async fn password_hashes(
+        &self,
+        realm_id: RealmId,
+        after: Option<UserId>,
+        limit: u32,
+    ) -> Result<Vec<(UserId, String)>, AuthError> {
+        let rows: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+            "SELECT id,password_hash FROM users WHERE realm_id=$1 AND ($2::uuid IS NULL OR id>$2) AND password_hash IS NOT NULL ORDER BY id LIMIT $3",
+        )
+        .bind(realm_id.as_uuid())
+        .bind(after.map(|id| id.as_uuid()))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(mapping::storage)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, hash)| (UserId::from_uuid(id), hash))
+            .collect())
     }
 }
 

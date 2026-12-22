@@ -766,6 +766,20 @@ impl RootKeyStore for SqliteAuthStore {
         .await
     }
 
+    async fn has_password_prefix(&self, prefix: &str) -> Result<bool, AuthError> {
+        let prefix = prefix.to_owned();
+        self.run(move |connection| {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE substr(password_hash,1,length(?1))=?1)",
+                    params![prefix],
+                    |row| row.get(0),
+                )
+                .map_err(storage)
+        })
+        .await
+    }
+
     async fn mark_key_backup(
         &self,
         generation: Generation,
@@ -1115,14 +1129,16 @@ impl IdentityStore for SqliteAuthStore {
     }
 
     async fn change_password(&self, c: sdk_auth_core::ChangePassword) -> Result<bool, AuthError> {
+        let revision =
+            i64::try_from(c.expected_revision).map_err(|_| AuthError::storage_unavailable())?;
         self.run(move |connection| {
             let tx = immediate(connection)?;
             let changed = tx.execute(
-                "UPDATE users SET password_hash=?1,updated_at=?2,password_revision=password_revision+1 WHERE realm_id=?3 AND id=?4 AND password_hash=?5
+                "UPDATE users SET password_hash=?1,updated_at=?2,password_revision=password_revision+1 WHERE realm_id=?3 AND id=?4 AND password_hash IS NOT NULL AND password_revision=?5
                  AND EXISTS(SELECT 1 FROM sessions WHERE realm_id=?3 AND user_id=?4 AND id=?6 AND revoked_at IS NULL AND expires_at>?2)
                  AND (SELECT id FROM mfa_totp_factors WHERE realm_id=?3 AND user_id=?4) IS ?7",
                 params![c.new_password_hash, ts(c.now), c.realm_id.to_string(), c.user_id.to_string(),
-                    c.expected_password_hash, c.session_id.to_string(), c.expected_factor_id.map(|id| id.to_string())],
+                    revision, c.session_id.to_string(), c.expected_factor_id.map(|id| id.to_string())],
             ).map_err(storage)?;
             if changed != 1 { return Ok(false); }
             tx.execute("UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
@@ -1543,6 +1559,35 @@ impl IdentityStore for SqliteAuthStore {
             ).map_err(storage)?;
             Ok(changed == 1)
         }).await
+    }
+
+    async fn password_hashes(
+        &self,
+        realm_id: RealmId,
+        after: Option<UserId>,
+        limit: u32,
+    ) -> Result<Vec<(UserId, String)>, AuthError> {
+        // Every identifier sorts after the empty text.
+        let after = after.map_or_else(String::new, |id| id.to_string());
+        self.run(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id,password_hash FROM users WHERE realm_id=?1 AND id>?2 AND password_hash IS NOT NULL ORDER BY id LIMIT ?3",
+                )
+                .map_err(storage)?;
+            let rows = statement
+                .query_map(
+                    params![realm_id.to_string(), after, i64::from(limit)],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(storage)?;
+            rows.map(|row| {
+                let (id, hash) = row.map_err(storage)?;
+                Ok((UserId::parse(&id)?, hash))
+            })
+            .collect()
+        })
+        .await
     }
 }
 

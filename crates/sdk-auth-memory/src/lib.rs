@@ -94,6 +94,15 @@ impl RootKeyStore for MemoryAuthStore {
         Ok(())
     }
 
+    async fn has_password_prefix(&self, prefix: &str) -> Result<bool, AuthError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .users
+            .values()
+            .filter_map(|stored| stored.password_hash.as_deref())
+            .any(|hash| hash.starts_with(prefix)))
+    }
+
     async fn mark_key_backup(
         &self,
         generation: Generation,
@@ -567,10 +576,11 @@ impl IdentityStore for MemoryAuthStore {
         let Some(email) = state.user_emails.get(&(c.realm_id, c.user_id)).cloned() else {
             return Ok(false);
         };
-        let hash_matches = state
+        let has_password = state
             .users
             .get(&(c.realm_id, email.clone()))
-            .is_some_and(|u| u.password_hash.as_deref() == Some(c.expected_password_hash.as_str()));
+            .is_some_and(|user| user.password_hash.is_some());
+        let verified = password_revision(&state, c.realm_id, c.user_id) == c.expected_revision;
         let session_active = state
             .sessions
             .get(&(c.realm_id, c.session_id))
@@ -583,7 +593,7 @@ impl IdentityStore for MemoryAuthStore {
             .totp_factors
             .get(&(c.realm_id, c.user_id))
             .map(|f| f.id);
-        if !hash_matches || !session_active || factor != c.expected_factor_id {
+        if !has_password || !verified || !session_active || factor != c.expected_factor_id {
             return Ok(false);
         }
         let revision = next_password_revision(&state, c.realm_id, c.user_id)?;
@@ -1144,6 +1154,27 @@ impl IdentityStore for MemoryAuthStore {
         stored.password_hash = Some(c.new_password_hash);
         stored.user.updated_at = c.now;
         Ok(true)
+    }
+
+    async fn password_hashes(
+        &self,
+        realm_id: RealmId,
+        after: Option<UserId>,
+        limit: u32,
+    ) -> Result<Vec<(UserId, String)>, AuthError> {
+        let state = self.state.lock().await;
+        let mut found: Vec<_> = state
+            .users
+            .iter()
+            .filter(|((realm, _), stored)| {
+                *realm == realm_id
+                    && after.is_none_or(|after| stored.user.id.as_uuid() > after.as_uuid())
+            })
+            .filter_map(|(_, stored)| Some((stored.user.id, stored.password_hash.clone()?)))
+            .collect();
+        found.sort_unstable_by_key(|(id, _)| id.as_uuid());
+        found.truncate(limit as usize);
+        Ok(found)
     }
 }
 
