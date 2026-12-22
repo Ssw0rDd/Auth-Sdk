@@ -32,9 +32,14 @@ estado OAuth server-side; callbacks têm provider próprio, state single-use e
 binding ao browser. `sdk-auth-oauth` valida protocolo antes de produzir
 `VerifiedFederatedClaims`. Veja o ADR 0009.
 
-Senha com MFA, vínculo federado e passkey usam um segundo cookie aleatório
-`__Host-ska-pending`. O valor seleciona estado criptografado no servidor; tokens
-de challenge, link e cerimônia nunca entram em JSON ou cookie. A inspeção da
+Senha com MFA e cerimônias de passkey usam o cookie aleatório
+`__Host-ska-pending`; o vínculo federado também usa `__Host-ska-link`.
+Isso preserva o vínculo quando um login por senha substitui `pending` por um
+desafio de segundo fator. O BFF ainda aceita o antigo `pending` para concluir
+vínculos iniciados antes da atualização, mas callbacks novos emitem os dois
+cookies durante a transição. Os valores selecionam estado criptografado no
+servidor; tokens de challenge, link e cerimônia nunca entram em JSON ou cookie.
+A inspeção da
 sessão pode rotacionar access/refresh tokens e grava o novo par no store antes de
 retornar a projeção pública. `@sdk-auth/bff/node` adapta os bindings N-API;
 `@sdk-auth/bff/stores` sela transações, sessões e fluxos pendentes com

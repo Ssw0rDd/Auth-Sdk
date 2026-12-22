@@ -1,0 +1,10 @@
+# CodeQL looks at the code that ships. Test, bench and fuzz code holds fixed
+# keys, nonces and passwords on purpose (fixtures and RFC test vectors), which
+# rust/hard-coded-cryptographic-value reports, and none of it is built into a
+# package. The #[cfg(test)] modules inside src/ are left out by the extractor
+# option in codeql.yml.
+name: sdk-auth codeql
+paths-ignore:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "fuzz/**"

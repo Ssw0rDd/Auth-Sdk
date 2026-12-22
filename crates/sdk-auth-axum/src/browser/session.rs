@@ -1,0 +1,449 @@
+//! CSRF, capabilities, the current session and logout; installing and
+//! retiring browser sessions.
+
+use axum::extract::State as Extract;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use chrono::{DateTime, TimeDelta, Utc};
+use sdk_auth::types::{
+    AssuranceClassification, AssuranceLevel, AuthenticationEvidence, SecretString, Session,
+    SessionId, TokenPair, User,
+};
+use sdk_auth::{AuthError, Authentication, ErrorCode, RefreshRequest, TrustedDeviceGrant};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use super::http::{SameSite, random_token, seconds_until_floor};
+use super::password::{StoredTrustedDevice, retire_trusted_device};
+use super::{Failure, LEASE, Shared, State, failure, rejected, request_rejected, unavailable};
+use crate::response::{busy, empty, json};
+
+/// Keeps a lease-free read from drifting into the refresh window.
+const LEASE_FREE_MARGIN_SECONDS: i64 = 30;
+
+/// What the store keeps for one browser session. The cookie holds only a
+/// random handle to it.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub(super) struct StoredSession {
+    access_token: String,
+    refresh_token: String,
+    #[zeroize(skip)]
+    access_expires_at: DateTime<Utc>,
+    #[zeroize(skip)]
+    expires_at: DateTime<Utc>,
+}
+
+impl StoredSession {
+    fn new(tokens: &TokenPair, expires_at: DateTime<Utc>) -> Self {
+        Self {
+            access_token: tokens.access_token.expose_secret().to_owned(),
+            refresh_token: tokens.refresh_token.expose_secret().to_owned(),
+            access_expires_at: tokens.access_expires_at,
+            expires_at,
+        }
+    }
+
+    fn access(&self) -> SecretString {
+        SecretString::new(self.access_token.as_str())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicAssurance {
+    classification: &'static str,
+    methods: Vec<&'static str>,
+    authenticated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_up_expires_at: Option<String>,
+}
+
+/// The `user` object of `GET /session`, the same fields the Node adapter
+/// returns.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicUser {
+    user_id: String,
+    email: String,
+    email_verified: bool,
+    assurance_level: &'static str,
+    assurance: PublicAssurance,
+    expires_at: String,
+}
+
+#[derive(Serialize)]
+struct SessionView {
+    authenticated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<PublicUser>,
+}
+
+// Names a newer core may add are never promoted to a stronger claim.
+const fn level_name(level: AssuranceLevel) -> &'static str {
+    match level {
+        AssuranceLevel::Aal2 => "aal2",
+        AssuranceLevel::Aal3 => "aal3",
+        _ => "aal1",
+    }
+}
+
+const fn classification_name(value: AssuranceClassification) -> &'static str {
+    match value {
+        AssuranceClassification::SingleFactor => "single_factor",
+        AssuranceClassification::MultiFactor => "multi_factor",
+        AssuranceClassification::PhishingResistant => "phishing_resistant",
+        _ => "unclassified_email",
+    }
+}
+
+const fn evidence_name(value: AuthenticationEvidence) -> &'static str {
+    match value {
+        AuthenticationEvidence::Password => "password",
+        AuthenticationEvidence::Totp => "totp",
+        AuthenticationEvidence::RecoveryCode => "recovery_code",
+        AuthenticationEvidence::TrustedDevice => "trusted_device",
+        AuthenticationEvidence::Passkey => "passkey",
+        AuthenticationEvidence::Federated => "federated",
+        _ => "email_otp",
+    }
+}
+
+fn public_user(user: &User, session: &Session) -> PublicUser {
+    let assurance = session.session_assurance(TimeDelta::minutes(5));
+    PublicUser {
+        user_id: user.id.to_string(),
+        email: user.email.as_str().to_owned(),
+        email_verified: user.email_verified,
+        assurance_level: level_name(session.assurance().level),
+        assurance: PublicAssurance {
+            classification: classification_name(assurance.classification),
+            methods: assurance.methods.into_iter().map(evidence_name).collect(),
+            authenticated_at: assurance.authenticated_at.to_rfc3339(),
+            step_up_expires_at: assurance.step_up_expires_at.map(|time| time.to_rfc3339()),
+        },
+        expires_at: session.expires_at.to_rfc3339(),
+    }
+}
+
+/// `GET /csrf`: a fresh double-submit token, readable by the page.
+pub(super) async fn csrf(Extract(state): Extract<Shared>) -> Response {
+    let Ok(token) = random_token() else {
+        return unavailable();
+    };
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Csrf<'a> {
+        csrf_token: &'a str,
+    }
+    let mut response = json(StatusCode::OK, &Csrf { csrf_token: &token });
+    state.set_cookie(
+        &mut response,
+        &state.cookies.csrf,
+        &token,
+        false,
+        Some(3_600),
+        SameSite::Strict,
+    );
+    response
+}
+
+/// `GET /capabilities`: only what this server answers. The browser package
+/// hides every other method.
+pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
+    let linked = state.config.delivery.is_some();
+    let body = serde_json::json!({
+        "providers": [],
+        "passkeys": false,
+        "emailOtp": false,
+        "registration": linked,
+        "passwordReset": linked,
+        "flow": false,
+        "account": {
+            "security": true,
+            "sessions": true,
+            "passwordChange": true,
+            "passwordSet": true,
+            "sessionRevocation": true,
+            "emailChange": false,
+            "deletion": false,
+            "dataExport": false,
+            "mfa": true,
+            "passkeys": false,
+            "identities": false,
+        },
+        "humanVerification": null,
+        "passwordBreachCheck": false,
+    });
+    let mut response = json(StatusCode::OK, &body);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// `GET /session`.
+pub(super) async fn current(Extract(state): Extract<Shared>, headers: HeaderMap) -> Response {
+    let anonymous = SessionView {
+        authenticated: false,
+        user: None,
+    };
+    let Some(id) = state.cookie(&headers, &state.cookies.session) else {
+        return json(StatusCode::OK, &anonymous);
+    };
+    match inspect(&state, &id).await {
+        Ok(Some(user)) => json(
+            StatusCode::OK,
+            &SessionView {
+                authenticated: true,
+                user: Some(user),
+            },
+        ),
+        // Missing, expired, revoked, or sealed with a key no longer held: the
+        // cookie leaves, so the browser is not stuck retrying.
+        Ok(None) => {
+            let mut response = json(StatusCode::OK, &anonymous);
+            state.clear_session_cookie(&mut response);
+            response
+        }
+        // A store or database outage does not sign everyone out; a full
+        // pool only asks the browser to retry.
+        Err(error) => match failure(&error) {
+            Failure::Busy => busy(),
+            _ => unavailable(),
+        },
+    }
+}
+
+impl State {
+    fn refresh_skew(&self) -> TimeDelta {
+        TimeDelta::from_std(self.config.refresh_skew).unwrap_or_else(|_| TimeDelta::zero())
+    }
+
+    async fn validate(&self, stored: &StoredSession) -> Result<(PublicUser, SessionId), AuthError> {
+        let validation = self
+            .kit
+            .authentication()
+            .validate_access(self.config.realm_id, &stored.access())
+            .await?;
+        Ok((
+            public_user(&validation.user, &validation.session),
+            validation.session.id,
+        ))
+    }
+
+    /// Best-effort revocation of the SDK session behind a stored record.
+    pub(super) async fn revoke(&self, stored: &StoredSession) {
+        if self
+            .kit
+            .sessions()
+            .logout(self.config.realm_id, &stored.access())
+            .await
+            .is_err()
+        {
+            tracing::debug!("upstream session revocation failed; the local record is gone");
+        }
+    }
+}
+
+/// Reads a browser session. Far from the refresh window it takes no lease
+/// and writes nothing; otherwise it runs under the session lease, so only
+/// one request rotates the single-use refresh token.
+async fn inspect(state: &State, id: &str) -> Result<Option<PublicUser>, AuthError> {
+    let Some(stored) = state.sessions.get(id).await? else {
+        return Ok(None);
+    };
+    let margin = TimeDelta::seconds(LEASE_FREE_MARGIN_SECONDS) + state.refresh_skew();
+    if stored.access_expires_at > Utc::now() + margin {
+        match state.validate(&stored).await {
+            Ok((user, _)) => return Ok(Some(user)),
+            // Expired after all (clock step): rotate under the lease below.
+            Err(error) if error.code() == ErrorCode::TokenExpired => {}
+            Err(error) if rejected(&error) => {
+                state.sessions.delete(id).await?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    drop(stored);
+    let _lease = state.sessions.lease(id, LEASE).await?;
+    inspect_locked(state, id).await
+}
+
+async fn inspect_locked(state: &State, id: &str) -> Result<Option<PublicUser>, AuthError> {
+    Ok(resolve_locked(state, id)
+        .await?
+        .map(|resolved| resolved.user))
+}
+
+/// A live browser session, read under its lease.
+pub(super) struct Resolved {
+    /// Current access token, refreshed when it was near expiry.
+    pub(super) access: SecretString,
+    /// The SDK session behind the cookie.
+    pub(super) session_id: SessionId,
+    user: PublicUser,
+}
+
+/// Reads a browser session; the caller holds its lease. Refreshes the
+/// tokens when the access token is inside the refresh window. `None` when
+/// the session is missing, expired or revoked (its record is then gone).
+pub(super) async fn resolve_locked(state: &State, id: &str) -> Result<Option<Resolved>, AuthError> {
+    let Some(stored) = state.sessions.get(id).await? else {
+        return Ok(None);
+    };
+    if stored.access_expires_at > Utc::now() + state.refresh_skew() {
+        return match state.validate(&stored).await {
+            Ok((user, session_id)) => Ok(Some(Resolved {
+                access: stored.access(),
+                session_id,
+                user,
+            })),
+            Err(error) if rejected(&error) => {
+                state.sessions.delete(id).await?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let request = RefreshRequest {
+        realm_id: state.config.realm_id,
+        refresh_token: SecretString::new(stored.refresh_token.as_str()),
+    };
+    match state.kit.authentication().refresh(request).await {
+        Ok(refreshed) => {
+            let replacement = StoredSession::new(&refreshed.tokens, stored.expires_at);
+            state
+                .sessions
+                .put(id, &replacement, stored.expires_at)
+                .await?;
+            Ok(Some(Resolved {
+                access: replacement.access(),
+                session_id: refreshed.session.id,
+                user: public_user(&refreshed.user, &refreshed.session),
+            }))
+        }
+        Err(error) if rejected(&error) => {
+            state.sessions.delete(id).await?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Deletes a browser session and revokes it upstream, under its lease.
+pub(super) async fn retire(state: &State, id: &str) -> Result<(), AuthError> {
+    let _lease = state.sessions.lease(id, LEASE).await?;
+    let stored = state.sessions.get(id).await?;
+    state.sessions.delete(id).await?;
+    if let Some(stored) = stored {
+        state.revoke(&stored).await;
+    }
+    Ok(())
+}
+
+/// `POST /logout`: the local session goes even when upstream revocation is
+/// unavailable.
+pub(super) async fn logout(Extract(state): Extract<Shared>, headers: HeaderMap) -> Response {
+    if !state.valid_mutation(&headers) {
+        return request_rejected();
+    }
+    if let Some(id) = state.cookie(&headers, &state.cookies.session)
+        && retire(&state, &id).await.is_err()
+    {
+        return unavailable();
+    }
+    let mut response = empty(StatusCode::NO_CONTENT);
+    state.clear_session_cookie(&mut response);
+    state.clear_cookie(
+        &mut response,
+        &state.cookies.auth_flow,
+        true,
+        SameSite::Strict,
+    );
+    response
+}
+
+/// Stores a trusted-device grant and sets its cookie on `response`; the
+/// record behind the cookie it replaces goes. On failure nothing is set.
+pub(super) async fn install_trusted_device(
+    state: &State,
+    headers: &HeaderMap,
+    grant: &TrustedDeviceGrant,
+    response: &mut Response,
+) -> Result<(), AuthError> {
+    let expires_at = grant.device.expires_at;
+    let stored = StoredTrustedDevice::new(
+        grant.device.id.to_string(),
+        grant.token.expose_secret(),
+        expires_at,
+    );
+    let previous = state.cookie(headers, &state.cookies.trusted_device);
+    let trusted_id = random_token()?;
+    state.trusted.put(&trusted_id, &stored, expires_at).await?;
+    retire_trusted_device(state, previous.as_deref(), &trusted_id).await?;
+    state.set_cookie(
+        response,
+        &state.cookies.trusted_device,
+        &trusted_id,
+        true,
+        Some(seconds_until_floor(expires_at)),
+        SameSite::Strict,
+    );
+    Ok(())
+}
+
+/// Stores a new browser session and sets its cookie on `response`.
+///
+/// Every failure revokes the SDK session it was given, so an authenticated
+/// session never exists without a browser able to end it.
+pub(super) async fn install(
+    state: &State,
+    headers: &HeaderMap,
+    authentication: Authentication,
+    remember_me: bool,
+    mut response: Response,
+) -> Response {
+    let now = Utc::now();
+    let browser_ttl =
+        TimeDelta::from_std(state.config.browser_session_ttl).unwrap_or_else(|_| TimeDelta::zero());
+    let expires_at = (now + browser_ttl).min(authentication.tokens.session_expires_at);
+    let record = StoredSession::new(&authentication.tokens, expires_at);
+    let Ok(id) = random_token() else {
+        state.revoke(&record).await;
+        return unavailable();
+    };
+    if expires_at <= now || state.sessions.put(&id, &record, expires_at).await.is_err() {
+        state.revoke(&record).await;
+        return unavailable();
+    }
+    if let Some(previous) = state.cookie(headers, &state.cookies.session)
+        && previous != id
+        && retire(state, &previous).await.is_err()
+    {
+        // The new cookie replaces this browser's access to the old record,
+        // which expires on its own.
+        tracing::debug!("previous browser session could not be retired");
+    }
+    if let Some(grant) = authentication.trusted_device_grant
+        && install_trusted_device(state, headers, &grant, &mut response)
+            .await
+            .is_err()
+    {
+        if state.sessions.delete(&id).await.is_err() {
+            tracing::debug!("browser session record left to expire");
+        }
+        state.revoke(&record).await;
+        return unavailable();
+    }
+    state.set_cookie(
+        &mut response,
+        &state.cookies.session,
+        &id,
+        true,
+        remember_me.then(|| seconds_until_floor(expires_at)),
+        SameSite::Lax,
+    );
+    response
+}

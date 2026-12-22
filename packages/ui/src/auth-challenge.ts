@@ -1,9 +1,6 @@
-import '@fontsource/manrope/latin-400.css'
-import '@fontsource/manrope/latin-600.css'
-import '@fontsource/syne/latin-700.css'
-import '@fontsource/ibm-plex-mono/latin-500.css'
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from 'lit'
 
-import { LitElement, css, html, nothing, type PropertyValues } from 'lit'
+import { LocaleController, msg, type SdkAuthMessageKey } from './i18n.js'
 
 export type ChallengeMethod = 'totp' | 'recovery_code'
 
@@ -13,9 +10,9 @@ export interface SecondFactorSubmitDetail {
   trustDevice: boolean
 }
 
-const labels: Readonly<Record<ChallengeMethod, string>> = {
-  totp: 'Aplicativo autenticador',
-  recovery_code: 'Código de recuperação',
+const labels: Readonly<Record<ChallengeMethod, SdkAuthMessageKey>> = {
+  totp: 'challenge.method.totp',
+  recovery_code: 'challenge.method.recoveryCode',
 }
 
 export class SdkAuthChallenge extends LitElement {
@@ -35,11 +32,13 @@ export class SdkAuthChallenge extends LitElement {
   declare selectedMethod: ChallengeMethod
   declare showTrustDevice: boolean
 
+  private readonly i18n = new LocaleController(this)
+
   constructor() {
     super()
     this.busy = false
     this.error = ''
-    this.heading = 'Confirme a segunda prova.'
+    this.heading = this.i18n.bind('heading', 'challenge.heading')
     this.methods = ['totp']
     this.selectedMethod = 'totp'
     this.showTrustDevice = true
@@ -74,7 +73,7 @@ export class SdkAuthChallenge extends LitElement {
     )
   }
 
-  protected render() {
+  protected render(): TemplateResult {
     const recovery = this.selectedMethod === 'recovery_code'
     return html`
       <section class="challenge" aria-busy=${String(this.busy)} aria-labelledby="challenge-heading">
@@ -82,14 +81,14 @@ export class SdkAuthChallenge extends LitElement {
         <div class="edge" aria-hidden="true"></div>
         <div class="mesh" aria-hidden="true"></div>
         <header>
-          <span class="index">PROVA / 02</span>
-          <span class="signal"><i></i> Canal verificado</span>
+          <span class="index">${msg('common.step', { step: '02' })}</span>
+          <span class="signal"><i></i> ${msg('common.verifiedChannel')}</span>
         </header>
         <h2 id="challenge-heading">${this.heading}</h2>
-        <p class="lede">A senha passou. Falta uma prova curta que nunca sai deste navegador.</p>
+        <p class="lede">${msg('challenge.lede')}</p>
 
         ${this.methods.length > 1
-          ? html`<div class="methods" role="radiogroup" aria-label="Método de verificação">
+          ? html`<div class="methods" role="radiogroup" aria-label=${msg('challenge.methods')}>
               ${this.methods.map(
                 (method) => html`<button
                   type="button"
@@ -101,7 +100,7 @@ export class SdkAuthChallenge extends LitElement {
                     this.selectedMethod = method
                   }}
                 >
-                  ${labels[method]}
+                  ${msg(labels[method])}
                 </button>`,
               )}
             </div>`
@@ -109,7 +108,7 @@ export class SdkAuthChallenge extends LitElement {
 
         <form @submit=${this.submit} novalidate>
           <div class="field">
-            <label for="proof">${labels[this.selectedMethod]}</label>
+            <label for="proof">${msg(labels[this.selectedMethod])}</label>
             <input
               id="proof"
               name="proof"
@@ -127,16 +126,16 @@ export class SdkAuthChallenge extends LitElement {
           ${this.showTrustDevice
             ? html`<label class="trust">
                 <input name="trustDevice" type="checkbox" ?disabled=${this.busy} />
-                <span>Confiar neste dispositivo</span>
+                <span>${msg('common.trustDevice')}</span>
               </label>`
             : nothing}
           ${this.error
             ? html`<p id="challenge-error" class="error" role="alert" tabindex="-1">
                 <span aria-hidden="true">!</span>${this.error}
               </p>`
-            : html`<p class="status" aria-live="polite">${this.busy ? 'Verificando…' : ''}</p>`}
+            : html`<p class="status" aria-live="polite">${this.busy ? msg('common.verifying.status') : ''}</p>`}
           <button class="submit" type="submit" ?disabled=${this.busy}>
-            <span>${this.busy ? 'Verificando' : 'Confirmar prova'}</span>
+            <span>${this.busy ? msg('common.verifying.button') : msg('challenge.submit')}</span>
             <span class="submit-key" aria-hidden="true">→</span>
           </button>
         </form>
@@ -165,6 +164,11 @@ export class SdkAuthChallenge extends LitElement {
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
       color-scheme: dark;
+      container-type: inline-size;
+    }
+
+    :host([hidden]) {
+      display: none;
     }
 
     * {
@@ -178,13 +182,18 @@ export class SdkAuthChallenge extends LitElement {
       -webkit-tap-highlight-color: rgb(242 58 74 / 22%);
     }
 
+    button:focus-visible {
+      outline: 2px solid var(--_flare);
+      outline-offset: 2px;
+    }
+
     .challenge {
       position: relative;
       width: min(100%, 36rem);
       overflow: hidden;
       border: 1px solid color-mix(in srgb, var(--_ash) 26%, transparent);
       border-radius: var(--ska-radius, 1.15rem);
-      padding: clamp(2rem, 5.5vw, 3.75rem);
+      padding: clamp(2rem, 5.5cqi, 3.75rem);
       background:
         linear-gradient(155deg, color-mix(in srgb, var(--_steel) 70%, var(--_void)) 0%, var(--_void) 72%),
         var(--_void);
@@ -280,7 +289,7 @@ export class SdkAuthChallenge extends LitElement {
       max-width: 10ch;
       margin: 2.35rem 0 1rem;
       font-family: var(--ska-font-display, 'Syne', sans-serif);
-      font-size: clamp(2.55rem, 8vw, 4.5rem);
+      font-size: clamp(2.35rem, 8cqi, 4.5rem);
       font-weight: 700;
       letter-spacing: -0.06em;
       line-height: 0.88;
@@ -536,7 +545,7 @@ export class SdkAuthChallenge extends LitElement {
       }
     }
 
-    @media (max-width: 430px) {
+    @container (max-width: 430px) {
       .challenge {
         padding: 1.85rem 1.35rem;
       }
@@ -552,7 +561,7 @@ export class SdkAuthChallenge extends LitElement {
       }
 
       h2 {
-        font-size: clamp(2.35rem, 12vw, 3.4rem);
+        font-size: clamp(2.1rem, 12cqi, 3.4rem);
       }
     }
 

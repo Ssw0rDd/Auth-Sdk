@@ -69,3 +69,13 @@ _Avoid_: Access token refresh in the browser
 An email attribute whose ownership the provider asserts. It can help locate a
 possible existing user but is never the durable federated identity key.
 _Avoid_: External user ID, provider key
+
+**Email lookup key**:
+A comparison value for finding a candidate user by address within a realm. A
+match does not prove that two spellings reach the same mailbox.
+_Avoid_: Delivery address, mailbox proof
+
+**Delivery address**:
+The address attached to the user or challenge that owns an out-of-band secret.
+It is distinct from the address spelling supplied in a lookup request.
+_Avoid_: Requested email, lookup key

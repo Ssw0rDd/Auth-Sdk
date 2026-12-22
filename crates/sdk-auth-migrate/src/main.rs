@@ -1,6 +1,6 @@
 //! Offline, all-or-nothing SQLite to PostgreSQL migration command.
 
-use std::{env, path::PathBuf, process::ExitCode, str::FromStr as _, time::Duration};
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, types::Value};
@@ -9,10 +9,9 @@ use sdk_auth_postgres::{PostgresConfig, PostgresMigrator};
 use sdk_auth_sqlite::LATEST_SCHEMA_VERSION;
 use sdk_auth_types::SecretString;
 use sqlx::{
-    ConnectOptions as _, PgPool, Postgres, QueryBuilder,
-    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    PgPool, Postgres, QueryBuilder,
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
-use url::Url;
 use uuid::Uuid;
 
 const IMPORT_LOCK_ID: i64 = 0x5344_4B41_494D_5006;
@@ -29,6 +28,7 @@ enum Kind {
     I64,
     OptionalI64,
     Bytes,
+    OptionalBytes,
     Timestamp,
     OptionalTimestamp,
     Json,
@@ -66,8 +66,11 @@ const TABLES: &[TableSpec] = &[
             "normalized_email",
             "email_verified",
             "password_hash",
+            "password_revision",
             "created_at",
             "updated_at",
+            "disabled_at",
+            "deletion_scheduled_at",
         ],
         &[
             "realm_id",
@@ -76,8 +79,11 @@ const TABLES: &[TableSpec] = &[
             "normalized_email",
             "email_verified",
             "password_hash",
+            "password_revision",
             "created_at",
             "updated_at",
+            "disabled_at",
+            "deletion_scheduled_at",
         ],
         &[
             Kind::Uuid,
@@ -86,8 +92,11 @@ const TABLES: &[TableSpec] = &[
             Kind::Text,
             Kind::Bool,
             Kind::OptionalText,
+            Kind::I64,
             Kind::Timestamp,
             Kind::Timestamp,
+            Kind::OptionalTimestamp,
+            Kind::OptionalTimestamp,
         ],
     ),
     table(
@@ -178,6 +187,42 @@ const TABLES: &[TableSpec] = &[
         ],
     ),
     table(
+        "email_change_challenges",
+        &[
+            "realm_id",
+            "digest",
+            "user_id",
+            "kind",
+            "old_email",
+            "new_email",
+            "expires_at",
+            "created_at",
+            "consumed_at",
+        ],
+        &[
+            "realm_id",
+            "digest",
+            "user_id",
+            "kind",
+            "old_email",
+            "new_email",
+            "expires_at",
+            "created_at",
+            "consumed_at",
+        ],
+        &[
+            Kind::Uuid,
+            Kind::Bytes,
+            Kind::Uuid,
+            Kind::Text,
+            Kind::Text,
+            Kind::Text,
+            Kind::Timestamp,
+            Kind::Timestamp,
+            Kind::OptionalTimestamp,
+        ],
+    ),
+    table(
         "sessions",
         &[
             "realm_id",
@@ -240,6 +285,7 @@ const TABLES: &[TableSpec] = &[
             "family_id",
             "expires_at",
             "consumed_at",
+            "replaced_by",
         ],
         &[
             "realm_id",
@@ -248,6 +294,7 @@ const TABLES: &[TableSpec] = &[
             "family_id",
             "expires_at",
             "consumed_at",
+            "replaced_by",
         ],
         &[
             Kind::Uuid,
@@ -256,6 +303,7 @@ const TABLES: &[TableSpec] = &[
             Kind::Uuid,
             Kind::Timestamp,
             Kind::OptionalTimestamp,
+            Kind::OptionalBytes,
         ],
     ),
     table(
@@ -408,6 +456,7 @@ const TABLES: &[TableSpec] = &[
             "expires_at",
             "created_at",
             "consumed_at",
+            "password_revision",
         ],
         &[
             "realm_id",
@@ -422,6 +471,7 @@ const TABLES: &[TableSpec] = &[
             "expires_at",
             "created_at",
             "consumed_at",
+            "password_revision",
         ],
         &[
             Kind::Uuid,
@@ -436,6 +486,7 @@ const TABLES: &[TableSpec] = &[
             Kind::Timestamp,
             Kind::Timestamp,
             Kind::OptionalTimestamp,
+            Kind::I64,
         ],
     ),
     table(
@@ -899,7 +950,11 @@ async fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
-    match run().await {
+    let Ok(arguments) = parse_arguments() else {
+        eprintln!("sdk-auth-migrate: invalid arguments\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    match run(arguments).await {
         Ok(rows) => {
             println!("migration complete: {rows} rows copied and verified");
             ExitCode::SUCCESS
@@ -911,8 +966,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<u64, AuthError> {
-    let arguments = parse_arguments()?;
+async fn run(arguments: Arguments) -> Result<u64, AuthError> {
     let database_url = env::var(&arguments.postgres_url_env).map_err(|_| {
         AuthError::new(
             ErrorCode::Misconfigured,
@@ -977,10 +1031,10 @@ fn parse_arguments() -> Result<Arguments, AuthError> {
     })
 }
 
+const USAGE: &str = "Usage: sdk-auth-migrate sqlite-to-postgres --sqlite <path> [--postgres-url-env <name>] [--allow-insecure-localhost]";
+
 fn print_usage() {
-    println!(
-        "Usage: sdk-auth-migrate sqlite-to-postgres --sqlite <path> [--postgres-url-env <name>] [--allow-insecure-localhost]"
-    );
+    println!("{USAGE}");
 }
 
 fn valid_env_name(value: &str) -> bool {
@@ -1033,28 +1087,16 @@ fn verify_source(source: &Connection) -> Result<(), AuthError> {
     Ok(())
 }
 
+/// The target connection, with the PostgreSQL adapter's own TLS decision.
+fn target_options(database_url: &str, allow_insecure: bool) -> Result<PgConnectOptions, AuthError> {
+    let mut config = PostgresConfig::new(SecretString::new(database_url));
+    config.application_name = "sdk-auth-migrate".to_owned();
+    config.allow_insecure_localhost = allow_insecure;
+    config.connect_options()
+}
+
 async fn connect_target(database_url: &str, allow_insecure: bool) -> Result<PgPool, AuthError> {
-    let parsed = Url::parse(database_url).map_err(|_| AuthError::invalid_input())?;
-    let loopback = parsed
-        .host_str()
-        .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1"));
-    if allow_insecure && !loopback {
-        return Err(AuthError::new(
-            ErrorCode::Misconfigured,
-            "insecure PostgreSQL transport is restricted to loopback",
-            false,
-        ));
-    }
-    let ssl_mode = if allow_insecure {
-        PgSslMode::Disable
-    } else {
-        PgSslMode::VerifyFull
-    };
-    let options = PgConnectOptions::from_str(database_url)
-        .map_err(|_| AuthError::invalid_input())?
-        .ssl_mode(ssl_mode)
-        .application_name("sdk-auth-migrate")
-        .disable_statement_logging();
+    let options = target_options(database_url, allow_insecure)?;
     tokio::time::timeout(
         Duration::from_secs(5),
         PgPoolOptions::new()
@@ -1249,6 +1291,9 @@ fn bind_value(
         Kind::Bytes => {
             builder.push_bind(required_bytes(value)?);
         }
+        Kind::OptionalBytes => {
+            builder.push_bind(optional_bytes(value)?);
+        }
         Kind::Timestamp => {
             builder.push_bind(parse_timestamp(&required_text(value)?)?);
         }
@@ -1316,6 +1361,14 @@ fn required_bytes(value: Value) -> Result<Vec<u8>, AuthError> {
     }
 }
 
+fn optional_bytes(value: Value) -> Result<Option<Vec<u8>>, AuthError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Blob(value) => Ok(Some(value)),
+        _ => Err(AuthError::schema_incompatible()),
+    }
+}
+
 fn parse_uuid(value: String) -> Result<Uuid, AuthError> {
     Uuid::parse_str(&value).map_err(|_| AuthError::schema_incompatible())
 }
@@ -1328,18 +1381,132 @@ fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, AuthError> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr as _;
+
     use rusqlite::params;
     use sdk_auth_postgres::PostgresAuthStore;
     use sdk_auth_sqlite::SqliteMigrator;
+    use sqlx::postgres::PgSslMode;
     use tempfile::NamedTempFile;
+    use url::Url;
 
     use super::*;
 
+    #[test]
+    fn plaintext_target_follows_the_adapter_loopback_rule() {
+        for (url, loopback) in [
+            ("postgres://sdk@127.0.0.1:5432/db", true),
+            ("postgres://sdk@localhost/db", true),
+            // The old copy compared "::1", which `Url::host_str` never yields.
+            ("postgres://sdk@[::1]:5432/db", true),
+            ("postgres://sdk@db.example.test/db", false),
+            ("postgres://sdk@localhost/db?host=db.example.test", false),
+            ("postgres://sdk@localhost/db?hostaddr=192.0.2.10", false),
+            (
+                "postgres://sdk@localhost/db?host=/var/run/postgresql",
+                false,
+            ),
+        ] {
+            let ssl_mode = |allow_insecure| {
+                target_options(url, allow_insecure)
+                    .map(|options| options.get_ssl_mode())
+                    .map_err(|error| error.code())
+            };
+            assert!(
+                matches!(ssl_mode(false), Ok(PgSslMode::VerifyFull)),
+                "{url}"
+            );
+            if loopback {
+                assert!(matches!(ssl_mode(true), Ok(PgSslMode::Disable)), "{url}");
+            } else {
+                assert!(
+                    matches!(ssl_mode(true), Err(ErrorCode::Misconfigured)),
+                    "{url}"
+                );
+            }
+        }
+        let options = target_options("postgres://sdk@localhost/db", true);
+        assert_eq!(
+            options
+                .as_ref()
+                .ok()
+                .and_then(|options| options.get_application_name()),
+            Some("sdk-auth-migrate")
+        );
+        assert_eq!(
+            target_options("not a database url", false)
+                .err()
+                .map(|error| error.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn credential_revisions_are_explicitly_preserved() -> Result<(), AuthError> {
+        for spec in TABLES {
+            assert_eq!(
+                spec.source_columns.len(),
+                spec.target_columns.len(),
+                "{}",
+                spec.name
+            );
+            assert_eq!(spec.source_columns.len(), spec.kinds.len(), "{}", spec.name);
+        }
+        for name in ["users", "mfa_login_challenges"] {
+            let spec = TABLES
+                .iter()
+                .find(|spec| spec.name == name)
+                .ok_or_else(AuthError::schema_incompatible)?;
+            let index = spec
+                .source_columns
+                .iter()
+                .position(|c| *c == "password_revision")
+                .ok_or_else(AuthError::schema_incompatible)?;
+            assert_eq!(spec.target_columns[index], "password_revision");
+            assert!(matches!(spec.kinds[index], Kind::I64));
+        }
+        Ok(())
+    }
+
+    /// Runs one statement on the test server outside any database of ours.
+    async fn admin(server: &str, statement: &str) -> Result<(), AuthError> {
+        use sqlx::Connection as _;
+        let options = PgConnectOptions::from_str(server).map_err(|_| AuthError::invalid_input())?;
+        let mut connection = sqlx::postgres::PgConnection::connect_with(&options)
+            .await
+            .map_err(|_| AuthError::storage_unavailable())?;
+        let result = sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
+            .execute(&mut connection)
+            .await;
+        let _ignored = connection.close().await;
+        result
+            .map(drop)
+            .map_err(|_| AuthError::storage_unavailable())
+    }
+
+    /// Skipped without `SDK_AUTH_TEST_POSTGRES_URL`, unless
+    /// `SDK_AUTH_REQUIRE_SERVICES=1` makes that a failure.
     #[tokio::test]
     async fn copies_real_rows_and_unlocks_postgres_startup() -> Result<(), AuthError> {
-        let Ok(database_url) = env::var("SDK_AUTH_TEST_POSTGRES_URL") else {
+        let Some(server) = sdk_auth_testing::service_url("SDK_AUTH_TEST_POSTGRES_URL") else {
             return Ok(());
         };
+        // The import refuses a target that already has data, so the run gets
+        // its own empty database.
+        let name = format!("sdk_auth_migrate_{}", Uuid::now_v7().simple());
+        admin(&server, &format!("CREATE DATABASE \"{name}\"")).await?;
+        let mut target = Url::parse(&server).map_err(|_| AuthError::invalid_input())?;
+        target.set_path(&name);
+        let result = copies_real_rows(target.into()).await;
+        let _ignored = admin(
+            &server,
+            &format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
+        )
+        .await;
+        result
+    }
+
+    async fn copies_real_rows(database_url: String) -> Result<(), AuthError> {
         let file = NamedTempFile::new().map_err(|_| AuthError::storage_unavailable())?;
         SqliteMigrator::migrate(file.path())?;
         let connection =
@@ -1352,10 +1519,14 @@ mod tests {
         let now = Utc::now().to_rfc3339();
         connection
             .execute(
-                "INSERT INTO users(realm_id,id,email,normalized_email,email_verified,password_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                params![realm_id, user_id, "migration@example.com", "migration@example.com", 1_i64, "$argon2id$test", now, now],
+                "INSERT INTO users(realm_id,id,email,normalized_email,email_verified,password_hash,created_at,updated_at,password_revision) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![realm_id, user_id, "migration@example.com", "migration@example.com", 1_i64, "$argon2id$test", now, now, 7_i64],
             )
             .map_err(|_| AuthError::storage_unavailable())?;
+        connection.execute(
+            "INSERT INTO mfa_login_challenges(realm_id,digest,user_id,remember_me,attempts,max_attempts,expires_at,created_at,password_revision) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![realm_id, vec![8_u8;32], user_id, 0_i64, 0_i64, 5_i64, now, now, 6_i64],
+        ).map_err(|_| AuthError::storage_unavailable())?;
         connection
             .execute(
                 "INSERT INTO federated_identities(realm_id,id,user_id,provider_id,issuer,subject,verified_email,normalized_verified_email,created_at,last_used_at,revoked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -1383,14 +1554,26 @@ mod tests {
         drop(connection);
 
         let mut config = PostgresConfig::new(SecretString::new(database_url.clone()));
-        config.allow_insecure_localhost = true;
+        let tls = Url::parse(&database_url)
+            .map_err(|_| AuthError::invalid_input())?
+            .query_pairs()
+            .any(|(key, value)| key == "sslmode" && value == "verify-full");
+        config.allow_insecure_localhost = !tls;
         PostgresMigrator::migrate(&config).await?;
         let source = open_locked_source(&file.path().to_path_buf())?;
         verify_source(&source)?;
-        let pool = connect_target(&database_url, true).await?;
+        let pool = connect_target(&database_url, !tls).await?;
         ensure_target_empty(&pool).await?;
         set_import_status(&pool, "in_progress", None).await?;
-        assert_eq!(import_all(&source, &pool).await?, 5);
+        assert_eq!(import_all(&source, &pool).await?, 6);
+        let revisions: (i64, i64) = sqlx::query_as(
+            "SELECT u.password_revision,c.password_revision FROM users u JOIN mfa_login_challenges c ON c.realm_id=u.realm_id AND c.user_id=u.id",
+        ).fetch_one(&pool).await.map_err(|_| AuthError::storage_unavailable())?;
+        assert_eq!(
+            revisions,
+            (7, 6),
+            "import must not revive an obsolete password proof"
+        );
         let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&pool)
             .await

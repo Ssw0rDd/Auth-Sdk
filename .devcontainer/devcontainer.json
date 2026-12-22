@@ -1,0 +1,23 @@
+// Dev container for SDK-Auth: Rust (pinned), Node 22, OpenSSL headers, and the
+// PostgreSQL and Redis test services. See docs/LOCAL_DEVELOPMENT.md.
+{
+  "name": "SDK-Auth",
+  "dockerComposeFile": ["../docker-compose.test.yml", "docker-compose.yml"],
+  "service": "dev",
+  "runServices": ["dev", "postgres", "redis"],
+  "workspaceFolder": "/workspaces/sdk-auth",
+  "remoteUser": "dev",
+  "shutdownAction": "stopCompose",
+  // Exact versions from package-lock.json, as in CI.
+  "postCreateCommand": "npm ci --ignore-scripts",
+  "customizations": {
+    "vscode": {
+      // The same list as .vscode/extensions.json.
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "humao.rest-client"
+      ]
+    }
+  }
+}

@@ -1,13 +1,19 @@
 {
   "name": "sdk-auth-monorepo",
+  "version": "0.9.0",
   "private": true,
+  "packageManager": "npm@11.16.0",
   "workspaces": [
     "packages/*",
     "crates/sdk-auth-node",
     "crates/sdk-auth-oauth-node",
-    "security/pentest"
+    "security/pentest",
+    "security/conformance"
   ],
   "scripts": {
+    "build": "npm run bff:build && npm run browser:build && npm run ui:build",
+    "check": "npm run bff:check && npm run browser:check && npm run ui:check && npm run pentest:check && npm run conformance:check",
+    "test": "npm run bff:test && npm run browser:test && npm run ui:test",
     "bff:build": "npm run build --workspace @sdk-auth/bff",
     "bff:check": "npm run check --workspace @sdk-auth/bff",
     "bff:test": "npm run test --workspace @sdk-auth/bff",
@@ -18,12 +24,20 @@
     "ui:test": "npm run test --workspace @sdk-auth/ui",
     "ui:check": "npm run check --workspace @sdk-auth/ui",
     "pentest": "npm run test --workspace @sdk-auth/pentest",
-    "pentest:check": "npm run check --workspace @sdk-auth/pentest"
+    "pentest:check": "npm run check --workspace @sdk-auth/pentest",
+    "conformance": "npm run test --workspace @sdk-auth/conformance",
+    "conformance:check": "npm run check --workspace @sdk-auth/conformance",
+    "node:build": "npm run build --workspace @sdk-auth/node",
+    "node:build:vendored": "npm run build --workspace @sdk-auth/node -- --features vendored-openssl",
+    "oauth-node:build": "npm run build --workspace @sdk-auth/oauth-node",
+    "bundle:budget": "node scripts/bundle-budget.mjs"
   },
   "engines": {
     "node": ">=22"
   },
   "overrides": {
-    "js-yaml": "4.3.1"
+    "js-yaml": "4.3.2",
+    "source-map-js": "1.2.2",
+    "undici": "8.12.3"
   }
 }
