@@ -177,6 +177,9 @@ pub fn browser_config(config: &ServerConfig) -> Result<BrowserConfig, AuthError>
     }
     browser = browser.hsts(config.hsts_max_age_seconds, config.hsts_include_subdomains)?;
     browser = browser.clear_site_data(&config.clear_site_data);
+    if let Some(rp_id) = &config.passkey_rp_id {
+        browser = browser.passkey_rp_id(rp_id)?;
+    }
     let network = match &config.network {
         Some(network) => Some(Arc::new(NetworkFingerprint::new(
             sdk_auth::types::SecretBytes::new(network.key.expose_secret().to_vec()),
@@ -410,6 +413,18 @@ pub async fn start(
             "SDK_AUTH_COMPROMISED_PASSWORD falls back to flag: without SDK_AUTH_DELIVERY_WEBHOOK_URL no reset link can be sent"
         );
         kit = kit.compromised_password(sdk_auth::CompromisedPasswordPolicy::Flag);
+    }
+    #[cfg(feature = "passkey")]
+    if let Some(rp_id) = &config.passkey_rp_id {
+        let origin = config.public_origin.parse().map_err(|_| {
+            AuthError::new(ErrorCode::Misconfigured, "invalid public origin", false)
+        })?;
+        kit = kit.passkey_realm(sdk_auth::webauthn::WebAuthnRealmConfig {
+            realm_id: config.realm_id,
+            rp_id: rp_id.clone(),
+            rp_name: browser_config.totp_issuer_name().to_owned(),
+            origins: vec![origin],
+        });
     }
     // Accounts come from `/register`: a code signs in, it does not sign up.
     if config

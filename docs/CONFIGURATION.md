@@ -452,6 +452,7 @@ to files and prints the `*_FILE` lines, an alternative to `openssl rand`. The
 | `SDK_AUTH_ADMIN_ADDR` | Administration listener, loopback only, default `127.0.0.1:8081`, or `off`. |
 | `SDK_AUTH_BASE_PATH` | Mount point of the browser routes, default `/auth`. |
 | `SDK_AUTH_TOTP_ISSUER` | Name authenticator apps show next to the TOTP codes, 1 to 80 characters. Default: the host of `SDK_AUTH_PUBLIC_ORIGIN`. |
+| `SDK_AUTH_PASSKEY_RP_ID` | Turns passkeys on and names the domain they belong to: the host of `SDK_AUTH_PUBLIC_ORIGIN` or a parent domain of it. Needs an `https` origin and a server built with the feature `passkey`. Choose it once: passkeys made for one domain do not work on another. |
 | `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://localhost` origin (development). |
 | `SDK_AUTH_HSTS_MAX_AGE_SECONDS` | 0 to 63072000 (two years), default one year. `max-age` of `Strict-Transport-Security`, sent only for an `https` public origin that is not loopback or `*.localhost`, and never with `preload`; `0` turns it off. |
 | `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS` | `1` adds `includeSubDomains`. Set it only when every subdomain serves HTTPS. |

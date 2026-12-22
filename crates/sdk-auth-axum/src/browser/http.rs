@@ -260,6 +260,11 @@ impl<'a> Fields<'a> {
     pub(super) fn has(self, key: &str) -> bool {
         self.0.contains_key(key)
     }
+
+    /// The object as JSON text.
+    pub(super) fn to_json(self) -> String {
+        serde_json::to_string(self.0).unwrap_or_default()
+    }
 }
 
 impl JsonObject {

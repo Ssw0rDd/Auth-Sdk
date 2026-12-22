@@ -271,6 +271,22 @@ reports them off. For a mail catcher on your machine,
 `http://127.0.0.1` or `http://[::1]` URL. It never opens any other host:
 development only.
 
+## Passkeys
+
+Passkeys need a server built with OpenSSL, which the default build and the
+container image leave out:
+
+```sh
+# with the system OpenSSL
+cargo install --locked --git https://github.com/Ssw0rDd/Auth-Sdk sdk-auth-server --features passkey
+# building OpenSSL from source: needs a C compiler and Perl
+cargo install --locked --git https://github.com/Ssw0rDd/Auth-Sdk sdk-auth-server --features passkey-vendored-openssl
+```
+
+Then set `SDK_AUTH_PASSKEY_RP_ID` to the host of `SDK_AUTH_PUBLIC_ORIGIN`, or to
+a parent domain that every site using these accounts shares. Choose it once:
+passkeys made for one domain do not work on another. The origin must be `https`.
+
 ## Logs
 
 The server logs to stderr, one line per request: method, route template,

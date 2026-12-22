@@ -62,7 +62,7 @@ const fn method_name(method: SecondFactorMethod) -> Option<&'static str> {
     }
 }
 
-fn authentication_failed() -> Response {
+pub(super) fn authentication_failed() -> Response {
     problem(StatusCode::UNAUTHORIZED, "authentication_failed")
 }
 
@@ -311,14 +311,7 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
             expires_at: iso(expires_at),
         },
     );
-    state.set_cookie(
-        &mut response,
-        &state.cookies.pending,
-        &pending_id,
-        true,
-        Some(seconds_until_ceil(expires_at)),
-        SameSite::Strict,
-    );
+    set_pending_cookie(&state, &mut response, &pending_id, expires_at);
     if drop_trusted {
         state.clear_cookie(
             &mut response,
@@ -330,10 +323,27 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
     response
 }
 
-fn no_pending_challenge(state: &State) -> Response {
+pub(super) fn no_pending_challenge(state: &State) -> Response {
     let mut response = problem(StatusCode::CONFLICT, "no_pending_challenge");
     state.clear_pending_cookie(&mut response);
     response
+}
+
+/// Points this browser at the sign-in step it has under way.
+pub(super) fn set_pending_cookie(
+    state: &State,
+    response: &mut Response,
+    id: &str,
+    expires_at: DateTime<Utc>,
+) {
+    state.set_cookie(
+        response,
+        &state.cookies.pending,
+        id,
+        true,
+        Some(seconds_until_ceil(expires_at)),
+        SameSite::Strict,
+    );
 }
 
 /// `POST /mfa/complete`: runs under the pending record's lease, so a

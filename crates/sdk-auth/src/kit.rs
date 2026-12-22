@@ -7,7 +7,7 @@ use std::sync::Arc;
 use sdk_auth_core::{
     AuthConfig, AuthorizationConfig, BreachCheckMode, Clock, EmailOtpMode, EmailOtpStore,
     FederationConfig, PasskeyStore, PasswordBreachChecker, RateLimitStore, SdkAuth, SdkAuthBuilder,
-    SdkStore, SecondFactorMethod,
+    SdkStore, SecondFactorMethod, WebAuthnEngine,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Argon2Settings, DeviceTokenKey, OsTokenGenerator, PasswordEngine,
@@ -496,6 +496,7 @@ pub struct AuthKitBuilder {
     email_otp_mode: Option<EmailOtpMode>,
     #[cfg(feature = "email-otp")]
     email_otp_key: Option<SecretBytes>,
+    passkey_engine: Option<Arc<dyn WebAuthnEngine>>,
     #[cfg(feature = "passkey")]
     passkey_realms: Vec<sdk_auth_webauthn::WebAuthnRealmConfig>,
     #[cfg(feature = "oauth")]
@@ -809,6 +810,14 @@ impl AuthKitBuilder {
     #[cfg(feature = "email-otp")]
     pub fn email_otp_key(mut self, key: SecretBytes) -> Self {
         self.email_otp_key = Some(key);
+        self
+    }
+
+    /// Enables passkeys with a verifier of your own, instead of the built-in
+    /// one of [`Self::passkey_realm`] (feature `passkey`, native OpenSSL).
+    /// Give one or the other.
+    pub fn passkey_engine(mut self, engine: Arc<dyn WebAuthnEngine>) -> Self {
+        self.passkey_engine = Some(engine);
         self
     }
 
@@ -1201,22 +1210,25 @@ impl AuthKitBuilder {
         }
 
         #[cfg(feature = "passkey")]
-        let passkeys_enabled = if self.passkey_realms.is_empty() {
-            false
-        } else {
-            let store =
-                passkey_store.ok_or_else(|| misconfigured("the store cannot persist passkeys"))?;
-            let engine = sdk_auth_webauthn::WebAuthnRegistry::new(self.passkey_realms)?;
-            builder = builder
-                .passkey_store(store)
-                .webauthn_engine(Arc::new(engine));
-            true
+        let passkey_engine = match (self.passkey_engine, self.passkey_realms.is_empty()) {
+            (engine, true) => engine,
+            (None, false) => Some(Arc::new(sdk_auth_webauthn::WebAuthnRegistry::new(
+                self.passkey_realms,
+            )?) as Arc<dyn WebAuthnEngine>),
+            (Some(_), false) => {
+                return Err(misconfigured(
+                    "give passkey_engine or passkey_realm, not both",
+                ));
+            }
         };
         #[cfg(not(feature = "passkey"))]
-        let passkeys_enabled = {
-            let _ = passkey_store;
-            false
-        };
+        let passkey_engine = self.passkey_engine;
+        let passkeys_enabled = passkey_engine.is_some();
+        if let Some(engine) = passkey_engine {
+            let store =
+                passkey_store.ok_or_else(|| misconfigured("the store cannot persist passkeys"))?;
+            builder = builder.passkey_store(store).webauthn_engine(engine);
+        }
 
         #[cfg(feature = "oauth")]
         let providers = register_providers(self.providers).await?;

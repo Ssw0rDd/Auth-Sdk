@@ -83,6 +83,12 @@ line when they close a gap; each one below has upgrade steps in
   - `/email-otp/request` and `/email-otp/complete`: on when the kit has email
     codes enabled and the delivery sends them (`email_otp`). In the server they
     sign existing accounts in; a code creates none.
+  - `/passkey/login/*`, `/passkey/register/*` and `/passkeys*`: on when the
+    kit has a passkey relying party. In the server, `SDK_AUTH_PASSKEY_RP_ID`
+    names it, in a build with the feature `passkey` (native OpenSSL; not in the
+    default build or image).
+- `AuthKitBuilder::passkey_engine` (a WebAuthn verifier of your own) and
+  `BrowserConfig::passkey_rp_id`.
 - `AuthKit::spawn_account_purge`: deletes for good the accounts whose grace
   period ended. `sdk-auth-server` runs it every 15 minutes.
 - `RecoveryService::request_password_reset_for_challenge` (and the same method
@@ -127,6 +133,10 @@ line when they close a gap; each one below has upgrade steps in
   the one looked up. Before, the revision was read and the sessions revoked in
   separate steps. A prompt open at that moment fails, and the next sign-in gets
   the `403` with the link.
+- TypeScript BFF: a refused `/passkey/login/complete` no longer tells whether
+  the address has a passkey. Without one the pending cookie was cleared and the
+  answer came at once; with one the cookie stayed and more tries were allowed.
+  Now a refusal always ends the ceremony, after at least 75 ms.
 - `sdk-auth-axum`: `PASSWORD_CHANGE_REQUIRED` from an account or MFA route or
   from `/mfa/complete` is a `403`, never a `503`.
 

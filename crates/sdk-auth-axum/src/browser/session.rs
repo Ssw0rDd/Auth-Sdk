@@ -159,9 +159,10 @@ pub(super) async fn csrf(Extract(state): Extract<Shared>) -> Response {
 /// hides every other method.
 pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
     let linked = state.config.delivery.is_some();
+    let passkeys = state.kit.passkeys().is_some();
     let body = serde_json::json!({
         "providers": [],
-        "passkeys": false,
+        "passkeys": passkeys,
         "emailOtp": state.email_code().is_some(),
         "registration": linked,
         "passwordReset": linked,
@@ -176,7 +177,7 @@ pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
             "deletion": state.deletion().is_some(),
             "dataExport": true,
             "mfa": true,
-            "passkeys": false,
+            "passkeys": passkeys,
             "identities": false,
         },
         "humanVerification": null,

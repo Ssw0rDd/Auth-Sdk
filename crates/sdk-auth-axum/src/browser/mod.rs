@@ -12,6 +12,7 @@ mod email_code;
 mod http;
 mod lifecycle;
 mod manage;
+mod passkeys;
 mod password;
 mod registration;
 mod session;
@@ -54,6 +55,7 @@ pub struct BrowserConfig {
     device: Option<DeviceHook>,
     delivery: Option<Arc<dyn Delivery>>,
     totp_issuer: String,
+    passkey_rp_id: String,
     hsts: Option<HeaderValue>,
     clear_site_data: Option<HeaderValue>,
 }
@@ -110,6 +112,7 @@ impl BrowserConfig {
             refresh_skew: Duration::from_secs(30),
             device: None,
             delivery: None,
+            passkey_rp_id: host.clone(),
             // A host has no control characters; the longest are cut to fit.
             totp_issuer: host.chars().take(80).collect(),
             hsts: hsts_allowed
@@ -191,6 +194,24 @@ impl BrowserConfig {
             return Err(misconfigured("invalid TOTP issuer"));
         }
         issuer.clone_into(&mut self.totp_issuer);
+        Ok(self)
+    }
+
+    /// Domain the passkeys belong to (default the host of the public origin):
+    /// that host or a parent domain of it. Must be the `rp_id` of the kit's
+    /// WebAuthn realm. Changing it later orphans every passkey.
+    pub fn passkey_rp_id(mut self, rp_id: &str) -> Result<Self, AuthError> {
+        let url = Url::parse(&self.origin).map_err(|_| misconfigured("invalid public origin"))?;
+        let host = url.host_str().unwrap_or_default();
+        let parent = host
+            .strip_suffix(rp_id)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        if rp_id.is_empty() || rp_id.starts_with('.') || !parent {
+            return Err(misconfigured(
+                "the passkey domain must be the public-origin host or a parent domain",
+            ));
+        }
+        rp_id.clone_into(&mut self.passkey_rp_id);
         Ok(self)
     }
 
@@ -320,6 +341,7 @@ struct State {
     cookies: CookieNames,
     sessions: Records<session::StoredSession>,
     pending: Records<password::PendingSecondFactor>,
+    ceremonies: Records<passkeys::PendingCeremony>,
     trusted: Records<password::StoredTrustedDevice>,
 }
 
@@ -348,6 +370,7 @@ pub fn router(
         cookies: CookieNames::new(config.secure),
         sessions: Records::new(Arc::clone(&store), Arc::clone(&keys), "session"),
         pending: Records::new(Arc::clone(&store), Arc::clone(&keys), "pending"),
+        ceremonies: Records::new(Arc::clone(&store), Arc::clone(&keys), "ceremony"),
         trusted: Records::new(store, keys, "trusted"),
         config,
     });
@@ -437,6 +460,25 @@ pub fn router(
         )
         .route("/account/restore", only(post(lifecycle::restore), "POST"))
         .route("/account/export", only(post(lifecycle::export), "POST"))
+        .route(
+            "/passkey/login/start",
+            only(post(passkeys::login_start), "POST"),
+        )
+        .route(
+            "/passkey/login/complete",
+            only(post(passkeys::login_complete), "POST"),
+        )
+        .route(
+            "/passkey/register/start",
+            only(post(passkeys::registration_start), "POST"),
+        )
+        .route(
+            "/passkey/register/complete",
+            only(post(passkeys::registration_complete), "POST"),
+        )
+        .route("/passkeys", only(get(passkeys::list), "GET"))
+        .route("/passkeys/rename", only(post(passkeys::rename), "POST"))
+        .route("/passkeys/revoke", only(post(passkeys::revoke), "POST"))
         .route(
             "/email-otp/request",
             only(post(email_code::request), "POST"),

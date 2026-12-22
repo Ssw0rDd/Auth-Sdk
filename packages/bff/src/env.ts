@@ -87,6 +87,7 @@ export const SERVER_ONLY_VARIABLES = [
   'SDK_AUTH_LISTEN_ADDR',
   'SDK_AUTH_LOG',
   'SDK_AUTH_LOG_JSON',
+  'SDK_AUTH_PASSKEY_RP_ID',
 ] as const
 
 /** Variables of the test suites; they sit in the same CI environment. */

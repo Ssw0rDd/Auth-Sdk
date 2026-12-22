@@ -28,6 +28,10 @@ sqlite = ["sdk-auth/sqlite"]
 memory = ["sdk-auth/memory"]
 # Shared rate limits and browser state across replicas (`SDK_AUTH_REDIS_URL`).
 redis = ["sdk-auth/redis", "sdk-auth-axum/redis"]
+# Passkeys (`SDK_AUTH_PASSKEY_RP_ID`). Links the system OpenSSL.
+passkey = ["sdk-auth/passkey"]
+# The same, with OpenSSL built from source (needs a C compiler and Perl).
+passkey-vendored-openssl = ["passkey", "sdk-auth/passkey-vendored-openssl"]
 
 [dependencies]
 async-trait.workspace = true

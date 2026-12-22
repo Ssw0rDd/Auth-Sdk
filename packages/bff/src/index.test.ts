@@ -2270,6 +2270,31 @@ describe('createAuthBff', () => {
     expect(passkeys.finishLogin).not.toHaveBeenCalled()
   })
 
+  it('refuses a passkey sign-in the same way with and without a passkey behind the address', async () => {
+    const answers = []
+    for (const known of [true, false]) {
+      const { handle, passkeys } = createFixture()
+      const issued = await csrf(handle)
+      if (!known) passkeys.beginLogin.mockRejectedValueOnce(new AuthenticationRejectedError())
+      passkeys.finishLogin.mockRejectedValue(new AuthenticationRejectedError())
+      const started = await handle(
+        post('/auth/passkey/login/start', { email: 'a@example.com' }, issued.token, issued.cookie),
+      )
+      const cookie = `${issued.cookie}; __Host-ska-pending=${cookieValue(started, '__Host-ska-pending')}`
+      const tries = []
+      // One try, then the ceremony is over, also when the cookie is replayed.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const reply = await handle(post('/auth/passkey/login/complete',
+          { credential: { id: 'attacker-credential', type: 'public-key' } }, issued.token, cookie))
+        tries.push({ status: reply.status, body: await reply.json(), cookies: reply.headers.getSetCookie() })
+      }
+      answers.push(tries)
+    }
+    expect(answers[0]).toEqual(answers[1])
+    expect(answers[0]?.map(({ status }) => status)).toEqual([401, 409])
+    expect(answers[0]?.[0]?.cookies.join()).toContain('__Host-ska-pending=;')
+  })
+
   it('serializes concurrent session inspection to protect refresh rotation from false replay', async () => {
     const { backend, handle } = createFixture()
     const issued = await csrf(handle)

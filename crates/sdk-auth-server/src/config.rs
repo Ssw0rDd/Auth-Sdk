@@ -56,6 +56,8 @@ pub const DELIVERY_SECRET_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_SECRET";
 pub const DELIVERY_INSECURE_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST";
 /// Messages the receiver handles beyond verification and password reset.
 pub const DELIVERY_EXTRA_KINDS_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS";
+/// Domain the passkeys belong to; naming it turns them on.
+pub const PASSKEY_RP_ID_ENV: &str = "SDK_AUTH_PASSKEY_RP_ID";
 /// Log level.
 pub const LOG_ENV: &str = "SDK_AUTH_LOG";
 /// `1` writes one JSON object per log line.
@@ -162,6 +164,8 @@ pub struct ServerConfig {
     pub base_path: Option<String>,
     /// TOTP issuer (the public origin's host when `None`).
     pub totp_issuer: Option<String>,
+    /// Domain the passkeys belong to, when they are on.
+    pub passkey_rp_id: Option<String>,
     /// Realm of every account the routes create or sign in.
     pub realm_id: RealmId,
     /// Root keyring, read once and shared with the `AuthKit`; `None` when
@@ -271,6 +275,7 @@ impl ServerConfig {
                 (NETWORK_HASH_KEY_ENV, Purpose::NetworkHash),
             ],
         );
+        let passkey_rp_id = passkey_rp_id(env, &public_origin)?;
         Ok(Self {
             listen,
             admin,
@@ -281,6 +286,7 @@ impl ServerConfig {
             clear_site_data: sdk_auth::env::clear_site_data(env)?,
             base_path: plain_var(env, BASE_PATH_ENV),
             totp_issuer: totp_issuer(env)?,
+            passkey_rp_id,
             realm_id,
             keyring,
             keys,
@@ -386,6 +392,23 @@ fn network(
         return Ok(None);
     };
     Ok(Some(NetworkConfig { key, proxy_hops }))
+}
+
+fn passkey_rp_id(env: &dyn EnvSource, origin: &str) -> Result<Option<String>, AuthError> {
+    let Some(rp_id) = plain_var(env, PASSKEY_RP_ID_ENV) else {
+        return Ok(None);
+    };
+    if !cfg!(feature = "passkey") {
+        return Err(misconfigured(
+            "SDK_AUTH_PASSKEY_RP_ID needs a build with the feature passkey",
+        ));
+    }
+    if !origin.starts_with("https://") {
+        return Err(misconfigured(
+            "SDK_AUTH_PASSKEY_RP_ID needs an https SDK_AUTH_PUBLIC_ORIGIN",
+        ));
+    }
+    Ok(Some(rp_id))
 }
 
 fn delivery_extra_kinds(env: &dyn EnvSource) -> Result<Vec<DeliveryKind>, AuthError> {
@@ -742,6 +765,23 @@ mod tests {
                 (DELIVERY_INSECURE_ENV, "1"),
             ]))
             .is_ok_and(|config| config.delivery.is_some_and(|target| target.loopback))
+        );
+    }
+
+    #[test]
+    fn a_passkey_domain_needs_https_and_the_feature() {
+        let with = |origin: &'static str| {
+            ServerConfig::from_env(&env(&[
+                (PUBLIC_ORIGIN_ENV, origin),
+                (PUBLIC_ORIGIN_INSECURE_ENV, "1"),
+                (PASSKEY_RP_ID_ENV, "localhost"),
+            ]))
+        };
+        assert!(with("http://localhost:3000").is_err());
+        let https = with("https://localhost");
+        assert_eq!(https.is_ok(), cfg!(feature = "passkey"));
+        assert!(
+            https.is_ok_and(|config| config.passkey_rp_id.is_some()) == cfg!(feature = "passkey")
         );
     }
 

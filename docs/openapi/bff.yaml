@@ -860,6 +860,9 @@ paths:
     post:
       operationId: completePasskeyLogin
       summary: Complete a passkey sign-in
+      description: >-
+        One try per ceremony: a refused credential ends it and clears the pending cookie, the same way
+        and in the same minimum time for an address without a passkey.
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true

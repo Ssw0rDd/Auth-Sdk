@@ -287,7 +287,7 @@ pub(super) async fn drop_local_access(
 }
 
 /// Drops the sign-in steps this browser has under way (a pending second
-/// factor, an auth flow) once its credentials changed or every session
+/// factor, a passkey ceremony, an auth flow) once its credentials changed or every session
 /// ended. The change is already stored, so cleanup failures only leave
 /// records to expire; the cookies go regardless.
 pub(super) async fn drop_ceremonies(
@@ -298,7 +298,8 @@ pub(super) async fn drop_ceremonies(
     if let Some(id) = state.cookie(headers, &state.cookies.pending) {
         let removed = async {
             let _lease = state.pending.lease(&id, LEASE).await?;
-            state.pending.delete(&id).await
+            state.pending.delete(&id).await?;
+            state.ceremonies.delete(&id).await
         }
         .await;
         if removed.is_err() {

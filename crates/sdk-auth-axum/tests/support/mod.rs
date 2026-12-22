@@ -19,7 +19,7 @@ use sdk_auth::crypto::VaultKey;
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::{
     AuthConfig, AuthError, AuthKit, BreachCheckMode, BreachMarks, CompromisedPasswordPolicy,
-    LoginOutcome, LoginRequest, PasswordBreachChecker, RegisterRequest,
+    LoginOutcome, LoginRequest, PasswordBreachChecker, RegisterRequest, WebAuthnEngine,
 };
 use sdk_auth_axum::{
     AtomicBlobStore, BffKeys, BrowserConfig, Delivery, DeliveryKind, Lease, MemoryBlobStore,
@@ -165,6 +165,8 @@ pub struct Setup {
     pub delivery: Option<Arc<dyn Delivery>>,
     /// The outbox also takes the kinds a delivery opts into.
     pub optional_kinds: bool,
+    /// Turns passkeys on, with this verifier.
+    pub passkeys: Option<Arc<dyn WebAuthnEngine>>,
     pub store: Option<Arc<dyn AtomicBlobStore>>,
     pub auth: fn(&mut AuthConfig),
     pub browser: fn(BrowserConfig) -> Result<BrowserConfig, AuthError>,
@@ -184,6 +186,7 @@ impl Default for Setup {
             base: "/auth",
             delivery: None,
             optional_kinds: false,
+            passkeys: None,
             store: None,
             auth: |_| {},
             browser: |config| Ok(config.generic_response_floor(Duration::ZERO)),
@@ -227,6 +230,10 @@ pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
         builder.email_otp(sdk_auth::EmailOtpMode::ExistingUsersOnly)
     } else {
         builder
+    };
+    let builder = match setup.passkeys {
+        Some(engine) => builder.passkey_engine(engine),
+        None => builder,
     };
     let kit = Arc::new(builder.build().await?);
     let realm = RealmId::new();
@@ -366,6 +373,13 @@ impl Browser {
             .map(|(name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
             .join("; ")
+    }
+
+    /// Puts back the cookies of an earlier [`Self::cookie_header`].
+    pub fn restore(&mut self, header: &str) {
+        for (name, value) in header.split("; ").filter_map(|pair| pair.split_once('=')) {
+            self.cookies.insert(name.to_owned(), value.to_owned());
+        }
     }
 
     fn absorb(&mut self, headers: &HeaderMap) {

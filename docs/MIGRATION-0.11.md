@@ -120,8 +120,8 @@ ou não, até uma redefinição. Um navegador que já entrou na conta guarda o c
 ## Rotas de conta no servidor Rust
 
 **O que muda.** O `sdk-auth-axum` e o `sdk-auth-server` passam a atender a troca
-de e-mail, a exclusão e a restauração da conta, a exportação dos dados e a
-entrada com código por e-mail.
+de e-mail, a exclusão e a restauração da conta, a exportação dos dados, a
+entrada com código por e-mail e as passkeys.
 
 **Quem é afetado e o que fazer.**
 
@@ -131,6 +131,13 @@ entrada com código por e-mail.
   até você dizer que entrega as mensagens. No servidor, crie os modelos no seu serviço de e-mail e
   defina `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS`. Com `Delivery` próprio,
   implemente `supports`.
+- **Passkeys:** desligadas até você definir `SDK_AUTH_PASSKEY_RP_ID` num servidor
+  compilado com a feature `passkey`, ou ligar o WebAuthn no `AuthKit`. O domínio
+  é definitivo: passkeys criadas para um não servem em outro.
+- **`/passkey/login/complete` recusado (também no BFF TypeScript):** encerra a
+  cerimônia e apaga o cookie `pending`. Uma tela própria que reenviava outra
+  credencial na mesma cerimônia precisa chamar `/passkey/login/start` de novo. O
+  `@sdk-auth/browser` já faz isso.
 - **Contas com a exclusão vencida:** o `sdk-auth-server` agora apaga de vez, a
   cada 15 minutos, as contas cujo prazo de arrependimento terminou, mesmo com a
   rota desligada. Se outro serviço no mesmo banco agenda exclusões e você
