@@ -489,6 +489,9 @@ pub struct DisableAccount {
     pub realm_id: RealmId,
     /// Account to disable.
     pub user_id: UserId,
+    /// Session of the owner who asked, refused once it ended. `None` when an
+    /// administrator blocks the account.
+    pub session_id: Option<SessionId>,
     /// Trusted time of the change.
     pub at: DateTime<Utc>,
     /// Schedules the final deletion. `None` is a reversible block.

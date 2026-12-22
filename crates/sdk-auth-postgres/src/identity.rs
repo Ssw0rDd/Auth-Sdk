@@ -174,6 +174,7 @@ impl IdentityStore for PostgresAuthStore {
         let DisableAccount {
             realm_id,
             user_id,
+            session_id,
             at,
             delete_after,
             restore,
@@ -182,6 +183,11 @@ impl IdentityStore for PostgresAuthStore {
         let mut tx = self.pool.begin().await.map_err(mapping::storage)?;
         if !lock_account(&mut tx, realm_id, user_id).await? {
             return Ok(false);
+        }
+        if let Some(session_id) = session_id
+            && !session_is_live(&mut tx, realm_id, user_id, session_id, at).await?
+        {
+            return Err(AuthError::invalid_credentials());
         }
         sqlx::query(
             "UPDATE users SET disabled_at=COALESCE(disabled_at,$1),deletion_scheduled_at=$2,updated_at=$1 WHERE realm_id=$3 AND id=$4",
@@ -936,8 +942,8 @@ impl ChallengeStore for PostgresAuthStore {
 }
 
 /// Whether the session that asked still stands. Read it with the user locked:
-/// whoever ends the sessions of an account locks the user first.
-async fn session_is_live(
+/// whoever ends the access of an account locks the user first.
+pub(crate) async fn session_is_live(
     tx: &mut PgConnection,
     realm_id: RealmId,
     user_id: UserId,

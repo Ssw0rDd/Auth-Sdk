@@ -626,6 +626,7 @@ impl IdentityStore for MemoryAuthStore {
         let DisableAccount {
             realm_id,
             user_id,
+            session_id,
             at,
             delete_after,
             restore,
@@ -634,6 +635,9 @@ impl IdentityStore for MemoryAuthStore {
         let mut state = self.state.lock().await;
         if !state.user_emails.contains_key(&(realm_id, user_id)) {
             return Ok(false);
+        }
+        if session_id.is_some_and(|id| !session_is_live(&state, realm_id, user_id, id, at)) {
+            return Err(AuthError::invalid_credentials());
         }
         let status = state.account_states.entry((realm_id, user_id)).or_default();
         status.disabled_at.get_or_insert(at);
