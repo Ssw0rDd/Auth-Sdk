@@ -16,11 +16,13 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone as _, Utc};
-use redis::{Script, aio::ConnectionManagerConfig};
+use redis::{
+    ConnectionAddr, ConnectionInfo, IntoConnectionInfo as _, Script, aio::ConnectionManagerConfig,
+};
 use sdk_auth_core::{AttemptDecision, AttemptKey, LoginAttemptPolicy, RateLimitStore};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{RealmId, SecretBytes, SecretString};
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 const RECORD_SCRIPT: &str = r#"
@@ -190,7 +192,11 @@ impl RedisRateLimitConfig {
         let insecure_loopback = parsed.scheme() == "redis"
             && self.allow_insecure_localhost
             && is_loopback(parsed.host_str());
+        // The redis crate reads a fragment as TLS options: `rediss://...#insecure`
+        // turns off certificate and hostname checks. No fragment is accepted,
+        // and `connection_info` sets the transport itself anyway.
         if (!secure && !insecure_loopback)
+            || parsed.fragment().is_some()
             || self.privacy_key.len() != 32
             || self.namespace.is_empty()
             || self.namespace.len() > 64
@@ -207,7 +213,35 @@ impl RedisRateLimitConfig {
                 false,
             ));
         }
+        // On a TCP URL the redis crate reads only `protocol` from the query:
+        // `?db=3`, the redis-py habit, would open database 0 without a word,
+        // and installations sharing the namespace would share counters. Any
+        // other key is refused, without naming it.
+        if !query_is_supported(&parsed) {
+            return Err(AuthError::new(
+                ErrorCode::Misconfigured,
+                UNSUPPORTED_QUERY,
+                false,
+            ));
+        }
         Ok(())
+    }
+
+    /// What the client opens. The redis crate parses the database, the
+    /// credentials and the protocol; the address and its TLS checks come from
+    /// the validated URL, so no URL option the crate reads, in this release or
+    /// a later one, can change the transport.
+    fn connection_info(&self) -> Result<ConnectionInfo, AuthError> {
+        self.validate()?;
+        let parsed =
+            Url::parse(self.redis_url.expose_secret()).map_err(|_| AuthError::invalid_input())?;
+        let addr = transport(&parsed).ok_or_else(AuthError::invalid_input)?;
+        let info = self
+            .redis_url
+            .expose_secret()
+            .into_connection_info()
+            .map_err(|_| AuthError::invalid_input())?;
+        Ok(info.set_addr(addr))
     }
 }
 
@@ -242,8 +276,7 @@ pub struct RedisRateLimitStore {
 impl RedisRateLimitStore {
     /// Connects to Redis and verifies liveness before returning the adapter.
     pub async fn connect(config: RedisRateLimitConfig) -> Result<Self, AuthError> {
-        config.validate()?;
-        let client = redis::Client::open(config.redis_url.expose_secret())
+        let client = redis::Client::open(config.connection_info()?)
             .map_err(|_| AuthError::invalid_input())?;
         let manager_config = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(config.connect_timeout))
@@ -526,12 +559,46 @@ fn positive_milliseconds(duration: chrono::Duration) -> Result<i64, AuthError> {
     }
 }
 
+/// `host` as `Url::host_str` gives it: IPv6 comes in brackets.
 fn is_loopback(host: Option<&str>) -> bool {
-    host.is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1"))
+    host.is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+}
+
+const UNSUPPORTED_QUERY: &str = "Redis URL: the only query parameter supported is `protocol` (2, 3, resp2 or resp3); put the database number in the path";
+
+/// Whether every query parameter is one the redis crate reads from a TCP URL:
+/// `protocol`, with a value it accepts.
+fn query_is_supported(url: &Url) -> bool {
+    url.query_pairs()
+        .all(|(key, value)| key == "protocol" && matches!(&*value, "2" | "3" | "resp2" | "resp3"))
+}
+
+/// TLS with certificate and hostname checks for `rediss`, plain TCP for
+/// `redis` (which `validate` admits only on loopback), to the URL host and
+/// port.
+fn transport(url: &Url) -> Option<ConnectionAddr> {
+    let host = match url.host()? {
+        Host::Domain(name) => name.to_owned(),
+        Host::Ipv4(address) => address.to_string(),
+        Host::Ipv6(address) => address.to_string(),
+    };
+    let port = url.port().unwrap_or(6379);
+    Some(if url.scheme() == "rediss" {
+        ConnectionAddr::TcpTls {
+            host,
+            port,
+            insecure: false,
+            tls_params: None,
+        }
+    } else {
+        ConnectionAddr::Tcp(host, port)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use redis::ProtocolVersion;
+
     use super::*;
 
     #[test]
@@ -553,12 +620,150 @@ mod tests {
         );
         assert!(remote.validate().is_err());
 
-        let mut local = RedisRateLimitConfig::new(
-            SecretString::new("redis://127.0.0.1/0"),
+        for url in [
+            "redis://127.0.0.1/0",
+            "redis://localhost:6379/0",
+            "redis://[::1]:6379/0",
+        ] {
+            let mut local =
+                RedisRateLimitConfig::new(SecretString::new(url), SecretBytes::new(vec![1_u8; 32]));
+            assert!(local.validate().is_err(), "{url} needs the flag");
+            local.allow_insecure_localhost = true;
+            assert!(local.validate().is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn url_fragments_are_refused() {
+        // `#insecure` would make the redis crate skip certificate checks.
+        for url in [
+            "rediss://cache.example.test/0#insecure",
+            "rediss://cache.example.test/0#INSECURE",
+            "rediss://cache.example.test/0#anything",
+            "rediss://cache.example.test/0#",
+            "redis://127.0.0.1/0#insecure",
+            // Only `rediss`, and `redis` on loopback, are accepted.
+            "valkeys://cache.example.test/0",
+            "valkey://127.0.0.1/0",
+            "unix:///var/run/redis.sock",
+            "redis+unix:///var/run/redis.sock",
+            "valkey+unix:///var/run/redis.sock",
+        ] {
+            let mut config =
+                RedisRateLimitConfig::new(SecretString::new(url), SecretBytes::new(vec![1_u8; 32]));
+            config.allow_insecure_localhost = true;
+            assert_eq!(
+                config.validate().err().map(|error| error.code()),
+                Some(ErrorCode::Misconfigured),
+                "{url}"
+            );
+        }
+        let secure = RedisRateLimitConfig::new(
+            SecretString::new("rediss://cache.example.test/0"),
             SecretBytes::new(vec![1_u8; 32]),
         );
+        assert!(secure.validate().is_ok());
+    }
+
+    #[test]
+    fn only_the_protocol_query_parameter_is_accepted() -> Result<(), AuthError> {
+        let config = |url: &str| {
+            RedisRateLimitConfig::new(SecretString::new(url), SecretBytes::new(vec![1_u8; 32]))
+        };
+        for query in [
+            "",
+            "?",
+            "?protocol=2",
+            "?protocol=3",
+            "?protocol=resp2",
+            "?protocol=resp3",
+        ] {
+            config(&format!("rediss://cache.example.test/0{query}")).validate()?;
+        }
+        // The redis crate still reads it.
+        assert_eq!(
+            config("rediss://cache.example.test/0?protocol=resp3")
+                .connection_info()?
+                .redis_settings()
+                .protocol(),
+            ProtocolVersion::RESP3
+        );
+        for (query, unnamed) in [
+            // The redis crate would open database 0.
+            ("db=3", "db"),
+            // Ignored by the redis crate, on the safe side.
+            ("ssl_cert_reqs=none", "ssl_cert_reqs"),
+            ("protocol=3&db=3", "db"),
+            ("PROTOCOL=3", "PROTOCOL"),
+            ("protocol=RESP3", "RESP3"),
+            ("protocol=4", "protocol=4"),
+            ("S3CR3T-CANARY=1", "S3CR3T-CANARY"),
+            ("protocol=S3CR3T-CANARY", "S3CR3T-CANARY"),
+        ] {
+            let config = config(&format!("rediss://cache.example.test/0?{query}"));
+            let error = config.validate().err();
+            assert_eq!(
+                error.as_ref().map(AuthError::code),
+                Some(ErrorCode::Misconfigured),
+                "{query}"
+            );
+            let shown = error
+                .map(|error| format!("{} {error:?} {config:?}", error.message()))
+                .unwrap_or_default();
+            assert!(!shown.contains(unnamed), "{query}: {shown}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_transport_comes_from_the_validated_url() -> Result<(), AuthError> {
+        let key = || SecretBytes::new(vec![1_u8; 32]);
+        let remote = RedisRateLimitConfig::new(
+            SecretString::new("rediss://app:secret@cache.example.test:6380/2"),
+            key(),
+        )
+        .connection_info()?;
+        assert_eq!(
+            remote.addr(),
+            &ConnectionAddr::TcpTls {
+                host: "cache.example.test".to_owned(),
+                port: 6380,
+                insecure: false,
+                tls_params: None,
+            }
+        );
+        // The redis crate still reads the database and the credentials.
+        assert_eq!(remote.redis_settings().db(), 2);
+        assert_eq!(remote.redis_settings().username(), Some("app"));
+        assert_eq!(remote.redis_settings().password(), Some("secret"));
+
+        let mut local = RedisRateLimitConfig::new(SecretString::new("redis://[::1]/0"), key());
         local.allow_insecure_localhost = true;
-        assert!(local.validate().is_ok());
+        assert_eq!(
+            local.connection_info()?.addr(),
+            &ConnectionAddr::Tcp("::1".to_owned(), 6379)
+        );
+
+        // Why: on its own the redis crate turns `#insecure` into skipped checks.
+        let url = "rediss://cache.example.test/0#insecure";
+        let parsed = Url::parse(url).map_err(|_| AuthError::invalid_input())?;
+        let parsed_by_redis = url
+            .into_connection_info()
+            .map_err(|_| AuthError::invalid_input())?;
+        assert!(matches!(
+            parsed_by_redis.addr(),
+            ConnectionAddr::TcpTls { insecure: true, .. }
+        ));
+        let fixed =
+            parsed_by_redis.set_addr(transport(&parsed).ok_or_else(AuthError::invalid_input)?);
+        assert!(matches!(
+            fixed.addr(),
+            ConnectionAddr::TcpTls {
+                insecure: false,
+                ..
+            }
+        ));
+        Ok(())
     }
 
     #[test]

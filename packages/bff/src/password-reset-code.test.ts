@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { MemoryPendingFlowStore } from './index'
-import { createPasswordResetCode } from './password-reset-code'
+import { MemoryPendingFlowStore } from './index.js'
+import { createPasswordResetCode } from './password-reset-code.js'
 
 const selector = 'a'.repeat(43)
 const indexKey = new Uint8Array(32).fill(5)

@@ -86,13 +86,47 @@ fn own_email_otp(options: Option<NodeEmailOtpOptions>) -> Option<OwnedNodeEmailO
     })
 }
 
+/// The session floor: an RFC 3339 instant with an offset, at most five
+/// minutes ahead. A later floor would refuse every session until then.
 fn parse_session_floor(value: Option<String>) -> Result<Option<DateTime<Utc>>> {
     let Some(value) = value else {
         return Ok(None);
     };
-    DateTime::parse_from_rfc3339(value.trim())
-        .map(|instant| Some(instant.with_timezone(&Utc)))
-        .map_err(|_| invalid_input())
+    let floor = DateTime::parse_from_rfc3339(value.trim())
+        .map(|instant| instant.with_timezone(&Utc))
+        .map_err(|_| misconfigured("sessionIssuedAfter must be an RFC 3339 time with an offset"))?;
+    if floor > Utc::now() + Duration::minutes(5) {
+        return Err(misconfigured(
+            "sessionIssuedAfter is more than 5 minutes in the future",
+        ));
+    }
+    Ok(Some(floor))
+}
+
+/// The bounded queue Argon2 runs on. napi runs async methods on a
+/// multi-thread Tokio runtime: hashing must not hold a worker other requests
+/// are queued on, the pool caps hash memory under a burst of logins, and a
+/// login that waits too long for a slot fails with retryable `POOL_EXHAUSTED`.
+fn hash_executor(
+    max_concurrent_hashes: Option<u32>,
+    hash_queue_timeout_ms: Option<u32>,
+) -> Result<sdk_auth_crypto::TokioBlockingExecutor> {
+    let mut executor = match max_concurrent_hashes {
+        None => sdk_auth_crypto::TokioBlockingExecutor::recommended(),
+        Some(limit) => usize::try_from(limit)
+            .ok()
+            .filter(|limit| sdk_auth_crypto::CONCURRENT_HASHES.contains(limit))
+            .and_then(std::num::NonZeroUsize::new)
+            .map(sdk_auth_crypto::TokioBlockingExecutor::new)
+            .ok_or_else(|| misconfigured("maxConcurrentHashes must be 1 to 256"))?,
+    };
+    if let Some(millis) = hash_queue_timeout_ms.map(u64::from) {
+        if !sdk_auth_crypto::HASH_QUEUE_TIMEOUT_MS.contains(&millis) {
+            return Err(misconfigured("hashQueueTimeoutMs must be 100 to 30000"));
+        }
+        executor = executor.with_queue_timeout(std::time::Duration::from_millis(millis));
+    }
+    Ok(executor)
 }
 
 /// Constructor options for the server-side authentication service.
@@ -110,6 +144,11 @@ pub struct NodeAuthOptions {
     pub email_otp: Option<NodeEmailOtpOptions>,
     /// RFC 3339 instant kept outside the database. Sessions created earlier are rejected.
     pub session_issued_after: Option<String>,
+    /// Password hashes computed at once, 1 to 256. Default: one per CPU, at least two.
+    pub max_concurrent_hashes: Option<u32>,
+    /// Milliseconds a login waits for a hashing slot, 100 to 30000 (default 2000).
+    /// Past it the call fails with the retryable `POOL_EXHAUSTED`.
+    pub hash_queue_timeout_ms: Option<u32>,
 }
 
 /// Asynchronous PostgreSQL composition options for a server-side Node host.
@@ -131,6 +170,11 @@ pub struct NodePostgresAuthOptions {
     pub email_otp: Option<NodeEmailOtpOptions>,
     /// RFC 3339 instant kept outside the database. Sessions created earlier are rejected.
     pub session_issued_after: Option<String>,
+    /// Password hashes computed at once, 1 to 256. Default: one per CPU, at least two.
+    pub max_concurrent_hashes: Option<u32>,
+    /// Milliseconds a login waits for a hashing slot, 100 to 30000 (default 2000).
+    /// Past it the call fails with the retryable `POOL_EXHAUSTED`.
+    pub hash_queue_timeout_ms: Option<u32>,
 }
 
 /// Rows removed by one `purgeExpired` call.
@@ -978,7 +1022,7 @@ pub async fn migrate_postgres(
     })
 }
 
-/// Node.js facade backed by SQLite.
+/// Node.js facade backed by SQLite or PostgreSQL.
 #[napi]
 pub struct NodeAuthService {
     inner: Arc<SdkAuth>,
@@ -1016,6 +1060,10 @@ impl NodeAuthService {
                 rate_limit_store: None,
                 email_otp: own_email_otp(options.email_otp),
                 session_issued_after: parse_session_floor(options.session_issued_after)?,
+                hashing: hash_executor(
+                    options.max_concurrent_hashes,
+                    options.hash_queue_timeout_ms,
+                )?,
             },
         )
     }
@@ -1031,6 +1079,7 @@ impl NodeAuthService {
         let vault_keys = own_vault_keys(options.vault_keys);
         let email_otp = own_email_otp(options.email_otp);
         let session_issued_after = parse_session_floor(options.session_issued_after)?;
+        let hashing = hash_executor(options.max_concurrent_hashes, options.hash_queue_timeout_ms)?;
         let mut postgres_config = PostgresConfig::new(SecretString::new(options.database_url));
         postgres_config.allow_insecure_localhost =
             options.allow_insecure_localhost.unwrap_or(false);
@@ -1070,6 +1119,7 @@ impl NodeAuthService {
                     rate_limit_store,
                     email_otp,
                     session_issued_after,
+                    hashing,
                 },
             )
         })
@@ -2994,6 +3044,7 @@ struct NodeServiceInputs {
     rate_limit_store: Option<Arc<dyn RateLimitStore>>,
     email_otp: Option<OwnedNodeEmailOtpOptions>,
     session_issued_after: Option<DateTime<Utc>>,
+    hashing: sdk_auth_crypto::TokioBlockingExecutor,
 }
 
 fn build_node_service<T>(
@@ -3011,6 +3062,7 @@ where
         rate_limit_store,
         email_otp,
         session_issued_after,
+        hashing,
     } = inputs;
     let password_engine = Argon2PasswordEngine::recommended().map_err(node_error)?;
     let mut keys = Vec::with_capacity(vault_keys.len());
@@ -3036,12 +3088,7 @@ where
         .store(Arc::clone(&store))
         .email_otp_store(store.clone())
         .password_engine(Arc::new(password_engine))
-        // napi runs async methods on a multi-thread Tokio runtime: hashing must
-        // not hold a worker other requests are queued on, and the bounded pool
-        // caps hash memory under a burst of logins.
-        .blocking_executor(Arc::new(
-            sdk_auth_crypto::TokioBlockingExecutor::recommended(),
-        ))
+        .blocking_executor(Arc::new(hashing))
         .token_generator(Arc::new(OsTokenGenerator))
         .secret_vault(Arc::new(vault))
         .auth_config(auth_config);
@@ -3331,6 +3378,11 @@ fn api_key_grant_result(value: sdk_auth_core::ApiKeyGrant) -> NodeApiKeyGrant {
 
 fn invalid_input() -> Error {
     Error::new(Status::InvalidArg, "INVALID_INPUT:invalid input")
+}
+
+/// A constructor option outside its range. Names the option, never its value.
+fn misconfigured(message: &str) -> Error {
+    Error::new(Status::InvalidArg, format!("MISCONFIGURED:{message}"))
 }
 
 fn authentication_result(result: sdk_auth_core::Authentication) -> NodeAuthentication {
@@ -3792,6 +3844,58 @@ mod auth_flow_binding_tests {
         assert_eq!(projection.status, NodeAuthFlowStatus::Completed);
         assert!(projection.current_step.is_none());
         assert!(projection.remaining_steps.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod config_option_tests {
+    use super::*;
+
+    fn misconfigured_message<T>(result: Result<T>) -> Option<String> {
+        result
+            .err()
+            .map(|error| error.reason.clone())
+            .filter(|reason| reason.starts_with("MISCONFIGURED:"))
+    }
+
+    #[test]
+    fn hashing_options_are_bounded_and_never_echo_the_value() {
+        assert!(hash_executor(None, None).is_ok());
+        assert!(hash_executor(Some(1), Some(100)).is_ok());
+        assert!(hash_executor(Some(256), Some(30_000)).is_ok());
+        for (limit, wait, field) in [
+            (Some(0), None, "maxConcurrentHashes"),
+            (Some(257), None, "maxConcurrentHashes"),
+            (None, Some(99), "hashQueueTimeoutMs"),
+            (None, Some(30_001), "hashQueueTimeoutMs"),
+        ] {
+            let message = misconfigured_message(hash_executor(limit, wait)).unwrap_or_default();
+            assert!(message.contains(field), "{message}");
+            assert!(
+                !message.contains("257") && !message.contains("30001"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_floor_is_rfc3339_and_not_far_ahead() -> Result<()> {
+        assert_eq!(parse_session_floor(None)?, None);
+        let past = Utc::now() - Duration::days(1);
+        assert_eq!(parse_session_floor(Some(past.to_rfc3339()))?, Some(past));
+        let soon = Utc::now() + Duration::minutes(4);
+        assert_eq!(parse_session_floor(Some(soon.to_rfc3339()))?, Some(soon));
+        for value in [
+            (Utc::now() + Duration::minutes(6)).to_rfc3339(),
+            "not-a-date".to_owned(),
+            "2026-12-08T10:00:00".to_owned(),
+        ] {
+            let message =
+                misconfigured_message(parse_session_floor(Some(value.clone()))).unwrap_or_default();
+            assert!(message.contains("sessionIssuedAfter"), "{message}");
+            assert!(!message.contains(&value), "{message}");
+        }
         Ok(())
     }
 }

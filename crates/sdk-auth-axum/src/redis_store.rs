@@ -12,12 +12,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rand_core::{OsRng, RngCore};
-use redis::Script;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo as _, Script};
 use sdk_auth::types::SecretString;
 use sdk_auth::{AuthError, ErrorCode};
 use tokio::time::Instant;
-use url::Url;
+use url::{Host, Url};
 
 use crate::store::{AtomicBlobStore, Lease};
 
@@ -71,15 +71,77 @@ impl RedisBlobStoreConfig {
                 .namespace
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        // The redis crate reads a fragment as TLS options: `rediss://...#insecure`
+        // turns off certificate and hostname checks. No fragment is accepted,
+        // and `connection_info` sets the transport itself anyway.
         if (!secure && !insecure_loopback)
+            || parsed.fragment().is_some()
             || !namespace_ok
             || self.connect_timeout.is_zero()
             || self.response_timeout.is_zero()
         {
             return Err(misconfigured());
         }
+        // On a TCP URL the redis crate reads only `protocol` from the query:
+        // `?db=3`, the redis-py habit, would open database 0 without a word,
+        // and installations sharing the namespace would share blobs and
+        // leases. Any other key is refused, without naming it.
+        if !query_is_supported(&parsed) {
+            return Err(AuthError::new(
+                ErrorCode::Misconfigured,
+                UNSUPPORTED_QUERY,
+                false,
+            ));
+        }
         Ok(())
     }
+
+    /// What the client opens. The redis crate parses the database, the
+    /// credentials and the protocol; the address and its TLS checks come from
+    /// the validated URL, so no URL option the crate reads, in this release or
+    /// a later one, can change the transport.
+    fn connection_info(&self) -> Result<ConnectionInfo, AuthError> {
+        self.validate()?;
+        let parsed = Url::parse(self.redis_url.expose_secret()).map_err(|_| misconfigured())?;
+        let addr = transport(&parsed).ok_or_else(misconfigured)?;
+        let info = self
+            .redis_url
+            .expose_secret()
+            .into_connection_info()
+            .map_err(|_| misconfigured())?;
+        Ok(info.set_addr(addr))
+    }
+}
+
+/// TLS with certificate and hostname checks for `rediss`, plain TCP for
+/// `redis` (which `validate` admits only on loopback), to the URL host and
+/// port.
+const UNSUPPORTED_QUERY: &str = "Redis URL: the only query parameter supported is `protocol` (2, 3, resp2 or resp3); put the database number in the path";
+
+/// Whether every query parameter is one the redis crate reads from a TCP URL:
+/// `protocol`, with a value it accepts.
+fn query_is_supported(url: &Url) -> bool {
+    url.query_pairs()
+        .all(|(key, value)| key == "protocol" && matches!(&*value, "2" | "3" | "resp2" | "resp3"))
+}
+
+fn transport(url: &Url) -> Option<ConnectionAddr> {
+    let host = match url.host()? {
+        Host::Domain(name) => name.to_owned(),
+        Host::Ipv4(address) => address.to_string(),
+        Host::Ipv6(address) => address.to_string(),
+    };
+    let port = url.port().unwrap_or(6379);
+    Some(if url.scheme() == "rediss" {
+        ConnectionAddr::TcpTls {
+            host,
+            port,
+            insecure: false,
+            tls_params: None,
+        }
+    } else {
+        ConnectionAddr::Tcp(host, port)
+    })
 }
 
 impl fmt::Debug for RedisBlobStoreConfig {
@@ -128,9 +190,7 @@ impl fmt::Debug for RedisBlobStore {
 impl RedisBlobStore {
     /// Connects and checks liveness before returning the store.
     pub async fn connect(config: RedisBlobStoreConfig) -> Result<Self, AuthError> {
-        config.validate()?;
-        let client =
-            redis::Client::open(config.redis_url.expose_secret()).map_err(|_| misconfigured())?;
+        let client = redis::Client::open(config.connection_info()?).map_err(|_| misconfigured())?;
         let manager_config = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(config.connect_timeout))
             .set_response_timeout(Some(config.response_timeout));
@@ -305,5 +365,117 @@ impl AtomicBlobStore for RedisBlobStore {
                 });
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use redis::ProtocolVersion;
+
+    use super::*;
+
+    #[test]
+    fn url_fragments_are_refused() {
+        // `#insecure` would make the redis crate skip certificate checks.
+        for url in [
+            "rediss://cache.example.test/0#insecure",
+            "rediss://cache.example.test/0#INSECURE",
+            "rediss://cache.example.test/0#anything",
+            "rediss://cache.example.test/0#",
+            "redis://127.0.0.1/0#insecure",
+            // Only `rediss`, and `redis` on loopback, are accepted.
+            "valkeys://cache.example.test/0",
+            "valkey://127.0.0.1/0",
+            "unix:///var/run/redis.sock",
+            "redis+unix:///var/run/redis.sock",
+            "valkey+unix:///var/run/redis.sock",
+        ] {
+            let mut config = RedisBlobStoreConfig::new(SecretString::new(url));
+            config.allow_insecure_localhost = true;
+            assert_eq!(
+                config.validate().err().map(|error| error.code()),
+                Some(ErrorCode::Misconfigured),
+                "{url}"
+            );
+        }
+        let secure = RedisBlobStoreConfig::new(SecretString::new("rediss://cache.example.test/0"));
+        assert!(secure.validate().is_ok());
+    }
+
+    #[test]
+    fn only_the_protocol_query_parameter_is_accepted() -> Result<(), AuthError> {
+        let config = |url: &str| RedisBlobStoreConfig::new(SecretString::new(url));
+        for query in [
+            "",
+            "?",
+            "?protocol=2",
+            "?protocol=3",
+            "?protocol=resp2",
+            "?protocol=resp3",
+        ] {
+            config(&format!("rediss://cache.example.test/0{query}")).validate()?;
+        }
+        // The redis crate still reads it.
+        assert_eq!(
+            config("rediss://cache.example.test/0?protocol=resp3")
+                .connection_info()?
+                .redis_settings()
+                .protocol(),
+            ProtocolVersion::RESP3
+        );
+        for (query, unnamed) in [
+            // The redis crate would open database 0.
+            ("db=3", "db"),
+            // Ignored by the redis crate, on the safe side.
+            ("ssl_cert_reqs=none", "ssl_cert_reqs"),
+            ("protocol=3&db=3", "db"),
+            ("PROTOCOL=3", "PROTOCOL"),
+            ("protocol=RESP3", "RESP3"),
+            ("protocol=4", "protocol=4"),
+            ("S3CR3T-CANARY=1", "S3CR3T-CANARY"),
+            ("protocol=S3CR3T-CANARY", "S3CR3T-CANARY"),
+        ] {
+            let config = config(&format!("rediss://cache.example.test/0?{query}"));
+            let error = config.validate().err();
+            assert_eq!(
+                error.as_ref().map(AuthError::code),
+                Some(ErrorCode::Misconfigured),
+                "{query}"
+            );
+            let shown = error
+                .map(|error| format!("{} {error:?} {config:?}", error.message()))
+                .unwrap_or_default();
+            assert!(!shown.contains(unnamed), "{query}: {shown}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_transport_comes_from_the_validated_url() -> Result<(), AuthError> {
+        let remote = RedisBlobStoreConfig::new(SecretString::new(
+            "rediss://app:secret@cache.example.test:6380/2",
+        ))
+        .connection_info()?;
+        assert_eq!(
+            remote.addr(),
+            &ConnectionAddr::TcpTls {
+                host: "cache.example.test".to_owned(),
+                port: 6380,
+                insecure: false,
+                tls_params: None,
+            }
+        );
+        // The redis crate still reads the database and the credentials.
+        assert_eq!(remote.redis_settings().db(), 2);
+        assert_eq!(remote.redis_settings().username(), Some("app"));
+        assert_eq!(remote.redis_settings().password(), Some("secret"));
+
+        let mut local = RedisBlobStoreConfig::new(SecretString::new("redis://[::1]/0"));
+        local.allow_insecure_localhost = true;
+        assert_eq!(
+            local.connection_info()?.addr(),
+            &ConnectionAddr::Tcp("::1".to_owned(), 6379)
+        );
+        Ok(())
     }
 }

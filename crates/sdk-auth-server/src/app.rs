@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::StatusCode;
+use axum::http::header::STRICT_TRANSPORT_SECURITY;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get};
@@ -92,16 +93,33 @@ async fn guard(request: Request, next: Next) -> Response {
     response
 }
 
-/// The public router: health endpoints next to the browser routes.
-pub fn public_router(browser: Router, readiness: Arc<Readiness>) -> Router {
+/// The public router: health endpoints next to the browser routes. `hsts`
+/// goes on every response, the timeout and the not-found answers included.
+pub fn public_router(
+    browser: Router,
+    readiness: Arc<Readiness>,
+    hsts: Option<HeaderValue>,
+) -> Router {
     let health = Router::new()
         .route("/healthz", get_only(get(healthz)))
         .route("/readyz", get_only(get(readyz)))
         .with_state(readiness);
-    health
+    let router = health
         .merge(browser)
         .fallback(|| async { not_found() })
-        .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn(guard));
+    match hsts {
+        Some(value) => router.layer(middleware::map_response(move |mut response: Response| {
+            let value = value.clone();
+            async move {
+                response
+                    .headers_mut()
+                    .insert(STRICT_TRANSPORT_SECURITY, value);
+                response
+            }
+        })),
+        None => router,
+    }
 }
 
 /// The administration router: nothing yet.
@@ -138,6 +156,7 @@ pub fn browser_config(config: &ServerConfig) -> Result<BrowserConfig, AuthError>
     if let Some(issuer) = &config.totp_issuer {
         browser = browser.totp_issuer(issuer)?;
     }
+    browser = browser.hsts(config.hsts_max_age_seconds, config.hsts_include_subdomains)?;
     let network = match &config.network {
         Some(network) => Some(Arc::new(NetworkFingerprint::new(
             sdk_auth::types::SecretBytes::new(network.key.expose_secret().to_vec()),
@@ -271,13 +290,10 @@ pub async fn start(
     })];
     probes.extend(store_probe);
 
-    let browser = browser::router(
-        Arc::clone(&kit),
-        browser_config(&config)?,
-        store,
-        config.keys,
-    );
-    let public = public_router(browser, Arc::new(Readiness::new(probes)));
+    let browser_config = browser_config(&config)?;
+    let hsts = browser_config.strict_transport_security().cloned();
+    let browser = browser::router(Arc::clone(&kit), browser_config, store, config.keys);
+    let public = public_router(browser, Arc::new(Readiness::new(probes)), hsts);
     let public_listener = TcpListener::bind(config.listen)
         .await
         .map_err(bind_failed)?;

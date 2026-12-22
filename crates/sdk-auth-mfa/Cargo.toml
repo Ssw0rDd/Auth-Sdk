@@ -13,8 +13,8 @@ publish.workspace = true
 [dependencies]
 hmac.workspace = true
 rand_core.workspace = true
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.8.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.8.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
 sha1.workspace = true
 subtle.workspace = true
 url.workspace = true

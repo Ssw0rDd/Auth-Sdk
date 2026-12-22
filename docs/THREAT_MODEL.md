@@ -1,5 +1,296 @@
 # Modelo de ameaças
 
+## Atualização 2026-12-08 — plano v4, Fase 1 (0.9: endurecimento)
+
+Cada controle cita o teste que o prova. A lista completa, por camada, está em
+`QUALITY_GATES.md` ("Fase 1 do plano v4").
+
+- **Pico de logins e fila de hash.** Hash, verificação e verificação falsa
+  (conta inexistente) do Argon2 passam pela mesma fila limitada:
+  - `SDK_AUTH_MAX_CONCURRENT_HASHES`, de 1 a 256 vagas;
+  - espera de até `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`, de 100 a 30000 ms
+    (padrão 2000).
+
+  Com a fila cheia, a chamada falha na hora com `POOL_EXHAUSTED`, que é
+  retentável:
+  - o axum e o servidor Rust respondem `503` com `Retry-After: 1`;
+  - o BFF TS traduz para `ServiceBusyError` e responde igual;
+  - nunca vira `401`, então ninguém lê "senha errada";
+  - a recusa por fila cheia não conta como tentativa falha, então o usuário
+    não se bloqueia sob carga.
+
+  Conta inexistente espera na mesma fila, então a fila cheia não revela se a
+  conta existe. Prova: `sdk-auth/tests/kit.rs`
+  (`unknown_accounts_wait_in_the_same_bounded_queue`,
+  `busy_hashing_never_counts_as_a_failed_attempt`) e
+  `sdk-auth-axum/tests/browser_routes.rs`
+  (`a_full_hashing_queue_answers_503_with_retry_after`).
+- **Chave de assinatura OIDC rotacionada ou provedor fora do ar.** O cache do
+  JWKS:
+  - vive pelo `max-age`, entre 5 min e 24 h (padrão 1 h);
+  - busca de novo para um `kid` desconhecido, no máximo a cada 5 min;
+  - numa queda do provedor, mantém as últimas chaves boas por no máximo um dia
+    depois de vencerem; passado isso, recusa ID tokens até uma busca dar
+    certo;
+  - recusa conjunto de chaves vazio;
+  - busca sem seguir redirect, com timeouts de 5 e 10 s e teto de 256 KiB.
+
+  Prova: `sdk-auth-oauth/src/oidc.rs`
+  (`a_provider_outage_keeps_the_last_good_keys`,
+  `last_good_keys_serve_at_most_a_day_after_expiring`,
+  `unknown_kids_refetch_at_most_every_five_minutes`).
+- **Logout com access token vencido.** Revoga a sessão no core, com o
+  refresh token junto (detalhe na seção `sdk-auth-axum` de 2026-12-07). Prova:
+  `exercise_logout_with_expired_access` no contrato de sessão, rodado na
+  memória, no SQLite e no PostgreSQL.
+- **Piso de sessão (`SDK_AUTH_SESSION_ISSUED_AFTER`,
+  `AuthConfig::session_issued_after`).** Feito para depois de um restore ou de
+  uma chave vazada. Aceita RFC 3339 com fuso, no máximo
+  5 min no futuro; um valor inválido impede a partida com `MISCONFIGURED`,
+  sem ecoar o valor. O piso vale assim:
+  - o refresh de uma sessão criada antes do piso falha e revoga a sessão;
+  - o `validate_access` recusa o access token com `SESSION_REVOKED`;
+  - desde a 0.9, também vale para dispositivos confiáveis: um login com uma
+    concessão criada antes do piso pede o segundo fator de novo, e as
+    concessões do usuário anteriores ao piso são revogadas, não só recusadas.
+
+  Prova: `sdk-auth/tests/kit.rs`
+  (`session_floor_refuses_sessions_created_before_it`) e
+  `sdk-auth-testing/tests/auth_contract.rs`
+  (`*_rejects_sessions_issued_before_the_restore_floor`,
+  `*_trusted_devices_issued_before_the_floor_need_mfa`).
+
+  **Limite: recusa, não revoga.** A validação recusa sem gravar
+  `revoked_at`. Remover o piso faz voltar a valer as sessões anteriores a
+  ele que nunca passaram por refresh. Por isso, o piso fica configurado
+  enquanto houver sessão antiga dentro da validade.
+- **Cabeçalhos iguais nos três alvos.** BFF TS, `sdk-auth-axum` e
+  `sdk-auth-server` mandam os mesmos bytes:
+  - `Cross-Origin-Opener-Policy: same-origin`;
+  - `Permissions-Policy: camera=(), geolocation=(), microphone=(), payment=(), usb=()`;
+  - HSTS `max-age=31536000` por padrão, ajustável até dois anos;
+    `includeSubDomains` só por opção; nunca `preload`.
+
+  O HSTS fica desligado para `localhost`, `*.localhost`, a forma com ponto
+  final e IPs de loopback. Prova: a suíte `security/conformance` exige os
+  bytes exatos nos dois alvos; `sdk-auth-axum/src/browser/mod.rs`
+  (`hsts_is_off_for_every_localhost_name`) e o `index.test.ts` do BFF
+  ("HSTS on localhost names").
+- **Chave do hash de rede obrigatória.** Sem
+  `SDK_AUTH_NETWORK_HASH_KEY_B64`, o servidor não sobe. A dispensa exige o
+  sinalizador de desenvolvimento
+  (`SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1`) *e* uma origem `http`
+  de loopback. Uma origem `https`, um nome `*.localhost` ou o sinalizador
+  sozinho nunca dispensam a chave. Prova:
+  `sdk-auth-server/src/config.rs`
+  (`only_a_development_origin_may_omit_the_network_key`).
+- **Guardas de produção.**
+  - Stores em memória são recusados em produção, salvo com
+    `allowInMemoryStoresInProduction`. A marca também pega subclasse e cópia de
+    outra instalação do pacote. Com `NODE_ENV` ausente, comum em contêineres
+    e runtimes de borda, uma origem pública `https` conta como produção; só
+    `NODE_ENV` igual a `development` ou `test` desliga a guarda; `Production`,
+    `prod` e `staging` não.
+  - No BFF, o Redis exige `rediss://` fora do loopback, e o erro nunca ecoa a
+    URL. No Rust, o Redis em texto puro só vale com o sinalizador explícito
+    de desenvolvimento e um host de loopback (`127.0.0.1`, `localhost`,
+    `[::1]`).
+  - Um `max-age` de HSTS fora de zero a dois anos impede a criação.
+  - Quando o verificador humano ou a fonte de senhas vazadas não responde
+    (fora do ar, timeout ou código que não carregou), o evento de `observe`
+    da requisição leva `guardUnavailable`, qualquer que seja a política. Um
+    chunk ausente conta como queda, nunca como aprovação silenciosa. Com
+    `onUnavailable: 'allow'`, o padrão da checagem de senha vazada, a senha
+    passa sem checagem, mas agora fica visível. Quem exige a checagem usa
+    `'reject'`.
+
+  Prova: `index.test.ts` ("in-memory stores in production", "security
+  headers", "a guard that cannot run"), `stores.test.ts` ("Redis transport") e
+  `sdk-auth-redis/src/lib.rs`
+  (`plaintext_is_restricted_to_explicit_loopback_development`).
+- **Binding nativo que não carrega.** O loader dos dois pacotes nativos
+  separa os casos:
+  - binário ausente: `SDK_AUTH_NATIVE_BINDING_MISSING`, com o comando de
+    build;
+  - binário presente que não carrega: `SDK_AUTH_NATIVE_BINDING_UNLOADABLE`,
+    com a falha original.
+
+  Qualquer outro erro passa intacto. Prova:
+  `crates/sdk-auth-node/test/loader.cjs`, rodado sobre cópias fora do
+  repositório.
+- **Texto puro do PostgreSQL decidido pela conexão discada.** Com
+  `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST`, a regra julga as opções que o
+  sqlx montou, não uma segunda leitura da URL. Exige:
+  - nenhum socket Unix: nem host com `/` na URL ou em `host=`, nem o
+    diretório de socket padrão de uma URL sem host;
+  - host de loopback, e todo `host=` e `hostaddr=` da URL de loopback, mesmo
+    os que um valor posterior sobrescreve;
+  - `hostaddr` de loopback, venha da URL ou de `PGHOSTADDR`. O endereço
+    julgado fica fixado nas opções, então o endereço discado é o conferido.
+
+  O `sdk-auth-migrate` conecta pela mesma função
+  (`PostgresConfig::connect_options`) e decide o TLS igual ao adapter. Prova:
+  `sdk-auth-postgres/src/config.rs`
+  (`plaintext_requires_every_host_override_to_be_loopback`,
+  `plaintext_judges_pghostaddr_as_sqlx_reads_it`,
+  `plaintext_options_dial_the_judged_address`,
+  `sqlx_dials_the_query_overrides`) e `sdk-auth-migrate`
+  (`plaintext_target_follows_the_adapter_loopback_rule`).
+- **Parâmetros da URL do PostgreSQL.** Só chegam ao sqlx os parâmetros que
+  ele lê:
+  - os inofensivos do libpq saem com aviso;
+  - os que pedem uma garantia que o sqlx não dá são recusados com
+    `MISCONFIGURED`: `channel_binding=require`, `sslcrl`, `sslcrldir`,
+    `gssencmode=require`, `sslnegotiation=direct` e standby em
+    `target_session_attrs`;
+  - qualquer outro também é recusado com `MISCONFIGURED`.
+
+  Antes, o sqlx registrava em WARN o valor de cada parâmetro que não
+  reconhecia, como um `sslpassword=...`. Agora nenhuma mensagem, `Debug` ou
+  log repete um valor, e um parâmetro desconhecido aparece só pela posição.
+  Prova: `sdk-auth-postgres/src/url_query.rs`
+  (`nothing_pasted_into_the_query_is_repeated`,
+  `an_unknown_key_is_reported_by_position_only`,
+  `unsupported_keys_are_refused_by_name`,
+  `sqlx_logs_the_value_of_a_key_it_does_not_read`).
+- **pgpass malformado.** Sem senha na URL, no parâmetro `password` e em
+  `PGPASSWORD`, o sqlx lê o pgpass (`PGPASSFILE` e depois o arquivo padrão) e
+  registra em WARN, com a senha, cada linha que não consegue ler. O SDK
+  confere antes cada arquivo que o sqlx leria, com as mesmas regras de linha,
+  e recusa com `MISCONFIGURED`; o log dá só o número da linha. Não há
+  dispatcher de tracing com escopo: qualquer um, mesmo temporário, desliga de
+  vez o repasse do tracing ao crate `log`. Prova:
+  `sdk-auth-postgres/src/pgpass.rs` (processo filho com canário; processo só
+  com `log` ainda recebe eventos depois do `connect_options`).
+- **Transporte do Redis montado pelo SDK.** Depois de validar a URL, o
+  `sdk-auth-redis` e o blob store do axum montam o endereço eles mesmos:
+  `rediss` sempre com verificação de certificado e de nome, e `redis` só em
+  loopback. Nenhuma opção que o crate `redis` leia da URL, nesta versão ou
+  numa futura, desliga a verificação. Sozinho, o crate a desligaria com
+  `#insecure`. Fragmento, `valkey`, `valkeys` e esquemas de socket Unix
+  continuam recusados, e a query só aceita `protocol` (o crate lê o banco só
+  do caminho, então `?db=` abria o banco 0).
+  Prova: `url_fragments_are_refused`,
+  `the_transport_comes_from_the_validated_url` e
+  `only_the_protocol_query_parameter_is_accepted`, em
+  `sdk-auth-redis/src/lib.rs` e em `sdk-auth-axum/src/redis_store.rs`.
+- **Loaders nativos sem pacote de plataforma.** O `index.js` que o napi gera
+  para os dois pacotes nativos tentava `@sdk-auth/<pacote>-<plataforma>` em
+  27 plataformas, mais um pacote WASI. Nenhum desses nomes foi publicado, e
+  quem registrasse um deles no npm teria o próprio código nativo carregado.
+  Agora o build passa por `scripts/release/build-native.mjs`, que remove
+  esses `require` e falha diante de um formato que não conhece. Ficam só os
+  `.node` locais e `NAPI_RS_NATIVE_LIBRARY_PATH`. O teste
+  `loader-specifiers.cjs` executa o loader dos 8 alvos de release, e o CI
+  confere com `git diff` que o build reproduz o loader commitado. Prova:
+  `crates/sdk-auth-node/test/no-platform-requires.cjs` e
+  `crates/sdk-auth-node/test/loader-specifiers.cjs`.
+- **Advisories de dependências.** O `cargo audit` sobre o `Cargo.lock` e
+  sobre o binário do servidor só lista as duas exceções do `deny.toml`
+  (RUSTSEC-2023-0071 e RUSTSEC-2026-0543). A 0.9 sobe `quinn-proto` para
+  0.11.19, `quinn-udp` para 0.5.16 e `rustix` para 1.1.6, e troca o `serde`
+  1.0.229 (retirado) pelo 1.0.230.
+
+- **Relógios diferentes entre nós.** Cada nó data Flows e sessões com o
+  próprio relógio. `MAX_CLOCK_SKEW` (2 s, no core) é a diferença aceita entre
+  dois nós:
+  - Uma transição de Flow num nó até 2 s atrás da anterior grava o horário da
+    anterior, então o `updated_at` nunca recua.
+  - Mais atrás que isso, a transição falha com `DEPENDENCY_UNAVAILABLE`
+    retentável e não muda o Flow, a sessão nem o código do segundo fator. O
+    BFF responde `503` (o axum mapeia o código igual): nunca `401`, e não
+    conta como login recusado. Antes da 0.9, o mesmo caso dava `INVALID_INPUT`, não
+    retentável.
+  - A expiração do Flow não tem tolerância.
+  - Esse caso gera no máximo um aviso por minuto por processo ("authentication
+    flow clock differs from the last writer"). O aviso leva só `skew_ms`,
+    `tolerance_ms`, `operation`, `realm_id` e quantos avisos foram
+    suprimidos. Qualquer um dos dois nós pode estar errado: um nó adiantado
+    faz os nós certos recusarem os Flows que ele tocou, e é neles que o aviso
+    aparece. O limitador é um só por processo, para todos os realms: `skew_ms`
+    é o da última recusa e `suppressed` soma todos os realms.
+  - O refresh e a validação de acesso mantêm um `last_seen_at` até 2 s à
+    frente, gravado por um nó adiantado. Um valor mais à frente dá lugar ao
+    horário do nó que faz o refresh ou o acesso: assim que um nó certo vê a
+    sessão, o relógio errado deixa de esticar a ociosidade.
+  - Um `consumed_at` mais de 2 s no futuro fica fora da janela de reuso do
+    refresh. Reapresentar o token revoga a família, o lado seguro.
+  - Ao conectar, o store PostgreSQL compara uma vez, em segundo plano, o
+    relógio do nó com o `clock_timestamp()` do banco. Ele avisa quando a
+    diferença passa de 1 s mais metade da ida e volta. O aviso leva só
+    números, e a sonda nunca falha a conexão.
+
+  Prova:
+  - `sdk-auth-core/src/flow.rs`
+    (`a_node_within_the_skew_tolerance_keeps_the_later_time`,
+    `a_node_further_behind_fails_retryably_and_changes_nothing`);
+  - `flow_clock_skew_contract.rs`,
+    `exercise_refresh_last_seen_under_skew`,
+    `exercise_access_touch_under_skew` e
+    `exercise_refresh_reuse_grace_under_skew`, rodados na memória, no
+    SQLite e no PostgreSQL;
+  - `flow_clock_skew_log.rs` e `sdk-auth-postgres/src/clock_probe.rs`;
+  - o `index.test.ts` do BFF ("clock behind").
+- **Riscos residuais.**
+  - **Logout com token vencido:** qualquer access token já emitido para uma
+    sessão viva consegue encerrá-la até o purge apagar a linha (até 30 dias
+    sem purge agendado). O impacto é deslogar aquela sessão. Aceito; está no
+    backlog limitar a idade do token aceito.
+  - **Rotação de JWKS sem publicação prévia:** durante uma busca em
+    andamento, ou nos 5 min seguintes a outra busca, logins com o `kid` novo
+    falham. Afeta só disponibilidade, e ninguém de fora provoca a busca.
+    Aceito; está no backlog.
+  - **Sem comando para revogar antes de um instante:** o piso recusa, mas não
+    apaga. Ele precisa ficar configurado até a última sessão antiga vencer.
+    O comando está no backlog (plano v4, Fase 2.5).
+  - A confiança TLS do PostgreSQL segue a URL e o ambiente do processo
+    (`sslrootcert`, `PGSSLROOTCERT`, `SSL_CERT_FILE`, `SSL_CERT_DIR`). A do
+    Redis segue só o ambiente (`SSL_CERT_FILE`, `SSL_CERT_DIR`), porque a URL
+    não muda mais o transporte. Os sinalizadores de texto puro aceitam
+    `localhost`, que passa pelo resolvedor. Fica com o host; detalhe em
+    "Responsabilidade do host".
+  - Os guards de verificação humana e de senha vazada continuam fora do Rust
+    (plano v4, Fase 3).
+  - Os digests sem chave (SDK-019) seguem abertos. A Fase 2 do plano v4
+    trata deles.
+  - **Limites de tempo deslocados pelo desvio entre nós:** com uma
+    diferença S entre os relógios, todo limite decidido por um nó se desloca
+    até S, para mais ou para menos:
+    - o bloqueio por tentativas (o `now` de cada nó; no Redis, o TTL do
+      bloqueio conta pelo relógio do Redis) acaba até S antes num nó
+      adiantado e dura até S a mais num atrasado;
+    - tentativas datadas por um nó adiantado ficam até S a mais na janela;
+    - expiração de sessão, desafios e tokens, e os pisos, se deslocam do
+      mesmo jeito.
+    - os carimbos do próprio nó adiantado (refresh e acesso) esticam a
+      ociosidade e a expiração absoluta em até S, até um nó certo ver a
+      sessão;
+    - num nó S > 2 s atrás, a janela de reuso do refresh abre S depois do
+      consumo, em [S − 2 s, S + graça]: um token consumido reapresentado ali,
+      nesse nó, recebe um par novo em vez de revogar a família, enquanto o
+      sucessor não foi usado.
+
+    Só pesa com S perto dos intervalos (o menor cooldown é de segundos). Com
+    NTP, S fica em milissegundos. Aceito; o requisito é NTP em todos os nós
+    (ver "Responsabilidade do host").
+  - **Memória do hash por padrão:** sem `SDK_AUTH_MAX_CONCURRENT_HASHES`, o
+    número de hashes simultâneos é o de CPUs que o processo vê, cerca de
+    19 MiB cada. Num contêiner sem cota de CPU, é o número de CPUs do nó: 16
+    logins simultâneos num nó de 16 vCPU pedem uns 300 MiB, e um limite de
+    memória menor derruba o processo por OOM, sem login nem conta. Defina a
+    variável e dimensione a memória (base + vagas × 20 MiB). A 0.10 limita o
+    padrão por um orçamento de memória.
+  - **Ambiente trocado e restaurado durante a partida:** o SDK relê o
+    `PGHOSTADDR` depois que o sqlx monta as opções e recusa uma mudança. Um
+    endereço julgado fica fixado, mas um `PGHOSTADDR` que aparece e some
+    entre as duas leituras não aparece. O mesmo vale para `PGPASSWORD`,
+    `PGPASSFILE`, `HOME` e `APPDATA` entre a checagem do pgpass e a leitura do
+    sqlx. Exige código do próprio processo mudando o ambiente (no Node,
+    `process.env`).
+  - **`PostgresConfig::connect_options()` público:** o `Debug` do
+    `PgConnectOptions` do sqlx mostra a senha. Não registre o valor
+    devolvido.
+
 ## Atualização 2026-12-08 — plano v3, Fase 1.2 (senha e MFA no servidor Rust)
 
 - **Mesmas regras nos dois lados.** A conformidade agora cobre, nos dois
@@ -153,9 +444,12 @@
     Redis.
   - Os guards de verificação humana e de senha vazada ainda não existem no
     Rust.
-  - Um logout com o access token já expirado não revoga a sessão no core. O
-    refresh token, porém, é apagado do store junto com o registro, e ninguém
-    mais consegue usá-lo.
+  - Desde a 0.9, um logout com o access token já expirado também revoga a
+    sessão no core: o core acha a sessão pelo digest do token, mesmo vencido,
+    e a revoga, com o refresh token junto. Só vale para token do
+    mesmo realm cuja sessão não foi revogada nem venceu; token desconhecido,
+    forjado, de outro realm ou de sessão já revogada continua `TOKEN_INVALID`
+    e não muda nada, então repetir o logout é inofensivo.
 
 ## Atualização 2026-12-07 — plano v3, Fase 1.1
 
@@ -499,6 +793,13 @@ TLS, cookies, CSRF, CORS, CSP, proxy confiável, WAF, rate limit global, secret
 manager/HSM, rotação operacional de chaves, SMTP, backup, retenção, SIEM,
 autorização HTTP/por recurso e resposta a incidentes ficam fora da biblioteca.
 
+Todos os nós que compartilham um store precisam de relógio sincronizado (NTP
+ou chrony). Cada nó decide expirações e bloqueios com o próprio relógio, e a
+biblioteca tolera até 2 s de diferença entre dois nós (`MAX_CLOCK_SKEW`).
+Acima disso, passos de Flow falham com `503` até os relógios se acertarem. O
+aviso "clock difference between this node and PostgreSQL exceeds the
+tolerance" no log da partida aponta um nó fora de sincronia.
+
 Restore de um dump anterior reativa sessão revogada depois desse dump quando
 o processo não tem piso fora do banco. `AuthConfig::session_issued_after`, e
 `sessionIssuedAfter` na fachada Node, ficam na configuração do processo. Sessão
@@ -506,3 +807,39 @@ criada antes desse instante é recusada em `validate_access` e no refresh, mesmo
 com `revoked_at` vazio. Sem esse piso, o restore continua voltando ao estado
 antigo. O piso não substitui revogação explícita nem cobre queda depois de um
 commit já confirmado.
+
+A regra de texto puro do PostgreSQL e do Redis decide só se a conexão usa TLS.
+No PostgreSQL, em quem o TLS confia vem da URL e do ambiente do processo. A
+triagem de parâmetros da 0.9 deixa passar os de confiança (`sslrootcert` e
+afins) como estão. No Redis, só o ambiente decide. Quem controla a URL ou o
+ambiente controla essa confiança:
+
+- No PostgreSQL, os parâmetros `sslrootcert`, `ssl-root-cert` e `ssl-ca` da
+  URL somam uma raiz às do sistema. O valor pode ser um caminho ou o próprio
+  PEM, escrito na URL. `PGSSLROOTCERT` faz o mesmo pelo ambiente.
+- `SSL_CERT_FILE` e `SSL_CERT_DIR` trocam o repositório de certificados do
+  sistema, no PostgreSQL e no Redis. Com qualquer um dos dois definido, só
+  valem as raízes que eles apontam.
+- No PostgreSQL, o parâmetro `options` da URL, as formas `options[...]` e
+  `PGOPTIONS` definem configurações da sessão no servidor, como `search_path`.
+  Não mudam o transporte, mas mudam onde e como as consultas rodam.
+
+Trate `SDK_AUTH_POSTGRES_URL`, `SDK_AUTH_REDIS_URL` e o ambiente do processo
+como segredos do mesmo nível das chaves:
+
+- entregue as URLs por secret manager ou pela forma `_FILE`;
+- restrinja quem altera o ambiente do deploy;
+- não defina variáveis `PG*`, `SSL_CERT_FILE` ou `SSL_CERT_DIR` sem saber o
+  que elas trocam.
+- aponte `NAPI_RS_NATIVE_LIBRARY_PATH` só para um binário que você mesmo
+  compilou, porque o loader carrega o que estiver ali;
+- deixe o pgpass bem formado e legível só pelo dono.
+
+Os sinalizadores de texto puro (`SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST`,
+`SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST`) aceitam o nome `localhost`. Esse
+nome passa pelo resolvedor do sistema, que normalmente responde pelo
+`/etc/hosts`. Um resolvedor mal configurado pode mandar a consulta ao DNS e
+levar a conexão sem TLS para outra máquina. Com TLS, o certificado barra o
+desvio; sem TLS, nada barra. Em CI, staging e qualquer ambiente parecido com
+produção, use os literais `127.0.0.1` ou `[::1]`. O mesmo vale para a exceção
+de loopback do Redis no BFF.

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { SdkAuthRegister } from './auth-register'
-import { SdkAuthRecovery } from './auth-recovery'
-import { connectAuthRecovery, connectAuthRegister } from './controller'
+import { SdkAuthRegister } from './auth-register.js'
+import { SdkAuthRecovery } from './auth-recovery.js'
+import { connectAuthRecovery, connectAuthRegister } from './controller.js'
 
 afterEach(() => document.body.replaceChildren())
 

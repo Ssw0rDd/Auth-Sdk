@@ -10,7 +10,7 @@
 name: sdk-auth-example
 
 x-server: &server
-  image: sdk-auth-server:local
+  image: sdk-auth-server:example
   build:
     context: ../..
     dockerfile: Dockerfile
@@ -75,7 +75,7 @@ services:
   # One-off: writes the keys into the `keys` volume and prints the
   # *_FILE lines. `docker compose run --rm -T keygen > .env.keys`
   keygen:
-    image: sdk-auth-server:local
+    image: sdk-auth-server:example
     build:
       context: ../..
       dockerfile: Dockerfile

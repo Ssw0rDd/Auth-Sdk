@@ -9,11 +9,31 @@ use sqlx::{Error, PgConnection, Row as _, postgres::PgRow};
 use uuid::Uuid;
 
 pub(crate) fn storage(error: Error) -> AuthError {
+    if is_contention(&error) {
+        return AuthError::new(
+            ErrorCode::StorageUnavailable,
+            "storage contention; retry",
+            true,
+        );
+    }
     match error {
         Error::PoolTimedOut => AuthError::pool_exhausted(),
         Error::PoolClosed | Error::Io(_) | Error::Tls(_) => AuthError::dependency_unavailable(),
         _ => AuthError::storage_unavailable(),
     }
+}
+
+/// A serialization failure (40001), a deadlock (40P01) or a lock wait past
+/// `lock_timeout` (55P03): PostgreSQL rolled the attempt back, so the same
+/// request can run again. It stays `StorageUnavailable`, which every consumer
+/// answers with a 503; a `Conflict` would read as a rejection there (a
+/// sign-out, or the constant 204 of registration). Only the message differs
+/// from an outage, and it names no statement or row.
+fn is_contention(error: &Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .is_some_and(|code| matches!(&*code, "40001" | "40P01" | "55P03"))
 }
 
 pub(crate) fn conflict() -> AuthError {
@@ -331,5 +351,86 @@ pub(crate) fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> 
         "password_set" => Ok(AuthEventKind::PasswordSet),
         "new_device_sign_in" => Ok(AuthEventKind::NewDeviceSignIn),
         _ => Err(AuthError::storage_unavailable()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::error::Error as StdError;
+    use std::fmt;
+
+    use sqlx::error::{DatabaseError, ErrorKind};
+
+    use super::*;
+
+    /// A server error carrying only its SQLSTATE.
+    #[derive(Debug)]
+    struct Sqlstate(&'static str);
+
+    impl fmt::Display for Sqlstate {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "SQLSTATE {}", self.0)
+        }
+    }
+
+    impl StdError for Sqlstate {}
+
+    impl DatabaseError for Sqlstate {
+        fn message(&self) -> &str {
+            "test error"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.0))
+        }
+
+        fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    fn mapped(sqlstate: &'static str) -> (ErrorCode, bool, &'static str) {
+        let error = storage(Error::Database(Box::new(Sqlstate(sqlstate))));
+        (error.code(), error.retryable(), error.message())
+    }
+
+    #[test]
+    fn contention_is_a_retryable_outage_with_its_own_message() {
+        for sqlstate in ["40001", "40P01", "55P03"] {
+            assert_eq!(
+                mapped(sqlstate),
+                (
+                    ErrorCode::StorageUnavailable,
+                    true,
+                    "storage contention; retry"
+                ),
+                "{sqlstate}"
+            );
+        }
+        // Unique violation, statement timeout, administrator shutdown.
+        for sqlstate in ["23505", "57014", "57P01"] {
+            assert_eq!(
+                mapped(sqlstate),
+                (
+                    ErrorCode::StorageUnavailable,
+                    true,
+                    "authentication storage is unavailable"
+                ),
+                "{sqlstate}"
+            );
+        }
     }
 }

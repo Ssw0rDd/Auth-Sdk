@@ -1,6 +1,6 @@
 {
   "name": "@sdk-auth/bff",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Framework-neutral backend-for-frontend primitives for SDK-Auth",
   "keywords": [
     "auth",
@@ -61,7 +61,7 @@
   "devDependencies": {
     "@types/node": "22.20.1",
     "typescript": "7.0.2",
-    "vite": "8.2.4",
+    "vite": "8.2.6",
     "vitest": "4.1.12"
   },
   "engines": {

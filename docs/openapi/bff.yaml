@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: SDK-Auth browser BFF
-  version: 0.8.0
+  version: 0.9.0
   description: >-
     Same-origin token-blind browser contract. SDK access/refresh tokens,
     provider tokens and pending challenge bearers never appear in this API.
@@ -1527,6 +1527,10 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
     Unavailable:
       description: A required datastore, provider, delivery service, or SDK dependency is unavailable.
+      headers:
+        Retry-After:
+          description: Sent only when the SDK core is busy (POOL_EXHAUSTED, a full password-hashing queue or connection pool), with the value 1. Other 503 answers omit it.
+          schema: { type: integer, minimum: 1 }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }

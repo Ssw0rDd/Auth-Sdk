@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { SdkAuthLogin } from './auth-login'
-import { SdkAuthSessions, type AccountSessionView } from './auth-sessions'
-import { connectAuthLogin } from './controller'
+import { SdkAuthLogin } from './auth-login.js'
+import { SdkAuthSessions, type AccountSessionView } from './auth-sessions.js'
+import { connectAuthLogin } from './controller.js'
 import {
   en,
   errorMessage,
@@ -11,7 +11,7 @@ import {
   ptBR,
   setSdkAuthLocale,
   type SdkAuthMessages,
-} from './i18n'
+} from './i18n.js'
 
 afterEach(() => {
   setSdkAuthLocale('pt-BR')

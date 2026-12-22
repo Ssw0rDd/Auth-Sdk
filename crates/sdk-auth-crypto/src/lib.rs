@@ -8,7 +8,9 @@ pub use executor::{BlockingExecutor, BlockingFuture, BlockingJob};
 #[allow(deprecated)]
 pub use offload::OffloadedPasswordEngine;
 #[cfg(feature = "tokio")]
-pub use offload::TokioBlockingExecutor;
+pub use offload::{
+    CONCURRENT_HASHES, DEFAULT_HASH_QUEUE_TIMEOUT, HASH_QUEUE_TIMEOUT_MS, TokioBlockingExecutor,
+};
 
 use argon2::{
     Algorithm, Argon2, Params, Version,

@@ -13,6 +13,7 @@ use sdk_auth_server::config::ServerConfig;
 const KEY_A: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const KEY_B: &str = "Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA=";
 const KEY_C: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
+const NETWORK_KEY: &str = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=";
 const REALM: &str = "0192f0c4-5b1e-7c4a-9d2e-3f4a5b6c7d8e";
 
 fn broken(what: &'static str) -> AuthError {
@@ -211,6 +212,7 @@ async fn serve_fails_when_its_port_is_taken() -> Result<(), AuthError> {
                 ("SDK_AUTH_REALM_ID", REALM),
                 ("SDK_AUTH_BFF_KEY_B64", KEY_B),
                 ("SDK_AUTH_BFF_INDEX_KEY_B64", KEY_C),
+                ("SDK_AUTH_NETWORK_HASH_KEY_B64", NETWORK_KEY),
                 ("SDK_AUTH_LISTEN_ADDR", &address),
                 ("SDK_AUTH_ADMIN_ADDR", "off"),
             ],
@@ -237,6 +239,7 @@ async fn health_reports_whether_the_local_server_is_ready() -> Result<(), AuthEr
         ("SDK_AUTH_REALM_ID", REALM),
         ("SDK_AUTH_BFF_KEY_B64", KEY_B),
         ("SDK_AUTH_BFF_INDEX_KEY_B64", KEY_C),
+        ("SDK_AUTH_NETWORK_HASH_KEY_B64", NETWORK_KEY),
         ("SDK_AUTH_LISTEN_ADDR", "127.0.0.1:0"),
         ("SDK_AUTH_ADMIN_ADDR", "off"),
     ]
@@ -348,6 +351,7 @@ fn serve_until_sigterm() -> Result<String, AuthError> {
         ("SDK_AUTH_REALM_ID", REALM),
         ("SDK_AUTH_BFF_KEY_B64", KEY_B),
         ("SDK_AUTH_BFF_INDEX_KEY_B64", KEY_C),
+        ("SDK_AUTH_NETWORK_HASH_KEY_B64", NETWORK_KEY),
         ("SDK_AUTH_LISTEN_ADDR", address.as_str()),
         ("SDK_AUTH_ADMIN_ADDR", "off"),
         ("SDK_AUTH_LOG", "info"),

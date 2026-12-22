@@ -1,8 +1,8 @@
 import React from 'react'
 import { createComponent } from '@lit/react'
 
-import { SdkAuthRegister } from './auth-register'
-import { SdkAuthRecovery } from './auth-recovery'
+import { SdkAuthRegister } from './auth-register.js'
+import { SdkAuthRecovery } from './auth-recovery.js'
 
 export const AuthRegister = createComponent({
   tagName: 'sdk-auth-register',
