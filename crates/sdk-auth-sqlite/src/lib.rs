@@ -2648,6 +2648,9 @@ impl EmailOtpStore for SqliteAuthStore {
                 if stored.user.id != challenge.user_id { return Ok(EmailOtpCompletionOutcome::Invalid); }
                 stored.user
             };
+            if !user.email_verified {
+                end_unproven_access(&transaction, &command.realm_id.to_string(), &user.id.to_string(), command.now)?;
+            }
             user.email_verified = true;
             user.updated_at = command.now;
             transaction.execute(
@@ -5391,6 +5394,39 @@ fn close_email_change(
     )
     .map(|_| ())
     .map_err(storage)
+}
+
+/// Ends what an account opened before anyone proved its address: the mailbox
+/// owner is signing in, and the rest may belong to whoever registered it.
+/// Password-reset links stay, because they go to the same mailbox.
+fn end_unproven_access(
+    tx: &Connection,
+    realm: &str,
+    user: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    for statement in [
+        "UPDATE users SET password_hash=NULL,password_revision=password_revision+1,updated_at=?1 WHERE realm_id=?2 AND id=?3",
+        "UPDATE sessions SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE trusted_devices SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE passkey_credentials SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE passkey_ceremonies SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE federated_link_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+    ] {
+        tx.execute(statement, params![ts(now), realm, user])
+            .map_err(storage)?;
+    }
+    // The core refuses an account with TOTP, but one may be confirmed since.
+    for statement in [
+        "DELETE FROM mfa_enrollments WHERE realm_id=?1 AND user_id=?2",
+        "DELETE FROM mfa_totp_factors WHERE realm_id=?1 AND user_id=?2",
+        "DELETE FROM mfa_recovery_codes WHERE realm_id=?1 AND user_id=?2",
+    ] {
+        tx.execute(statement, params![realm, user])
+            .map_err(storage)?;
+    }
+    close_email_change(tx, realm, user, now)
 }
 
 /// Revokes sessions and trusted devices and closes every pending challenge of

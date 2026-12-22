@@ -7,14 +7,17 @@
 use std::sync::Arc;
 
 use sdk_auth_core::{
-    AuthConfig, AuthenticatorManagementProof, BeginPasskeyLoginRequest,
-    BeginPasskeyRegistrationRequest, FinishPasskeyLoginRequest, FinishPasskeyRegistrationRequest,
-    LoginOutcome, LoginRequest, PasskeyStore, RegisterRequest, RenamePasskeyRequest,
+    AuthConfig, AuthService, AuthenticatorManagementProof, BeginPasskeyLoginRequest,
+    BeginPasskeyRegistrationRequest, CompleteEmailOtpRequest, EmailOtpMode, EmailOtpStore,
+    FinishPasskeyLoginRequest, FinishPasskeyRegistrationRequest, LoginOutcome, LoginRequest,
+    PasskeyStore, RegisterRequest, RenamePasskeyRequest, RequestEmailOtpRequest,
     RevokePasskeyRequest, SdkAuth, SdkStore, VersionedPasskeyCredential,
     WebAuthnAuthenticationResult, WebAuthnCeremony, WebAuthnEngine, WebAuthnProviderMetadata,
     WebAuthnRegistrationResult,
 };
-use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
+use sdk_auth_crypto::{
+    Argon2PasswordEngine, Blake3EmailOtpEngine, OsTokenGenerator, VaultKey, XChaCha20Vault,
+};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_sqlite::SqliteAuthStore;
@@ -129,6 +132,13 @@ fn sdk<T>(store: Arc<T>) -> Result<SdkAuth, AuthError>
 where
     T: SdkStore + PasskeyStore + 'static,
 {
+    sdk_with(store, AuthConfig::default())
+}
+
+fn sdk_with<T>(store: Arc<T>, config: AuthConfig) -> Result<SdkAuth, AuthError>
+where
+    T: SdkStore + PasskeyStore + 'static,
+{
     SdkAuth::builder()
         .store(Arc::clone(&store))
         .passkey_store(store)
@@ -139,7 +149,7 @@ where
             "test-v1",
             vec![VaultKey::new("test-v1", SecretBytes::new(vec![0xA5; 32]))?],
         )?))
-        .auth_config(AuthConfig::default())
+        .auth_config(config)
         .build()
 }
 
@@ -179,6 +189,129 @@ async fn verified_password_session(
         LoginOutcome::SecondFactorRequired(_) => Err(AuthError::storage_unavailable()),
         _ => Err(AuthError::storage_unavailable()),
     }
+}
+
+/// A passkey added to an address nobody had proven stops working once the
+/// mailbox owner signs in with a code.
+pub async fn exercise_email_otp_ends_unproven_passkey<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + PasskeyStore + EmailOtpStore + 'static,
+{
+    let config = |email_otp_mode| AuthConfig {
+        email_otp_mode,
+        require_verified_email: false,
+        ..AuthConfig::default()
+    };
+    let service = AuthService::builder()
+        .store(store.clone())
+        .email_otp_store(store.clone())
+        .email_otp_engine(Arc::new(Blake3EmailOtpEngine::new(SecretBytes::new(
+            vec![0x5A; 32],
+        ))?))
+        .password_engine(Arc::new(Argon2PasswordEngine::recommended()?))
+        .token_generator(Arc::new(OsTokenGenerator))
+        .secret_vault(Arc::new(XChaCha20Vault::new(
+            "test-v1",
+            vec![VaultKey::new("test-v1", SecretBytes::new(vec![0xA5; 32]))?],
+        )?))
+        .config(config(EmailOtpMode::ExistingUsersOnly))
+        .build()?;
+    let sdk = sdk_with(store, config(EmailOtpMode::Disabled))?;
+    let passkeys = sdk.passkeys().ok_or_else(AuthError::storage_unavailable)?;
+    let realm_id = RealmId::new();
+    let email = "passkey@example.com";
+    let password = || SecretString::new("correct horse battery staple");
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: password(),
+            device: Default::default(),
+        })
+        .await?;
+    let LoginOutcome::Authenticated(squatter) = service
+        .login(LoginRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: password(),
+            remember_me: false,
+            device: DeviceContext::default(),
+            trusted_device_token: None,
+            device_token: None,
+        })
+        .await?
+    else {
+        return Err(AuthError::storage_unavailable());
+    };
+    let access = || SecretString::new(squatter.tokens.access_token.expose_secret());
+    let registration = passkeys
+        .begin_registration(BeginPasskeyRegistrationRequest {
+            realm_id,
+            access_token: access(),
+            label: "Squatter".to_owned(),
+            proof: AuthenticatorManagementProof::Password {
+                password: password(),
+                second_factor: None,
+            },
+        })
+        .await?;
+    passkeys
+        .finish_registration(FinishPasskeyRegistrationRequest {
+            realm_id,
+            access_token: access(),
+            ceremony_token: SecretString::new(registration.ceremony_token.expose_secret()),
+            response_json: "{\"id\":1}".to_owned(),
+        })
+        .await?;
+    // Started before the owner arrives, answered after.
+    let login = passkeys
+        .begin_login(BeginPasskeyLoginRequest {
+            realm_id,
+            email: email.to_owned(),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await?;
+
+    let code = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?
+        .code;
+    let owner = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            code: SecretString::new(code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await?;
+    assert!(
+        passkeys
+            .list(
+                realm_id,
+                &SecretString::new(owner.tokens.access_token.expose_secret()),
+            )
+            .await?
+            .iter()
+            .all(|passkey| passkey.revoked_at.is_some())
+    );
+    let refused = passkeys
+        .finish_login(FinishPasskeyLoginRequest {
+            realm_id,
+            ceremony_token: SecretString::new(login.ceremony_token.expose_secret()),
+            response_json: "{\"credential\":1,\"counter\":1}".to_owned(),
+        })
+        .await;
+    assert!(refused.is_err());
+    Ok(())
 }
 
 pub async fn exercise<T>(store: Arc<T>) -> Result<(), AuthError>
@@ -324,6 +457,16 @@ where
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|value| value.revoked_at.is_some()));
     Ok(())
+}
+
+#[tokio::test]
+async fn memory_email_otp_ends_unproven_passkey() -> Result<(), AuthError> {
+    exercise_email_otp_ends_unproven_passkey(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_email_otp_ends_unproven_passkey() -> Result<(), AuthError> {
+    exercise_email_otp_ends_unproven_passkey(Arc::new(SqliteAuthStore::in_memory()?)).await
 }
 
 #[tokio::test]

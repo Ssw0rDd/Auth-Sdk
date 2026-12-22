@@ -796,6 +796,11 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   existe, o pedido não envia nada, e a resposta é igual. Trocar ou redefinir a
   senha fecha a confirmação pendente, e um pedido cuja sessão acabou no caminho
   não grava nada: quem tinha a senha antiga não leva a conta depois.
+- **Conta criada com o e-mail de outra pessoa.** O primeiro login por código num
+  endereço nunca verificado apaga a senha e encerra sessões, dispositivos,
+  passkeys e desafios de antes: quem cadastrou o endereço alheio não fica com
+  acesso. Já o link de verificação do cadastro mantém a senha, porque confirma
+  aquele cadastro. Quem não se cadastrou não deve abri-lo.
 - **Token velho de reset ou verificação.** Mudar o e-mail consome os desafios
   pendentes. Um link enviado ao endereço antigo deixa de valer.
 - **Senha em conta só social.** Definir senha exige login recente e falha se a

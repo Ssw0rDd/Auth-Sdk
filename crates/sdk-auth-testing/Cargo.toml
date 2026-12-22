@@ -18,9 +18,10 @@ publish.workspace = true
 # Exposes the shared contract suites as `sdk_auth_testing::contracts` so
 # database adapters run the exercises without recompiling the memory and SQLite
 # tests that live next to them.
-contracts = ["dep:hmac", "dep:proptest", "dep:serde_json", "dep:sha1"]
+contracts = ["dep:async-trait", "dep:hmac", "dep:proptest", "dep:serde_json", "dep:sha1"]
 
 [dependencies]
+async-trait = { workspace = true, optional = true }
 chrono.workspace = true
 hmac = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }

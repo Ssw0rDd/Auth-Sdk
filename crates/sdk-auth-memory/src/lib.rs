@@ -2104,6 +2104,7 @@ impl EmailOtpStore for MemoryAuthStore {
             }
             _ => return Ok(EmailOtpCompletionOutcome::Invalid),
         };
+        let unproven = !user.email_verified;
         user.email_verified = true;
         user.updated_at = command.now;
         let session_key = (command.realm_id, command.session.session.id);
@@ -2116,6 +2117,9 @@ impl EmailOtpStore for MemoryAuthStore {
                 .contains_key(&(command.realm_id, command.session.refresh_digest))
         {
             return Err(conflict("authentication token identifier already exists"));
+        }
+        if unproven {
+            end_unproven_access(&mut state, command.realm_id, user.id, command.now)?;
         }
         if let Some(new_user) = command.new_user {
             state.user_emails.insert(
@@ -2131,6 +2135,9 @@ impl EmailOtpStore for MemoryAuthStore {
             );
         } else if let Some(stored) = state.users.get_mut(&user_key) {
             stored.user = user.clone();
+            if unproven {
+                stored.password_hash = None;
+            }
         }
         let Some(record) = state.email_otp_challenges.get_mut(&key) else {
             return Err(AuthError::storage_unavailable());
@@ -4351,6 +4358,51 @@ fn close_email_change(state: &mut State, realm_id: RealmId, user_id: UserId, now
             record.consumed_at.get_or_insert(now);
         }
     }
+}
+
+/// Ends what an account opened before anyone proved its address: the mailbox
+/// owner is signing in, and the rest may belong to whoever registered it.
+/// Password-reset links stay, because they go to the same mailbox. The caller
+/// clears the password itself.
+fn end_unproven_access(
+    state: &mut State,
+    realm_id: RealmId,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    let revision = next_password_revision(state, realm_id, user_id)?;
+    state
+        .password_revisions
+        .insert((realm_id, user_id), revision);
+    revoke_user_state(state, realm_id, user_id, now);
+    for ((realm, _), stored) in &mut state.passkeys {
+        if *realm == realm_id && stored.passkey.user_id == user_id {
+            stored.passkey.revoked_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.mfa_login_challenges {
+        if *realm == realm_id && record.challenge.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.passkey_ceremonies {
+        if *realm == realm_id && record.ceremony.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.federated_links {
+        if *realm == realm_id && record.pending.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    close_email_change(state, realm_id, user_id, now);
+    // The core refuses an account with TOTP, but one may be confirmed since.
+    state.totp_enrollments.remove(&(realm_id, user_id));
+    state.totp_factors.remove(&(realm_id, user_id));
+    state
+        .recovery_codes
+        .retain(|(realm, user, _), _| *realm != realm_id || *user != user_id);
+    Ok(())
 }
 
 fn revoke_user_state(state: &mut State, realm_id: RealmId, user_id: UserId, now: DateTime<Utc>) {

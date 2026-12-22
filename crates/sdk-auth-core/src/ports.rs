@@ -929,6 +929,13 @@ pub trait EmailOtpStore: Send + Sync {
     ) -> Result<EmailOtpLookup, AuthError>;
 
     /// Verifies, consumes, optionally creates a user, and creates a session atomically.
+    ///
+    /// When the stored account was not verified yet, the code is the first
+    /// proof of the mailbox, and what was there may belong to someone else.
+    /// The same transaction, before the new session, removes the password
+    /// (raising its revision), revokes sessions, trusted devices and passkeys,
+    /// and closes pending second-factor sign-ins, enrollments, passkey
+    /// ceremonies, provider links and an unconfirmed email change.
     async fn complete_email_otp(
         &self,
         command: CompleteEmailOtp,

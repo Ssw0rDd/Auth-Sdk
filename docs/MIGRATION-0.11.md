@@ -404,6 +404,24 @@ travada:
 O contrato é `exercise_new_password_closes_email_change`, em
 `sdk_auth_testing::contracts::account`.
 
+## Código por e-mail numa conta nunca verificada
+
+**O que muda.** Entrar com um código prova que a caixa de entrada é sua. Se o
+endereço ainda não estava verificado, a conta pode ter sido criada por outra
+pessoa. Por isso esse primeiro login apaga a senha e encerra sessões,
+dispositivos confiáveis, passkeys e desafios pendentes. O link de redefinição de
+senha continua valendo, porque vai para a mesma caixa.
+
+**Quem é afetado.** Quem se cadastrou com senha, nunca abriu o link de
+verificação e entra por código: precisa definir a senha outra vez em
+`/password/set` (`setPassword`). Redefinir a senha não verifica o endereço, então
+quem só redefiniu também passa por isso uma vez. Conta já verificada não muda.
+
+**Store próprio.** Faça essa limpeza em `EmailOtpStore::complete_email_otp`, na
+mesma transação e antes de criar a sessão nova. Os contratos são
+`exercise_email_otp_ends_unproven_access` e
+`exercise_email_otp_ends_unproven_passkey`.
+
 ## A mensagem do `AuthError` pertence ao erro (Rust)
 
 **O que muda.** `AuthError` guarda a mensagem como `Cow<'static, str>`, e
