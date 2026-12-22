@@ -167,7 +167,9 @@ async fn adopt(database: &str) -> TestResult {
     let output = server(&lost, &["reseal"])?;
     let error = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
-        !output.status.success() && error.contains("1 second factors do not open"),
+        !output.status.success()
+            && error.contains("1 second factors do not open")
+            && error.contains("; 1 passwords sealed now"),
         "{error}"
     );
     for expected in [

@@ -98,12 +98,13 @@ impl PasswordSealer {
     }
 
     /// The PHC string behind a stored value. `None` when it does not belong
-    /// to this account, no configured key opens it, or it has no seal and
-    /// the mode requires one.
+    /// to this account, no configured key opens it, it is empty, or it has no
+    /// seal and the mode requires one.
     #[must_use]
     pub fn open(&self, realm_id: RealmId, user_id: UserId, stored: &str) -> Option<OpenedPassword> {
         let Some(envelope) = stored.strip_prefix(PREFIX) else {
-            return (self.mode != PasswordSealMode::Require).then(|| OpenedPassword {
+            let accepted = self.mode != PasswordSealMode::Require && !stored.is_empty();
+            return accepted.then(|| OpenedPassword {
                 phc: SecretString::new(stored),
                 outdated: self.seals(),
             });
@@ -208,6 +209,7 @@ mod tests {
         }
         let legacy = sealer(1, KeyState::Active, PasswordSealMode::AcceptLegacy)?;
         assert!(legacy.open(realm, user, PHC).is_some_and(|it| it.outdated));
+        assert!(legacy.open(realm, user, "").is_none());
         Ok(())
     }
 }

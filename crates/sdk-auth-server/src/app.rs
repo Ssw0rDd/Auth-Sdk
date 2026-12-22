@@ -328,32 +328,47 @@ pub async fn reseal(
     .await;
     // A factor whose key is lost must not keep the passwords from their seal.
     let passwords = mfa.reseal_passwords(config.realm_id).await;
-    let (factors, passwords) = (factors?, passwords?);
-    let left = |count: u64, why: &str| {
-        let message = format!("{count} {why}; the others are sealed");
-        Err(AuthError::with_message(
-            ErrorCode::CryptoFailure,
-            message,
-            false,
-        ))
+    // One message with all that is left: a lost factor says nothing about the
+    // passwords, and the operator acts on both.
+    let failed = factors.as_ref().err().or(passwords.as_ref().err());
+    let (code, retryable) = failed.map_or((ErrorCode::CryptoFailure, false), |error| {
+        (error.code(), error.retryable())
+    });
+    let mut left = Vec::new();
+    let factors = factors.unwrap_or_else(|error| {
+        left.push(error.message().to_owned());
+        0
+    });
+    let sealed = match passwords {
+        Ok(passwords) => {
+            for (count, why) in [
+                (
+                    passwords.unopened,
+                    "passwords do not open with the root keys in use (the log names the accounts)",
+                ),
+                (
+                    passwords.unsealed,
+                    "passwords have no seal, which SDK_AUTH_PASSWORD_SEAL=require refuses: seal them under accept-legacy, or have those accounts reset them",
+                ),
+            ] {
+                if count > 0 {
+                    left.push(format!("{count} {why}"));
+                }
+            }
+            if !left.is_empty() {
+                left.push(format!("{} passwords sealed now", passwords.moved));
+            }
+            passwords.moved
+        }
+        Err(error) => {
+            left.push(error.message().to_owned());
+            0
+        }
     };
-    if passwords.unopened > 0 {
-        return left(
-            passwords.unopened,
-            "passwords do not open with the root keys in use (the log names the accounts)",
-        );
+    if !left.is_empty() {
+        return Err(AuthError::with_message(code, left.join("; "), retryable));
     }
-    if passwords.unsealed > 0 {
-        return left(
-            passwords.unsealed,
-            "passwords have no seal, which SDK_AUTH_PASSWORD_SEAL=require refuses: seal them under accept-legacy, or have those accounts reset them",
-        );
-    }
-    Ok((
-        factors,
-        passwords.moved,
-        mfa.active_vault_key_id().to_owned(),
-    ))
+    Ok((factors, sealed, mfa.active_vault_key_id().to_owned()))
 }
 
 /// Checks that `backup`, the text of a root key file or of a keyring

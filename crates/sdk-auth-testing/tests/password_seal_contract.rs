@@ -338,7 +338,14 @@ pub async fn exercise_legacy_hashes_are_sealed_at_login<S: AuthStore + RootKeySt
     assert_eq!(revision().await?, first);
     require.service.validate_access(realm, &access).await?;
     require.login(realm, ANA, ANAS).await?;
-    opening.login(realm, ANA, ANAS).await?;
+    // One that does not seal takes no seal away, not even for a new hash.
+    let engine = PlainEngine {
+        rehash: true,
+        ..PlainEngine::default()
+    };
+    Host::with_engine(&store, Some(&keyring), None, engine)?
+        .login(realm, ANA, ANAS)
+        .await?;
     Host::new(&store, Some(&standby), None)?
         .login(realm, ANA, ANAS)
         .await?;
@@ -418,11 +425,19 @@ pub async fn exercise_sealed_passwords_follow_the_key<S: AuthStore + RootKeyStor
         plain.service.reseal_passwords(realm).await?,
         Default::default()
     );
+    // A service that does not seal cannot tell the operator that all is done.
+    let idle = Host::new(&store, Some(&both(2)?), None)?;
+    let refused = idle.service.reseal_passwords(realm).await;
+    assert_eq!(code(&refused), Some(ErrorCode::Misconfigured));
     let host = Host::new(&store, Some(&both(2)?), legacy())?;
     check_root_keys(store.as_ref(), Some(&both(2)?), now).await?;
     assert_eq!(host.service.reseal_passwords(realm).await?.moved, 2);
     assert_eq!(
         host.service.reseal_passwords(realm).await?,
+        Default::default()
+    );
+    assert_eq!(
+        idle.service.reseal_passwords(realm).await?,
         Default::default()
     );
     for user in [ana, bob] {
@@ -444,6 +459,9 @@ pub async fn exercise_sealed_passwords_follow_the_key<S: AuthStore + RootKeyStor
     overwrite(store.as_ref(), realm, bob, anas.clone()).await?;
     let left = back.service.reseal_passwords(realm).await?;
     assert_eq!((left.moved, left.unopened, left.unsealed), (1, 1, 0));
+    overwrite(store.as_ref(), realm, bob, String::new()).await?;
+    let left = back.service.reseal_passwords(realm).await?;
+    assert_eq!((left.moved, left.unopened, left.unsealed), (0, 1, 0));
 
     // The pages follow the ids, and leave no account out.
     let all = store.password_hashes(realm, None, 10).await?;

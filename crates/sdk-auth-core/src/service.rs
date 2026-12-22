@@ -1250,8 +1250,17 @@ impl AuthService {
                 }
             }
         }
+        // A service that does not seal leaves a sealed hash alone: one without
+        // its seal is refused where `require` is set.
+        let keeps_seal = PasswordSealer::is_sealed(password_hash)
+            && !self
+                .password_sealer
+                .as_deref()
+                .is_some_and(PasswordSealer::seals);
         // The same hash under a new seal costs no second Argon2 run.
-        let replacement = if self.password_engine.needs_rehash(phc) {
+        let replacement = if keeps_seal {
+            None
+        } else if self.password_engine.needs_rehash(phc) {
             Some(self.hash_password(&request.password).await?)
         } else {
             opened.outdated.then(|| phc.to_owned())
@@ -2320,7 +2329,9 @@ impl AuthService {
 
     /// Seals every password hash of the realm with the active root key: those
     /// without a seal, unless this service requires one, and those under an
-    /// older generation. It does nothing when this service does not seal.
+    /// older generation. A service that does not seal moves none, and fails
+    /// with `Misconfigured` if one is under an older generation: that key could
+    /// not be removed.
     ///
     /// It hashes no password, is safe next to running servers, and can be
     /// called again after a failure. It vouches for what is stored: a hash
@@ -2331,11 +2342,7 @@ impl AuthService {
         realm_id: RealmId,
     ) -> Result<ResealedPasswords, AuthError> {
         let mut done = ResealedPasswords::default();
-        let Some(sealer) = self
-            .password_sealer
-            .as_deref()
-            .filter(|sealer| sealer.seals())
-        else {
+        let Some(sealer) = self.password_sealer.as_deref() else {
             return Ok(done);
         };
         let prefix = sealer.active_prefix();
@@ -2353,8 +2360,19 @@ impl AuthService {
                 if stored.starts_with(&prefix) {
                     continue;
                 }
+                let sealed = PasswordSealer::is_sealed(&stored);
+                if !sealer.seals() {
+                    if sealed {
+                        return Err(AuthError::new(
+                            ErrorCode::Misconfigured,
+                            "passwords are still sealed under an older root key, and this service does not seal: set SDK_AUTH_PASSWORD_SEAL",
+                            false,
+                        ));
+                    }
+                    continue;
+                }
                 let Some(opened) = sealer.open(realm_id, user_id, &stored) else {
-                    if PasswordSealer::is_sealed(&stored) {
+                    if sealed || stored.is_empty() {
                         tracing::warn!(%user_id, "no root key in use opens the password of this account");
                         done.unopened += 1;
                     } else {

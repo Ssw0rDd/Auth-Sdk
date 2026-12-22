@@ -189,9 +189,11 @@ allows.
 | `SDK_AUTH_PASSWORD_SEAL` | `accept-legacy`: seals every password that is written or signs in, and still accepts a hash without a seal. `require`: refuses a hash without a seal. |
 | `SDK_AUTH_PASSWORD_SEAL_UNTIL` | End of `accept-legacy`, an RFC 3339 time at most 90 days ahead, required with it. From then on a start in that mode is refused. |
 
-Every process that uses the database needs the same root keys and the same mode:
-one that starts without the variable still accepts a hash without a seal. Each
-start logs its mode (`password seal`).
+Every process that uses the database needs the same root keys and the same mode.
+One that starts without the variable still accepts a hash without a seal, and
+stores a new password without one, which `require` then refuses. A Rust process
+with a root key logs its mode at each start (`password seal`); the Node binding
+does not, so check the variable there.
 
 1. Have every instance on 0.11 with the root key active. **There is no way back
    to an earlier version after this**: it cannot read a sealed password.
@@ -214,9 +216,9 @@ A sealed password opens only with its generation of the root key, so a start
 without a generation that still has passwords under it is refused. Each refused
 hash counts in `sdk_auth_integrity_failures_total`: it should stay at zero.
 
-**If that key is lost for good**, start with a new key under a new number and
-tell the database to forget the lost one, `N` below. Every account whose password
-was under it then needs a password reset, and its second factors a recovery code:
+**If that key is lost for good**, first tell the database to forget it, `N` below,
+then start with a new key under a new number. Every account whose password was
+under the lost one needs a password reset, and its second factors a recovery code:
 
 ```sql
 DELETE FROM crypto_key_checks WHERE generation = N;
