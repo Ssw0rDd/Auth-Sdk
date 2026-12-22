@@ -830,6 +830,36 @@ async fn federation_commit_boundary_failure(
 
 /// Finishing a passkey login updates the credential and inserts the session
 /// in one commit. The credential id is outside the shared contract's ids.
+/// Runs `finish` while another transaction holds the account and closes its
+/// passkey ceremonies, as the first code sign-in of an unproven address does.
+/// `finish` must wait for the account, holding nothing, and then be refused.
+async fn finish_while_closing<T>(
+    pool: &sqlx::PgPool,
+    user_id: sdk_auth_types::UserId,
+    finish: impl Future<Output = Result<T, AuthError>>,
+) -> Result<(), AuthError> {
+    let storage = |_| AuthError::storage_unavailable();
+    let mut closing = pool.begin().await.map_err(storage)?;
+    sqlx::query("SELECT 1 FROM users WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(user_id.as_uuid())
+        .execute(&mut *closing)
+        .await
+        .map_err(storage)?;
+    let close = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query("UPDATE passkey_ceremonies SET consumed_at=now() WHERE user_id=$1 AND consumed_at IS NULL")
+            .bind(user_id.as_uuid())
+            .execute(&mut *closing)
+            .await
+            .map_err(storage)?;
+        closing.commit().await.map_err(storage)
+    };
+    let (finished, closed) = tokio::join!(finish, close);
+    closed?;
+    assert!(finished.is_err(), "a closed ceremony must not complete");
+    Ok(())
+}
+
 async fn passkey_commit_boundary_failure(
     store: Arc<PostgresAuthStore>,
     database_url: &str,
@@ -979,25 +1009,46 @@ async fn passkey_commit_boundary_failure(
     };
     let access = logged_in.tokens.access_token.expose_secret().to_owned();
     let passkeys = sdk.passkeys().ok_or_else(AuthError::storage_unavailable)?;
-    let started = passkeys
-        .begin_registration(BeginPasskeyRegistrationRequest {
+    let register = async |closed_meanwhile: bool| {
+        let started = passkeys
+            .begin_registration(BeginPasskeyRegistrationRequest {
+                realm_id,
+                access_token: SecretString::new(access.clone()),
+                label: "Commit boundary".to_owned(),
+                proof: AuthenticatorManagementProof::Password {
+                    password: SecretString::new("correct horse battery staple"),
+                    second_factor: None,
+                },
+            })
+            .await?;
+        let finish = passkeys.finish_registration(FinishPasskeyRegistrationRequest {
             realm_id,
             access_token: SecretString::new(access.clone()),
-            label: "Commit boundary".to_owned(),
-            proof: AuthenticatorManagementProof::Password {
-                password: SecretString::new("correct horse battery staple"),
-                second_factor: None,
-            },
-        })
-        .await?;
-    passkeys
-        .finish_registration(FinishPasskeyRegistrationRequest {
-            realm_id,
-            access_token: SecretString::new(access),
             ceremony_token: SecretString::new(started.ceremony_token.expose_secret()),
             response_json: "{\"id\":1}".to_owned(),
+        });
+        if closed_meanwhile {
+            finish_while_closing(&pool, logged_in.user.id, finish).await
+        } else {
+            finish.await.map(|_| ())
+        }
+    };
+    register(true).await?;
+    register(false).await?;
+    let late = passkeys
+        .begin_login(BeginPasskeyLoginRequest {
+            realm_id,
+            email: email.to_owned(),
+            remember_me: false,
+            device: DeviceContext::default(),
         })
         .await?;
+    let finish = passkeys.finish_login(FinishPasskeyLoginRequest {
+        realm_id,
+        ceremony_token: SecretString::new(late.ceremony_token.expose_secret()),
+        response_json: "{\"credential\":1,\"counter\":1}".to_owned(),
+    });
+    finish_while_closing(&pool, logged_in.user.id, finish).await?;
     let login = passkeys
         .begin_login(BeginPasskeyLoginRequest {
             realm_id,
