@@ -617,7 +617,8 @@ impl IamService {
         };
 
         // Before the permissions: the store refuses an actor who lacks a reserved
-        // permission this role already carries, and nothing was written yet.
+        // permission this role already carries. After this, only the store's
+        // size limits can stop it halfway.
         for principal in desired.principals {
             let now = self.clock.now();
             self.store

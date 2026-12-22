@@ -11,7 +11,7 @@ use sdk_auth_core::{
     AttemptDecision, AuthConfig, AuthService, AuthStore, AuthenticatorManagementProof,
     BeginTotpEnrollmentRequest, BeginTotpReplacementRequest, ChangePasswordRequest, Clock,
     CompleteEmailOtp, CompleteEmailOtpRequest, CompleteLoginRequest, ConfirmTotpEnrollmentRequest,
-    EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpMode, EmailOtpStore,
+    DisableAccount, EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpMode, EmailOtpStore,
     ImportLegacyUserRequest, LegacyUserImportOutcome, LoginOutcome, LoginRequest, ManageMfaRequest,
     MfaManagementProof, RefreshRequest, RegisterRequest, RequestEmailChangeRequest,
     RequestEmailOtpRequest, ResetPasswordRequest, RevokeCompromisedPasswordAccess,
@@ -745,8 +745,27 @@ pub async fn exercise_email_otp_ends_unproven_access(
         ),
         Some(ErrorCode::TokenInvalid)
     );
-    // A first password the squatter asked for just before, saved just after.
+    // What the squatter asked for just before, reaching the store just after.
     let at = Utc::now();
+    let late = auth_store
+        .disable_account(DisableAccount {
+            realm_id,
+            user_id: squatter.user.id,
+            session_id: Some(squatter.session.id),
+            at,
+            delete_after: Some(at + Duration::days(30)),
+            restore: None,
+            event: AuthEvent {
+                id: EventId::new(),
+                realm_id,
+                user_id: squatter.user.id,
+                kind: AuthEventKind::AccountDisabled,
+                payload: "{}".to_owned(),
+                created_at: at,
+            },
+        })
+        .await;
+    assert_eq!(error_code(late), Some(ErrorCode::InvalidCredentials));
     let late = auth_store
         .set_initial_password(SetInitialPassword {
             realm_id,

@@ -1193,9 +1193,14 @@ impl IdentityStore for SqliteAuthStore {
     async fn disable_account(&self, command: DisableAccount) -> Result<bool, AuthError> {
         self.run(move |connection| {
             let tx = immediate(connection)?;
-            let DisableAccount { realm_id, user_id, at, delete_after, restore, event } = command;
+            let DisableAccount { realm_id, user_id, session_id, at, delete_after, restore, event } = command;
             let realm = realm_id.to_string();
             let user = user_id.to_string();
+            if let Some(session_id) = session_id
+                && !session_is_live(&tx, realm_id, user_id, session_id, at)?
+            {
+                return Err(AuthError::invalid_credentials());
+            }
             if delete_after.is_some() && is_last_owner(&tx, &realm, &user)? {
                 return Err(conflict(LAST_OWNER));
             }

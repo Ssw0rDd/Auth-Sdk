@@ -804,7 +804,9 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `require_verified_email` desligado, quem cadastrou o endereço alheio pode
   também ligar um TOTP. O login por código é recusado para conta com TOTP, e
   redefinir a senha não tira o segundo fator. O endereço continua não
-  verificado, mas o dono da caixa não entra até o operador intervir.
+  verificado, e o dono da caixa não entra. A biblioteca não tem operação que tire
+  o TOTP de outra pessoa: o operador pode só bloquear a conta
+  (`disable_account`).
 - **Token velho de reset ou verificação.** Mudar o e-mail consome os desafios
   pendentes. Um link enviado ao endereço antigo deixa de valer.
 - **Senha em conta só social.** Definir senha exige login recente e falha se a

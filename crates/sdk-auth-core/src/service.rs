@@ -2760,6 +2760,7 @@ impl AuthService {
             .disable_account(DisableAccount {
                 realm_id,
                 user_id,
+                session_id: None,
                 at: now,
                 delete_after: None,
                 restore: None,
@@ -2812,6 +2813,7 @@ impl AuthService {
             .disable_account(DisableAccount {
                 realm_id: request.realm_id,
                 user_id: validated.user.id,
+                session_id: Some(validated.session.id),
                 at: now,
                 delete_after: Some(delete_at),
                 restore: Some((digest_token(&token), delete_at)),
