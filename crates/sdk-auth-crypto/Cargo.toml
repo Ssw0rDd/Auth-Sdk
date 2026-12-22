@@ -21,8 +21,8 @@ blake3.workspace = true
 chacha20poly1305.workspace = true
 hmac.workspace = true
 rand_core.workspace = true
-sdk-auth-error = { path = "../sdk-auth-error", version = "=0.9.0" }
-sdk-auth-types = { path = "../sdk-auth-types", version = "=0.9.0" }
+sdk-auth-error = { path = "../sdk-auth-error", version = "=0.11.0" }
+sdk-auth-types = { path = "../sdk-auth-types", version = "=0.11.0" }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 # `zeroize`: the HMAC states of the root keyring hold key material.

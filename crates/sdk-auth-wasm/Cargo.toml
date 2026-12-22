@@ -18,8 +18,8 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.9.0", default-features = false }
-sdk-auth-validation = { path = "../sdk-auth-validation", version = "=0.9.0" }
+sdk-auth-authorization = { path = "../sdk-auth-authorization", version = "=0.11.0", default-features = false }
+sdk-auth-validation = { path = "../sdk-auth-validation", version = "=0.11.0" }
 wasm-bindgen.workspace = true
 
 [package.metadata.docs.rs]
