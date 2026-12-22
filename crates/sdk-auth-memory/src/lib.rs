@@ -3839,7 +3839,9 @@ fn principal_exists(state: &State, realm_id: RealmId, principal: PrincipalId) ->
 
 fn principal_active(state: &State, realm_id: RealmId, principal: PrincipalId) -> bool {
     match principal {
-        PrincipalId::User(id) => state.user_emails.contains_key(&(realm_id, id)),
+        PrincipalId::User(id) => {
+            state.user_emails.contains_key(&(realm_id, id)) && !is_disabled(state, realm_id, id)
+        }
         PrincipalId::ServiceAccount(id) => state
             .service_accounts
             .get(&(realm_id, id))

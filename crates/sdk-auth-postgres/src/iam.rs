@@ -786,7 +786,7 @@ async fn principal_active(
 ) -> Result<bool, AuthError> {
     match principal {
         PrincipalId::User(id) => sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=$1 AND id=$2)",
+            "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=$1 AND id=$2 AND disabled_at IS NULL)",
         )
         .bind(realm_id.as_uuid())
         .bind(id.as_uuid())

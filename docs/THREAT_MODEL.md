@@ -451,7 +451,8 @@ isolamento entre realms.
 - catálogo isolado por realm e limites de cardinalidade contra abuso de memória;
 - API keys aleatórias de 256 bits, digest BLAKE3, expiração máxima de 365 dias,
   scopes obrigatórios e grace period de rotação limitado a 24 horas;
-- roles, scopes e status do principal reavaliados em toda autorização;
+- roles, scopes e status do principal reavaliados em toda autorização; a chave
+  de uma conta bloqueada ou com exclusão agendada não autoriza;
 - somente usuário com email verificado, sessão, senha e MFA frescos opera IAM;
 - permissão administrativa revalidada dentro da transação da mutação;
 - proteção atômica do bootstrap e do último owner humano;
