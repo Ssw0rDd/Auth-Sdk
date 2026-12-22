@@ -23,7 +23,7 @@ use super::registration::drop_ceremonies;
 use super::session::{Resolved, resolve_locked};
 use super::{
     Failure, LEASE, Shared, State, failure, invalid_input, invalid_request, not_found_response,
-    password_change_required, request_rejected, unavailable,
+    password_change_required, password_reset_required, request_rejected, unavailable,
 };
 use crate::response::{breach_unavailable, busy, empty, json, problem, rate_limited};
 use crate::store::Lease;
@@ -55,6 +55,7 @@ pub(super) fn answer(error: &AuthError) -> Response {
         // The session stays and no link goes out: the client starts the
         // reset.
         Failure::PasswordChangeRequired => password_change_required(),
+        Failure::PasswordResetRequired => password_reset_required(),
         Failure::Busy => busy(),
         Failure::SourceDown => breach_unavailable(),
         Failure::Unavailable => unavailable(),

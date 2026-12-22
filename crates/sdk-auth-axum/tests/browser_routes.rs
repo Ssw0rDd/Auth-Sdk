@@ -112,6 +112,8 @@ struct Options {
     floor: Duration,
     /// The browser-route store; memory when `None`.
     store: Option<Arc<dyn AtomicBlobStore>>,
+    /// Wrong passwords in a row, with a root key and no other limit.
+    ceiling: Option<u32>,
 }
 
 impl Default for Options {
@@ -121,22 +123,34 @@ impl Default for Options {
             delivery: true,
             floor: Duration::ZERO,
             store: None,
+            ceiling: None,
         }
     }
 }
 
 async fn harness(options: Options) -> TestResult<Harness> {
     let access_ttl = options.access_ttl;
-    let kit = AuthKit::builder()
+    let mut kit = AuthKit::builder()
         .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
         .configure(|config| {
             config.session_preset = sdk_auth::SessionPreset::Custom;
             config.access_token_ttl = access_ttl;
-        })
-        .build()
-        .await?;
+        });
+    if let Some(limit) = options.ceiling {
+        let root = sdk_auth::keys::RootKeyring::published_test_keyring(
+            sdk_auth::keys::Generation::new(1),
+            None,
+        )?;
+        kit = kit.keyring(Arc::new(root)).configure(|config| {
+            config.max_consecutive_failures = Some(limit);
+            config.login_failure_floor = TimeDelta::zero();
+            config.login_attempts.max_failures = 1_000;
+            config.account_attempts.max_failures = 1_000;
+        });
+    }
+    let kit = kit.build().await?;
     let (sender, receiver) = mpsc::unbounded_channel();
     let mut config =
         BrowserConfig::new(ORIGIN, RealmId::new())?.generic_response_floor(options.floor);
@@ -1439,5 +1453,67 @@ async fn password_and_second_factor_are_managed() -> TestResult {
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
     let security = browser.get(app, "/account/security").await?;
     assert_eq!(security.body["mfaEnabled"], json!(false));
+    Ok(())
+}
+
+/// Wrong passwords in a row stop the password for everyone but the browser
+/// that signed in before, and a reset opens it again.
+#[tokio::test]
+async fn too_many_wrong_passwords_ask_for_a_reset_except_in_the_owners_browser() -> TestResult {
+    let limited = harness(Options {
+        ceiling: Some(10),
+        ..Options::default()
+    })
+    .await?;
+    let app = &limited.app;
+    let email = "iris@example.com";
+    limited
+        .verified_account(&mut Browser::ready(app).await?, email)
+        .await?;
+    let login =
+        |password: &str| json!({ "email": email, "password": password, "rememberMe": false });
+
+    let mut owner = Browser::ready(app).await?;
+    let signed_in = owner.post(app, "/password", &login(PASSWORD)).await?;
+    assert_eq!(signed_in.status, StatusCode::NO_CONTENT);
+    let cookie = signed_in
+        .set_cookie("__Host-ska-device")
+        .ok_or("no device cookie")?;
+    assert!(
+        cookie.ends_with(
+            "; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict; Priority=High"
+        ),
+        "{cookie}"
+    );
+    owner.post(app, "/logout", &json!({})).await?;
+    assert!(owner.cookies.contains_key("__Host-ska-device"));
+
+    let mut stranger = Browser::ready(app).await?;
+    for _ in 0..10 {
+        let wrong = stranger
+            .post(app, "/password", &login("not the password"))
+            .await?;
+        assert_eq!(wrong.error(), Some("authentication_failed"));
+    }
+    let stopped = stranger.post(app, "/password", &login(PASSWORD)).await?;
+    assert_eq!(
+        (stopped.status, stopped.error()),
+        (StatusCode::FORBIDDEN, Some("password_reset_required"))
+    );
+    assert!(stopped.set_cookie("__Host-ska-device").is_none());
+    let again = owner.post(app, "/password", &login(PASSWORD)).await?;
+    assert_eq!(again.status, StatusCode::NO_CONTENT);
+
+    // Without a root key there is nothing to sign the cookie with.
+    let plain = harness(Options::default()).await?;
+    plain
+        .verified_account(&mut Browser::ready(&plain.app).await?, email)
+        .await?;
+    let mut browser = Browser::ready(&plain.app).await?;
+    let reply = browser
+        .post(&plain.app, "/password", &login(PASSWORD))
+        .await?;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert!(reply.set_cookie("__Host-ska-device").is_none());
     Ok(())
 }

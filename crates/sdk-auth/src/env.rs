@@ -26,6 +26,7 @@
 //! | `SDK_AUTH_MAX_CONCURRENT_HASHES` | password hashes at once, 1 to 256 (feature `tokio`) |
 //! | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` | wait for a hashing slot, 100 to 30000, default 2000 (feature `tokio`) |
 //! | `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` | least time a failed password sign-in takes, 0 to 5000, default 250 (feature `tokio`) |
+//! | `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` | wrong passwords in a row before the account's password stops until a reset, 10 to 100, or 0 for no limit (the default); needs an active root key |
 //! | `SDK_AUTH_ARGON2_MEMORY_KIB`, `SDK_AUTH_ARGON2_ITERATIONS`, `SDK_AUTH_ARGON2_PARALLELISM` | Argon2id cost: all three or none, default 19456, 2, 1; must sit on the OWASP equivalence table, at most 1 GiB, 10 passes and 8 lanes |
 //! | `SDK_AUTH_PASSWORD_MIN_LENGTH` | fewest characters a new password may have, 8 to 64, default 12 |
 //! | `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | comma-separated words a new password must not be (product, company, brand): at most 100, each of 3 to 64 characters |
@@ -93,6 +94,8 @@ pub const MAX_CONCURRENT_HASHES_ENV: &str = "SDK_AUTH_MAX_CONCURRENT_HASHES";
 pub const HASH_QUEUE_TIMEOUT_MS_ENV: &str = "SDK_AUTH_HASH_QUEUE_TIMEOUT_MS";
 /// Least time a failed password sign-in takes in milliseconds, 0 to 5000.
 pub const LOGIN_FAILURE_FLOOR_MS_ENV: &str = "SDK_AUTH_LOGIN_FAILURE_FLOOR_MS";
+/// Wrong passwords in a row before the account's password stops.
+pub const LOGIN_MAX_CONSECUTIVE_FAILURES_ENV: &str = "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES";
 /// Argon2id memory in KiB; set with the two variables below, or none of the three.
 pub const ARGON2_MEMORY_KIB_ENV: &str = "SDK_AUTH_ARGON2_MEMORY_KIB";
 /// Argon2id iterations.
@@ -426,6 +429,14 @@ impl AuthKitBuilder {
             builder = builder.argon2(settings);
         }
         builder = with_hashing(builder, env)?;
+        if let Some(limit) = login_max_consecutive_failures(env)?.filter(|limit| *limit > 0) {
+            if root.is_none_or(|root| root.active().is_none()) {
+                return Err(misconfigured(
+                    "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES needs an active root key (SDK_AUTH_ROOT_KEY_B64): it signs the cookies that keep strangers from stopping the owner",
+                ));
+            }
+            builder = builder.configure(|config| config.max_consecutive_failures = Some(limit));
+        }
         builder = with_password_policy(builder, env)?;
         builder = with_breach_check(builder, env)?;
         builder = with_store(builder, env).await?;
@@ -790,6 +801,22 @@ fn with_breach_check(
         builder = builder.breach_recheck_after(chrono::Duration::days(days));
     }
     Ok(builder)
+}
+
+/// The limit of `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES`: `Some(0)` turns it
+/// off, `None` leaves the choice to the host.
+pub fn login_max_consecutive_failures(env: &dyn EnvSource) -> Result<Option<u32>, AuthError> {
+    plain(env, LOGIN_MAX_CONSECUTIVE_FAILURES_ENV)
+        .map(|value| {
+            digits::<u32>(&value)
+                .filter(|limit| *limit == 0 || sdk_auth_core::CONSECUTIVE_FAILURES.contains(limit))
+                .ok_or_else(|| {
+                    misconfigured(
+                        "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES must be 10 to 100, or 0 for no limit",
+                    )
+                })
+        })
+        .transpose()
 }
 
 /// What a correct password sign-in does when the account's password is found
@@ -1609,6 +1636,51 @@ mod tests {
     fn hashing_limits_need_the_tokio_feature() {
         for name in [MAX_CONCURRENT_HASHES_ENV, LOGIN_FAILURE_FLOOR_MS_ENV] {
             assert!(with_hashing(AuthKitBuilder::default(), &env(&[(name, "4")])).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_failure_limit_is_10_to_100_and_needs_an_active_root() {
+        let read = |value| {
+            login_max_consecutive_failures(&env(&[(LOGIN_MAX_CONSECUTIVE_FAILURES_ENV, value)]))
+        };
+        for (value, limit) in [("0", 0), ("10", 10), ("100", 100)] {
+            assert!(read(value).is_ok_and(|read| read == Some(limit)), "{value}");
+        }
+        for value in ["1", "9", "101", "-1", "ten"] {
+            assert!(read(value).is_err(), "{value}");
+        }
+        assert!(login_max_consecutive_failures(&env(&[])).is_ok_and(|limit| limit.is_none()));
+
+        let vault = sdk_auth_types::SecretBytes::new(vec![5; 32]);
+        let vault = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            vault.expose_secret(),
+        );
+        let root = |active| {
+            RootKeyring::published_test_keyring(active, None)
+                .ok()
+                .map(Arc::new)
+        };
+        for (limit, keyring, built) in [
+            ("100", root(sdk_auth_crypto::Generation::new(1)), true),
+            ("100", root(None), false),
+            ("100", None, false),
+            ("0", None, true),
+        ] {
+            let source = env(&[
+                ("SDK_AUTH_STORE", "memory"),
+                ("SDK_AUTH_BREACH_CHECK", "off"),
+                (keys::VAULT_KEY_ENV, &vault),
+                (LOGIN_MAX_CONSECUTIVE_FAILURES_ENV, limit),
+            ]);
+            let kit = async {
+                AuthKitBuilder::from_env_source_with(&source, keyring)
+                    .await?
+                    .build()
+                    .await
+            };
+            assert_eq!(kit.await.is_ok(), built, "{limit}");
         }
     }
 

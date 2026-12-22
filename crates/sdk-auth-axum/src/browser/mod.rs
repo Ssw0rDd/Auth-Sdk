@@ -294,6 +294,7 @@ struct CookieNames {
     pending: String,
     session: String,
     trusted_device: String,
+    device: String,
     auth_flow: String,
 }
 
@@ -305,6 +306,7 @@ impl CookieNames {
             pending: format!("{prefix}pending"),
             session: format!("{prefix}session"),
             trusted_device: format!("{prefix}trusted"),
+            device: format!("{prefix}device"),
             auth_flow: format!("{prefix}auth-flow"),
         }
     }
@@ -477,6 +479,9 @@ enum Failure {
     /// The right password, known to be breached under `require_change`: it
     /// proves nothing until a reset replaces it. `403`, never a `503`.
     PasswordChangeRequired,
+    /// Too many wrong passwords in a row: `403`, also for an address without
+    /// an account. Only a reset opens the password again.
+    PasswordResetRequired,
     /// A bounded pool stayed full: `503` with `Retry-After`.
     Busy,
     /// The decision could not be made: `503`.
@@ -492,6 +497,7 @@ fn failure(error: &AuthError) -> Failure {
         ErrorCode::InvalidInput => Failure::InvalidInput,
         ErrorCode::PoolExhausted => Failure::Busy,
         ErrorCode::PasswordChangeRequired => Failure::PasswordChangeRequired,
+        ErrorCode::PasswordResetRequired => Failure::PasswordResetRequired,
         _ if error.is_breach_check_unavailable() => Failure::SourceDown,
         _ if rejected(error) => Failure::Rejected,
         _ => Failure::Unavailable,
@@ -509,6 +515,12 @@ fn request_rejected() -> Response {
 /// `403 password_change_required`: only a reset replaces the password.
 fn password_change_required() -> Response {
     problem(StatusCode::FORBIDDEN, "password_change_required")
+}
+
+/// `403 password_reset_required`: the password is not checked any more. No
+/// link is sent, since whoever guesses would choose when.
+fn password_reset_required() -> Response {
+    problem(StatusCode::FORBIDDEN, "password_reset_required")
 }
 
 fn invalid_request() -> Response {

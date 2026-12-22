@@ -10,8 +10,8 @@ use sdk_auth_core::{
     SdkStore, SecondFactorMethod,
 };
 use sdk_auth_crypto::{
-    Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, Purpose, RootKeyring,
-    SoftwareCryptoProvider, VaultKey, XChaCha20Vault,
+    Argon2PasswordEngine, Argon2Settings, DeviceTokenKey, OsTokenGenerator, PasswordEngine,
+    Purpose, RootKeyring, SoftwareCryptoProvider, VaultKey, XChaCha20Vault,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 #[cfg(feature = "email-otp")]
@@ -986,6 +986,10 @@ impl AuthKitBuilder {
             Arc::new(vault),
         );
 
+        let device_key = match &self.keyring {
+            Some(keyring) => keyring.active_subkey(Purpose::DeviceCookie)?,
+            None => None,
+        };
         let mut auth_config = self.auth_config;
         if let Some(chars) = self.password_min_length {
             auth_config.password_policy = auth_config
@@ -1028,6 +1032,9 @@ impl AuthKitBuilder {
         let mut builder = (store.apply)(SdkAuth::builder())
             .crypto_provider(Arc::new(crypto))
             .auth_config(auth_config);
+        if let Some(key) = device_key {
+            builder = builder.device_token_key(Arc::new(DeviceTokenKey::new(&key)?));
+        }
         if let Some(rate_limit_store) = self.rate_limit_store {
             builder = builder.rate_limit_store(rate_limit_store);
         }

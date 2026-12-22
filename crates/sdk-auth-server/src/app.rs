@@ -364,6 +364,28 @@ fn peak_hashing_memory_gib(memory_kib: u32, slots: u64) -> Option<u64> {
     (peak > WARN_ABOVE_KIB).then(|| peak.div_ceil(1_048_576))
 }
 
+/// How many wrong passwords in a row stop an account's password: `named` in
+/// the environment, or the 100 of NIST SP 800-63B (3.2.2). `supported` says
+/// that the owner has a way around the limit, a signed device cookie, and a
+/// way out of it, a reset link. Without them it would only lock people out.
+fn login_ceiling(named: Option<u32>, supported: bool) -> Result<Option<u32>, AuthError> {
+    match (named, supported) {
+        (Some(0), _) => Ok(None),
+        (Some(_), false) => Err(AuthError::new(
+            ErrorCode::Misconfigured,
+            "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES needs an active root key (SDK_AUTH_ROOT_KEY_B64) and SDK_AUTH_DELIVERY_WEBHOOK_URL",
+            false,
+        )),
+        (None, false) => {
+            tracing::warn!(
+                "wrong passwords in a row have no limit: it needs an active root key (SDK_AUTH_ROOT_KEY_B64) and SDK_AUTH_DELIVERY_WEBHOOK_URL; SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES=0 accepts that"
+            );
+            Ok(None)
+        }
+        (named, true) => Ok(Some(named.unwrap_or(100))),
+    }
+}
+
 /// Connects the store, binds both listeners and serves in the background.
 /// Fails before binding when the configuration or a dependency is wrong.
 pub async fn start(
@@ -387,6 +409,15 @@ pub async fn start(
         );
         kit = kit.compromised_password(sdk_auth::CompromisedPasswordPolicy::Flag);
     }
+    let root_active = config
+        .keyring
+        .as_ref()
+        .is_some_and(|keyring| keyring.active().is_some());
+    let ceiling = login_ceiling(
+        sdk_auth::env::login_max_consecutive_failures(env)?,
+        root_active && config.delivery.is_some(),
+    )?;
+    kit = kit.configure(|policy| policy.max_consecutive_failures = ceiling);
     // The service name a password must not be: the TOTP issuer, unless the
     // operator named the app.
     if sdk_auth::env::plain_var(env, sdk_auth::env::APP_NAME_ENV).is_none() {
@@ -488,7 +519,18 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
-    use super::peak_hashing_memory_gib;
+    use super::{login_ceiling, peak_hashing_memory_gib};
+
+    #[test]
+    fn the_failure_limit_is_100_only_where_the_owner_has_a_way_out() {
+        let limit = |named, supported| login_ceiling(named, supported).ok();
+        assert_eq!(limit(None, true), Some(Some(100)));
+        assert_eq!(limit(Some(20), true), Some(Some(20)));
+        assert_eq!(limit(Some(0), true), Some(None));
+        assert_eq!(limit(None, false), Some(None));
+        assert_eq!(limit(Some(0), false), Some(None));
+        assert_eq!(limit(Some(20), false), None);
+    }
 
     #[test]
     fn the_peak_memory_warning_starts_above_eight_gib() {

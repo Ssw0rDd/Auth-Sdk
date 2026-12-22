@@ -89,7 +89,9 @@ pub(super) async fn register(Extract(state): Extract<Shared>, request: Request) 
             Failure::Busy => return state.floored(started, busy()).await,
             Failure::SourceDown => return state.floored(started, breach_unavailable()).await,
             // No proof of a password here: kept as the outage it was.
-            Failure::Unavailable | Failure::PasswordChangeRequired => {
+            Failure::Unavailable
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => {
                 return state.floored(started, unavailable()).await;
             }
             // An address already registered answers like a new account.
@@ -135,7 +137,8 @@ pub(super) async fn request_verification(
             Failure::InvalidInput
             | Failure::Unavailable
             | Failure::SourceDown
-            | Failure::PasswordChangeRequired => {
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -173,7 +176,8 @@ pub(super) async fn verify_email(Extract(state): Extract<Shared>, request: Reque
             Failure::InvalidInput
             | Failure::Unavailable
             | Failure::SourceDown
-            | Failure::PasswordChangeRequired => unavailable(),
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => unavailable(),
         },
     }
 }
@@ -210,7 +214,8 @@ pub(super) async fn request_reset(Extract(state): Extract<Shared>, request: Requ
             Failure::InvalidInput
             | Failure::Unavailable
             | Failure::SourceDown
-            | Failure::PasswordChangeRequired => {
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -255,7 +260,9 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
             Failure::Busy => busy(),
             Failure::SourceDown => breach_unavailable(),
             // The reset is the way out; it never answers this.
-            Failure::Unavailable | Failure::PasswordChangeRequired => unavailable(),
+            Failure::Unavailable
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => unavailable(),
         };
     }
     let mut response = empty(StatusCode::NO_CONTENT);

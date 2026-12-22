@@ -409,6 +409,9 @@ pub(super) async fn install_trusted_device(
     Ok(())
 }
 
+/// Lifetime of the device cookie: one year, renewed at each sign-in.
+const DEVICE_COOKIE_SECONDS: u64 = 31_536_000;
+
 /// Stores a new browser session and sets its cookie on `response`.
 ///
 /// Every failure revokes the SDK session it was given, so an authenticated
@@ -463,5 +466,23 @@ pub(super) async fn install(
             .then(|| seconds_until_floor(expires_at)),
         SameSite::Lax,
     );
+    // It outlives the session: a stranger's wrong passwords then stop
+    // everyone but this browser. Losing it costs only that.
+    match state
+        .kit
+        .authentication()
+        .issue_device_token(state.config.realm_id, &authentication.user)
+    {
+        Ok(Some(token)) => state.set_cookie(
+            &mut response,
+            &state.cookies.device,
+            token.expose_secret(),
+            true,
+            Some(DEVICE_COOKIE_SECONDS),
+            SameSite::Strict,
+        ),
+        Ok(None) => {}
+        Err(_) => tracing::debug!("no device cookie: the system random source failed"),
+    }
     response
 }

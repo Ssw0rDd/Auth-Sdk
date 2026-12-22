@@ -111,6 +111,7 @@ pub(super) fn login_failure(error: &AuthError) -> Response {
         Failure::RateLimited => rate_limited(1),
         Failure::Rejected => authentication_failed(),
         Failure::PasswordChangeRequired => super::password_change_required(),
+        Failure::PasswordResetRequired => super::password_reset_required(),
         Failure::Busy => busy(),
         Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
     }
@@ -234,7 +235,9 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
         trusted_device_token: presented
             .as_ref()
             .map(|token| SecretString::new(token.as_str())),
-        device_token: None,
+        device_token: state
+            .cookie(&parts.headers, &state.cookies.device)
+            .map(SecretString::new),
     };
     let challenge = match state.kit.authentication().login(request).await {
         Ok(LoginOutcome::Authenticated(authentication)) => {
