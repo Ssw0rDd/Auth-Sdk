@@ -4823,7 +4823,9 @@ fn principal_active(
 ) -> Result<bool, AuthError> {
     let (kind, id) = principal_parts(principal);
     let query = match kind {
-        "user" => "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=? AND id=?)",
+        "user" => {
+            "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=? AND id=? AND disabled_at IS NULL)"
+        }
         "service_account" => {
             "SELECT EXISTS(SELECT 1 FROM iam_service_accounts WHERE realm_id=? AND id=? AND enabled=1)"
         }

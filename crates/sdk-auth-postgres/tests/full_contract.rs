@@ -144,6 +144,7 @@ contract_tests! {
         result
     };
     iam => |store, database| iam_contract::exercise(store);
+    iam_blocked_owner_key => |store, database| iam_contract::exercise_blocked_owner_key(store);
     iam_bootstrap_race => |store, database| iam_contract::bootstrap_race(store);
     passkey => |store, database| passkey_contract::exercise(store);
     throttle_pair_lock_spares_other_networks => |store, database| {

@@ -157,6 +157,8 @@ line when they close a gap; each one below has upgrade steps in
 
 ### Security
 
+- A personal API key stops working while its owner is blocked or waiting for
+  deletion. The block ended every session, but the keys kept their access.
 - `/passkey/login/start` answered with a deadline read after the lookup, or, for
   an address without a passkey, a made-up one. It is now read before the lookup
   in both cases, in the Rust router and in the TypeScript BFF.
