@@ -196,6 +196,7 @@ jobs:
       - run: npm run bff:build
       - run: node crates/sdk-auth-node/test/delivery.cjs
       - run: node crates/sdk-auth-node/test/delivery-bff.mjs
+      - run: node crates/sdk-auth-node/test/keyring-bff.mjs
       - name: Pack and require the exact consumer tarballs
         shell: bash
         run: |

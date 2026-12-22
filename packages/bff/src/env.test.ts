@@ -471,7 +471,9 @@ describe('createSdkAuthFromEnv', () => {
 
   it('needs both Redis variables, and postgres for them', async () => {
     const lonely = await reason({ ...postgres, SDK_AUTH_REDIS_URL: 'rediss://cache.example.com' })
-    expect(lonely.variable).toBe('SDK_AUTH_REDIS_URL')
+    expect(lonely.variable).toBe('SDK_AUTH_REDIS_PRIVACY_KEY_B64')
+    expect((await reason({ ...postgres, SDK_AUTH_REDIS_PRIVACY_KEY_B64: KEYS.redis })).message)
+      .toBe('SDK_AUTH_REDIS_PRIVACY_KEY_B64: needs SDK_AUTH_REDIS_URL')
     const sqlite = await reason({
       ...production,
       SDK_AUTH_REDIS_URL: 'rediss://cache.example.com',
@@ -602,17 +604,9 @@ describe('the variables env.ts reads match docs/config/env.schema.json', () => {
     }
   })
 
-  // Not read here yet. Refused rather than skipped: a host that set one would
-  // believe its keys come from the root.
-  const rootKey = ['SDK_AUTH_KEYRING', 'SDK_AUTH_ROOT_KEY_B64', 'SDK_AUTH_ROOT_KEY_GENERATION', 'SDK_AUTH_ROOT_KEY_STATE']
-
-  it('refuses the root key variables', async () => {
-    for (const name of rootKey) expect((await reason({ ...base, [name]: '1' })).variable, name).toBe(name)
-  })
-
   it('leaves out only the variables of the standalone server', () => {
     const left = schema.variables
-      .filter((variable) => variable.consumer !== 'test' && !(variable.name in ENV_VARIABLES) && !rootKey.includes(variable.name))
+      .filter((variable) => variable.consumer !== 'test' && !(variable.name in ENV_VARIABLES))
       .map((variable) => variable.name)
       .sort()
     expect(left).toEqual([...SERVER_ONLY_VARIABLES].sort())

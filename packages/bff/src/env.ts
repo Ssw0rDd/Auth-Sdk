@@ -11,7 +11,7 @@ import type { AtomicBlobStore } from './stores.js'
 export { MisconfiguredError }
 
 type Format =
-  | 'base64-32' | 'enum' | 'flag' | 'integer' | 'key-id' | 'origin' | 'path'
+  | 'base64-32' | 'enum' | 'flag' | 'integer' | 'key-id' | 'keyring-json' | 'origin' | 'path'
   | 'rfc3339' | 'text' | 'url' | 'url-path' | 'uuid'
 
 /**
@@ -27,6 +27,10 @@ export const ENV_VARIABLES = {
   SDK_AUTH_REDIS_URL: ['url', true],
   SDK_AUTH_REDIS_PRIVACY_KEY_B64: ['base64-32', true],
   SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST: ['flag', false],
+  SDK_AUTH_ROOT_KEY_B64: ['base64-32', true],
+  SDK_AUTH_ROOT_KEY_GENERATION: ['integer', false],
+  SDK_AUTH_ROOT_KEY_STATE: ['enum', false],
+  SDK_AUTH_KEYRING: ['keyring-json', true],
   SDK_AUTH_VAULT_KEY_B64: ['base64-32', true],
   SDK_AUTH_VAULT_KEY_ID: ['key-id', false],
   SDK_AUTH_RETIRED_VAULT_KEY_B64: ['base64-32', true],
@@ -101,6 +105,12 @@ export interface NativeModule {
   }
   migrateSqlite(path: string): unknown
   migratePostgres(url: string, allowInsecureLocalhost?: boolean): Promise<unknown>
+  /** Needed with a root key; a binding older than 0.11 has none and is refused then. */
+  parseKeyring?(document: string): {
+    active: number
+    lookup: number
+    keys: Array<{ generation: number; material: Uint8Array }>
+  }
 }
 
 export interface NativeService {
@@ -119,20 +129,20 @@ export interface SdkAuthFromEnvOptions {
   migrate?: boolean
   /**
    * Shared blob storage (for example `createRedisAtomicBlobStore(client)`) for
-   * the encrypted browser-session stores. Needs `SDK_AUTH_BFF_KEY_B64` and
-   * `SDK_AUTH_BFF_INDEX_KEY_B64`. Without it the browser state is held in
-   * memory, which the BFF refuses in production.
+   * the encrypted browser-session stores. Needs an active root key, or
+   * `SDK_AUTH_BFF_KEY_B64` and `SDK_AUTH_BFF_INDEX_KEY_B64`. Without it the
+   * browser state is held in memory, which the BFF refuses in production.
    */
   blobs?: AtomicBlobStore
   /** Sends the verification token (never log it). Without it sign-up and verification are not offered. */
   deliverVerification?: (payload: { email: string; token: string; expiresAt: string }) => Promise<void>
   /** Sends the reset token (never log it). Without it password reset is not offered. */
   deliverReset?: (payload: { email: string; token: string; expiresAt: string }) => Promise<void>
-  /** Sends the sign-in code (never log it). Goes with `SDK_AUTH_EMAIL_OTP_KEY_B64`, and needs it. */
+  /** Sends the sign-in code (never log it). Needs `SDK_AUTH_EMAIL_OTP_KEY_B64` or an active root key. */
   deliverEmailOtp?: (payload: { email: string; code: string; expiresAt: string }) => Promise<void>
   onDeliveryError?: (error: unknown) => void
   /**
-   * Receives a warning: once at start when `SDK_AUTH_NETWORK_HASH_KEY_B64` is not set (development only:
+   * Receives a warning: once at start when there is no network key, set or derived (development only:
    * the per-network limits are off and the lockout covers the whole account), and once when the key is set,
    * the breached-password check is on and a request had no client network. Default: `console.warn`. The
    * text holds no address, network or e-mail.
