@@ -11,7 +11,7 @@ use sdk_auth_types::{AuditRecord, DeviceContext, Passkey, PasskeyId, RealmId, Se
 use sqlx::{PgConnection, Row as _, postgres::PgRow};
 use uuid::Uuid;
 
-use crate::{PostgresAuthStore, mapping, session};
+use crate::{PostgresAuthStore, mapping, mfa, session};
 
 const CEREMONY_SELECT: &str = "SELECT user_id,session_id,kind,label,login_subject,device_name,network_hash,user_agent,remember_me,provider_id,state_format,state_blob,attempts,max_attempts,expires_at,created_at,consumed_at FROM passkey_ceremonies WHERE realm_id=$1 AND digest=$2";
 
@@ -130,6 +130,18 @@ impl PasskeyStore for PostgresAuthStore {
     ) -> Result<PasskeyRegistrationOutcome, AuthError> {
         let realm_id = command.credential.passkey.realm_id;
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        // Canonical lock order: the user row first. Whoever ends the access of an
+        // account holds it, so this ceremony ends before or is refused after.
+        if mfa::lock_user_if_present(
+            &mut transaction,
+            realm_id,
+            command.credential.passkey.user_id,
+        )
+        .await?
+        .is_none()
+        {
+            return Ok(PasskeyRegistrationOutcome::Invalid);
+        }
         let row = sqlx::query(concat!(
             "SELECT user_id,session_id,kind,label,login_subject,device_name,network_hash,user_agent,remember_me,provider_id,state_format,state_blob,attempts,max_attempts,expires_at,created_at,consumed_at ",
             "FROM passkey_ceremonies WHERE realm_id=$1 AND digest=$2 FOR UPDATE"
@@ -199,6 +211,14 @@ impl PasskeyStore for PostgresAuthStore {
     ) -> Result<PasskeyAuthenticationOutcome, AuthError> {
         let realm_id = command.session.session.realm_id;
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        // Canonical lock order: the user row first. Whoever ends the access of an
+        // account holds it, so this ceremony ends before or is refused after.
+        if mfa::lock_user_if_present(&mut transaction, realm_id, command.session.session.user_id)
+            .await?
+            .is_none()
+        {
+            return Ok(PasskeyAuthenticationOutcome::Invalid);
+        }
         let row = sqlx::query(concat!(
             "SELECT user_id,session_id,kind,label,login_subject,device_name,network_hash,user_agent,remember_me,provider_id,state_format,state_blob,attempts,max_attempts,expires_at,created_at,consumed_at ",
             "FROM passkey_ceremonies WHERE realm_id=$1 AND digest=$2 FOR UPDATE"
