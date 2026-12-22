@@ -154,7 +154,8 @@ jobs:
           if find packages/*/dist -type f -name '*.map' -print -quit | grep -q .; then
             exit 1
           fi
-          if grep -RIqE '(server-(access|refresh)-secret|verifier_012345|GOOGLE_CLIENT_SECRET)' packages/*/dist 2>/dev/null; then
+          # `SDK_AUTH_GOOGLE_CLIENT_SECRET` is the name of a documented variable.
+          if grep -RIqE '(server-(access|refresh)-secret|verifier_012345|(^|[^_])GOOGLE_CLIENT_SECRET)' packages/*/dist 2>/dev/null; then
             echo 'Published artifact contains a prohibited marker (value hidden).'
             exit 1
           else
@@ -518,7 +519,7 @@ jobs:
       - run: rustup toolchain install 1.97.1 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Each PostgreSQL test creates and drops its own database on the service.
-      - run: cargo +1.97.1 test --locked -p sdk-auth-postgres -p sdk-auth-redis -p sdk-auth-migrate
+      - run: cargo +1.97.1 test --locked --no-fail-fast -p sdk-auth-postgres -p sdk-auth-redis -p sdk-auth-migrate
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
