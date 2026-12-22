@@ -144,7 +144,7 @@ paths:
         '204': { description: Accepted. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -234,7 +234,7 @@ paths:
                   deleteAt: { type: string, format: date-time }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -310,7 +310,7 @@ paths:
                   audit_truncated: { type: boolean }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -907,7 +907,7 @@ paths:
                   expiresAt: { type: string, format: date-time }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Account management or passkey backend not configured. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -1010,7 +1010,7 @@ paths:
         '204': { description: Passkey revoked after fresh management proof. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Passkey is absent or not owned by the session user. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -1117,7 +1117,7 @@ paths:
         '204': { description: External identity revoked after fresh management proof. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: This installation does not expose identity unlink. }
         '409': { description: The identity is the account's last access method. }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -1220,7 +1220,7 @@ paths:
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
         '409': { description: No pending link. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /flow:
@@ -1794,7 +1794,8 @@ components:
       description: >-
         Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check is
         needed (human_verification_required, with the action to render). Or, with the Rust server
-        under require_change, the password given is right but known to be breached
+        under require_change or a backend of your own that reports it, the password given is right
+        but known to be breached
         (password_change_required): it proves nothing, and only a reset replaces it. The answer
         comes before the second factor is checked, so the code is not spent. The session stays,
         no link is sent, and nothing is recorded; the client starts the reset

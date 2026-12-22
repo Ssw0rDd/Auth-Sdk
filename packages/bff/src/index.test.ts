@@ -568,6 +568,12 @@ describe('authenticated account management', () => {
     expect(await rejected.json()).toEqual({ error: 'authentication_failed' })
     expect(await sessions.get(id)).not.toBeNull()
     expect(await pendingFlows.get(pendingId)).not.toBeNull()
+    // Right but breached: 403 as the Rust server answers, and the session stays.
+    vi.mocked(management.changePassword!).mockRejectedValueOnce(new PasswordChangeRequiredError())
+    const breached = await handle(post('/auth/password/change', input, issued.token, withPending))
+    expect([breached.status, await breached.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(breached.headers.get('set-cookie')).toBeNull()
+    expect(await sessions.get(id)).not.toBeNull()
     // A new password outside the policy is the request's fault, not a refused proof.
     vi.mocked(management.changePassword!).mockRejectedValueOnce(new InvalidInputError())
     const weak = await handle(post('/auth/password/change', input, issued.token, withPending))
@@ -1962,6 +1968,13 @@ describe('createAuthBff', () => {
     }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-pending=${mfaPending}`))
     expect(mfa.status).toBe(204)
     const browserSession = cookieValue(mfa, '__Host-ska-session')
+    // Right but breached: the link stays pending and the session stays.
+    backend.completeFederatedLink.mockRejectedValueOnce(new PasswordChangeRequiredError())
+    const breached = await handle(post('/auth/link/complete', {
+      kind: 'password', password: 'secret',
+    }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
+    expect([breached.status, await breached.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(breached.headers.get('set-cookie')).toBeNull()
     const linked = await handle(post('/auth/link/complete', {
       kind: 'password', password: 'secret',
     }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
@@ -1976,7 +1989,7 @@ describe('createAuthBff', () => {
       kind: 'password', password: 'secret',
     }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
     expect(replay.status).toBe(409)
-    expect(backend.completeFederatedLink).toHaveBeenCalledTimes(1)
+    expect(backend.completeFederatedLink).toHaveBeenCalledTimes(2)
   })
 
   it('cancels both federated-link cookies before a later account login', async () => {
@@ -4772,6 +4785,39 @@ describe('a breached password at sign-in', () => {
       const issued = await csrf(handle)
       const refused = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
       expect([refused.status, await refused.json()]).toEqual([403, { error: 'password_change_required' }])
+    }
+  })
+
+  it('ends a pending second factor, with the link sent for its challenge', async () => {
+    const challengeToken = 'challenge_'.padEnd(43, 'x')
+    const down = async () => { throw new Error('mail down') }
+    for (const requestForChallenge of [vi.fn(async () => {}), vi.fn(down), undefined]) {
+      const backend = new FakeBackend()
+      backend.password.mockResolvedValueOnce({
+        kind: 'second_factor_required', challengeToken, methods: ['totp'], expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      })
+      backend.completeSecondFactor.mockImplementationOnce(change())
+      const pendingFlows = new MemoryPendingFlowStore()
+      const passwordReset = {
+        request: vi.fn(async () => {}), complete: vi.fn(async () => {}),
+        ...(requestForChallenge === undefined ? {} : { requestForChallenge }),
+      }
+      const handle = minimalBff({ backend, pendingFlows, passwordReset })
+      const issued = await csrf(handle)
+      const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+      const pending = cookieValue(login, '__Host-ska-pending')
+      const cookies = `${issued.cookie}; __Host-ska-pending=${pending}`
+      const refused = await handle(post('/auth/mfa/complete', { method: 'totp', proof: '123456' }, issued.token, cookies))
+      expect([refused.status, await refused.json()]).toEqual([403, { error: 'password_change_required' }])
+      const set = refused.headers.getSetCookie()
+      expect(set.some((value) => value.startsWith('__Host-ska-pending=;'))).toBe(true)
+      expect(set.join()).not.toContain('__Host-ska-session')
+      expect(await pendingFlows.get(pending)).toBeNull()
+      if (requestForChallenge !== undefined) expect(requestForChallenge).toHaveBeenCalledExactlyOnceWith({ challengeToken })
+      // The BFF does not know the address here, so it never guesses one.
+      expect(passwordReset.request).not.toHaveBeenCalled()
+      const again = await handle(post('/auth/mfa/complete', { method: 'totp', proof: '123456' }, issued.token, cookies))
+      expect(again.status).toBe(409)
     }
   })
 

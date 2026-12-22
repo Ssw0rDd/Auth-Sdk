@@ -368,6 +368,13 @@ export interface RegistrationBackend {
 export interface PasswordResetBackend {
   /** Always generic; delivery occurs only through the trusted host. */
   request(request: { email: string }): Promise<void>
+  /**
+   * Sends the link to the account of a pending second-factor challenge. Called
+   * when `completeSecondFactor` throws `PasswordChangeRequiredError`: the BFF
+   * does not keep the address there. Without it the answer is the same and the
+   * user asks for the link.
+   */
+  requestForChallenge?(request: { challengeToken: string }): Promise<void>
   /** `device` feeds the backend's per-network reset limit; pass it through. */
   complete(request: { token: string; newPassword: string; device?: DeviceMetadata }): Promise<void>
   /**
@@ -1916,6 +1923,14 @@ async function completeSecondFactor(config: ResolvedConfig, request: Request): P
       validateBackendSession(session)
     } catch (error) {
       if (error instanceof RateLimitedError) return rateLimited(error)
+      if (error instanceof PasswordChangeRequiredError) {
+        // Found breached after it was typed: the sign-in ends with no session.
+        // The link goes first, since the record holds the challenge it needs.
+        const { challengeToken } = pending
+        await Promise.resolve().then(() => config.passwordReset?.requestForChallenge?.({ challengeToken })).catch(() => {})
+        await Promise.resolve().then(() => config.pendingFlows.delete(pendingId)).catch(() => {})
+        return clearPending(config, problem(403, 'password_change_required'))
+      }
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
         : unavailable(error)
@@ -1952,6 +1967,9 @@ export async function withManagementSession(
       // id) is the request's fault, not a refused proof. It only concerns the
       // signed-in account, so naming it leaks nothing about others.
       if (error instanceof InvalidInputError) return problem(400, 'invalid_request')
+      // The password given is right but breached: it proves nothing, and the
+      // session stays. No link goes out here; the client starts the reset.
+      if (error instanceof PasswordChangeRequiredError) return problem(403, 'password_change_required')
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
         : unavailable(error)
