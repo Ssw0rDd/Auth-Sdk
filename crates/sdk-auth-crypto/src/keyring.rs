@@ -457,6 +457,12 @@ impl RootKeyring {
             .into()
     }
 
+    /// [`Self::matches`] for the material of a vault key.
+    #[must_use]
+    pub fn matches_vault_key(&self, key: &VaultKey) -> bool {
+        self.matches(key.material.expose_secret())
+    }
+
     /// Vault keys of `purpose` for every generation, with `root:N` ids, and
     /// the id that seals (`None` on standby). Only for the purposes that seal
     /// with XChaCha20-Poly1305, [`Purpose::Vault`] and

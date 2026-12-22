@@ -944,6 +944,21 @@ impl AuthKitBuilder {
             }
             None => (None, Vec::new()),
         };
+        if let Some(keyring) = &self.keyring {
+            let vault_keys = self.active_vault_key.iter().chain(&self.retired_vault_keys);
+            let same = vault_keys
+                .into_iter()
+                .any(|key| keyring.matches_vault_key(key));
+            #[cfg(feature = "email-otp")]
+            let same = same
+                || self
+                    .email_otp_key
+                    .as_ref()
+                    .is_some_and(|key| keyring.matches(key.expose_secret()));
+            if same {
+                return Err(misconfigured("every key must differ from the root keys"));
+            }
+        }
         let configured = match (self.active_vault_key, &root_key_id, self.dev_keys) {
             (Some(key), _, _) => Some(key),
             (None, Some(_), _) => None,

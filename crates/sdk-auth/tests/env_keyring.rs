@@ -186,7 +186,7 @@ fn a_keyring_file_lists_generations_and_the_log_compares_instances() -> TestResu
     assert_eq!(
         log.trim(),
         format!(
-            "INFO keyring source=file generations=[1:retired,2:active,3:standby] kcv=[{}]",
+            "INFO keyring source=file generations=[1:retired,2:active,3:standby] lookup=2 kcv=[{}]",
             checks.join(",")
         )
     );
@@ -351,7 +351,11 @@ async fn the_vault_key_is_optional_only_with_an_active_root() -> TestResult {
     }
     let derived_id = "root:N key identifiers belong to keys derived from a root key";
     for (env, message) in [
-        (site("standby", &[]), REQUIRED.to_owned()),
+        (
+            site("standby", &[]),
+            "SDK_AUTH_VAULT_KEY_B64 is required while the root key is on standby; restore the key in use"
+                .to_owned(),
+        ),
         (
             vars(&[("SDK_AUTH_STORE", "memory")]),
             REQUIRED.to_owned(),
@@ -389,8 +393,13 @@ async fn the_vault_key_is_optional_only_with_an_active_root() -> TestResult {
                 "standby",
                 &[vault, ("SDK_AUTH_REDIS_URL", "rediss://cache.example.com")],
             ),
-            "SDK_AUTH_REDIS_URL and SDK_AUTH_REDIS_PRIVACY_KEY_B64 go together, unless a root key is active"
+            "SDK_AUTH_REDIS_PRIVACY_KEY_B64 is required while the root key is on standby; restore the key in use"
                 .to_owned(),
+        ),
+        #[cfg(feature = "redis")]
+        (
+            site("active", &[("SDK_AUTH_REDIS_PRIVACY_KEY_B64", vault.1)]),
+            "SDK_AUTH_REDIS_PRIVACY_KEY_B64 needs SDK_AUTH_REDIS_URL".to_owned(),
         ),
         #[cfg(feature = "redis")]
         (

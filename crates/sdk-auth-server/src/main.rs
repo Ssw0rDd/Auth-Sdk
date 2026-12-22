@@ -117,7 +117,9 @@ async fn run(command: Command) -> Result<(), AuthError> {
                 println!("{line}");
             }
             if root {
-                println!("SDK_AUTH_ROOT_KEY_GENERATION=1");
+                println!(
+                    "SDK_AUTH_ROOT_KEY_GENERATION=1\n# A deployment that already has keys: keep them, and first give every instance\n# this root with SDK_AUTH_ROOT_KEY_STATE=standby."
+                );
             }
             println!(
                 "# A new realm id (not a secret); keep it for the life of the deployment:\nSDK_AUTH_REALM_ID={}",

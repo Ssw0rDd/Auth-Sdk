@@ -19,7 +19,7 @@ use sdk_auth::env::EnvSource;
 use sdk_auth::keys::{Generation, KeyState, Purpose, RootKeyring};
 use sdk_auth::types::SecretString;
 use sdk_auth::{AuthError, AuthKit, AuthKitBuilder};
-use sdk_auth_axum::{AtomicBlobStore, MemoryBlobStore, browser};
+use sdk_auth_axum::{AtomicBlobStore, BffKeys, MemoryBlobStore, browser};
 use sdk_auth_server::app;
 use sdk_auth_server::config::ServerConfig;
 use sdk_auth_server::device::NetworkFingerprint;
@@ -127,6 +127,8 @@ fn only_an_active_root_replaces_the_required_keys() -> TestResult {
     let root = key(0x42);
     assert!(ServerConfig::from_env(&with_root(vars(&[]), &root, "active")).is_ok());
     for name in &LEGACY[1..] {
+        let standby =
+            format!("{name} is required while the root key is on standby; restore the key in use");
         let without = |env: Env| {
             let mut env = with_legacy(env);
             env.remove(*name);
@@ -135,10 +137,7 @@ fn only_an_active_root_replaces_the_required_keys() -> TestResult {
         let required =
             format!("{name} is required unless a root key is active (SDK_AUTH_ROOT_KEY_B64)");
         assert!(without(vars(&[])).starts_with(&required), "{name}");
-        assert!(
-            without(with_root(vars(&[]), &root, "standby")).starts_with(&required),
-            "{name}"
-        );
+        assert_eq!(without(with_root(vars(&[]), &root, "standby")), standby);
         assert_eq!(without(with_root(vars(&[]), &root, "active")), "accepted");
         let mut same = with_root(vars(&[]), &root, "active");
         same.insert((*name).to_owned(), root.clone());
@@ -293,6 +292,31 @@ async fn browser_sessions_survive_the_adoption_of_a_root() -> TestResult {
     let before = site.routes(before)?;
     let standby = site.routes(config(with_root(with_legacy(vars(&[])), &root, "standby"))?)?;
     let active = config(with_root(with_legacy(vars(&[])), &root, "active"))?;
+    // The keys derived for these purposes, and no others, are the ones in use.
+    let mut by_hand = config(with_root(vars(&[]), &root, "active"))?;
+    let derived = by_hand.keyring.clone().ok_or("no keyring")?;
+    assert_eq!(
+        by_hand
+            .network
+            .as_ref()
+            .map(|network| network.key.expose_secret()),
+        derived
+            .active_subkey(Purpose::NetworkHash)?
+            .as_ref()
+            .map(|key| key.expose_secret())
+    );
+    let from_root = site.routes(config(with_root(vars(&[]), &root, "active"))?)?;
+    let (_, mut records) = derived.vault_keys(Purpose::BffRecordXChaCha)?;
+    by_hand.keys = BffKeys::new(
+        records.pop().ok_or("no record key")?,
+        records,
+        derived
+            .active_subkey(Purpose::BffIndex)?
+            .ok_or("no index key")?,
+    )?;
+    let by_hand = site.routes(by_hand)?;
+    let cookie = sign_in(&from_root).await?;
+    assert!(signed_in(&by_hand, &cookie).await?);
     let keyring = active.keyring.clone().ok_or("no keyring")?;
     let active = site.routes(active)?;
     let derived_at_start = keyring.derivations();

@@ -11,7 +11,7 @@ use sdk_auth::env::{
     EnvSource, REDIS_INSECURE_LOCALHOST_ENV, REDIS_URL_ENV, digits, flag_var, plain_var, secret_var,
 };
 use sdk_auth::keys::{
-    Purpose, ROOT_KEY_ENV, RootKeyring, keyring_from_env, log_overrides, purpose_key,
+    Purpose, RootKeyring, key_required, keyring_from_env, log_overrides, purpose_key_or_derived,
     purpose_vault_key,
 };
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
@@ -75,28 +75,6 @@ pub const MAX_PROXY_HOPS: u8 = 8;
 
 fn misconfigured(message: &'static str) -> AuthError {
     AuthError::new(ErrorCode::Misconfigured, message, false)
-}
-
-/// The key variable `name` is missing, and no active root replaces it.
-fn key_required(name: &str, why: &str) -> AuthError {
-    AuthError::with_message(
-        ErrorCode::Misconfigured,
-        format!("{name} is required unless a root key is active ({ROOT_KEY_ENV}){why}"),
-        false,
-    )
-}
-
-/// The per-purpose key in `name`, or the one derived from the active root.
-fn key_or_derived(
-    env: &dyn EnvSource,
-    name: &str,
-    keyring: Option<&RootKeyring>,
-    purpose: Purpose,
-) -> Result<Option<SecretBytes>, AuthError> {
-    match (purpose_key(env, name, keyring)?, keyring) {
-        (None, Some(keyring)) => keyring.active_subkey(purpose),
-        (key, _) => Ok(key),
-    }
 }
 
 /// The client-network fingerprint: an HMAC key and where the address comes
@@ -276,6 +254,7 @@ impl ServerConfig {
         {
             return Err(key_required(
                 NETWORK_HASH_KEY_ENV,
+                keyring.as_deref(),
                 ": without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
             ));
         }
@@ -373,12 +352,12 @@ fn bff_keys(env: &dyn EnvSource, keyring: Option<&RootKeyring>) -> Result<BffKey
         Some(at) => retired.swap_remove(at),
         None => configured
             .take()
-            .ok_or_else(|| key_required(BFF_KEY_ENV, ""))?,
+            .ok_or_else(|| key_required(BFF_KEY_ENV, keyring, ""))?,
     };
     retired.extend(configured);
     retired.extend(previous);
-    let index = key_or_derived(env, BFF_INDEX_KEY_ENV, keyring, Purpose::BffIndex)?
-        .ok_or_else(|| key_required(BFF_INDEX_KEY_ENV, ""))?;
+    let index = purpose_key_or_derived(env, BFF_INDEX_KEY_ENV, keyring, Purpose::BffIndex)?
+        .ok_or_else(|| key_required(BFF_INDEX_KEY_ENV, keyring, ""))?;
     BffKeys::new(active, retired, index)
 }
 
@@ -392,7 +371,8 @@ fn network(
             .filter(|hops| *hops <= MAX_PROXY_HOPS)
             .ok_or_else(|| misconfigured("SDK_AUTH_TRUSTED_PROXY_HOPS must be 0 to 8"))?,
     };
-    let Some(key) = key_or_derived(env, NETWORK_HASH_KEY_ENV, keyring, Purpose::NetworkHash)?
+    let Some(key) =
+        purpose_key_or_derived(env, NETWORK_HASH_KEY_ENV, keyring, Purpose::NetworkHash)?
     else {
         if proxy_hops > 0 {
             return Err(misconfigured(
@@ -452,6 +432,8 @@ fn redis(env: &dyn EnvSource) -> Result<Option<RedisTarget>, AuthError> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use sdk_auth::keys::ROOT_KEY_ENV;
 
     use super::*;
 

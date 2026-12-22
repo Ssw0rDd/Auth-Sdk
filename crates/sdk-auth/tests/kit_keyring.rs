@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use sdk_auth::chrono::{DateTime, Utc};
 use sdk_auth::crypto::VaultKey;
-use sdk_auth::keys::{Generation, KeyState, RootKeyring};
+use sdk_auth::keys::{Generation, KeyState, Purpose, RootKeyring};
 use sdk_auth::memory::MemoryAuthStore;
 use sdk_auth::prelude::*;
 use sdk_auth::{BeginTotpEnrollmentRequest, Clock, ConfirmTotpEnrollmentRequest};
@@ -222,12 +222,42 @@ async fn a_root_takes_over_a_vault_key_in_use() -> TestResult {
     let alone = site
         .start(AuthKit::builder().keyring(root(KeyState::Active)?))
         .await?;
+    // The key derived for the vault, and no other, is what sealed them.
+    let (_, derived) = keyring.vault_keys(Purpose::Vault)?;
+    let by_hand = derived
+        .into_iter()
+        .fold(AuthKit::builder().vault_key(legacy()?), |kit, key| {
+            kit.retired_vault_key(key)
+        });
+    let by_hand = site.start(by_hand).await?;
     for (email, seed) in [
         ("old@example.com", &old),
         ("waiting@example.com", &waiting),
         ("new@example.com", &new),
     ] {
         site.sign_in(&alone, email, seed).await?;
+        site.sign_in(&by_hand, email, seed).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_equal_to_the_root_is_refused() -> TestResult {
+    let same = || VaultKey::new("auth-v1", SecretBytes::new(vec![0x42; 32]));
+    let builder = || -> TestResult<AuthKitBuilder> {
+        Ok(AuthKit::builder().keyring(root(KeyState::Active)?))
+    };
+    let mut refused = vec![
+        builder()?.vault_key(same()?),
+        builder()?.retired_vault_key(same()?),
+    ];
+    #[cfg(feature = "email-otp")]
+    refused.push(builder()?.email_otp_key(SecretBytes::new(vec![0x42; 32])));
+    for kit in refused.drain(..) {
+        assert_eq!(
+            message(Site::new().start(kit).await).as_deref(),
+            Some("every key must differ from the root keys")
+        );
     }
     Ok(())
 }

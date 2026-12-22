@@ -382,9 +382,7 @@ impl AuthKitBuilder {
             root,
         )?;
         if vault.is_none() && root.is_none_or(|root| root.active().is_none()) {
-            return Err(misconfigured(
-                "SDK_AUTH_VAULT_KEY_B64 is required unless a root key is active (SDK_AUTH_ROOT_KEY_B64)",
-            ));
+            return Err(keys::key_required(keys::VAULT_KEY_ENV, root, ""));
         }
         if let (Some(vault), Some(retired)) = (&vault, &retired)
             && vault.id() == retired.id()
@@ -564,26 +562,29 @@ fn memory_store(_builder: AuthKitBuilder) -> Result<AuthKitBuilder, AuthError> {
 }
 
 #[cfg(feature = "redis")]
+fn redis_privacy_key(
+    env: &dyn EnvSource,
+    root: Option<&RootKeyring>,
+) -> Result<Option<sdk_auth_types::SecretBytes>, AuthError> {
+    keys::purpose_key_or_derived(env, REDIS_PRIVACY_KEY_ENV, root, Purpose::RedisPrivacy)
+}
+
+#[cfg(feature = "redis")]
 async fn with_redis(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
     root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
-    let url = secret_var(env, REDIS_URL_ENV)?;
-    let key = keys::purpose_key(env, REDIS_PRIVACY_KEY_ENV, root)?;
-    let derived = match (&url, &key, root) {
-        (Some(_), None, Some(root)) => root.active_subkey(Purpose::RedisPrivacy)?,
-        _ => None,
-    };
-    let (url, key) = match (url, key.or(derived)) {
-        (None, None) => return Ok(builder),
-        (Some(url), Some(key)) => (url, key),
-        _ => {
+    let Some(url) = secret_var(env, REDIS_URL_ENV)? else {
+        if keys::purpose_key(env, REDIS_PRIVACY_KEY_ENV, root)?.is_some() {
             return Err(misconfigured(
-                "SDK_AUTH_REDIS_URL and SDK_AUTH_REDIS_PRIVACY_KEY_B64 go together, unless a root key is active",
+                "SDK_AUTH_REDIS_PRIVACY_KEY_B64 needs SDK_AUTH_REDIS_URL",
             ));
         }
+        return Ok(builder);
     };
+    let key = redis_privacy_key(env, root)?
+        .ok_or_else(|| keys::key_required(REDIS_PRIVACY_KEY_ENV, root, " with a Redis URL"))?;
     let mut config = sdk_auth_redis::RedisRateLimitConfig::new(
         sdk_auth_types::SecretString::new(url.as_str()),
         key,
@@ -1024,6 +1025,22 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect()
+    }
+
+    /// A wrong purpose would still limit logins, with every counter elsewhere.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_names_use_the_key_derived_for_them() -> Result<(), AuthError> {
+        let root = RootKeyring::published_test_keyring(sdk_auth_crypto::Generation::new(1), None)?;
+        let expected = root.active_subkey(Purpose::RedisPrivacy)?;
+        assert!(expected.is_some());
+        let key = redis_privacy_key(&env(&[]), Some(&root))?;
+        assert_eq!(
+            key.as_ref().map(|key| key.expose_secret()),
+            expected.as_ref().map(|key| key.expose_secret())
+        );
+        assert!(redis_privacy_key(&env(&[]), None)?.is_none());
+        Ok(())
     }
 
     #[test]

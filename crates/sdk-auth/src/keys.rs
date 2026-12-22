@@ -84,13 +84,18 @@ pub fn vault_key_from_base64(id: &str, encoded: &str) -> Result<VaultKey, AuthEr
 
 /// Reads the active vault key from `SDK_AUTH_VAULT_KEY_B64` and
 /// `SDK_AUTH_VAULT_KEY_ID` (default `auth-v1`).
+///
+/// It never reads a root key. A deployment that has one uses
+/// `AuthKitBuilder::from_env`, or passes [`keyring_from_env`] to
+/// `AuthKitBuilder::keyring` next to this key.
 pub fn vault_key_from_env() -> Result<VaultKey, AuthError> {
     let encoded = Zeroizing::new(required_env(VAULT_KEY_ENV)?);
     let id = std::env::var(VAULT_KEY_ID_ENV).unwrap_or_else(|_| DEFAULT_VAULT_KEY_ID.to_owned());
     vault_key_from_base64(&id, &encoded)
 }
 
-/// Reads the email-OTP pepper from `SDK_AUTH_EMAIL_OTP_KEY_B64`.
+/// Reads the email-OTP pepper from `SDK_AUTH_EMAIL_OTP_KEY_B64`. Like
+/// [`vault_key_from_env`], it never reads a root key.
 pub fn email_otp_key_from_env() -> Result<SecretBytes, AuthError> {
     let encoded = Zeroizing::new(required_env(EMAIL_OTP_KEY_ENV)?);
     secret_from_base64(&encoded)
@@ -160,8 +165,12 @@ pub fn keyring_from_env(env: &dyn EnvSource) -> Result<Option<Arc<RootKeyring>>,
             checks.push(format!("{generation}:{:08x}", u32::from_be_bytes(kcv)));
         }
     }
+    // Two instances that differ only here find different sessions and counters.
+    let lookup = keyring
+        .lookup()
+        .map_or_else(|| "none".to_owned(), |generation| generation.to_string());
     tracing::info!(
-        "keyring source={source} generations=[{}] kcv=[{}]",
+        "keyring source={source} generations=[{}] lookup={lookup} kcv=[{}]",
         states.join(","),
         checks.join(",")
     );
@@ -184,6 +193,35 @@ pub fn purpose_key(
         return Err(refused(name, "must differ from every root key"));
     }
     Ok(Some(key))
+}
+
+/// [`purpose_key`], or without one the key derived from the active root.
+pub fn purpose_key_or_derived(
+    env: &dyn EnvSource,
+    name: &str,
+    keyring: Option<&RootKeyring>,
+    purpose: Purpose,
+) -> Result<Option<SecretBytes>, AuthError> {
+    match (purpose_key(env, name, keyring)?, keyring) {
+        (None, Some(keyring)) => keyring.active_subkey(purpose),
+        (key, _) => Ok(key),
+    }
+}
+
+/// The refusal for a missing key variable that no active root replaces.
+///
+/// On standby it never suggests activating the root: that would start with
+/// new keys and leave behind what the lost one sealed.
+#[must_use]
+pub fn key_required(name: &str, keyring: Option<&RootKeyring>, why: &str) -> AuthError {
+    refused(
+        name,
+        &if keyring.is_some() {
+            "is required while the root key is on standby; restore the key in use".to_owned()
+        } else {
+            format!("is required unless a root key is active ({ROOT_KEY_ENV}){why}")
+        },
+    )
 }
 
 /// [`purpose_key`] with the identifier in `id_name`, or `default_id` when
@@ -216,11 +254,14 @@ pub fn log_overrides(
     if keyring.is_none_or(|keyring| keyring.active().is_none()) {
         return;
     }
+    let is_set = |name: &str| {
+        env.var(name)
+            .map(Zeroizing::new)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
     let set: Vec<String> = variables
         .iter()
-        .filter(|(name, _)| {
-            plain_var(env, name).is_some() || plain_var(env, &format!("{name}_FILE")).is_some()
-        })
+        .filter(|(name, _)| is_set(name) || is_set(&format!("{name}_FILE")))
         .map(|(name, purpose)| format!("{name} ({})", purpose.label()))
         .collect();
     if !set.is_empty() {

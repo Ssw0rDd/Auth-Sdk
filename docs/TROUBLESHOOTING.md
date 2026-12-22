@@ -339,7 +339,7 @@ The BFF throws these from `createAuthBff` or `createRedisAtomicBlobStore`.
 | `publicOrigin must be an origin` | `publicOrigin` has a path, query, fragment or credentials | Use the origin only (`https://app.example.com`), and `basePath` for the path |
 | `invalid HSTS max-age` | `hsts.maxAgeSeconds` is not an integer from 0 to 63072000 | Use a value in range, or `hsts: false` |
 | ``sdk-auth-server: SDK_AUTH_NETWORK_HASH_KEY_B64 is required: without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one) (MISCONFIGURED)`` | The network key is missing. Only an `http` loopback origin (`localhost`, `127.0.0.1` or `[::1]` with `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1`) may omit it; an `https` origin always needs it, even with that flag | Set it to base64 of 32 random bytes, e.g. from `sdk-auth-server keygen` |
-| `sdk-auth-server: SDK_AUTH_REDIS_URL and SDK_AUTH_REDIS_PRIVACY_KEY_B64 go together (MISCONFIGURED)` | Only one of the two is set | Set both |
+| `sdk-auth-server: SDK_AUTH_REDIS_PRIVACY_KEY_B64 needs SDK_AUTH_REDIS_URL (MISCONFIGURED)`, or `... is required ... with a Redis URL` | Only one of the two is set | Set both. With an active root key the URL is enough |
 | `sdk-auth-server: Redis rate-limit configuration is invalid (MISCONFIGURED)` | `SDK_AUTH_REDIS_URL` is `redis://` on a host other than `localhost`, `127.0.0.1` or `[::1]`, or on loopback without `SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST=1`. A privacy key that is not 32 bytes gives the same message | Use `rediss://`, and check `SDK_AUTH_REDIS_PRIVACY_KEY_B64` |
 
 The server's messages name the variable at fault and never print its value.
