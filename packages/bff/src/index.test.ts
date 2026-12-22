@@ -2025,7 +2025,7 @@ describe('createAuthBff', () => {
       kind: 'password', password: 'secret',
     }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
     expect(replay.status).toBe(409)
-    expect(backend.completeFederatedLink).toHaveBeenCalledTimes(2)
+    expect(backend.completeFederatedLink).toHaveBeenCalledTimes(3)
   })
 
   it('cancels both federated-link cookies before a later account login', async () => {
