@@ -73,12 +73,20 @@ where
 }
 
 async fn enrolled_admin(sdk: &SdkAuth, clock: Arc<ManualClock>) -> Result<AdminFixture, AuthError> {
-    let realm_id = RealmId::new();
+    enrolled_user(sdk, clock, RealmId::new(), "owner@example.com").await
+}
+
+async fn enrolled_user(
+    sdk: &SdkAuth,
+    clock: Arc<ManualClock>,
+    realm_id: RealmId,
+    email: &str,
+) -> Result<AdminFixture, AuthError> {
     let registration = sdk
         .identity()
         .register(RegisterRequest {
             realm_id,
-            email: "owner@example.com".to_owned(),
+            email: email.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             device: Default::default(),
         })
@@ -93,7 +101,7 @@ async fn enrolled_admin(sdk: &SdkAuth, clock: Arc<ManualClock>) -> Result<AdminF
         .authentication()
         .login(LoginRequest {
             realm_id,
-            email: "owner@example.com".to_owned(),
+            email: email.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             remember_me: false,
             device: DeviceContext::default(),
@@ -636,6 +644,143 @@ where
     Ok(())
 }
 
+/// Managing roles and assignments is not enough to own the realm: nobody hands
+/// out, takes away or switches a permission of the reserved role that they do
+/// not hold. Application roles stay theirs to manage.
+pub async fn exercise_reserved_permissions_need_a_holder<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 7, 29, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let sdk = sdk(store, Arc::clone(&clock))?;
+    let owner = enrolled_admin(&sdk, Arc::clone(&clock)).await?;
+    let helper = enrolled_user(&sdk, clock, owner.realm_id, "helper@example.com").await?;
+    let iam = sdk.iam();
+    iam.bootstrap_realm(owner.proof()?).await?;
+    let catalog = iam.list_permissions(owner.proof()?).await?;
+    let reserved = |key: &str| {
+        catalog
+            .iter()
+            .find(|permission| permission.key().as_str() == key)
+            .map(PermissionDefinition::id)
+            .ok_or_else(AuthError::storage_unavailable)
+    };
+    let role = async |key: &str| {
+        iam.create_role(owner.proof()?, RoleKey::parse(key)?, key, "Contract role")
+            .await
+    };
+    let me = PrincipalId::User(helper.user_id);
+    let helpdesk = role("helpdesk").await?;
+    for key in [
+        "iam.permissions:manage",
+        "iam.roles:manage",
+        "iam.assignments:manage",
+    ] {
+        iam.set_role_permission(owner.proof()?, helpdesk.id(), reserved(key)?, true)
+            .await?;
+    }
+    iam.set_principal_role(owner.proof()?, me, helpdesk.id(), true)
+        .await?;
+    let auditor = role("auditor").await?;
+    iam.set_role_permission(
+        owner.proof()?,
+        auditor.id(),
+        reserved("iam.audit:read")?,
+        true,
+    )
+    .await?;
+    iam.set_role_enabled(owner.proof()?, auditor.id(), false)
+        .await?;
+    let owner_role = iam
+        .list_roles(owner.proof()?)
+        .await?
+        .into_iter()
+        .find(Role::reserved)
+        .ok_or_else(AuthError::storage_unavailable)?;
+
+    let refused = [
+        iam.set_principal_role(helper.proof()?, me, owner_role.id(), true)
+            .await,
+        iam.set_principal_role(
+            helper.proof()?,
+            PrincipalId::User(owner.user_id),
+            owner_role.id(),
+            false,
+        )
+        .await,
+        iam.set_principal_role(helper.proof()?, me, auditor.id(), true)
+            .await,
+        iam.set_role_enabled(helper.proof()?, auditor.id(), true)
+            .await,
+        iam.set_role_permission(
+            helper.proof()?,
+            helpdesk.id(),
+            reserved("iam.audit:read")?,
+            true,
+        )
+        .await,
+    ];
+    for result in refused {
+        assert_eq!(
+            result.err().map(|error| error.code()),
+            Some(ErrorCode::PermissionDenied)
+        );
+    }
+    // A reconciliation is refused before it writes anything.
+    let reconciled = iam
+        .reconcile_application_role(
+            helper.proof()?,
+            ReconcileApplicationRole {
+                role_key: RoleKey::parse("operations")?,
+                name: "Operations".to_owned(),
+                description: "Application role".to_owned(),
+                permissions: vec![
+                    ApplicationPermissionSpec {
+                        key: PermissionKey::parse("orders:read")?,
+                        description: "Read orders".to_owned(),
+                    },
+                    ApplicationPermissionSpec {
+                        key: PermissionKey::parse("iam.audit:read")?,
+                        description: "Read the audit".to_owned(),
+                    },
+                ],
+                principals: vec![me],
+            },
+        )
+        .await;
+    assert_eq!(
+        reconciled.err().map(|error| error.code()),
+        Some(ErrorCode::PermissionDenied)
+    );
+    assert_eq!(
+        iam.list_permissions(owner.proof()?).await?.len(),
+        catalog.len()
+    );
+    assert!(
+        iam.list_roles(owner.proof()?)
+            .await?
+            .iter()
+            .all(|role| role.key().as_str() != "operations")
+    );
+    let reader = iam
+        .create_role(
+            helper.proof()?,
+            RoleKey::parse("reader")?,
+            "Reader",
+            "Application role",
+        )
+        .await?;
+    assert!(
+        iam.set_principal_role(helper.proof()?, me, reader.id(), true)
+            .await?
+    );
+    Ok(())
+}
+
 macro_rules! iam_tests {
     ($($memory:ident, $sqlite:ident => $exercise:ident;)+) => {$(
         #[tokio::test]
@@ -653,6 +798,8 @@ macro_rules! iam_tests {
 iam_tests! {
     memory_rotation_keeps_the_first_deadline, sqlite_rotation_keeps_the_first_deadline
         => exercise_rotation_keeps_the_first_deadline;
+    memory_reserved_permissions_need_a_holder, sqlite_reserved_permissions_need_a_holder
+        => exercise_reserved_permissions_need_a_holder;
 }
 
 #[tokio::test]

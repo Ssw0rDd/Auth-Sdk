@@ -155,6 +155,9 @@ contract_tests! {
     iam_rotation_keeps_the_first_deadline => |store, database| {
         iam_contract::exercise_rotation_keeps_the_first_deadline(store)
     };
+    iam_reserved_permissions_need_a_holder => |store, database| {
+        iam_contract::exercise_reserved_permissions_need_a_holder(store)
+    };
     passkey => |store, database| passkey_contract::exercise(store);
     email_otp_ends_unproven_totp => |store, database| {
         auth_contract::exercise_email_otp_ends_unproven_totp(store.clone(), store)

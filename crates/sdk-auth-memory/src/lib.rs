@@ -3597,6 +3597,7 @@ impl IamStore for MemoryAuthStore {
         if current.reserved() {
             return Err(conflict("reserved role cannot be changed"));
         }
+        ensure_holds(&state, realm_id, actor_user_id, |role, _| role == role_id)?;
         if current.enabled() == enabled {
             return Ok(true);
         }
@@ -3649,6 +3650,9 @@ impl IamStore for MemoryAuthStore {
         if !state.permissions.contains_key(&(realm_id, permission_id)) {
             return Ok(false);
         }
+        ensure_holds(&state, realm_id, actor_user_id, |_, permission| {
+            permission == permission_id
+        })?;
         let key = (realm_id, role_id, permission_id);
         let changed = if granted {
             let count = state
@@ -3692,6 +3696,7 @@ impl IamStore for MemoryAuthStore {
         if role.reserved() && !matches!(principal, PrincipalId::User(_)) {
             return Err(permission_denied());
         }
+        ensure_holds(&state, realm_id, actor_user_id, |role, _| role == role_id)?;
         let key = (realm_id, principal, role_id);
         if granted {
             let count = state
@@ -4041,6 +4046,44 @@ fn principal_active(state: &State, realm_id: RealmId, principal: PrincipalId) ->
             .get(&(realm_id, id))
             .is_some_and(ServiceAccount::enabled),
         _ => false,
+    }
+}
+
+fn is_reserved_role(state: &State, realm_id: RealmId, role_id: RoleId) -> bool {
+    state
+        .roles
+        .get(&(realm_id, role_id))
+        .is_some_and(Role::reserved)
+}
+
+/// Nobody hands out or takes away a permission of the reserved role that they
+/// do not hold: managing roles or assignments alone must not be enough to own
+/// the realm. Disabled roles count, because they can be enabled later.
+/// `affected` picks the grants, by role and permission, that the change is about.
+fn ensure_holds(
+    state: &State,
+    realm_id: RealmId,
+    actor: UserId,
+    affected: impl Fn(RoleId, PermissionId) -> bool,
+) -> Result<(), AuthError> {
+    let held = effective_permissions(state, realm_id, PrincipalId::User(actor));
+    let missing = state
+        .role_permissions
+        .iter()
+        .filter(|(realm, role, permission)| *realm == realm_id && affected(*role, *permission))
+        .filter(|(_, _, permission)| {
+            state.role_permissions.iter().any(|(realm, role, other)| {
+                *realm == realm_id
+                    && other == permission
+                    && is_reserved_role(state, realm_id, *role)
+            })
+        })
+        .filter_map(|(_, _, permission)| state.permissions.get(&(realm_id, *permission)))
+        .any(|permission| !held.contains(permission.key()));
+    if missing {
+        Err(permission_denied())
+    } else {
+        Ok(())
     }
 }
 

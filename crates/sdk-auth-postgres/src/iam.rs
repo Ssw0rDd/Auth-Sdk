@@ -235,6 +235,14 @@ impl IamStore for PostgresAuthStore {
         if reserved {
             return Err(conflict());
         }
+        ensure_holds(
+            &mut transaction,
+            realm_id,
+            actor_user_id,
+            ROLE_KEYS,
+            role_id.as_uuid(),
+        )
+        .await?;
         let changed = sqlx::query(
             "UPDATE iam_roles SET enabled=$1,updated_at=$2 WHERE realm_id=$3 AND id=$4 AND enabled<>$1",
         )
@@ -308,6 +316,14 @@ impl IamStore for PostgresAuthStore {
         if !permission_exists {
             return Ok(false);
         }
+        ensure_holds(
+            &mut transaction,
+            realm_id,
+            actor_user_id,
+            PERMISSION_KEY,
+            permission_id.as_uuid(),
+        )
+        .await?;
         let changed = if granted {
             enforce_role_permission_limit(&mut transaction, realm_id, role_id, permission_id)
                 .await?;
@@ -377,6 +393,14 @@ impl IamStore for PostgresAuthStore {
         if reserved && kind != "user" {
             return Err(permission_denied());
         }
+        ensure_holds(
+            &mut transaction,
+            realm_id,
+            actor_user_id,
+            ROLE_KEYS,
+            role_id.as_uuid(),
+        )
+        .await?;
         let changed = if granted {
             enforce_principal_role_limit(&mut transaction, realm_id, kind, principal_id, role_id)
                 .await?;
@@ -721,6 +745,41 @@ async fn effective_permissions(
     .await
     .map_err(storage)?;
     values.into_iter().map(PermissionKey::parse).collect()
+}
+
+/// Permissions of the reserved role that a role carries.
+const ROLE_KEYS: &str = "SELECT p.key FROM iam_role_permissions rp JOIN iam_permissions p ON p.realm_id=rp.realm_id AND p.id=rp.permission_id WHERE rp.realm_id=$1 AND rp.role_id=$2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=rp.realm_id AND o.permission_id=rp.permission_id AND r.reserved)";
+/// The key of one permission, when the reserved role has it.
+const PERMISSION_KEY: &str = "SELECT p.key FROM iam_permissions p WHERE p.realm_id=$1 AND p.id=$2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=p.realm_id AND o.permission_id=p.id AND r.reserved)";
+
+/// Nobody hands out or takes away a permission of the reserved role that they
+/// do not hold: managing roles or assignments alone must not be enough to own
+/// the realm. Disabled roles count, because they can be enabled later.
+async fn ensure_holds(
+    connection: &mut PgConnection,
+    realm_id: RealmId,
+    actor: UserId,
+    keys: &'static str,
+    id: Uuid,
+) -> Result<(), AuthError> {
+    let needed = sqlx::query_scalar::<_, String>(keys)
+        .bind(realm_id.as_uuid())
+        .bind(id)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(storage)?;
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let held = effective_permissions(connection, realm_id, PrincipalId::User(actor)).await?;
+    if needed
+        .iter()
+        .all(|key| held.iter().any(|permission| permission.as_str() == key))
+    {
+        Ok(())
+    } else {
+        Err(permission_denied())
+    }
 }
 
 async fn ensure_actor(

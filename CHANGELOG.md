@@ -44,6 +44,9 @@ line when they close a gap; each one below has upgrade steps in
 - The first sign-in with an email code on an address that was never verified
   removes the account's password. Its owner sets a new one with
   `/password/set`, or keeps using codes.
+- An administrator who manages roles or assignments without holding the
+  permission at stake now gets `PERMISSION_DENIED` for the permissions of the
+  reserved role. Application permissions are unaffected.
 - `PurgeExpired`, the command of a custom store, has a new field,
   `attempts_before`: the cutoff of the attempt counters, now older than the one
   of the other rows.
@@ -175,6 +178,9 @@ line when they close a gap; each one below has upgrade steps in
   the owner's account.
 - Rotating an API key twice no longer gives the first secret more time: its
   deadline only moves earlier, and a key past its deadline cannot be rotated.
+- `iam.roles:manage` or `iam.assignments:manage` alone was enough to become the
+  owner of a realm. Nobody hands out, takes away or switches a permission of
+  the reserved role that they do not hold themselves.
 - `/passkey/login/start` answered with a deadline read after the lookup, or, for
   an address without a passkey, a made-up one. It is now read before the lookup
   in both cases, in the Rust router and in the TypeScript BFF.

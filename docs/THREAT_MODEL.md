@@ -1015,6 +1015,8 @@ isolamento entre realms.
   de uma conta bloqueada ou com exclusão agendada não autoriza;
 - somente usuário com email verificado, sessão, senha e MFA frescos opera IAM;
 - permissão administrativa revalidada dentro da transação da mutação;
+- ninguém concede, retira ou liga uma permissão do papel reservado que não tem:
+  gerir papéis ou atribuições não basta para virar dono do realm;
 - proteção atômica do bootstrap e do último owner humano;
 - outbox `FOR UPDATE SKIP LOCKED`, lease limitado e acknowledgement claim-bound;
 - schema checksummed, conjunto de tabelas validado e import status fail-closed;

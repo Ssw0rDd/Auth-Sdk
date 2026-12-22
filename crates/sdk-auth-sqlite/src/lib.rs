@@ -4412,6 +4412,7 @@ impl IamStore for SqliteAuthStore {
             ).optional().map_err(storage)?;
             let Some(reserved) = reserved else { return Ok(false); };
             if reserved == 1 { return Err(conflict("reserved role cannot be changed")); }
+            ensure_holds(&transaction, realm_id, actor_user_id, ROLE_KEYS, &role_id.to_string())?;
             let changed = transaction.execute(
                 "UPDATE iam_roles SET enabled=?,updated_at=? WHERE realm_id=? AND id=? AND enabled<>?",
                 params![i64::from(enabled), ts(now), realm_id.to_string(), role_id.to_string(), i64::from(enabled)],
@@ -4456,6 +4457,7 @@ impl IamStore for SqliteAuthStore {
                 params![realm_id.to_string(), permission_id.to_string()], |row| row.get(0),
             ).map_err(storage)?;
             if permission_exists != 1 { return Ok(false); }
+            ensure_holds(&transaction, realm_id, actor_user_id, PERMISSION_KEY, &permission_id.to_string())?;
             let changed = if granted {
                 let count: usize = transaction.query_row(
                     "SELECT COUNT(*) FROM iam_role_permissions WHERE realm_id=? AND role_id=?",
@@ -4505,6 +4507,7 @@ impl IamStore for SqliteAuthStore {
             if !principal_exists(&transaction, realm_id, principal)? { return Ok(false); }
             let (kind, id) = principal_parts(principal);
             if reserved == 1 && kind != "user" { return Err(permission_denied()); }
+            ensure_holds(&transaction, realm_id, actor_user_id, ROLE_KEYS, &role_id.to_string())?;
             let changed = if granted {
                 let count: usize = transaction.query_row(
                     "SELECT COUNT(*) FROM iam_principal_roles WHERE realm_id=? AND principal_kind=? AND principal_id=?",
@@ -4783,6 +4786,42 @@ fn effective_permissions(
         values.push(PermissionKey::parse(row.map_err(storage)?)?);
     }
     Ok(values)
+}
+
+/// Permissions of the reserved role that a role carries.
+const ROLE_KEYS: &str = "SELECT p.key FROM iam_role_permissions rp JOIN iam_permissions p ON p.realm_id=rp.realm_id AND p.id=rp.permission_id WHERE rp.realm_id=?1 AND rp.role_id=?2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=rp.realm_id AND o.permission_id=rp.permission_id AND r.reserved=1)";
+/// The key of one permission, when the reserved role has it.
+const PERMISSION_KEY: &str = "SELECT p.key FROM iam_permissions p WHERE p.realm_id=?1 AND p.id=?2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=p.realm_id AND o.permission_id=p.id AND r.reserved=1)";
+
+/// Nobody hands out or takes away a permission of the reserved role that they
+/// do not hold: managing roles or assignments alone must not be enough to own
+/// the realm. Disabled roles count, because they can be enabled later.
+fn ensure_holds(
+    transaction: &Connection,
+    realm_id: RealmId,
+    actor: UserId,
+    keys: &str,
+    id: &str,
+) -> Result<(), AuthError> {
+    let mut statement = transaction.prepare(keys).map_err(storage)?;
+    let needed = statement
+        .query_map(params![realm_id.to_string(), id], |row| {
+            row.get::<_, String>(0)
+        })
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(storage)?;
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let held = effective_permissions(transaction, realm_id, PrincipalId::User(actor))?;
+    if needed
+        .iter()
+        .all(|key| held.iter().any(|permission| permission.as_str() == key))
+    {
+        Ok(())
+    } else {
+        Err(permission_denied())
+    }
 }
 
 fn ensure_actor(

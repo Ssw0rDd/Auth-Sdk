@@ -26,6 +26,16 @@ const SERVICE_ACCOUNT_MANAGE: &str = "iam.service_accounts:manage";
 const API_KEY_MANAGE: &str = "iam.api_keys:manage";
 const API_KEY_SELF: &str = "iam.api_keys:self";
 const AUDIT_READ: &str = "iam.audit:read";
+/// The permissions of the reserved role, with their descriptions.
+const BUILT_IN_PERMISSIONS: [(&str, &str); 7] = [
+    (PERMISSION_CATALOG_MANAGE, "Manage the permission catalog"),
+    (ROLE_MANAGE, "Manage roles and their permissions"),
+    (ASSIGNMENT_MANAGE, "Manage principal role assignments"),
+    (SERVICE_ACCOUNT_MANAGE, "Manage service accounts"),
+    (API_KEY_MANAGE, "Manage service-account API keys"),
+    (API_KEY_SELF, "Manage personal API keys"),
+    (AUDIT_READ, "Read IAM audit events"),
+];
 
 /// Security-sensitive authorization configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,6 +523,16 @@ impl IamService {
         for required in [PERMISSION_CATALOG_MANAGE, ROLE_MANAGE, ASSIGNMENT_MANAGE] {
             self.require_actor_permission(admin.realm_id, actor, required)
                 .await?;
+        }
+        for permission in &desired.permissions {
+            let key = permission.key.as_str();
+            if BUILT_IN_PERMISSIONS
+                .iter()
+                .any(|(built_in, _)| *built_in == key)
+            {
+                self.require_actor_permission(admin.realm_id, actor, key)
+                    .await?;
+            }
         }
 
         let mut catalog = self.store.list_permissions(admin.realm_id).await?;
@@ -1281,28 +1301,20 @@ fn built_in_permissions(
     realm_id: RealmId,
     now: DateTime<Utc>,
 ) -> Result<Vec<PermissionDefinition>, AuthError> {
-    [
-        (PERMISSION_CATALOG_MANAGE, "Manage the permission catalog"),
-        (ROLE_MANAGE, "Manage roles and their permissions"),
-        (ASSIGNMENT_MANAGE, "Manage principal role assignments"),
-        (SERVICE_ACCOUNT_MANAGE, "Manage service accounts"),
-        (API_KEY_MANAGE, "Manage service-account API keys"),
-        (API_KEY_SELF, "Manage personal API keys"),
-        (AUDIT_READ, "Read IAM audit events"),
-    ]
-    .into_iter()
-    .map(|(key, description)| {
-        PermissionDefinition::from_parts(
-            realm_id,
-            PermissionId::new(),
-            permission_key(key)?,
-            description,
-            true,
-            now,
-            now,
-        )
-    })
-    .collect()
+    BUILT_IN_PERMISSIONS
+        .into_iter()
+        .map(|(key, description)| {
+            PermissionDefinition::from_parts(
+                realm_id,
+                PermissionId::new(),
+                permission_key(key)?,
+                description,
+                true,
+                now,
+                now,
+            )
+        })
+        .collect()
 }
 
 fn required_key_permission(
