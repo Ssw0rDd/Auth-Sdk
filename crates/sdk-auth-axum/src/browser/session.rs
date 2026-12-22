@@ -467,7 +467,8 @@ pub(super) async fn install(
         expires_at,
         &authentication.user,
         remember_me,
-    );
+    )
+    .await;
     response
 }
 
@@ -493,7 +494,7 @@ async fn retire_previous(state: &State, headers: &HeaderMap, id: &str) {
     }
 }
 
-fn set_session_cookies(
+async fn set_session_cookies(
     state: &State,
     response: &mut Response,
     id: &str,
@@ -518,6 +519,7 @@ fn set_session_cookies(
         .kit
         .authentication()
         .issue_device_token(state.config.realm_id, user)
+        .await
     {
         Ok(Some(token)) => state.set_cookie(
             response,
@@ -528,7 +530,7 @@ fn set_session_cookies(
             SameSite::Strict,
         ),
         Ok(None) => {}
-        Err(_) => tracing::debug!("no device cookie: the system random source failed"),
+        Err(error) => tracing::debug!(code = ?error.code(), "no device cookie"),
     }
 }
 
@@ -574,7 +576,8 @@ pub(super) async fn install_flow_session(
         expires_at,
         &authentication.user,
         remember_me,
-    );
+    )
+    .await;
     response
 }
 

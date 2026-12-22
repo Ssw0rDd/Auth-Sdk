@@ -1645,7 +1645,11 @@ impl SessionStore for MemoryAuthStore {
     }
 
     async fn purge_expired(&self, command: PurgeExpired) -> Result<PurgeReport, AuthError> {
-        let PurgeExpired { before, limit } = command;
+        let PurgeExpired {
+            before,
+            attempts_before,
+            limit,
+        } = command;
         let limit = usize::try_from(limit).map_err(|_| AuthError::invalid_input())?;
         let mut state = self.state.lock().await;
         let ended: Vec<_> = state
@@ -1697,8 +1701,10 @@ impl SessionStore for MemoryAuthStore {
             record.ceremony.expires_at < before
         })?;
         report.attempts = purge_where(&mut state.attempts, limit, |record| {
-            record.blocked_until.is_none_or(|until| until < before)
-                && record.timestamps.iter().all(|at| *at < before)
+            record
+                .blocked_until
+                .is_none_or(|until| until < attempts_before)
+                && record.timestamps.iter().all(|at| *at < attempts_before)
         })?;
         Ok(report)
     }

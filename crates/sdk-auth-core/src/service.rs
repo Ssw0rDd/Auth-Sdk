@@ -393,6 +393,8 @@ impl AuthService {
                 ),
             })
             .await?;
+        self.end_password_streak(request.realm_id, &user.email)
+            .await;
         let recipient_email = user.email.as_str().to_owned();
         Ok(Registration {
             user,
@@ -1107,17 +1109,23 @@ impl AuthService {
                 now,
             )
             .await?;
-        let known_device = self
-            .device_tokens
-            .as_ref()
-            .zip(request.device_token.as_ref())
-            .and_then(|(key, token)| key.verify(request.realm_id, email.normalized(), token));
+        let known_device = match self
+            .known_device(request.realm_id, &email, request.device_token.as_ref())
+            .await?
+        {
+            None if vouched => request.trusted_device_token.as_ref().map(|token| {
+                let digest = digest_token_text(token);
+                let hex = digest.as_bytes().iter().map(|byte| format!("{byte:02x}"));
+                hex.collect::<String>()
+            }),
+            known => known,
+        };
         let subjects = PasswordAttemptSubjects::new(
             email.normalized(),
             device.network_hash.as_deref(),
             known_device.as_deref(),
         );
-        let keys = subjects.keys(&self.config, vouched);
+        let keys = subjects.keys(&self.config);
         let decision = self.record_keys(request.realm_id, &keys, now).await?;
         if let AttemptDecision::BlockedUntil(until) = decision {
             return Err(self.password_block(until, now));
@@ -2409,15 +2417,25 @@ impl AuthService {
         if limit == 0 || limit > 10_000 || retention < self.minimum_purge_retention() {
             return Err(AuthError::invalid_input());
         }
+        // The count of wrong passwords in a row outlives every other counter.
+        let attempts = match self.config.max_consecutive_failures {
+            Some(_) => retention.max(STREAK_WINDOW),
+            None => retention,
+        };
+        let now = self.clock.now();
         self.store
             .purge_expired(PurgeExpired {
-                before: self.clock.now() - retention,
+                before: now - retention,
+                attempts_before: now - attempts,
                 limit,
             })
             .await
     }
 
-    /// The shortest retention that never drops a live attempt counter.
+    /// The shortest retention [`Self::purge_expired`] takes: the longest
+    /// attempt window plus its lockout. The count of
+    /// `max_consecutive_failures` is kept for its own 30 days whatever the
+    /// retention.
     #[must_use]
     pub fn minimum_purge_retention(&self) -> Duration {
         [
@@ -2631,11 +2649,7 @@ impl AuthService {
                 event: event(realm_id, user_id, AuthEventKind::AccountEnabled, now),
             })
             .await?;
-        if self.config.max_consecutive_failures.is_some()
-            && let Some(stored) = self.store.find_user_by_id(realm_id, user_id).await?
-        {
-            self.end_password_streak(realm_id, &stored.user.email).await;
-        }
+        self.end_password_streak_of(realm_id, user_id).await?;
         Ok(enabled)
     }
 
@@ -2722,6 +2736,8 @@ impl AuthService {
         let now = self.clock.now();
         let mut deleted = 0_u32;
         for (realm_id, user_id) in self.store.due_account_deletions(now, limit).await? {
+            // The count is kept under the address, so it goes with the account.
+            self.end_password_streak_of(realm_id, user_id).await?;
             let removed = self
                 .store
                 .delete_account(DeleteAccount {
@@ -2827,14 +2843,17 @@ impl AuthService {
             EmailChangeOutcome::Changed {
                 user,
                 previous_email,
-            } => Ok(crate::EmailChangeConfirmation {
-                user,
-                revert: ChallengeDispatch {
-                    recipient_email: previous_email.as_str().to_owned(),
-                    token: revert_token,
-                    expires_at: revert_expires,
-                },
-            }),
+            } => {
+                self.end_password_streak(realm_id, &user.email).await;
+                Ok(crate::EmailChangeConfirmation {
+                    user,
+                    revert: ChallengeDispatch {
+                        recipient_email: previous_email.as_str().to_owned(),
+                        token: revert_token,
+                        expires_at: revert_expires,
+                    },
+                })
+            }
             EmailChangeOutcome::Invalid => Err(email_change_invalid()),
             EmailChangeOutcome::AddressTaken => Err(AuthError::new(
                 ErrorCode::Conflict,
@@ -2912,6 +2931,8 @@ impl AuthService {
             })
             .await?;
         if set {
+            self.end_password_streak(request.realm_id, &validated.user.email)
+                .await;
             Ok(())
         } else {
             Err(AuthError::new(
@@ -2977,6 +2998,12 @@ impl AuthService {
                 ),
             )
             .await?;
+        // The link is spent, so a failure here must not look like a bad link.
+        if let OneTimeOutcome::Consumed(user_id) = &outcome
+            && let Err(error) = self.end_password_streak_of(realm_id, *user_id).await
+        {
+            tracing::warn!(code = ?error.code(), "the count of wrong passwords was not cleared");
+        }
         one_time_result(outcome)
     }
 
@@ -3355,17 +3382,26 @@ impl AuthService {
     ) -> Result<String, AuthError> {
         let realm_id = validated.user.realm_id;
         let subject = format!("reauth:{}", validated.user.id);
+        // One session's wrong passwords in a row. A stolen session runs out
+        // of guesses without stopping the owner's, and a reset ends it.
+        let streak = format!("pw:reauth-streak:{}", validated.session.id);
         let now = self.clock.now();
-        let decision = self
-            .record_attempt(realm_id, &subject, None, now, self.config.login_attempts)
-            .await?;
-        if matches!(decision, AttemptDecision::BlockedUntil(_)) {
-            return Err(rate_limited());
-        }
-        let keys = [AttemptKey {
+        let mut keys = vec![AttemptKey {
             subject: &subject,
             policy: self.config.login_attempts,
         }];
+        keys.extend(
+            self.config
+                .max_consecutive_failures
+                .map(|limit| AttemptKey {
+                    subject: &streak,
+                    policy: streak_policy(limit),
+                }),
+        );
+        let decision = self.record_keys(realm_id, &keys, now).await?;
+        if let AttemptDecision::BlockedUntil(until) = decision {
+            return Err(self.password_block(until, now));
+        }
         // The hash and its revision come from one read, as at the sign-in:
         // the revision names the password the breach marks are about.
         let stored = self
@@ -3388,8 +3424,9 @@ impl AuthService {
         {
             return Err(AuthError::invalid_credentials());
         }
-        self.clear_attempts(validated.user.realm_id, &subject)
-            .await?;
+        for key in &keys {
+            self.clear_attempts(realm_id, key.subject).await?;
+        }
         // A right password that is marked compromised proves nothing under
         // `require_change`: whoever holds it and a live session could take
         // the account by changing its password or its address. Only a reset
@@ -3984,20 +4021,72 @@ impl AuthService {
         }
     }
 
+    /// [`Self::end_password_streak`] of an account known by its id.
+    async fn end_password_streak_of(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<(), AuthError> {
+        if self.config.max_consecutive_failures.is_some()
+            && let Some(stored) = self.store.find_user_by_id(realm_id, user_id).await?
+        {
+            self.end_password_streak(realm_id, &stored.user.email).await;
+        }
+        Ok(())
+    }
+
+    /// Device tokens exist only while there is a limit they exempt from.
+    fn device_key(&self) -> Option<&DeviceTokenKey> {
+        self.config.max_consecutive_failures?;
+        self.device_tokens.as_deref()
+    }
+
+    /// The browser that holds `token`, while the account still has the
+    /// password it had then. Only a genuine token costs a lookup.
+    async fn known_device(
+        &self,
+        realm_id: RealmId,
+        email: &EmailAddress,
+        token: Option<&SecretString>,
+    ) -> Result<Option<String>, AuthError> {
+        let Some((device, revision)) = self
+            .device_key()
+            .zip(token)
+            .and_then(|(key, token)| key.verify(realm_id, email.normalized(), token))
+        else {
+            return Ok(None);
+        };
+        let stored = self
+            .store
+            .find_password_user_by_email(realm_id, email.normalized())
+            .await?;
+        Ok(stored
+            .filter(|stored| stored.revision == revision)
+            .map(|_| device))
+    }
+
     /// A token for the browser where `user` just signed in, to come back as
-    /// [`LoginRequest::device_token`]. `None` without a `device_token_key`.
+    /// [`LoginRequest::device_token`]. `None` without a `device_token_key` or
+    /// without `max_consecutive_failures`.
     ///
     /// It tells the owner's browsers from the ones that guess: it opens
-    /// nothing, is never stored, and is good for this address only. Keep it in
-    /// an `HttpOnly` cookie for about a year.
-    pub fn issue_device_token(
+    /// nothing, is never stored, and is good for this address and its current
+    /// password only: a new password ends every token. Keep it in an
+    /// `HttpOnly` cookie for about a year.
+    pub async fn issue_device_token(
         &self,
         realm_id: RealmId,
         user: &User,
     ) -> Result<Option<SecretString>, AuthError> {
-        self.device_tokens
-            .as_ref()
-            .map(|key| key.issue(realm_id, user.email.normalized()))
+        let Some(key) = self.device_key() else {
+            return Ok(None);
+        };
+        let email = user.email.normalized();
+        self.store
+            .find_password_user_by_email(realm_id, email)
+            .await?
+            .filter(|stored| stored.stored.user.id == user.id)
+            .map(|stored| key.issue(realm_id, email, stored.revision))
             .transpose()
     }
 
@@ -4682,8 +4771,9 @@ fn email_otp_subject(scope: &str, value: &str) -> String {
 ///   distributed attack slows down without a fixed lockout.
 /// - `streak`: wrong passwords in a row on one account, wherever they come
 ///   from (`max_consecutive_failures`). Stops the password until a reset.
-/// - `device`: one browser with a device token. It stands in for `account`
-///   and `streak`, which strangers drive, so a stolen token guesses little.
+/// - `device`: one browser with a device token or, without one, a trusted
+///   device. It stands in for `account` and `streak`, which strangers drive,
+///   so a stolen token guesses little.
 ///
 /// Emails cannot contain a newline, so `pair` is unambiguous.
 struct PasswordAttemptSubjects {
@@ -4694,13 +4784,25 @@ struct PasswordAttemptSubjects {
     device: Option<String>,
 }
 
-/// Wrong passwords of one browser that holds a device token.
+/// Wrong passwords of one browser the owner has used.
 const DEVICE_ATTEMPTS: LoginAttemptPolicy = LoginAttemptPolicy {
     max_failures: 10,
     window: Duration::hours(1),
     lockout: Duration::hours(1),
     progressive: false,
 };
+
+/// How long a wrong password counts towards `max_consecutive_failures`.
+const STREAK_WINDOW: Duration = Duration::days(30);
+
+fn streak_policy(limit: u32) -> LoginAttemptPolicy {
+    LoginAttemptPolicy {
+        max_failures: limit,
+        window: STREAK_WINDOW,
+        lockout: Duration::days(400),
+        progressive: false,
+    }
+}
 
 fn password_streak(normalized_email: &str) -> String {
     format!("pw:streak:{normalized_email}")
@@ -4721,7 +4823,7 @@ impl PasswordAttemptSubjects {
     }
 
     /// Keys in a fixed order: `pair` first, then the shared ones.
-    fn keys(&self, config: &AuthConfig, trusted: bool) -> Vec<AttemptKey<'_>> {
+    fn keys(&self, config: &AuthConfig) -> Vec<AttemptKey<'_>> {
         let mut keys = Vec::with_capacity(4);
         keys.push(AttemptKey {
             subject: &self.pair,
@@ -4738,7 +4840,7 @@ impl PasswordAttemptSubjects {
                 subject: device,
                 policy: DEVICE_ATTEMPTS,
             });
-        } else if !trusted {
+        } else {
             keys.push(AttemptKey {
                 subject: &self.account,
                 policy: config.account_attempts,
@@ -4746,12 +4848,7 @@ impl PasswordAttemptSubjects {
             if let Some(limit) = config.max_consecutive_failures {
                 keys.push(AttemptKey {
                     subject: &self.streak,
-                    policy: LoginAttemptPolicy {
-                        max_failures: limit,
-                        window: Duration::days(30),
-                        lockout: Duration::days(400),
-                        progressive: false,
-                    },
+                    policy: streak_policy(limit),
                 });
             }
         }

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use sdk_auth_core::{
-    AuthConfig, AuthService, Authentication, BeginTotpEnrollmentRequest, Clock,
-    ConfirmTotpEnrollmentRequest, LoginOutcome, LoginRequest, RegisterRequest,
-    ResetPasswordRequest,
+    AccountDeletionRequest, AuthConfig, AuthService, Authentication, AuthenticatorManagementProof,
+    BeginTotpEnrollmentRequest, Clock, ConfirmTotpEnrollmentRequest, LoginOutcome, LoginRequest,
+    RefreshRequest, RegisterRequest, RequestEmailChangeRequest, ResetPasswordRequest,
 };
 use sdk_auth_crypto::{DeviceTokenKey, OsTokenGenerator, PasswordEngine, VaultKey, XChaCha20Vault};
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -137,9 +137,10 @@ impl Site {
         Ok(())
     }
 
-    fn device_token(&self) -> Result<SecretString, AuthError> {
+    async fn device_token(&self) -> Result<SecretString, AuthError> {
         self.service
-            .issue_device_token(self.realm, &self.owner.user)?
+            .issue_device_token(self.realm, &self.owner.user)
+            .await?
             .ok_or_else(AuthError::crypto_failure)
     }
 
@@ -212,7 +213,7 @@ async fn a_right_password_starts_the_count_again() -> Result<(), AuthError> {
 #[tokio::test]
 async fn a_browser_the_owner_used_is_not_stopped_and_has_its_own_budget() -> Result<(), AuthError> {
     let site = Site::new(10).await?;
-    let (laptop, phone) = (site.device_token()?, site.device_token()?);
+    let (laptop, phone) = (site.device_token().await?, site.device_token().await?);
     site.guess(EMAIL, 10).await?;
     assert_eq!(
         site.code(EMAIL, PASSWORD, "home").await,
@@ -242,14 +243,33 @@ async fn a_browser_the_owner_used_is_not_stopped_and_has_its_own_budget() -> Res
 async fn a_token_of_another_account_or_key_changes_nothing() -> Result<(), AuthError> {
     let site = Site::new(10).await?;
     let forged = service(site.store.clone(), site.clock.clone(), Some(10), Some(8))?
-        .issue_device_token(site.realm, &site.owner.user)?
+        .issue_device_token(site.realm, &site.owner.user)
+        .await?
         .ok_or_else(AuthError::crypto_failure)?;
-    let elsewhere = site
-        .service
-        .issue_device_token(RealmId::new(), &site.owner.user)?
-        .ok_or_else(AuthError::crypto_failure)?;
+    let mut others = Vec::new();
+    for (realm_id, email) in [
+        (RealmId::new(), EMAIL),
+        (site.realm, "stranger@example.com"),
+    ] {
+        let other = site
+            .service
+            .register(RegisterRequest {
+                realm_id,
+                email: email.to_owned(),
+                password: SecretString::new(PASSWORD),
+                device: DeviceContext::default(),
+            })
+            .await?;
+        let token = site
+            .service
+            .issue_device_token(realm_id, &other.user)
+            .await?
+            .ok_or_else(AuthError::crypto_failure)?;
+        others.push(token);
+    }
+    others.extend([forged, SecretString::new("junk")]);
     site.guess(EMAIL, 10).await?;
-    for token in [forged, elsewhere, SecretString::new("junk")] {
+    for token in others {
         assert_eq!(
             site.login_with(PASSWORD, "home", &token).await,
             Some(ErrorCode::PasswordResetRequired)
@@ -288,12 +308,148 @@ async fn a_trusted_device_is_not_stopped_either() -> Result<(), AuthError> {
         .trusted_device_grant
         .ok_or_else(AuthError::crypto_failure)?;
     site.guess(EMAIL, 10).await?;
-    let mut request = request(site.realm, EMAIL, PASSWORD, "home");
-    request.trusted_device_token = Some(SecretString::new(grant.token.expose_secret()));
+    let trusted = |password: &str, network: &str| {
+        let mut request = request(site.realm, EMAIL, password, network);
+        request.trusted_device_token = Some(SecretString::new(grant.token.expose_secret()));
+        request
+    };
+    // Alone, it has the budget of any other known browser.
+    for attempt in 0..10 {
+        let guess = trusted(WRONG, &format!("thief-{attempt}"));
+        assert_eq!(
+            code(site.service.login(guess).await),
+            Some(ErrorCode::InvalidCredentials)
+        );
+    }
+    assert_eq!(
+        code(site.service.login(trusted(PASSWORD, "thief")).await),
+        Some(ErrorCode::RateLimited)
+    );
+    site.clock.advance(Duration::hours(2))?;
     assert!(matches!(
-        site.service.login(request).await?,
+        site.service.login(trusted(PASSWORD, "home")).await?,
         LoginOutcome::Authenticated(_)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_cleanup_job_keeps_the_count() -> Result<(), AuthError> {
+    let site = Site::new(10).await?;
+    site.guess(EMAIL, 9).await?;
+    site.clock.advance(Duration::days(8))?;
+    let retention = site.service.minimum_purge_retention();
+    site.service.purge_expired(retention, 1_000).await?;
+    site.guess(EMAIL, 1).await?;
+    assert_eq!(
+        site.code(EMAIL, PASSWORD, "home").await,
+        Some(ErrorCode::PasswordResetRequired)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_password_ends_every_device_token() -> Result<(), AuthError> {
+    let site = Site::new(10).await?;
+    let old = site.device_token().await?;
+    let issued = site
+        .service
+        .request_password_reset(site.realm, EMAIL.to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    site.service
+        .reset_password(ResetPasswordRequest {
+            realm_id: site.realm,
+            reset_token: SecretString::new(issued.token.expose_secret()),
+            new_password: SecretString::new(NEW_PASSWORD),
+            device: DeviceContext::default(),
+        })
+        .await?;
+    let new = site.device_token().await?;
+    site.guess(EMAIL, 10).await?;
+    assert_eq!(
+        site.login_with(NEW_PASSWORD, "home", &old).await,
+        Some(ErrorCode::PasswordResetRequired)
+    );
+    assert_eq!(site.login_with(NEW_PASSWORD, "home", &new).await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_a_limit_there_are_no_device_tokens() -> Result<(), AuthError> {
+    let site = Site::new(10).await?;
+    let unlimited = service(site.store.clone(), site.clock.clone(), None, Some(7))?;
+    let token = unlimited
+        .issue_device_token(site.realm, &site.owner.user)
+        .await?;
+    assert!(token.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stolen_session_runs_out_of_guesses() -> Result<(), AuthError> {
+    let site = Site::new(10).await?;
+    let attempt = async |access: &SecretString, password: &str| {
+        code(
+            site.service
+                .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+                    realm_id: site.realm,
+                    access_token: SecretString::new(access.expose_secret()),
+                    password: SecretString::new(password),
+                    issuer: "Example".to_owned(),
+                })
+                .await,
+        )
+    };
+    let mut access = SecretString::new(site.owner.tokens.access_token.expose_secret());
+    let mut refresh = SecretString::new(site.owner.tokens.refresh_token.expose_secret());
+    // Five every half hour: the short window alone would go on forever.
+    for _ in 0..2 {
+        for _ in 0..5 {
+            assert_eq!(
+                attempt(&access, WRONG).await,
+                Some(ErrorCode::InvalidCredentials)
+            );
+        }
+        site.clock.advance(Duration::minutes(31))?;
+        let next = site
+            .service
+            .refresh(RefreshRequest {
+                realm_id: site.realm,
+                refresh_token: refresh,
+            })
+            .await?;
+        access = SecretString::new(next.tokens.access_token.expose_secret());
+        refresh = SecretString::new(next.tokens.refresh_token.expose_secret());
+    }
+    assert_eq!(
+        attempt(&access, PASSWORD).await,
+        Some(ErrorCode::PasswordResetRequired)
+    );
+    // The owner signs in as before: the count is the session's.
+    assert_eq!(site.code(EMAIL, PASSWORD, "home").await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_address_starts_clean_with_its_account() -> Result<(), AuthError> {
+    let site = Site::new(10).await?;
+    // Strangers guessed at the address before it had an account, and again
+    // before the owner opened the link.
+    site.guess(UNKNOWN, 10).await?;
+    let registration = site
+        .service
+        .register(RegisterRequest {
+            realm_id: site.realm,
+            email: UNKNOWN.to_owned(),
+            password: SecretString::new(PASSWORD),
+            device: DeviceContext::default(),
+        })
+        .await?;
+    site.guess(UNKNOWN, 10).await?;
+    let token = SecretString::new(registration.verification.token.expose_secret());
+    site.service.verify_email(site.realm, &token).await?;
+    assert_eq!(site.code(UNKNOWN, PASSWORD, "home").await, None);
     Ok(())
 }
 
@@ -369,5 +525,65 @@ fn the_ceiling_is_off_by_default_and_needs_the_device_key() -> Result<(), AuthEr
     };
     config.account_attempts.lockout = Duration::days(31);
     assert!(config.validate().is_err());
+    Ok(())
+}
+
+fn proof() -> AuthenticatorManagementProof {
+    AuthenticatorManagementProof::Password {
+        password: SecretString::new(PASSWORD),
+        second_factor: None,
+    }
+}
+
+#[tokio::test]
+async fn a_new_address_starts_clean() -> Result<(), AuthError> {
+    let site = Site::new(10).await?;
+    let change = site
+        .service
+        .request_email_change(RequestEmailChangeRequest {
+            realm_id: site.realm,
+            access_token: SecretString::new(site.owner.tokens.access_token.expose_secret()),
+            new_email: UNKNOWN.to_owned(),
+            proof: proof(),
+        })
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    // Ten guesses in ten minutes: the link is good for an hour.
+    for attempt in 0..10 {
+        let network = format!("botnet-{attempt}");
+        assert!(site.code(UNKNOWN, WRONG, &network).await.is_some());
+        site.clock.advance(Duration::minutes(5))?;
+    }
+    let token = SecretString::new(change.token.expose_secret());
+    site.service
+        .confirm_email_change(site.realm, &token)
+        .await?;
+    // The account key slows guesses down for a while; the ceiling is gone.
+    site.clock.advance(Duration::days(2))?;
+    assert_eq!(site.code(UNKNOWN, PASSWORD, "home").await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_count_goes_with_the_account() -> Result<(), AuthError> {
+    let site = Site::new(10).await?;
+    site.service
+        .request_account_deletion(AccountDeletionRequest {
+            realm_id: site.realm,
+            access_token: SecretString::new(site.owner.tokens.access_token.expose_secret()),
+            proof: proof(),
+        })
+        .await?;
+    site.guess(EMAIL, 10).await?;
+    assert_eq!(
+        site.code(EMAIL, WRONG, "elsewhere").await,
+        Some(ErrorCode::PasswordResetRequired)
+    );
+    site.clock.advance(Duration::days(15))?;
+    assert_eq!(site.service.purge_deleted_accounts(10).await?, 1);
+    assert_eq!(
+        site.code(EMAIL, WRONG, "elsewhere").await,
+        Some(ErrorCode::InvalidCredentials)
+    );
     Ok(())
 }

@@ -548,9 +548,14 @@ count, and a stopped password stays stopped for 400 days.
 Anyone who knows the address can reach the limit, so a browser that signed in
 before does not share it. Each sign-in leaves a signed `__Host-ska-device`
 cookie (HttpOnly, one year) that names no one and opens nothing: with it, a
-browser has 10 tries an hour of its own. A trusted device is not stopped
-either. The other ways in, such as passkeys and email codes, go on working and
-do not end the streak.
+browser has 10 tries an hour of its own. A new password ends every such cookie,
+and the next sign-in leaves another. A trusted device is not stopped either and
+has the same 10 tries. The other ways in, such as passkeys and email codes, go
+on working and do not end the streak.
+
+A signed-in session has the same limit for the password it is asked again, for
+example to change the address: after 100 wrong ones in a row, that session gets
+`password_reset_required` there, and the owner's other sessions do not.
 
 `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` sets the limit, 10 to 100, or 0 for
 none. The default depends on whether the owner has a way out:
@@ -744,7 +749,9 @@ de `retention`, com seus tokens, além de tokens e desafios vencidos e
 contadores de tentativa ociosos. Remove até `limit` linhas por tabela por
 chamada; chame de novo enquanto o relatório não vier vazio.
 `minimum_purge_retention()` dá a retenção mínima aceita: a maior janela de
-tentativa mais o bloqueio, nunca menos de 1 hora. Rode a limpeza num processo
+tentativa mais o bloqueio, nunca menos de 1 hora. Com
+`max_consecutive_failures`, todos os contadores ficam pelo menos 30 dias, seja
+qual for `retention`: é a janela das senhas erradas seguidas. Rode a limpeza num processo
 de manutenção, com relógio confiável.
 
 Com a feature `tokio`, `AuthKit::spawn_maintenance(every, retention)` roda a

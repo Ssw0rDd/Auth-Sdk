@@ -68,8 +68,9 @@ line when they close a gap; each one below has upgrade steps in
   default 250) and `BlockingExecutor::wait_until`.
 - A limit of 100 wrong passwords in a row per address (NIST SP 800-63B, 3.2.2),
   then `403 password_reset_required` until a reset. A browser that signed in
-  before keeps its own budget through a signed `__Host-ska-device` cookie, so a
-  stranger cannot lock the owner out. On in `sdk-auth-server` and
+  with the current password keeps its own budget through a signed
+  `__Host-ska-device` cookie, so strangers do not use up its tries. The same
+  limit applies to the password checks of one signed-in session. On in `sdk-auth-server` and
   `createSdkAuthFromEnv` with an active root key and reset delivery;
   `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` sets it (10 to 100, 0 for none).
   In the core: `AuthConfig::max_consecutive_failures`,

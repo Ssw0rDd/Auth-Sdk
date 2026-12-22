@@ -2208,21 +2208,21 @@ impl SessionStore for SqliteAuthStore {
             let transaction = immediate(connection)?;
             let before = ts(command.before);
             let limit = i64::from(command.limit);
-            let purge = |statement: &str| -> Result<u64, AuthError> {
+            let purge = |statement: &str, before: &str| -> Result<u64, AuthError> {
                 let removed = transaction
                     .execute(statement, params![before, limit])
                     .map_err(storage)?;
                 u64::try_from(removed).map_err(|_| AuthError::storage_unavailable())
             };
             let mut report = PurgeReport {
-                sessions: purge("DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE expires_at<?1 OR revoked_at<?1 LIMIT ?2)")?,
+                sessions: purge("DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE expires_at<?1 OR revoked_at<?1 LIMIT ?2)", &before)?,
                 ..PurgeReport::default()
             };
             for statement in [
                 "DELETE FROM access_tokens WHERE rowid IN (SELECT rowid FROM access_tokens WHERE expires_at<?1 LIMIT ?2)",
                 "DELETE FROM refresh_tokens WHERE rowid IN (SELECT rowid FROM refresh_tokens WHERE expires_at<?1 LIMIT ?2)",
             ] {
-                report.tokens += purge(statement)?;
+                report.tokens += purge(statement, &before)?;
             }
             for statement in [
                 "DELETE FROM challenges WHERE rowid IN (SELECT rowid FROM challenges WHERE expires_at<?1 LIMIT ?2)",
@@ -2231,11 +2231,11 @@ impl SessionStore for SqliteAuthStore {
                 "DELETE FROM passkey_ceremonies WHERE rowid IN (SELECT rowid FROM passkey_ceremonies WHERE expires_at<?1 LIMIT ?2)",
                 "DELETE FROM email_change_challenges WHERE rowid IN (SELECT rowid FROM email_change_challenges WHERE expires_at<?1 LIMIT ?2)",
             ] {
-                report.challenges += purge(statement)?;
+                report.challenges += purge(statement, &before)?;
             }
             // Attempt timestamps are serde JSON with a variable fraction, so
             // compare them as instants, not as text.
-            report.attempts = purge("DELETE FROM login_attempts WHERE rowid IN (SELECT rowid FROM login_attempts WHERE (blocked_until IS NULL OR julianday(blocked_until)<julianday(?1)) AND NOT EXISTS (SELECT 1 FROM json_each(attempts_json) WHERE julianday(value)>=julianday(?1)) LIMIT ?2)")?;
+            report.attempts = purge("DELETE FROM login_attempts WHERE rowid IN (SELECT rowid FROM login_attempts WHERE (blocked_until IS NULL OR julianday(blocked_until)<julianday(?1)) AND NOT EXISTS (SELECT 1 FROM json_each(attempts_json) WHERE julianday(value)>=julianday(?1)) LIMIT ?2)", &ts(command.attempts_before))?;
             transaction.commit().map_err(storage)?;
             Ok(report)
         }).await

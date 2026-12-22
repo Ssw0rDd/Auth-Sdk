@@ -11,10 +11,13 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 const NONCE_BYTES: usize = 16;
+const REVISION_BYTES: usize = 8;
 const MAC_BYTES: usize = 32;
+const TOKEN_BYTES: usize = NONCE_BYTES + REVISION_BYTES + MAC_BYTES;
 
-/// Issues and checks device tokens: a random identifier of the browser and an
-/// HMAC-SHA256 that binds it to one account. Nothing is stored.
+/// Issues and checks device tokens: a random identifier of the browser, the
+/// revision of the account's password at that sign-in, and an HMAC-SHA256 that
+/// binds both to one account. Nothing is stored.
 ///
 /// A token is not a credential. It only keeps a browser its owner has used
 /// apart from the ones that guess, so a limit on the account's failures does
@@ -40,48 +43,55 @@ impl DeviceTokenKey {
     }
 
     /// A new token for a browser where this account just signed in.
+    /// `password_revision` changes with every new password.
     pub fn issue(
         &self,
         realm_id: RealmId,
         normalized_email: &str,
+        password_revision: u64,
     ) -> Result<SecretString, AuthError> {
-        let mut token = [0_u8; NONCE_BYTES + MAC_BYTES];
-        let (nonce, tag) = token.split_at_mut(NONCE_BYTES);
+        let mut token = [0_u8; TOKEN_BYTES];
+        let (body, tag) = token.split_at_mut(NONCE_BYTES + REVISION_BYTES);
+        let (nonce, revision) = body.split_at_mut(NONCE_BYTES);
         OsRng.fill_bytes(nonce);
-        let mac = self.mac(realm_id, nonce, normalized_email)?;
+        revision.copy_from_slice(&password_revision.to_be_bytes());
+        let mac = self.mac(realm_id, body, normalized_email)?;
         tag.copy_from_slice(&mac.finalize().into_bytes());
         Ok(SecretString::new(URL_SAFE_NO_PAD.encode(token)))
     }
 
-    /// The identifier of the browser, in hexadecimal, when `token` was issued
-    /// for this account with this key.
+    /// The identifier of the browser, in hexadecimal, and the password
+    /// revision, when `token` was issued for this account with this key. The
+    /// caller refuses a revision that is not the account's current one.
     #[must_use]
     pub fn verify(
         &self,
         realm_id: RealmId,
         normalized_email: &str,
         token: &SecretString,
-    ) -> Option<String> {
-        let mut bytes = [0_u8; NONCE_BYTES + MAC_BYTES];
+    ) -> Option<(String, u64)> {
+        let mut bytes = [0_u8; TOKEN_BYTES];
         let length = URL_SAFE_NO_PAD
             .decode_slice(token.expose_secret(), &mut bytes)
             .ok()?;
         if length != bytes.len() {
             return None;
         }
-        let (nonce, tag) = bytes.split_at(NONCE_BYTES);
-        let mac = self.mac(realm_id, nonce, normalized_email).ok()?;
+        let (body, tag) = bytes.split_at(NONCE_BYTES + REVISION_BYTES);
+        let mac = self.mac(realm_id, body, normalized_email).ok()?;
         // Compares in constant time.
         mac.verify_slice(tag).ok()?;
-        Some(nonce.iter().map(|byte| format!("{byte:02x}")).collect())
+        let (nonce, revision) = body.split_at(NONCE_BYTES);
+        let device = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        Some((device, u64::from_be_bytes(revision.try_into().ok()?)))
     }
 
-    /// The two fields of fixed length come first, so no two inputs collide.
-    fn mac(&self, realm_id: RealmId, nonce: &[u8], email: &str) -> Result<Hmac<Sha256>, AuthError> {
+    /// The fields of fixed length come first, so no two inputs collide.
+    fn mac(&self, realm_id: RealmId, body: &[u8], email: &str) -> Result<Hmac<Sha256>, AuthError> {
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key)
             .map_err(|_| AuthError::crypto_failure())?;
         mac.update(realm_id.as_uuid().as_bytes());
-        mac.update(nonce);
+        mac.update(body);
         mac.update(email.as_bytes());
         Ok(mac)
     }
@@ -103,13 +113,16 @@ mod tests {
     fn a_token_is_good_for_its_account_and_key_only() -> Result<(), AuthError> {
         let key = DeviceTokenKey::new(&SecretBytes::new(vec![7; 32]))?;
         let realm = RealmId::new();
-        let token = key.issue(realm, EMAIL)?;
+        let token = key.issue(realm, EMAIL, 3)?;
         let device = key.verify(realm, EMAIL, &token);
-        assert_eq!(device.as_deref().map(str::len), Some(32));
+        assert_eq!(
+            device.as_ref().map(|(id, revision)| (id.len(), *revision)),
+            Some((32, 3))
+        );
         assert_eq!(device, key.verify(realm, EMAIL, &token));
         assert_ne!(
             device,
-            key.verify(realm, EMAIL, &key.issue(realm, EMAIL)?),
+            key.verify(realm, EMAIL, &key.issue(realm, EMAIL, 3)?),
             "two browsers share an identifier"
         );
         assert_eq!(key.verify(realm, "other@example.com", &token), None);
@@ -123,9 +136,10 @@ mod tests {
     fn a_changed_or_malformed_token_is_refused() -> Result<(), AuthError> {
         let key = DeviceTokenKey::new(&SecretBytes::new(vec![7; 32]))?;
         let realm = RealmId::new();
-        let token = key.issue(realm, EMAIL)?;
+        let token = key.issue(realm, EMAIL, 3)?;
         let text = token.expose_secret();
-        for index in [0, 21, 22, 63] {
+        // One character of the nonce, of the revision and of the tag.
+        for index in [0, 21, 31, 40, 73] {
             let mut changed = text.as_bytes().to_vec();
             changed[index] = if changed[index] == b'A' { b'B' } else { b'A' };
             let changed = SecretString::new(String::from_utf8_lossy(&changed));

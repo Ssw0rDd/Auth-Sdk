@@ -665,10 +665,12 @@ pub struct SetInitialPassword {
 /// Bounds of one [`SessionStore::purge_expired`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PurgeExpired {
-    /// Rows that expired or ended before this instant are deleted. Login
-    /// attempt counters with no attempt since then and no active block go
-    /// too, so it must be older than the longest attempt window.
+    /// Rows that expired or ended before this instant are deleted.
     pub before: DateTime<Utc>,
+    /// Attempt counters with no attempt since this instant and no block still
+    /// active at it are deleted. It is older than the longest attempt window,
+    /// which may be much longer than the retention of the other rows.
+    pub attempts_before: DateTime<Utc>,
     /// Maximum rows deleted per table in one call.
     pub limit: u32,
 }

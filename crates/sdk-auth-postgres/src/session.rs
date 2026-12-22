@@ -358,17 +358,22 @@ impl SessionStore for PostgresAuthStore {
     }
 
     async fn purge_expired(&self, command: PurgeExpired) -> Result<PurgeReport, AuthError> {
+        let PurgeExpired {
+            before,
+            attempts_before,
+            limit,
+        } = command;
         let mut report = PurgeReport {
-            sessions: purge(&self.pool, PURGE_SESSIONS, command).await?,
+            sessions: purge(&self.pool, PURGE_SESSIONS, before, limit).await?,
             ..PurgeReport::default()
         };
         for statement in [PURGE_ACCESS_TOKENS, PURGE_REFRESH_TOKENS] {
-            report.tokens += purge(&self.pool, statement, command).await?;
+            report.tokens += purge(&self.pool, statement, before, limit).await?;
         }
         for statement in PURGE_CHALLENGES {
-            report.challenges += purge(&self.pool, statement, command).await?;
+            report.challenges += purge(&self.pool, statement, before, limit).await?;
         }
-        report.attempts = purge(&self.pool, PURGE_ATTEMPTS, command).await?;
+        report.attempts = purge(&self.pool, PURGE_ATTEMPTS, attempts_before, limit).await?;
         Ok(report)
     }
 }
@@ -391,11 +396,12 @@ const PURGE_ATTEMPTS: &str = "DELETE FROM login_attempts WHERE ctid IN (SELECT c
 async fn purge(
     pool: &sqlx::PgPool,
     statement: &'static str,
-    command: PurgeExpired,
+    before: DateTime<Utc>,
+    limit: u32,
 ) -> Result<u64, AuthError> {
     sqlx::query(statement)
-        .bind(command.before)
-        .bind(i64::from(command.limit))
+        .bind(before)
+        .bind(i64::from(limit))
         .execute(pool)
         .await
         .map(|result| result.rows_affected())

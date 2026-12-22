@@ -218,13 +218,31 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   (`403 password_reset_required`), igual para um endereço sem conta.
   - **O bloqueio vira arma contra o dono?** Não no navegador que ele já usou: o
     cookie `__Host-ska-device` (HMAC-SHA256 da raiz sobre realm, 128 bits
-    aleatórios e e-mail) e o dispositivo confiável ficam fora do limite. Num
-    navegador novo, o dono precisa redefinir a senha ou usar outro método.
+    aleatórios, revisão da senha e e-mail) e o dispositivo confiável ficam fora
+    do limite. Num navegador novo, o dono precisa redefinir a senha ou usar
+    outro método.
   - **Cookie roubado:** não abre nada. Vale 10 tentativas por hora naquela conta,
-    fora do limite de 100, até a geração de `lookup` sair.
-  - **Limites:** o cookie guarda uma conta só, a última que entrou. O dono não é
-    avisado quando o limite é atingido. Sem raiz ativa ou sem entrega de
-    redefinição, o limite fica desligado e o log avisa.
+    fora do limite de 100, até a senha mudar ou a geração de `lookup` sair. O
+    dispositivo confiável roubado vale o mesmo.
+  - **Quem sabia a senha antiga:** cada login gera outro cookie, então dava para
+    juntar vários. Uma senha nova invalida todos.
+  - **Sessão roubada:** as confirmações de senha daquela sessão têm a própria
+    contagem de 100, que não para as outras sessões do dono.
+  - **Limites:**
+    - O limite é por período: um acerto do dono ou 30 dias sem erros zeram a
+      contagem.
+    - Quem entra várias vezes sem senha (Google, passkey) junta cookies que
+      valem até a próxima troca de senha; já está dentro da conta.
+    - Quem leva um endereço ao `403` e volta depois pode ver o `401` de novo, o
+      que só acontece se alguém entrou, redefiniu a senha ou abriu a conta. Isso
+      revela que a conta existe.
+    - O contador guarda o e-mail normalizado: até 30 dias sem uso, ou 400 dias
+      se o limite foi atingido. A exclusão definitiva da conta o apaga.
+    - Sem o resumo da rede (`network_hash`), o bloqueio de 15 minutos por conta
+      e rede vale para todos, inclusive o navegador do dono.
+    - O cookie guarda uma conta só, a última que entrou. O dono não é avisado
+      quando o limite é atingido. Sem raiz ativa ou sem entrega de redefinição,
+      o limite fica desligado e o log avisa.
   - Prova: `sdk-auth-testing/tests/login_ceiling.rs`,
     `sdk-auth-axum/tests/browser_routes.rs`
     (`too_many_wrong_passwords_ask_for_a_reset_except_in_the_owners_browser`) e

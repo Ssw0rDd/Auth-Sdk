@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
 use sdk_auth_core::{
-    AuthConfig, AuthService, AuthStore, Authentication, LoginOutcome, LoginRequest, RefreshRequest,
-    RegisterRequest,
+    AttemptKey, AuthConfig, AuthService, AuthStore, Authentication, Clock as _, LoginAttemptPolicy,
+    LoginOutcome, LoginRequest, PurgeExpired, RefreshRequest, RegisterRequest,
 };
 use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -606,7 +606,7 @@ pub async fn exercise_purge_expired(store: Arc<dyn AuthStore>) -> Result<(), Aut
         session_idle_timeout: Some(Duration::days(7)),
         ..AuthConfig::default()
     };
-    let service = service(store, clock.clone(), config)?;
+    let service = service(store.clone(), clock.clone(), config)?;
     let realm_id = RealmId::new();
 
     let revoked = sign_in(&service, realm_id).await?;
@@ -669,6 +669,32 @@ pub async fn exercise_purge_expired(store: Arc<dyn AuthStore>) -> Result<(), Aut
     while service.purge_expired(Duration::days(1), 1).await?.total() > 0 {
         rounds += 1;
         assert!(rounds < 50, "purge must terminate");
+    }
+
+    // The counters have a cutoff of their own, older than the other rows'.
+    let now = clock.now();
+    let key = AttemptKey {
+        subject: "pw:streak:purge@example.com",
+        policy: LoginAttemptPolicy {
+            max_failures: 100,
+            window: Duration::days(30),
+            lockout: Duration::days(400),
+            progressive: false,
+        },
+    };
+    store.record_attempts(realm_id, &[key], now).await?;
+    for (attempts_before, gone) in [
+        (now - Duration::days(30), 0),
+        (now + Duration::seconds(1), 1),
+    ] {
+        let report = store
+            .purge_expired(PurgeExpired {
+                before: now + Duration::seconds(1),
+                attempts_before,
+                limit: 100,
+            })
+            .await?;
+        assert_eq!(report.attempts, gone, "{report:?}");
     }
     Ok(())
 }

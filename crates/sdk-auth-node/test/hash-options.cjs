@@ -61,14 +61,13 @@ async function exercise(database) {
     const login = (secret, network, deviceToken) =>
       rooted.login(realm, 'floor@example.test', secret, false, { networkHash: network }, undefined, deviceToken);
     const { authentication } = await login(password, 'home');
-    assert.match(authentication.deviceToken, /^[A-Za-z0-9_-]{64}$/);
+    assert.match(authentication.deviceToken, /^[A-Za-z0-9_-]{75}$/);
     const refreshed = await rooted.refresh(realm, authentication.refreshToken);
     assert.equal(refreshed.deviceToken, undefined);
-    // Up to 6 from anywhere in 15 minutes, then the account slows down: the
-    // limit itself is proved in login_ceiling.rs, with a clock.
-    for (let attempt = 0; attempt < 5; attempt += 1) {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
       await assert.rejects(login('wrong password', `botnet-${attempt}`), /INVALID_CREDENTIALS/);
     }
+    await assert.rejects(login(password, 'home'), /PASSWORD_RESET_REQUIRED/);
     assert.equal((await login(password, 'home', authentication.deviceToken)).kind, 'authenticated');
   } finally {
     await rooted.close();

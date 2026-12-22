@@ -1875,7 +1875,8 @@ impl NodeAuthService {
         remember_me: bool,
         device: Option<NodeDeviceContext>,
     ) -> Result<NodeAuthentication> {
-        self.inner
+        let result = self
+            .inner
             .authentication()
             .complete_email_otp(CompleteEmailOtpRequest {
                 realm_id: parse_realm(&realm_id)?,
@@ -1885,8 +1886,8 @@ impl NodeAuthService {
                 device: device.map_or_else(DeviceContext::default, node_device),
             })
             .await
-            .map(|result| signed_in(self.auth(), result))
-            .map_err(node_error)
+            .map_err(node_error)?;
+        Ok(signed_in(self.auth(), result).await)
     }
 
     /// Verifies password and either authenticates or requests a second factor.
@@ -1919,7 +1920,7 @@ impl NodeAuthService {
             })
             .await
             .map_err(node_error)?;
-        login_result(self.auth(), result)
+        login_result(self.auth(), result).await
     }
 
     /// Verifies a password and commits the grant or MFA challenge with one Flow revision.
@@ -1955,7 +1956,7 @@ impl NodeAuthService {
             )
             .await
             .map_err(node_error)?;
-        login_result(self.auth(), result)
+        login_result(self.auth(), result).await
     }
 
     /// Commits a Flow-bound password attempt once and replays the same result for
@@ -1988,7 +1989,7 @@ impl NodeAuthService {
             )
             .await
             .map_err(node_error)?;
-        login_result(self.auth(), result)
+        login_result(self.auth(), result).await
     }
 
     /// Resolves claims produced by a trusted OAuth/OIDC adapter.
@@ -2002,7 +2003,8 @@ impl NodeAuthService {
         &self,
         request: NodeVerifiedFederatedLoginRequest,
     ) -> Result<NodeFederatedLoginOutcome> {
-        self.inner
+        let result = self
+            .inner
             .federation()
             .begin_verified_login(BeginFederatedLoginRequest {
                 realm_id: parse_realm(&request.realm_id)?,
@@ -2023,7 +2025,9 @@ impl NodeAuthService {
                 },
             })
             .await
-            .and_then(|result| federated_login_result(self.auth(), result))
+            .map_err(node_error)?;
+        federated_login_result(self.auth(), result)
+            .await
             .map_err(node_error)
     }
 
@@ -2125,7 +2129,8 @@ impl NodeAuthService {
         proof: String,
         trust_device: bool,
     ) -> Result<NodeAuthentication> {
-        self.auth()
+        let result = self
+            .auth()
             .complete_login(CompleteLoginRequest {
                 realm_id: parse_realm(&realm_id)?,
                 challenge_token: SecretString::new(challenge_token),
@@ -2133,8 +2138,8 @@ impl NodeAuthService {
                 trust_device,
             })
             .await
-            .map(|result| signed_in(self.auth(), result))
-            .map_err(node_error)
+            .map_err(node_error)?;
+        Ok(signed_in(self.auth(), result).await)
     }
 
     /// Consumes a Flow-bound second factor and commits its final session atomically.
@@ -2150,7 +2155,8 @@ impl NodeAuthService {
         flow_id: String,
         expected_revision: u32,
     ) -> Result<NodeAuthentication> {
-        self.auth()
+        let result = self
+            .auth()
             .complete_login_in_flow(
                 CompleteLoginRequest {
                     realm_id: parse_realm(&realm_id)?,
@@ -2162,8 +2168,8 @@ impl NodeAuthService {
                 u64::from(expected_revision),
             )
             .await
-            .map(|result| signed_in(self.auth(), result))
-            .map_err(node_error)
+            .map_err(node_error)?;
+        Ok(signed_in(self.auth(), result).await)
     }
 
     /// Commits a Flow-bound second factor once and replays its result for a
@@ -2174,7 +2180,8 @@ impl NodeAuthService {
         request: NodeIdempotentSecondFactorFlowRequest,
     ) -> Result<NodeAuthentication> {
         let retry_key = SecretString::new(request.retry_key);
-        self.auth()
+        let result = self
+            .auth()
             .complete_login_in_flow_idempotent(
                 CompleteLoginRequest {
                     realm_id: parse_realm(&request.realm_id)?,
@@ -2187,8 +2194,8 @@ impl NodeAuthService {
                 &retry_key,
             )
             .await
-            .map(|result| signed_in(self.auth(), result))
-            .map_err(node_error)
+            .map_err(node_error)?;
+        Ok(signed_in(self.auth(), result).await)
     }
 
     /// Starts passkey registration after fresh authenticator-management proof.
@@ -2272,15 +2279,16 @@ impl NodeAuthService {
         ceremony_token: String,
         response_json: String,
     ) -> Result<NodeAuthentication> {
-        self.passkeys()?
+        let result = self
+            .passkeys()?
             .finish_login(FinishPasskeyLoginRequest {
                 realm_id: parse_realm(&realm_id)?,
                 ceremony_token: SecretString::new(ceremony_token),
                 response_json,
             })
             .await
-            .map(|result| signed_in(self.auth(), result))
-            .map_err(node_error)
+            .map_err(node_error)?;
+        Ok(signed_in(self.auth(), result).await)
     }
 
     /// Lists passkeys owned by the authenticated account.
@@ -3780,14 +3788,14 @@ fn node_device(value: NodeDeviceContext) -> DeviceContext {
     }
 }
 
-fn login_result(service: &AuthService, result: LoginOutcome) -> Result<NodeLoginOutcome> {
+async fn login_result(service: &AuthService, result: LoginOutcome) -> Result<NodeLoginOutcome> {
     #[allow(unreachable_patterns)]
     match result {
         LoginOutcome::Authenticated(authentication) => Ok(NodeLoginOutcome {
             kind: "authenticated".to_owned(),
             authentication: Some(NodeAuthentication {
                 persistent: (!service.remember_me_available()).then_some(false),
-                ..signed_in(service, *authentication)
+                ..signed_in(service, *authentication).await
             }),
             challenge_token: None,
             methods: Vec::new(),
@@ -3814,7 +3822,7 @@ fn login_result(service: &AuthService, result: LoginOutcome) -> Result<NodeLogin
     }
 }
 
-fn federated_login_result(
+async fn federated_login_result(
     service: &AuthService,
     result: FederatedLoginOutcome,
 ) -> std::result::Result<NodeFederatedLoginOutcome, AuthError> {
@@ -3822,7 +3830,7 @@ fn federated_login_result(
     match result {
         FederatedLoginOutcome::Authenticated(authentication) => Ok(NodeFederatedLoginOutcome {
             kind: "authenticated".to_owned(),
-            authentication: Some(signed_in(service, *authentication)),
+            authentication: Some(signed_in(service, *authentication).await),
             link_user_id: None,
             link_token: None,
             link_expires_at: None,
@@ -4027,10 +4035,14 @@ fn misconfigured(message: &str) -> Error {
 }
 
 /// The result of a sign-in, with the device token of this browser.
-fn signed_in(service: &AuthService, result: sdk_auth_core::Authentication) -> NodeAuthentication {
+async fn signed_in(
+    service: &AuthService,
+    result: sdk_auth_core::Authentication,
+) -> NodeAuthentication {
     // Without one the browser only shares the limits of everyone else.
     let device_token = service
         .issue_device_token(result.session.realm_id, &result.user)
+        .await
         .ok()
         .flatten()
         .map(|token| token.expose_secret().to_owned());

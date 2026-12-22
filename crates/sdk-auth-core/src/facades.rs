@@ -172,12 +172,12 @@ impl AuthenticationService {
 
     /// A token for the browser where `user` just signed in; see
     /// [`AuthService::issue_device_token`].
-    pub fn issue_device_token(
+    pub async fn issue_device_token(
         &self,
         realm_id: RealmId,
         user: &User,
     ) -> Result<Option<SecretString>, AuthError> {
-        self.service.issue_device_token(realm_id, user)
+        self.service.issue_device_token(realm_id, user).await
     }
 
     /// Verifies a primary credential and returns authentication or an MFA challenge.
