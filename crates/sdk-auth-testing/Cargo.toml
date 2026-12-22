@@ -18,7 +18,7 @@ publish.workspace = true
 # Exposes the shared contract suites as `sdk_auth_testing::contracts` so
 # database adapters run the exercises without recompiling the memory and SQLite
 # tests that live next to them.
-contracts = ["dep:hmac", "dep:proptest", "dep:sha1"]
+contracts = ["dep:hmac", "dep:proptest", "dep:serde_json", "dep:sha1"]
 
 [dependencies]
 chrono.workspace = true
@@ -31,6 +31,7 @@ sdk-auth-error = { path = "../sdk-auth-error", version = "=0.11.0" }
 sdk-auth-memory = { path = "../sdk-auth-memory", version = "=0.11.0" }
 sdk-auth-sqlite = { path = "../sdk-auth-sqlite", version = "=0.11.0" }
 sdk-auth-types = { path = "../sdk-auth-types", version = "=0.11.0" }
+serde_json = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
 tempfile.workspace = true
 tokio.workspace = true
