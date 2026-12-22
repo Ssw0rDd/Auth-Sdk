@@ -108,7 +108,8 @@ pub struct MemoryBlobStore {
 
 impl MemoryBlobStore {
     /// Creates a store that holds at most `max_entries` live values of each
-    /// kind.
+    /// kind. The routes use seven kinds; the number of kinds is not bounded,
+    /// so keys of your own must not carry a variable part before the last `:`.
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
         Self {

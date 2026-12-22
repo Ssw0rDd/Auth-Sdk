@@ -434,8 +434,7 @@ async fn a_stolen_session_runs_out_of_guesses() -> Result<(), AuthError> {
 #[tokio::test]
 async fn an_address_starts_clean_with_its_account() -> Result<(), AuthError> {
     let site = Site::new(10).await?;
-    // Strangers guessed at the address before it had an account, and again
-    // before the owner opened the link.
+    // Strangers guessed at the address before it had an account.
     site.guess(UNKNOWN, 10).await?;
     let registration = site
         .service
@@ -446,7 +445,6 @@ async fn an_address_starts_clean_with_its_account() -> Result<(), AuthError> {
             device: DeviceContext::default(),
         })
         .await?;
-    site.guess(UNKNOWN, 10).await?;
     let token = SecretString::new(registration.verification.token.expose_secret());
     site.service.verify_email(site.realm, &token).await?;
     assert_eq!(site.code(UNKNOWN, PASSWORD, "home").await, None);
@@ -555,12 +553,18 @@ async fn a_new_address_starts_clean() -> Result<(), AuthError> {
         site.clock.advance(Duration::minutes(5))?;
     }
     let token = SecretString::new(change.token.expose_secret());
-    site.service
+    let confirmed = site
+        .service
         .confirm_email_change(site.realm, &token)
         .await?;
     // The account key slows guesses down for a while; the ceiling is gone.
     site.clock.advance(Duration::days(2))?;
     assert_eq!(site.code(UNKNOWN, PASSWORD, "home").await, None);
+    // The way back too.
+    site.guess(EMAIL, 10).await?;
+    let undo = SecretString::new(confirmed.revert.token.expose_secret());
+    site.service.revert_email_change(site.realm, &undo).await?;
+    assert_eq!(site.code(EMAIL, PASSWORD, "home").await, None);
     Ok(())
 }
 
@@ -585,5 +589,49 @@ async fn the_count_goes_with_the_account() -> Result<(), AuthError> {
         site.code(EMAIL, WRONG, "elsewhere").await,
         Some(ErrorCode::InvalidCredentials)
     );
+    Ok(())
+}
+
+/// Signing an address up must not tell a stranger whether it had an account.
+#[tokio::test]
+async fn a_sign_up_tells_nothing_through_the_counters() -> Result<(), AuthError> {
+    const THEIRS: &str = "Strangers harbor lantern 60";
+    // The ceiling, then the lock of one address and network.
+    for ceiling in [true, false] {
+        let site = Site::new(10).await?;
+        let mut answers = Vec::new();
+        for email in [EMAIL, UNKNOWN] {
+            if ceiling {
+                site.guess(email, 10).await?;
+            }
+            let _taken_or_not = site
+                .service
+                .register(RegisterRequest {
+                    realm_id: site.realm,
+                    email: email.to_owned(),
+                    password: SecretString::new(THEIRS),
+                    device: DeviceContext::default(),
+                })
+                .await;
+            for password in [WRONG, WRONG, WRONG, WRONG, THEIRS, WRONG] {
+                // A host answers an unverified account as a wrong password.
+                let code = site.code(email, password, "stranger").await;
+                answers.push(match code {
+                    Some(ErrorCode::AccountUnverified) => Some(ErrorCode::InvalidCredentials),
+                    code => code,
+                });
+            }
+        }
+        let (taken, free) = answers.split_at(6);
+        assert_eq!(taken, free, "ceiling: {ceiling}");
+        assert_eq!(
+            free.last(),
+            Some(&Some(if ceiling {
+                ErrorCode::PasswordResetRequired
+            } else {
+                ErrorCode::RateLimited
+            }))
+        );
+    }
     Ok(())
 }

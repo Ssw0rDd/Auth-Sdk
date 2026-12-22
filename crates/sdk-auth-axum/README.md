@@ -96,8 +96,9 @@ What the routes enforce, identically to the TypeScript BFF:
 The routes keep browser sessions, pending second-factor challenges and
 trusted-device tokens in an `AtomicBlobStore`:
 
-- **`MemoryBlobStore`** is bounded and refuses new entries when full instead
-  of growing. It serves a single process.
+- **`MemoryBlobStore`** is bounded for each kind of record and refuses new
+  entries when a kind is full instead of growing. With seven kinds, it can hold
+  up to seven times `max_entries`. It serves a single process.
 - **`RedisBlobStore`** (feature `redis`) is shared by every replica. It
   requires `rediss://` (plain `redis://` only on loopback, opt-in), uses single
   atomic commands (`SET NX`, `GETDEL`), and its leases hold a random token,

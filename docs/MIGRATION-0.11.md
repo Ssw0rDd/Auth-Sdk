@@ -116,6 +116,10 @@ atual guarda o cookie `__Host-ska-device` e continua entrando.
 - **Rust:** `LoginRequest` ganhou `device_token` (use `None` ou o cookie) e
   `ErrorCode` ganhou `PasswordResetRequired`. O core e o kit nascem sem limite:
   veja [a configuração](CONFIGURATION.md#too-many-wrong-passwords).
+- **Dispositivo confiável:** passa a ter 10 senhas erradas por hora, também com o
+  limite desligado. Antes, só a rede e o par conta e rede o seguravam.
+- **Conta não verificada:** a senha certa agora conta como tentativa, igual à
+  errada, até o e-mail ser confirmado.
 - **Loja própria em Rust:** `PurgeExpired` ganhou `attempts_before`, o corte dos
   contadores de tentativa; `before` vale para o resto.
 - **Backend próprio no BFF:** nada é obrigatório. `BackendSession.deviceToken` e

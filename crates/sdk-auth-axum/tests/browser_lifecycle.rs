@@ -277,3 +277,27 @@ async fn every_change_needs_this_origin_a_session_and_a_fresh_proof() -> TestRes
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn asking_for_another_address_always_takes_the_least_time() -> TestResult {
+    let floor = std::time::Duration::from_millis(300);
+    let harness = harness_with(Setup {
+        optional_kinds: true,
+        browser: |config| Ok(config.generic_response_floor(std::time::Duration::from_millis(300))),
+        ..Setup::default()
+    })
+    .await?;
+    harness.account(EMAIL).await?;
+    harness.account("taken@example.com").await?;
+    for new_email in ["free@example.com", "taken@example.com"] {
+        let mut browser = harness.signed_in(EMAIL).await?;
+        let change = json!({ "newEmail": new_email, "proof": proof(PASSWORD) });
+        let started = std::time::Instant::now();
+        let reply = browser
+            .post(&harness.app, "/account/email/change", &change)
+            .await?;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{new_email}");
+        assert!(started.elapsed() >= floor, "{new_email}");
+    }
+    Ok(())
+}

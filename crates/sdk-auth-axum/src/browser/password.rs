@@ -153,7 +153,11 @@ pub(super) fn login_failure(error: &AuthError) -> Response {
     match failure(error) {
         Failure::RateLimited => rate_limited(1),
         // No account has a malformed address, so it fails as an unknown one.
-        Failure::Rejected | Failure::InvalidInput => authentication_failed(),
+        Failure::InvalidInput => {
+            tracing::debug!("a sign-in with a malformed address or an oversized device field");
+            authentication_failed()
+        }
+        Failure::Rejected => authentication_failed(),
         Failure::PasswordChangeRequired => super::password_change_required(),
         Failure::PasswordResetRequired => super::password_reset_required(),
         Failure::Busy => busy(),

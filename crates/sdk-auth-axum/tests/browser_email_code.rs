@@ -147,3 +147,26 @@ async fn malformed_and_foreign_requests_send_nothing() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn asking_for_a_code_always_takes_the_least_time() -> TestResult {
+    let floor = std::time::Duration::from_millis(300);
+    let harness = harness_with(Setup {
+        optional_kinds: true,
+        browser: |config| Ok(config.generic_response_floor(std::time::Duration::from_millis(300))),
+        ..Setup::default()
+    })
+    .await?;
+    harness.account(EMAIL).await?;
+    for email in [EMAIL, "nobody@example.com", "not an address"] {
+        let mut browser = Browser::ready(&harness).await?;
+        let started = std::time::Instant::now();
+        let ask = json!({ "email": email });
+        let reply = browser
+            .post(&harness.app, "/email-otp/request", &ask)
+            .await?;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{email}");
+        assert!(started.elapsed() >= floor, "{email}");
+    }
+    Ok(())
+}

@@ -1998,6 +1998,12 @@ describe('createAuthBff', () => {
     }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-pending=${mfaPending}`))
     expect(mfa.status).toBe(204)
     const browserSession = cookieValue(mfa, '__Host-ska-session')
+    // Too many wrong ones from this session.
+    backend.completeFederatedLink.mockRejectedValueOnce(new PasswordResetRequiredError())
+    const stopped = await handle(post('/auth/link/complete', {
+      kind: 'password', password: 'secret',
+    }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
+    expect([stopped.status, await stopped.json()]).toEqual([403, { error: 'password_reset_required' }])
     // Right but breached: the link stays pending and the session stays.
     backend.completeFederatedLink.mockRejectedValueOnce(new PasswordChangeRequiredError())
     const breached = await handle(post('/auth/link/complete', {

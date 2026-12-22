@@ -193,6 +193,11 @@ export interface AuthBackend {
 }
 
 export interface PasskeyBackend {
+  /**
+   * Let `expiresAt` be at least five minutes ahead: an address without a
+   * passkey gets a made-up ceremony that lasts that long, or
+   * `transactionTtlSeconds` if shorter, and a real one must not differ.
+   */
   beginLogin(request: {
     email: string
     rememberMe: boolean

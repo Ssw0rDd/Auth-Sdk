@@ -214,7 +214,9 @@ impl BrowserConfig {
     }
 
     /// Supplies request metadata. Without it the SDK cannot tell networks
-    /// apart, so the password lock covers the whole account.
+    /// apart, so the password lock covers the whole account. Cut long values
+    /// (`AuthConfig::max_device_name_chars`, `max_device_metadata_bytes`): a
+    /// sign-in with an oversized one is refused like a wrong password.
     #[must_use]
     pub fn device(mut self, hook: DeviceHook) -> Self {
         self.device = Some(hook);

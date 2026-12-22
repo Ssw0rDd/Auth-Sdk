@@ -393,8 +393,12 @@ impl AuthService {
                 ),
             })
             .await?;
-        self.end_password_streak(request.realm_id, &user.email)
-            .await;
+        // Clearing the count tells that the address was free. Where the link
+        // must be opened first, `verify_email` does it, for its owner only.
+        if !self.config.require_verified_email {
+            self.end_password_streak(request.realm_id, &user.email)
+                .await;
+        }
         let recipient_email = user.email.as_str().to_owned();
         Ok(Registration {
             user,
@@ -1157,6 +1161,15 @@ impl AuthService {
         {
             return Err(AuthError::invalid_credentials());
         }
+        // Before the counters: anyone can sign an address up, and a count that
+        // starts again would tell them it had no account.
+        if self.config.require_verified_email && !stored.user.email_verified {
+            return Err(AuthError::new(
+                ErrorCode::AccountUnverified,
+                "email verification is required",
+                false,
+            ));
+        }
         // A correct password is not a failure. The pair and device keys are
         // the owner's own budget, so they reset, and it ends the streak. The
         // network and account keys only drop this attempt and keep counting
@@ -1168,13 +1181,6 @@ impl AuthService {
             now,
         )
         .await?;
-        if self.config.require_verified_email && !stored.user.email_verified {
-            return Err(AuthError::new(
-                ErrorCode::AccountUnverified,
-                "email verification is required",
-                false,
-            ));
-        }
         if let Some(stage) = &self.login_breach {
             let key = BreachMarkKey {
                 realm_id: request.realm_id,
@@ -2845,6 +2851,7 @@ impl AuthService {
                 previous_email,
             } => {
                 self.end_password_streak(realm_id, &user.email).await;
+                self.end_password_streak(realm_id, &previous_email).await;
                 Ok(crate::EmailChangeConfirmation {
                     user,
                     revert: ChallengeDispatch {
@@ -2890,7 +2897,10 @@ impl AuthService {
             })
             .await?;
         match outcome {
-            EmailChangeOutcome::Changed { user, .. } => Ok(user),
+            EmailChangeOutcome::Changed { user, .. } => {
+                self.end_password_streak(realm_id, &user.email).await;
+                Ok(user)
+            }
             EmailChangeOutcome::Invalid => Err(email_change_invalid()),
             EmailChangeOutcome::AddressTaken => Err(AuthError::new(
                 ErrorCode::Conflict,

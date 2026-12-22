@@ -297,25 +297,46 @@ async fn start_takes_only_an_intent_the_site_offers() -> TestResult {
 
 #[tokio::test]
 async fn leaving_ends_a_session_whose_answer_was_lost() -> TestResult {
-    for path in ["/logout", "/flow/cancel"] {
+    for (path, factor) in [
+        ("/logout", false),
+        ("/flow/cancel", false),
+        ("/logout", true),
+        ("/flow/cancel", true),
+    ] {
         let harness = planned().await?;
+        // The step whose answer is lost: the password, or the code after it.
+        let mut last = ("/flow/password", credentials(PASSWORD));
+        if factor {
+            let mut owner = harness.signed_in(EMAIL).await?;
+            let (_, codes) = enroll_totp(&harness, &mut owner, false).await?;
+            let code = codes.first().ok_or("no recovery code")?;
+            last = (
+                "/flow/mfa",
+                json!({ "method": "recovery_code", "proof": code }),
+            );
+        }
         let mut browser = Browser::ready(&harness).await?;
         begin(&harness, &mut browser).await?;
+        if factor {
+            let next = browser
+                .post(&harness.app, "/flow/password", &credentials(PASSWORD))
+                .await?;
+            assert_eq!(next.status, StatusCode::OK, "{:?}", next.body);
+        }
         let mut lost = browser.clone();
         let mut replay = browser.clone();
-        let done = browser
-            .post(&harness.app, "/flow/password", &credentials(PASSWORD))
-            .await?;
+        let done = browser.post(&harness.app, last.0, &last.1).await?;
         assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
 
         let left = lost.post(&harness.app, path, &json!({})).await?;
-        assert_eq!(left.status, StatusCode::NO_CONTENT, "{path}");
-        assert!(!browser.authenticated(&harness.app).await?, "{path}");
-        let repeated = replay
-            .post(&harness.app, "/flow/password", &credentials(PASSWORD))
-            .await?;
+        assert_eq!(left.status, StatusCode::NO_CONTENT, "{path} {factor}");
+        assert!(
+            !browser.authenticated(&harness.app).await?,
+            "{path} {factor}"
+        );
+        let repeated = replay.post(&harness.app, last.0, &last.1).await?;
         conflict(&repeated, "no_pending_flow");
-        assert!(session(&replay).is_none(), "{path}");
+        assert!(session(&replay).is_none(), "{path} {factor}");
     }
     Ok(())
 }

@@ -679,7 +679,9 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `X-CSRF-Token`, `Authorization`) enviado duas vezes conta como ausente.
 - **Riscos residuais.**
   - `MemoryBlobStore` vale para um processo só; várias réplicas precisam do
-    Redis.
+    Redis. O limite é por tipo de registro: estranhos ainda podem encher os
+    passos anteriores ao login (OAuth, passkey e fluxo), que respondem `503` até
+    vencerem, mas não tomam o lugar das sessões.
   - Os guards de verificação humana e de senha vazada ainda não existem no
     Rust.
   - Desde a 0.9, um logout com o access token já expirado também revoga a
