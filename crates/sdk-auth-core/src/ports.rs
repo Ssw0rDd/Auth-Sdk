@@ -1388,8 +1388,9 @@ pub trait IdentityStore: Send + Sync {
     async fn rehash_password(&self, _command: RehashPassword) -> Result<bool, AuthError> {
         Err(AuthError::storage_unavailable())
     }
-    /// Atomically replaces an unchanged credential and revokes sessions,
-    /// trusted devices and outstanding reset challenges. Older adapters fail closed.
+    /// Atomically replaces an unchanged credential, revokes sessions, trusted
+    /// devices and outstanding reset challenges, and closes an unconfirmed
+    /// email change; undo links stay. Older adapters fail closed.
     async fn change_password(&self, _command: ChangePassword) -> Result<bool, AuthError> {
         Err(AuthError::storage_unavailable())
     }
@@ -1446,10 +1447,12 @@ pub trait IdentityStore: Send + Sync {
         Err(AuthError::storage_unavailable())
     }
     /// Stores an email change confirmation, replacing any earlier unused
-    /// confirmation of the account.
+    /// confirmation of the account. The session that asked for it must still
+    /// be active under the account's lock: a new password revokes it.
     async fn replace_email_change(
         &self,
         _realm_id: RealmId,
+        _session_id: SessionId,
         _challenge: EmailChangeChallenge,
         _event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -1554,8 +1557,9 @@ pub trait ChallengeStore: Send + Sync {
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<OneTimeOutcome, AuthError>;
-    /// Atomically resets a password, closes pending password-MFA challenges and
-    /// enrollments, revokes sessions/trusted devices, and records an event.
+    /// Atomically resets a password, closes pending password-MFA challenges,
+    /// enrollments and an unconfirmed email change (undo links stay), revokes
+    /// sessions/trusted devices, and records an event.
     /// Existing active factors and unused recovery codes must be preserved.
     async fn reset_password(
         &self,

@@ -2336,6 +2336,7 @@ impl AuthService {
         self.store
             .replace_email_change(
                 request.realm_id,
+                validated.session.id,
                 EmailChangeChallenge {
                     digest: digest_token(&token),
                     user_id: validated.user.id,

@@ -581,6 +581,7 @@ impl IdentityStore for MemoryAuthStore {
             }
         }
         consume_email_otp(&mut state, c.realm_id, c.user_id, c.now);
+        close_email_change(&mut state, c.realm_id, c.user_id, c.now);
         push_events(&mut state, vec![c.event]);
         Ok(true)
     }
@@ -827,6 +828,7 @@ impl IdentityStore for MemoryAuthStore {
     async fn replace_email_change(
         &self,
         realm_id: RealmId,
+        session_id: SessionId,
         challenge: EmailChangeChallenge,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -839,14 +841,18 @@ impl IdentityStore for MemoryAuthStore {
             return Err(AuthError::account_disabled());
         }
         let now = event.created_at;
-        for ((realm, _), record) in &mut state.email_changes {
-            if *realm == realm_id
-                && record.challenge.user_id == challenge.user_id
-                && record.challenge.kind == EmailChangeKind::Confirm
-            {
-                record.consumed_at.get_or_insert(now);
-            }
+        let session_active = state
+            .sessions
+            .get(&(realm_id, session_id))
+            .is_some_and(|record| {
+                record.session.user_id == challenge.user_id
+                    && record.session.revoked_at.is_none()
+                    && record.session.expires_at > now
+            });
+        if !session_active {
+            return Err(AuthError::invalid_credentials());
         }
+        close_email_change(&mut state, realm_id, challenge.user_id, now);
         state.email_changes.insert(
             (realm_id, challenge.digest),
             EmailChangeRecord {
@@ -1789,6 +1795,7 @@ impl ChallengeStore for MemoryAuthStore {
             }
         }
         consume_email_otp(&mut state, realm_id, user_id, now);
+        close_email_change(&mut state, realm_id, user_id, now);
         event.user_id = user_id;
         push_events(&mut state, vec![event]);
         Ok(OneTimeOutcome::Consumed(user_id))
@@ -4154,6 +4161,18 @@ fn consume_email_otp(state: &mut State, realm_id: RealmId, user_id: UserId, now:
             && record.consumed_at.is_none()
         {
             record.consumed_at = Some(now);
+        }
+    }
+}
+
+/// Closes the email change still waiting for its confirmation. Undo links stay.
+fn close_email_change(state: &mut State, realm_id: RealmId, user_id: UserId, now: DateTime<Utc>) {
+    for ((realm, _), record) in &mut state.email_changes {
+        if *realm == realm_id
+            && record.challenge.user_id == user_id
+            && record.challenge.kind == EmailChangeKind::Confirm
+        {
+            record.consumed_at.get_or_insert(now);
         }
     }
 }

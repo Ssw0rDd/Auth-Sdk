@@ -9,7 +9,7 @@ use sdk_auth_core::{
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_error::AuthError;
 use sdk_auth_types::EmailAddress;
-use sdk_auth_types::{AuditRecord, AuthEvent, AuthFlowId, RealmId, UserId};
+use sdk_auth_types::{AuditRecord, AuthEvent, AuthFlowId, RealmId, SessionId, UserId};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
@@ -140,6 +140,7 @@ impl IdentityStore for PostgresAuthStore {
         sqlx::query("UPDATE email_otp_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL")
             .bind(c.now).bind(c.realm_id.as_uuid()).bind(c.user_id.as_uuid())
             .execute(&mut *tx).await.map_err(mapping::storage)?;
+        close_email_change(&mut tx, c.realm_id, c.user_id, c.now).await?;
         mapping::insert_event(&mut tx, &c.event).await?;
         tx.commit().await.map_err(mapping::storage)?;
         Ok(true)
@@ -371,6 +372,7 @@ impl IdentityStore for PostgresAuthStore {
     async fn replace_email_change(
         &self,
         realm_id: RealmId,
+        session_id: SessionId,
         challenge: EmailChangeChallenge,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -386,15 +388,20 @@ impl IdentityStore for PostgresAuthStore {
         if active != Some(true) {
             return Err(AuthError::account_disabled());
         }
-        sqlx::query(
-            "UPDATE email_change_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND kind='confirm' AND consumed_at IS NULL",
+        let session_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=$1 AND user_id=$2 AND id=$3 AND revoked_at IS NULL AND expires_at>$4)",
         )
-        .bind(event.created_at)
         .bind(realm_id.as_uuid())
         .bind(challenge.user_id.as_uuid())
-        .execute(&mut *tx)
+        .bind(session_id.as_uuid())
+        .bind(event.created_at)
+        .fetch_one(&mut *tx)
         .await
         .map_err(mapping::storage)?;
+        if !session_active {
+            return Err(AuthError::invalid_credentials());
+        }
+        close_email_change(&mut tx, realm_id, challenge.user_id, event.created_at).await?;
         sqlx::query(
             "INSERT INTO email_change_challenges(realm_id,digest,user_id,kind,old_email,new_email,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
         )
@@ -911,6 +918,7 @@ impl ChallengeStore for PostgresAuthStore {
         .execute(&mut *transaction)
         .await
         .map_err(mapping::storage)?;
+        close_email_change(&mut transaction, realm_id, user_id, now).await?;
         event.user_id = user_id;
         mapping::insert_event(&mut transaction, &event).await?;
         transaction.commit().await.map_err(mapping::storage)?;
@@ -940,6 +948,25 @@ async fn lock_account(
     Ok(mfa::lock_user_if_present(&mut *tx, realm_id, user_id)
         .await?
         .is_some())
+}
+
+/// Closes the email change still waiting for its confirmation. Undo links stay.
+pub(crate) async fn close_email_change(
+    tx: &mut PgConnection,
+    realm_id: RealmId,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "UPDATE email_change_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND kind='confirm' AND consumed_at IS NULL",
+    )
+    .bind(now)
+    .bind(realm_id.as_uuid())
+    .bind(user_id.as_uuid())
+    .execute(tx)
+    .await
+    .map(|_| ())
+    .map_err(mapping::storage)
 }
 
 /// Revokes sessions and trusted devices and closes every pending challenge.
