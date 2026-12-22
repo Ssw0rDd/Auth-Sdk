@@ -39,7 +39,7 @@ zeroize.workspace = true
 [dev-dependencies]
 hmac.workspace = true
 http-body-util.workspace = true
-sdk-auth = { path = "../sdk-auth", version = "=0.9.0", default-features = false, features = ["memory", "tokio"] }
+sdk-auth = { path = "../sdk-auth", version = "=0.9.0", default-features = false, features = ["memory", "tokio", "email-otp"] }
 sdk-auth-testing = { path = "../sdk-auth-testing", version = "=0.9.0" }
 sha1.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

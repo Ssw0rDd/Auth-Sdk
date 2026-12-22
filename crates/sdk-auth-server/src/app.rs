@@ -24,7 +24,7 @@ use axum::routing::{MethodRouter, get};
 use sdk_auth::env::EnvSource;
 use sdk_auth::{AuthError, AuthKit, AuthKitBuilder, ErrorCode};
 use sdk_auth_axum::response::{json, problem};
-use sdk_auth_axum::{AtomicBlobStore, BrowserConfig, MemoryBlobStore, browser};
+use sdk_auth_axum::{AtomicBlobStore, BrowserConfig, DeliveryKind, MemoryBlobStore, browser};
 use serde_json::json as body;
 use tokio::net::TcpListener;
 use tokio::time::Instant;
@@ -410,6 +410,14 @@ pub async fn start(
             "SDK_AUTH_COMPROMISED_PASSWORD falls back to flag: without SDK_AUTH_DELIVERY_WEBHOOK_URL no reset link can be sent"
         );
         kit = kit.compromised_password(sdk_auth::CompromisedPasswordPolicy::Flag);
+    }
+    // Accounts come from `/register`: a code signs in, it does not sign up.
+    if config
+        .delivery
+        .as_ref()
+        .is_some_and(|target| target.extra_kinds.contains(&DeliveryKind::EmailOtp))
+    {
+        kit = kit.email_otp(sdk_auth::EmailOtpMode::ExistingUsersOnly);
     }
     let root_active = config
         .keyring

@@ -80,6 +80,9 @@ line when they close a gap; each one below has upgrade steps in
     the delivery says it sends their links (`Delivery::supports`,
     `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS` in the server), `404` otherwise.
   - `/account/export`: always on.
+  - `/email-otp/request` and `/email-otp/complete`: on when the kit has email
+    codes enabled and the delivery sends them (`email_otp`). In the server they
+    sign existing accounts in; a code creates none.
 - `AuthKit::spawn_account_purge`: deletes for good the accounts whose grace
   period ended. `sdk-auth-server` runs it every 15 minutes.
 - `RecoveryService::request_password_reset_for_challenge` (and the same method

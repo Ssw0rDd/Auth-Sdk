@@ -120,14 +120,15 @@ ou não, até uma redefinição. Um navegador que já entrou na conta guarda o c
 ## Rotas de conta no servidor Rust
 
 **O que muda.** O `sdk-auth-axum` e o `sdk-auth-server` passam a atender a troca
-de e-mail, a exclusão e a restauração da conta e a exportação dos dados.
+de e-mail, a exclusão e a restauração da conta, a exportação dos dados e a
+entrada com código por e-mail.
 
 **Quem é afetado e o que fazer.**
 
 - **Exportação:** `POST /account/export` já nasce ligada e pede prova recente.
   Se o seu proxy libera rota por rota, decida se quer liberar essa.
-- **Troca de e-mail e exclusão:** continuam respondendo `404` até você dizer que
-  entrega os links. No servidor, crie os modelos no seu serviço de e-mail e
+- **Troca de e-mail, exclusão e entrada por código:** continuam respondendo `404`
+  até você dizer que entrega as mensagens. No servidor, crie os modelos no seu serviço de e-mail e
   defina `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS`. Com `Delivery` próprio,
   implemente `supports`.
 - **Contas com a exclusão vencida:** o `sdk-auth-server` agora apaga de vez, a

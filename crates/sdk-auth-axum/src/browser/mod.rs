@@ -8,6 +8,7 @@
 //! version serves, and anything else answers `404 not_found`.
 
 mod account;
+mod email_code;
 mod http;
 mod lifecycle;
 mod manage;
@@ -436,6 +437,14 @@ pub fn router(
         )
         .route("/account/restore", only(post(lifecycle::restore), "POST"))
         .route("/account/export", only(post(lifecycle::export), "POST"))
+        .route(
+            "/email-otp/request",
+            only(post(email_code::request), "POST"),
+        )
+        .route(
+            "/email-otp/complete",
+            only(post(email_code::complete), "POST"),
+        )
         .fallback(|| async { not_found_response() })
         .with_state(state);
     let routes = match hsts {

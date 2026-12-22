@@ -63,7 +63,7 @@ pub const GENERATED_LEGACY: &[GeneratedKey] = &[
     (
         "SDK_AUTH_EMAIL_OTP_KEY_B64",
         KeyKind::Random32,
-        Some("with email one-time codes (an AuthKit built with feature email-otp)"),
+        Some("with email one-time codes (email_otp in SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS)"),
     ),
     WEBHOOK_SECRET,
 ];

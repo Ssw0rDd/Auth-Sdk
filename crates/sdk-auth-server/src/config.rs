@@ -400,7 +400,7 @@ fn delivery_extra_kinds(env: &dyn EnvSource) -> Result<Vec<DeliveryKind>, AuthEr
             .find(|kind| kind.as_str() == name)
             .ok_or_else(|| {
                 misconfigured(
-                    "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS accepts email_change, email_change_revert and account_restore, separated by commas",
+                    "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS accepts email_change, email_change_revert, account_restore and email_otp, separated by commas",
                 )
             })?;
         kinds.push(kind);

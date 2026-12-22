@@ -255,6 +255,8 @@ its libraries and the `whsec_` secret before trusting the body.
     `/auth/account/email/*`.
   - `account_restore`: undoes a scheduled deletion. It turns on
     `/auth/account/delete` and `/auth/account/restore`.
+  - `email_otp`: here `token` is an eight-digit code the person types. It turns
+    on `/auth/email-otp/*`, for accounts that exist and have no second factor.
 - **`token`:** a single-use bearer secret. Put it in the link and never log it.
 - **Delivery:** the URL must be `https` at a public address. Redirects and
   proxies are never followed.

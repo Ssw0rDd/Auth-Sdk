@@ -162,7 +162,7 @@ pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
     let body = serde_json::json!({
         "providers": [],
         "passkeys": false,
-        "emailOtp": false,
+        "emailOtp": state.email_code().is_some(),
         "registration": linked,
         "passwordReset": linked,
         "flow": false,

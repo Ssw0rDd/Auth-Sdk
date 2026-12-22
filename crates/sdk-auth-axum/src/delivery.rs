@@ -22,6 +22,8 @@ pub enum DeliveryKind {
     EmailChangeRevert,
     /// Lets the owner undo a scheduled deletion.
     AccountRestore,
+    /// Signs in: `token` is an eight-digit code to type, not a link.
+    EmailOtp,
 }
 
 impl DeliveryKind {
@@ -31,6 +33,7 @@ impl DeliveryKind {
         Self::EmailChange,
         Self::EmailChangeRevert,
         Self::AccountRestore,
+        Self::EmailOtp,
     ];
 
     /// Stable name for logs and templates.
@@ -42,18 +45,19 @@ impl DeliveryKind {
             Self::EmailChange => "email_change",
             Self::EmailChangeRevert => "email_change_revert",
             Self::AccountRestore => "account_restore",
+            Self::EmailOtp => "email_otp",
         }
     }
 }
 
-/// One message to send. `token` is a bearer secret: put it in the link and
-/// never log it.
+/// One message to send. `token` is a bearer secret: put it in the link (or,
+/// for [`DeliveryKind::EmailOtp`], in the text) and never log it.
 pub struct OutboundMessage {
     /// Purpose of the message.
     pub kind: DeliveryKind,
     /// Address stored on the account, never the text the browser typed.
     pub recipient: String,
-    /// Single-use secret the link redeems.
+    /// Single-use secret the link redeems, or the code to type.
     pub token: SecretString,
     /// When the token stops working.
     pub expires_at: DateTime<Utc>,
@@ -79,7 +83,8 @@ pub trait Delivery: Send + Sync + 'static {
     /// Whether this delivery has a message for `kind`. The routes that need
     /// one it lacks answer `404` and stay out of `/capabilities`:
     /// changing the address needs both `EmailChange` kinds, deleting the
-    /// account needs `AccountRestore`. Verification and password reset are
+    /// account needs `AccountRestore`, and signing in with a code needs
+    /// `EmailOtp` (and email codes on in the kit). Verification and password reset are
     /// never asked about, every delivery sends them.
     fn supports(&self, kind: DeliveryKind) -> bool {
         matches!(

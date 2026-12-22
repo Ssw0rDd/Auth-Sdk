@@ -223,6 +223,11 @@ pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
         Some(marks) => builder.breach_marks(marks),
         None => builder,
     };
+    let builder = if setup.optional_kinds {
+        builder.email_otp(sdk_auth::EmailOtpMode::ExistingUsersOnly)
+    } else {
+        builder
+    };
     let kit = Arc::new(builder.build().await?);
     let realm = RealmId::new();
     let (sender, receiver) = mpsc::unbounded_channel();
