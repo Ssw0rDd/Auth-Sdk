@@ -5,6 +5,7 @@ import {
   AuthenticationRejectedError,
   InvalidInputError,
   PasswordChangeRequiredError,
+  PasswordResetRequiredError,
   MemoryBrowserSessionStore,
   MemoryOAuthTransactionStore,
   MemoryPendingFlowStore,
@@ -1032,6 +1033,22 @@ describe('a breached password at sign-in', () => {
     kind: 'authenticated', accessToken: 'a', refreshToken: 'r',
     expiresAt: '2099-08-09T00:00:00Z', sessionExpiresAt: '2099-09-09T00:00:00Z',
   }
+
+  it('hands the device token over and back, and maps PASSWORD_RESET_REQUIRED', async () => {
+    const deviceToken = 'd'.repeat(64)
+    const login = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({
+      kind: 'authenticated', methods: [], authentication: { ...authentication, deviceToken },
+    }))
+    const service = { login } as unknown as Parameters<typeof createNodeAuthBackend>[0]['service']
+    const backend = createNodeAuthBackend({ realmId: 'realm-1', service })
+    const credentials = { email: 'owner@example.com', password: 'secret', rememberMe: false, deviceToken }
+    expect(await backend.password(credentials)).toMatchObject({ session: { deviceToken } })
+    expect(login.mock.calls[0]?.at(-1)).toBe(deviceToken)
+    login.mockRejectedValueOnce(new Error('PASSWORD_RESET_REQUIRED:too many wrong passwords'))
+    const error = await backend.password(credentials).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(PasswordResetRequiredError)
+    expect(error).toBeInstanceOf(AuthenticationRejectedError)
+  })
 
   it('maps PASSWORD_CHANGE_REQUIRED to an error that still reads as a rejection', async () => {
     const service = {

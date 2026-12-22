@@ -1,5 +1,5 @@
 import { AUTH_FLOW_ID_PATTERN, TOKEN_PATTERN, assertAuthFlowBindingUpdate, cloneAuthFlowBinding, parseSecondFactorMethod, validateAuthFlowBinding } from './flow-binding.js'
-import { AccountConstraintError, AuthenticationRejectedError, InvalidInputError, PasswordChangeRequiredError, RateLimitedError, SealedRecordUnreadableError, ServiceBusyError, boundedRetryAfter, type PasswordRejectedReason } from './errors.js'
+import { AccountConstraintError, AuthenticationRejectedError, InvalidInputError, PasswordChangeRequiredError, PasswordResetRequiredError, RateLimitedError, SealedRecordUnreadableError, ServiceBusyError, boundedRetryAfter, type PasswordRejectedReason } from './errors.js'
 import { HUMAN_VERIFICATION_HEADER, humanGate, passwordBreachCheck, rememberRateLimited, resolveGuards, type HumanVerificationAction, type HumanVerificationOptions, type PasswordBreachOptions, type ResolvedGuards } from './guards.js'
 
 const loadAccount = () => import('./routes-account.js')
@@ -60,6 +60,13 @@ export interface BackendSession {
    * `Max-Age`, whatever the request asked. Absent counts as true.
    */
   persistent?: boolean
+  /**
+   * Marks this browser as one the account uses. The BFF keeps it in an
+   * HttpOnly cookie, never in the session store, and gives it back in
+   * {@link AuthBackend.password}, so the wrong passwords of strangers do not
+   * stop the owner.
+   */
+  deviceToken?: string
   /** One-time/rotated grant that must be moved into a dedicated encrypted store. */
   trustedDevice?: {
     id: string
@@ -152,6 +159,8 @@ export interface AuthBackend {
     password: string
     rememberMe: boolean
     trustedDeviceToken?: string
+    /** The `deviceToken` of an earlier sign-in in this browser, unverified. */
+    deviceToken?: string
     device?: DeviceMetadata
   }): Promise<PasswordBackendOutcome>
   completeSecondFactor(request: {
@@ -417,6 +426,7 @@ export type BffErrorCode =
   | 'last_access_method'
   | 'method_not_allowed'
   | 'password_change_required'
+  | 'password_reset_required'
   | 'no_pending_challenge'
   | 'no_pending_flow'
   | 'no_pending_link'
@@ -527,6 +537,8 @@ export interface AuthFlowBackend {
     email: string
     password: string
     rememberMe: boolean
+    /** As in {@link AuthBackend.password}. */
+    deviceToken?: string
   }): Promise<PasswordBackendOutcome>
   /** Server-only final MFA retry; trusted-device creation is unsupported. */
   completeSecondFactorIdempotent?(flowId: string, expectedRevision: number, retryKey: string, request: {
@@ -1197,6 +1209,7 @@ export interface ResolvedConfig {
     link: string
     session: string
     trustedDevice: string
+    device: string
   }
   secureCookies: boolean
   /** `Strict-Transport-Security` value; empty when not sent. */
@@ -1687,11 +1700,13 @@ async function passwordLogin(config: ResolvedConfig, request: Request): Promise<
   try {
     presentedTrustedDevice = await readTrustedDeviceToken(config, request)
     const device = await requestDevice(config, request)
+    const deviceToken = readDeviceToken(config, request)
     outcome = await config.backend.password({
       email,
       password,
       rememberMe,
       ...(presentedTrustedDevice === null ? {} : { trustedDeviceToken: presentedTrustedDevice }),
+      ...deviceToken,
       ...(device === undefined ? {} : { device }),
     })
     validatePasswordOutcome(outcome)
@@ -1702,6 +1717,8 @@ async function passwordLogin(config: ResolvedConfig, request: Request): Promise<
       await Promise.resolve().then(() => config.passwordReset?.request({ email })).catch(() => {})
       return problem(403, 'password_change_required')
     }
+    // No link by itself: whoever guesses would choose when it goes out.
+    if (error instanceof PasswordResetRequiredError) return problem(403, 'password_reset_required')
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
       : unavailable(error)
@@ -2192,7 +2209,7 @@ export async function installBrowserSession(
 ): Promise<Response> {
   const previousId = readCookie(request, config.cookieNames.session)
   const id = randomToken()
-  const { trustedDevice, persistent, ...storedBackend } = backend
+  const { trustedDevice, deviceToken, persistent, ...storedBackend } = backend
   const expiresAt = Math.min(
     Date.now() + config.browserSessionTtlSeconds * 1_000,
     Date.parse(backend.sessionExpiresAt),
@@ -2271,7 +2288,23 @@ export async function installBrowserSession(
       sameSite: 'Lax',
     }),
   )
+  return withDeviceCookie(config, response, deviceToken)
+}
+
+/** Keeps the token of {@link BackendSession.deviceToken} for a year, past the session and its sign-out. */
+export function withDeviceCookie(config: ResolvedConfig, response: Response, token: string | undefined): Response {
+  if (token !== undefined) {
+    response.headers.append(
+      'set-cookie',
+      cookie(config, config.cookieNames.device, token, { httpOnly: true, maxAge: 31_536_000, sameSite: 'Strict' }),
+    )
+  }
   return response
+}
+
+export function readDeviceToken(config: ResolvedConfig, request: Request): { deviceToken?: string } {
+  const deviceToken = readCookie(request, config.cookieNames.device)
+  return deviceToken === null || !TOKEN_PATTERN.test(deviceToken) ? {} : { deviceToken }
 }
 
 export async function retireTrustedDevice(
@@ -2546,6 +2579,7 @@ export function validateBackendSession(session: BackendSession): void {
     throw new Error('invalid backend session')
   }
   if (session.persistent !== undefined && typeof session.persistent !== 'boolean') throw new Error('invalid backend session')
+  if (session.deviceToken !== undefined && !TOKEN_PATTERN.test(session.deviceToken)) throw new Error('invalid backend session')
   if (session.trustedDevice !== undefined) {
     if (
       session.trustedDevice.id.length < 1 ||
@@ -2821,6 +2855,7 @@ function resolveConfig(config: AuthBffConfig): ResolvedConfig {
       link: `${securePrefix}link`,
       session: `${securePrefix}session`,
       trustedDevice: `${securePrefix}trusted`,
+      device: `${securePrefix}device`,
     },
     secureCookies: isSecure,
     // A browser keeps HSTS for the whole host: never pin it on loopback, nor

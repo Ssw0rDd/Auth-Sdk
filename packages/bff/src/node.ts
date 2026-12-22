@@ -32,6 +32,7 @@ import {
   AuthenticationRejectedError,
   InvalidInputError,
   PasswordChangeRequiredError,
+  PasswordResetRequiredError,
   RateLimitedError,
   ServiceBusyError,
 } from './errors.js'
@@ -190,6 +191,7 @@ export function createNodeAuthFlowBackend(options: NodeAuthFlowBackendOptions): 
         realmId, flowId, expectedRevision, retryKey,
         email: credentials.email, password: credentials.password,
         rememberMe: credentials.rememberMe,
+        ...(credentials.deviceToken === undefined ? {} : { deviceToken: credentials.deviceToken }),
       }))
       return flowPasswordResult(result)
     }
@@ -422,6 +424,7 @@ export interface NodeAuthenticationLike {
   sessionExpiresAt: string
   /** `false` when the session preset turns remember-me off. */
   persistent?: boolean
+  deviceToken?: string
   trustedDeviceId?: string
   trustedDeviceToken?: string
   trustedDeviceExpiresAt?: string
@@ -439,6 +442,7 @@ export interface NodeAuthServiceLike {
     rememberMe: boolean,
     device?: unknown,
     trustedDeviceToken?: string,
+    deviceToken?: string,
   ): Promise<{
     kind: string
     authentication?: NodeAuthenticationLike
@@ -529,6 +533,7 @@ export function createNodeAuthBackend(options: NodeAuthBackendOptions): AuthBack
           credentials.rememberMe,
           credentials.device,
           credentials.trustedDeviceToken,
+          credentials.deviceToken,
         ),
       )
       if (result.kind === 'authenticated' && result.authentication !== undefined) {
@@ -683,6 +688,7 @@ function nativeSession(authentication: NodeAuthenticationLike): BackendSession {
     expiresAt: authentication.accessExpiresAt,
     sessionExpiresAt: authentication.sessionExpiresAt,
     ...(authentication.persistent === false ? { persistent: false } : {}),
+    ...(authentication.deviceToken === undefined ? {} : { deviceToken: authentication.deviceToken }),
     ...(authentication.trustedDeviceId === undefined
       ? {}
       : {
@@ -826,6 +832,7 @@ async function translateNativeError<T>(operation: () => Promise<T>): Promise<T> 
     // Still an AuthenticationRejectedError, so existing handlers are unchanged;
     // registration and reset can tell a policy rejection apart from a refusal.
     if (code === 'PASSWORD_CHANGE_REQUIRED') throw new PasswordChangeRequiredError()
+    if (code === 'PASSWORD_RESET_REQUIRED') throw new PasswordResetRequiredError()
     if (code === 'INVALID_INPUT') throw new InvalidInputError(passwordReason(error))
     if (code === 'RATE_LIMITED') throw new RateLimitedError()
     // Busy, not broken: the hashing queue or the connection pool is full.

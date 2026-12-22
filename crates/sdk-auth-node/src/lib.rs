@@ -34,8 +34,8 @@ use sdk_auth_core::{
     VerifiedFederatedClaims,
 };
 use sdk_auth_crypto::{
-    Argon2PasswordEngine, Blake3EmailOtpEngine, Generation, OsTokenGenerator, Purpose, RootKeyring,
-    VaultKey, XChaCha20Vault,
+    Argon2PasswordEngine, Blake3EmailOtpEngine, DeviceTokenKey, Generation, OsTokenGenerator,
+    Purpose, RootKeyring, VaultKey, XChaCha20Vault,
 };
 use sdk_auth_error::AuthError;
 use sdk_auth_postgres::{PostgresAuthStore, PostgresConfig, PostgresMigrator};
@@ -227,6 +227,17 @@ impl NodeKeys {
     fn redis_privacy_key(&self, given: Option<&Uint8Array>) -> Result<SecretBytes> {
         self.purpose(given, Purpose::RedisPrivacy, "redisRateLimit.privacyKey")
     }
+
+    /// Signs the device tokens; only an active root has one.
+    fn device_token_key(&self) -> Result<Option<DeviceTokenKey>> {
+        let Some(keyring) = &self.keyring else {
+            return Ok(None);
+        };
+        keyring
+            .active_subkey(Purpose::DeviceCookie)
+            .and_then(|key| key.map(|key| DeviceTokenKey::new(&key)).transpose())
+            .map_err(node_error)
+    }
 }
 
 fn distinct(keyring: Option<&RootKeyring>, key: &SecretBytes, option: &str) -> Result<()> {
@@ -412,6 +423,12 @@ pub struct NodeAuthOptions {
     /// Least milliseconds a failed password sign-in takes, 0 to 5000 (default
     /// 250), so its duration does not tell whether the account exists.
     pub login_failure_floor_ms: Option<u32>,
+    /// Wrong passwords in a row, from anywhere, before the account's password
+    /// stops being checked until a reset (`PASSWORD_RESET_REQUIRED`): 10 to
+    /// 100, or 0 for no limit (the default). Needs an active root key. Turn it
+    /// on only if you deliver reset links and hand each `deviceToken` back at
+    /// sign-in, or strangers can stop the owner.
+    pub login_max_consecutive_failures: Option<u32>,
     /// Fewest characters a new password may have, 8 to 64 (default 12).
     pub password_min_length: Option<u32>,
     /// Words a new password must not be, such as product, company or brand
@@ -487,6 +504,12 @@ pub struct NodePostgresAuthOptions {
     /// Least milliseconds a failed password sign-in takes, 0 to 5000 (default
     /// 250), so its duration does not tell whether the account exists.
     pub login_failure_floor_ms: Option<u32>,
+    /// Wrong passwords in a row, from anywhere, before the account's password
+    /// stops being checked until a reset (`PASSWORD_RESET_REQUIRED`): 10 to
+    /// 100, or 0 for no limit (the default). Needs an active root key. Turn it
+    /// on only if you deliver reset links and hand each `deviceToken` back at
+    /// sign-in, or strangers can stop the owner.
+    pub login_max_consecutive_failures: Option<u32>,
     /// Fewest characters a new password may have, 8 to 64 (default 12).
     pub password_min_length: Option<u32>,
     /// Words a new password must not be, such as product, company or brand
@@ -692,6 +715,8 @@ pub struct NodeIdempotentPasswordFlowRequest {
     pub retry_key: String,
     /// Optional trusted-host device summary.
     pub device: Option<NodeDeviceContext>,
+    /// The `deviceToken` an earlier sign-in gave this browser.
+    pub device_token: Option<String>,
 }
 
 /// Server-only second-factor operation bound to a Flow revision and retry key.
@@ -923,6 +948,10 @@ pub struct NodeAuthentication {
     pub trusted_device_token: Option<String>,
     /// Absolute trusted-device expiration.
     pub trusted_device_expires_at: Option<String>,
+    /// Marks this browser as one the account uses, for the next `login`. Keep
+    /// it in an HttpOnly cookie for about a year. Only on a sign-in, with an
+    /// active root key. It opens nothing by itself.
+    pub device_token: Option<String>,
     /// `false` when the session preset (`aal2`, `aal3`) ignores remember-me:
     /// the host must then set a session cookie, with no `Max-Age`. Absent
     /// counts as `true`.
@@ -1434,6 +1463,7 @@ impl NodeAuthService {
             None,
             NodeServiceInputs {
                 email_otp: own_email_otp(options.email_otp, &keys)?,
+                device_token_key: keys.device_token_key()?,
                 vault: keys.vault,
                 webauthn_realms: options.webauthn_realms,
                 rate_limit_store: None,
@@ -1458,6 +1488,7 @@ impl NodeAuthService {
                         options.touch_interval_seconds,
                     ],
                     options.login_failure_floor_ms,
+                    options.login_max_consecutive_failures,
                 )?,
             },
         )
@@ -1479,6 +1510,7 @@ impl NodeAuthService {
             lookup_generation: options.lookup_generation,
         })?;
         let email_otp = own_email_otp(options.email_otp, &keys)?;
+        let device_token_key = keys.device_token_key()?;
         let session_issued_after = parse_session_floor(options.session_issued_after)?;
         let hashing = hash_executor(options.max_concurrent_hashes, options.hash_queue_timeout_ms)?;
         let password_policy = password_policy(
@@ -1497,6 +1529,7 @@ impl NodeAuthService {
                 options.touch_interval_seconds,
             ],
             options.login_failure_floor_ms,
+            options.login_max_consecutive_failures,
         )?;
         check_login_breach(
             options.compromised_password.as_deref(),
@@ -1539,6 +1572,7 @@ impl NodeAuthService {
                 Arc::clone(&postgres_store),
                 Some(postgres_store),
                 NodeServiceInputs {
+                    device_token_key,
                     vault,
                     webauthn_realms: options.webauthn_realms,
                     rate_limit_store,
@@ -1851,14 +1885,17 @@ impl NodeAuthService {
                 device: device.map_or_else(DeviceContext::default, node_device),
             })
             .await
-            .map(authentication_result)
+            .map(|result| signed_in(self.auth(), result))
             .map_err(node_error)
     }
 
     /// Verifies password and either authenticates or requests a second factor.
+    ///
+    /// `deviceToken` is the one an earlier sign-in gave this browser.
     #[napi(
         ts_return_type = "Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>"
     )]
+    #[allow(clippy::too_many_arguments)] // Preserve the existing positional N-API contract.
     pub async fn login(
         &self,
         realm_id: String,
@@ -1867,6 +1904,7 @@ impl NodeAuthService {
         remember_me: bool,
         device: Option<NodeDeviceContext>,
         trusted_device_token: Option<String>,
+        device_token: Option<String>,
     ) -> Result<NodeLoginOutcome> {
         let result = self
             .auth()
@@ -1877,11 +1915,11 @@ impl NodeAuthService {
                 remember_me,
                 device: device.map_or_else(DeviceContext::default, node_device),
                 trusted_device_token: trusted_device_token.map(SecretString::new),
-                device_token: None,
+                device_token: device_token.map(SecretString::new),
             })
             .await
             .map_err(node_error)?;
-        login_result(result, self.auth().remember_me_available())
+        login_result(self.auth(), result)
     }
 
     /// Verifies a password and commits the grant or MFA challenge with one Flow revision.
@@ -1898,6 +1936,7 @@ impl NodeAuthService {
         flow_id: String,
         expected_revision: u32,
         device: Option<NodeDeviceContext>,
+        device_token: Option<String>,
     ) -> Result<NodeLoginOutcome> {
         let result = self
             .auth()
@@ -1909,14 +1948,14 @@ impl NodeAuthService {
                     remember_me,
                     device: device.map_or_else(DeviceContext::default, node_device),
                     trusted_device_token: None,
-                    device_token: None,
+                    device_token: device_token.map(SecretString::new),
                 },
                 AuthFlowId::parse(&flow_id).map_err(node_error)?,
                 u64::from(expected_revision),
             )
             .await
             .map_err(node_error)?;
-        login_result(result, self.auth().remember_me_available())
+        login_result(self.auth(), result)
     }
 
     /// Commits a Flow-bound password attempt once and replays the same result for
@@ -1941,7 +1980,7 @@ impl NodeAuthService {
                         .device
                         .map_or_else(DeviceContext::default, node_device),
                     trusted_device_token: None,
-                    device_token: None,
+                    device_token: request.device_token.map(SecretString::new),
                 },
                 AuthFlowId::parse(&request.flow_id).map_err(node_error)?,
                 u64::from(request.expected_revision),
@@ -1949,7 +1988,7 @@ impl NodeAuthService {
             )
             .await
             .map_err(node_error)?;
-        login_result(result, self.auth().remember_me_available())
+        login_result(self.auth(), result)
     }
 
     /// Resolves claims produced by a trusted OAuth/OIDC adapter.
@@ -1984,7 +2023,7 @@ impl NodeAuthService {
                 },
             })
             .await
-            .and_then(federated_login_result)
+            .and_then(|result| federated_login_result(self.auth(), result))
             .map_err(node_error)
     }
 
@@ -2094,7 +2133,7 @@ impl NodeAuthService {
                 trust_device,
             })
             .await
-            .map(authentication_result)
+            .map(|result| signed_in(self.auth(), result))
             .map_err(node_error)
     }
 
@@ -2123,7 +2162,7 @@ impl NodeAuthService {
                 u64::from(expected_revision),
             )
             .await
-            .map(authentication_result)
+            .map(|result| signed_in(self.auth(), result))
             .map_err(node_error)
     }
 
@@ -2148,7 +2187,7 @@ impl NodeAuthService {
                 &retry_key,
             )
             .await
-            .map(authentication_result)
+            .map(|result| signed_in(self.auth(), result))
             .map_err(node_error)
     }
 
@@ -2240,7 +2279,7 @@ impl NodeAuthService {
                 response_json,
             })
             .await
-            .map(authentication_result)
+            .map(|result| signed_in(self.auth(), result))
             .map_err(node_error)
     }
 
@@ -3534,6 +3573,7 @@ impl NodeAuthService {
 
 /// Host-owned material already copied off JavaScript memory.
 struct NodeServiceInputs {
+    device_token_key: Option<DeviceTokenKey>,
     vault: XChaCha20Vault,
     webauthn_realms: Option<Vec<NodeWebAuthnRealmOptions>>,
     rate_limit_store: Option<Arc<dyn RateLimitStore>>,
@@ -3554,6 +3594,7 @@ fn session_config(
     preset: Option<String>,
     times: [Option<u32>; 5],
     login_failure_floor_ms: Option<u32>,
+    login_max_consecutive_failures: Option<u32>,
 ) -> Result<AuthConfig> {
     let preset = match preset.as_deref() {
         None => sdk_auth_core::SessionPreset::Aal1,
@@ -3576,6 +3617,14 @@ fn session_config(
             return Err(misconfigured("loginFailureFloorMs must be 0 to 5000"));
         }
         config.login_failure_floor = Duration::milliseconds(millis);
+    }
+    if let Some(limit) = login_max_consecutive_failures.filter(|limit| *limit > 0) {
+        if !sdk_auth_core::CONSECUTIVE_FAILURES.contains(&limit) {
+            return Err(misconfigured(
+                "loginMaxConsecutiveFailures must be 10 to 100, or 0 for no limit",
+            ));
+        }
+        config.max_consecutive_failures = Some(limit);
     }
     Ok(config)
 }
@@ -3638,6 +3687,7 @@ where
     T: SdkStore + PasskeyStore + EmailOtpStore + 'static,
 {
     let NodeServiceInputs {
+        device_token_key,
         vault,
         webauthn_realms,
         rate_limit_store,
@@ -3671,6 +3721,9 @@ where
         .token_generator(Arc::new(OsTokenGenerator))
         .secret_vault(Arc::new(vault))
         .auth_config(auth_config);
+    if let Some(key) = device_token_key {
+        builder = builder.device_token_key(Arc::new(key));
+    }
     if let Some(engine) = email_otp_engine {
         builder = builder.email_otp_engine(Arc::new(engine));
     }
@@ -3727,14 +3780,14 @@ fn node_device(value: NodeDeviceContext) -> DeviceContext {
     }
 }
 
-fn login_result(result: LoginOutcome, remember_me_available: bool) -> Result<NodeLoginOutcome> {
+fn login_result(service: &AuthService, result: LoginOutcome) -> Result<NodeLoginOutcome> {
     #[allow(unreachable_patterns)]
     match result {
         LoginOutcome::Authenticated(authentication) => Ok(NodeLoginOutcome {
             kind: "authenticated".to_owned(),
             authentication: Some(NodeAuthentication {
-                persistent: (!remember_me_available).then_some(false),
-                ..authentication_result(*authentication)
+                persistent: (!service.remember_me_available()).then_some(false),
+                ..signed_in(service, *authentication)
             }),
             challenge_token: None,
             methods: Vec::new(),
@@ -3762,13 +3815,14 @@ fn login_result(result: LoginOutcome, remember_me_available: bool) -> Result<Nod
 }
 
 fn federated_login_result(
+    service: &AuthService,
     result: FederatedLoginOutcome,
 ) -> std::result::Result<NodeFederatedLoginOutcome, AuthError> {
     #[allow(unreachable_patterns)]
     match result {
         FederatedLoginOutcome::Authenticated(authentication) => Ok(NodeFederatedLoginOutcome {
             kind: "authenticated".to_owned(),
-            authentication: Some(authentication_result(*authentication)),
+            authentication: Some(signed_in(service, *authentication)),
             link_user_id: None,
             link_token: None,
             link_expires_at: None,
@@ -3972,6 +4026,20 @@ fn misconfigured(message: &str) -> Error {
     Error::new(Status::InvalidArg, format!("MISCONFIGURED:{message}"))
 }
 
+/// The result of a sign-in, with the device token of this browser.
+fn signed_in(service: &AuthService, result: sdk_auth_core::Authentication) -> NodeAuthentication {
+    // Without one the browser only shares the limits of everyone else.
+    let device_token = service
+        .issue_device_token(result.session.realm_id, &result.user)
+        .ok()
+        .flatten()
+        .map(|token| token.expose_secret().to_owned());
+    NodeAuthentication {
+        device_token,
+        ..authentication_result(result)
+    }
+}
+
 fn authentication_result(result: sdk_auth_core::Authentication) -> NodeAuthentication {
     let assurance_level = assurance_name(result.session.assurance().level).to_owned();
     let assurance = node_session_assurance(&result.session);
@@ -4000,6 +4068,7 @@ fn authentication_result(result: sdk_auth_core::Authentication) -> NodeAuthentic
         trusted_device_id,
         trusted_device_token,
         trusted_device_expires_at,
+        device_token: None,
         persistent: None,
     }
 }

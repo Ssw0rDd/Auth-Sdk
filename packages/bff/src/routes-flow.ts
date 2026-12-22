@@ -1,5 +1,5 @@
-import { PROVIDER_PATTERN, clearAuthFlow, clearLink, clearPending, cookie, hasOnlyKeys, isRecord, json, problem, randomToken, rateLimited, readCookie, readJson, unavailable, validMutation, validateBackendSession, validatePasswordOutcome } from './core.js'
-import { AuthenticationRejectedError, PasswordChangeRequiredError, RateLimitedError } from './errors.js'
+import { PROVIDER_PATTERN, clearAuthFlow, clearLink, clearPending, cookie, hasOnlyKeys, isRecord, json, problem, randomToken, rateLimited, readCookie, readDeviceToken, readJson, unavailable, validMutation, validateBackendSession, validatePasswordOutcome, withDeviceCookie } from './core.js'
+import { AuthenticationRejectedError, PasswordChangeRequiredError, PasswordResetRequiredError, RateLimitedError } from './errors.js'
 import { AUTH_FLOW_ID_PATTERN, TOKEN_PATTERN, parseSecondFactorMethod, validateAuthFlowBinding } from './flow-binding.js'
 import type { AuthFlowIntent, AuthFlowStep, BackendSession, PrimaryAuthMethod, PublicAuthFlow, ResolvedConfig, SecondFactorMethod, StoredPendingFlow } from './core.js'
 
@@ -250,7 +250,7 @@ export async function submitAuthFlowPassword(config: ResolvedConfig, request: Re
         binding.flowId,
         attempt.expectedRevision,
         attempt.retryKey,
-        { email, password, rememberMe: attempt.rememberMe },
+        { email, password, rememberMe: attempt.rememberMe, ...readDeviceToken(config, request) },
       )
       validatePasswordOutcome(outcome)
       const nextValue = await config.flows!.get(binding.flowId)
@@ -294,6 +294,7 @@ export async function submitAuthFlowPassword(config: ResolvedConfig, request: Re
       await Promise.resolve().then(() => config.passwordReset?.request({ email })).catch(() => {})
       return problem(403, 'password_change_required')
     }
+    if (error instanceof PasswordResetRequiredError) return problem(403, 'password_reset_required')
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
       : unavailable(error)
@@ -410,6 +411,7 @@ async function installFlowBrowserSession(
   rememberMe: boolean,
 ): Promise<Response> {
   if (backend.trustedDevice !== undefined) throw new Error('trusted devices are not supported by idempotent Flow')
+  const { deviceToken, ...storedBackend } = backend
   const expiresAt = Math.min(
     Date.now() + config.browserSessionTtlSeconds * 1_000,
     Date.parse(backend.sessionExpiresAt),
@@ -425,7 +427,7 @@ async function installFlowBrowserSession(
       return existing.expiresAt
     }
     await config.sessions.put(id, {
-      backend: { ...backend },
+      backend: storedBackend,
       expiresAt,
       sourceFlowId: flowId,
     })
@@ -453,7 +455,7 @@ async function installFlowBrowserSession(
       sameSite: 'Lax',
     }),
   )
-  return response
+  return withDeviceCookie(config, response, deviceToken)
 }
 
 function setAuthFlowCookie(

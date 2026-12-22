@@ -212,6 +212,23 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `busy_hashing_never_counts_as_a_failed_attempt`) e
   `sdk-auth-axum/tests/browser_routes.rs`
   (`a_full_hashing_queue_answers_503_with_retry_after`).
+- **Adivinhação lenta e distribuída da senha.** As janelas deslizantes deixam
+  tentar para sempre, devagar e de muitas redes. Depois de 100 senhas erradas
+  seguidas em 30 dias, a senha deixa de ser conferida até uma redefinição
+  (`403 password_reset_required`), igual para um endereço sem conta.
+  - **O bloqueio vira arma contra o dono?** Não no navegador que ele já usou: o
+    cookie `__Host-ska-device` (HMAC-SHA256 da raiz sobre realm, 128 bits
+    aleatórios e e-mail) e o dispositivo confiável ficam fora do limite. Num
+    navegador novo, o dono precisa redefinir a senha ou usar outro método.
+  - **Cookie roubado:** não abre nada. Vale 10 tentativas por hora naquela conta,
+    fora do limite de 100, até a geração de `lookup` sair.
+  - **Limites:** o cookie guarda uma conta só, a última que entrou. O dono não é
+    avisado quando o limite é atingido. Sem raiz ativa ou sem entrega de
+    redefinição, o limite fica desligado e o log avisa.
+  - Prova: `sdk-auth-testing/tests/login_ceiling.rs`,
+    `sdk-auth-axum/tests/browser_routes.rs`
+    (`too_many_wrong_passwords_ask_for_a_reset_except_in_the_owners_browser`) e
+    `packages/bff/src/index.test.ts` (`the device cookie`).
 - **Tempo da falha de login como oráculo.** Depois de trocar o custo do Argon2,
   a senha errada de uma conta antiga demora mais ou menos que a de uma conta
   inexistente. Toda recusa do login por senha que as rotas respondem com o mesmo

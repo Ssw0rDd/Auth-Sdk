@@ -18,6 +18,7 @@ import {
   AuthenticationRejectedError,
   InvalidInputError,
   PasswordChangeRequiredError,
+  PasswordResetRequiredError,
   RateLimitedError,
   ServiceBusyError,
   type AccountManagementBackend,
@@ -4754,6 +4755,64 @@ describe('Clear-Site-Data', () => {
       expect(build(bad), JSON.stringify(bad)).toThrow(TypeError)
     }
     expect(build(['cache'])).not.toThrow()
+  })
+})
+
+describe('the device cookie', () => {
+  const deviceToken = 'd'.repeat(64)
+  const attributes = '; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict; Priority=High'
+  const credentials = { email: 'owner@example.com', password: 'secret' }
+
+  it('goes out at sign-in, comes back with the next password, and is never stored', async () => {
+    const backend = new FakeBackend()
+    const sessions = new MemoryBrowserSessionStore()
+    backend.password.mockResolvedValueOnce({ kind: 'authenticated', session: { ...backendSession(), deviceToken } })
+    const handle = minimalBff({ backend, sessions })
+    const issued = await csrf(handle)
+    const first = await handle(post('/auth/password', credentials, issued.token, issued.cookie))
+    expect(first.headers.getSetCookie()).toContain(`__Host-ska-device=${deviceToken}${attributes}`)
+    const stored = await sessions.get(cookieValue(first, '__Host-ska-session'))
+    expect(JSON.stringify(stored)).not.toContain(deviceToken)
+
+    await handle(post('/auth/password', credentials, issued.token, `${issued.cookie}; __Host-ska-device=${deviceToken}`))
+    expect(backend.password).toHaveBeenLastCalledWith(expect.objectContaining({ deviceToken }))
+    await handle(post('/auth/password', credentials, issued.token, `${issued.cookie}; __Host-ska-device=short`))
+    expect(backend.password.mock.lastCall).not.toEqual([expect.objectContaining({ deviceToken: expect.anything() })])
+  })
+
+  it('works the same on the Flow steps', async () => {
+    const flows = new FakeIdempotentFlows()
+    const sessions = new MemoryBrowserSessionStore()
+    const original = flows.passwordIdempotent.getMockImplementation()!
+    flows.passwordIdempotent.mockImplementation(async (...args) => {
+      const outcome = await original(...args)
+      return outcome.kind === 'authenticated' ? { ...outcome, session: { ...outcome.session, deviceToken } } : outcome
+    })
+    const handle = minimalBff({ flows, sessions })
+    const owner = await csrf(handle)
+    const started = await handle(post('/auth/flow', { intent: 'sign_in' }, owner.token, owner.cookie))
+    const cookies = `${owner.cookie}; __Host-ska-auth-flow=${cookieValue(started, '__Host-ska-auth-flow')}; __Host-ska-device=${deviceToken}`
+    flows.passwordIdempotent.mockRejectedValueOnce(new PasswordResetRequiredError())
+    const stopped = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+    expect([stopped.status, await stopped.json()]).toEqual([403, { error: 'password_reset_required' }])
+    const done = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+    expect(done.status).toBe(204)
+    expect(flows.passwordIdempotent.mock.lastCall?.[3]).toMatchObject({ deviceToken })
+    expect(done.headers.getSetCookie()).toContain(`__Host-ska-device=${deviceToken}${attributes}`)
+    const stored = await sessions.get(cookieValue(done, '__Host-ska-session'))
+    expect(JSON.stringify(stored)).not.toContain(deviceToken)
+  })
+
+  it('answers 403 password_reset_required at the limit, with no link sent', async () => {
+    const backend = new FakeBackend()
+    backend.password.mockRejectedValueOnce(new PasswordResetRequiredError())
+    const passwordReset = { request: vi.fn(async () => {}), complete: vi.fn(async () => {}) }
+    const handle = minimalBff({ backend, passwordReset })
+    const issued = await csrf(handle)
+    const stopped = await handle(post('/auth/password', credentials, issued.token, issued.cookie))
+    expect([stopped.status, await stopped.json()]).toEqual([403, { error: 'password_reset_required' }])
+    expect(stopped.headers.getSetCookie()).toEqual([])
+    expect(passwordReset.request).not.toHaveBeenCalled()
   })
 })
 

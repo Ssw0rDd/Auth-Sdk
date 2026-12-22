@@ -45,6 +45,7 @@ export const ENV_VARIABLES = {
   SDK_AUTH_MAX_CONCURRENT_HASHES: ['integer', false],
   SDK_AUTH_HASH_QUEUE_TIMEOUT_MS: ['integer', false],
   SDK_AUTH_LOGIN_FAILURE_FLOOR_MS: ['integer', false],
+  SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES: ['integer', false],
   SDK_AUTH_ARGON2_MEMORY_KIB: ['integer', false],
   SDK_AUTH_ARGON2_ITERATIONS: ['integer', false],
   SDK_AUTH_ARGON2_PARALLELISM: ['integer', false],

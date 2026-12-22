@@ -81,6 +81,8 @@ const ptBRBaseMessages = {
   'error.password_compromised': 'Essa senha apareceu em vazamentos de dados. Escolha outra.',
   'error.password_change_required':
     'Essa senha foi encontrada em um vazamento de dados conhecido e não pode mais ser usada para entrar. Use o link de redefinição que enviamos ou escolha "Esqueci a senha".',
+  'error.password_reset_required':
+    'Muitas tentativas com senha errada. Redefina a senha em "Esqueci a senha" para voltar a entrar com ela.',
   'error.password_rejected.too_short': 'A senha é curta demais. Escolha uma mais longa.',
   'error.password_rejected.too_long': 'A senha é longa demais. Escolha uma mais curta.',
   'error.password_rejected.pattern': 'Senha previsível (sequências ou repetições). Escolha outra.',

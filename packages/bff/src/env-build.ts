@@ -577,6 +577,18 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
   const given = [memoryKib, iterations, parallelism].filter((value) => value !== undefined).length
   if (given > 0 && given < 3) fail('SDK_AUTH_ARGON2_*', 'needs all three SDK_AUTH_ARGON2_* or none')
   const argon2 = given === 3 ? { memoryKib, iterations, parallelism } : undefined
+  // As in sdk-auth-server: a limit only where the owner has a way around it, a
+  // signed device cookie, and a way out of it, a reset link.
+  const limited = active && options.deliverReset !== undefined
+  const LIMIT = 'SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES'
+  const failureLimit = integer(env, LIMIT, 0, 100)
+  if (failureLimit !== undefined && failureLimit > 0) {
+    if (failureLimit < 10) fail(LIMIT, 'must be 10 to 100, or 0 for no limit')
+    if (!limited) fail(LIMIT, 'needs an active root key (SDK_AUTH_ROOT_KEY_B64) and the deliverReset option')
+  }
+  if (failureLimit === undefined && !limited) {
+    (options.onWarn ?? console.warn)(`sdk-auth: wrong passwords in a row have no limit: it needs an active root key (SDK_AUTH_ROOT_KEY_B64) and the deliverReset option; ${LIMIT}=0 accepts that`)
+  }
   const nativeOptions: Record<string, unknown> = {
     ...(active ? {} : { activeKeyId: vaultKeyId }),
     vaultKeys,
@@ -599,6 +611,7 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
     maxConcurrentHashes: integer(env, 'SDK_AUTH_MAX_CONCURRENT_HASHES', 1, 256),
     hashQueueTimeoutMs: integer(env, 'SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', 100, 30_000),
     loginFailureFloorMs: integer(env, 'SDK_AUTH_LOGIN_FAILURE_FLOOR_MS', 0, 5_000),
+    loginMaxConsecutiveFailures: failureLimit ?? (limited ? 100 : 0),
     passwordMinLength: integer(env, 'SDK_AUTH_PASSWORD_MIN_LENGTH', 8, 64),
     passwordContextWords: contextWords(env),
     appName,

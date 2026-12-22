@@ -36,6 +36,7 @@ export {
   InvalidInputError,
   MisconfiguredError,
   PasswordChangeRequiredError,
+  PasswordResetRequiredError,
   RateLimitedError,
   SealedRecordUnreadableError,
   ServiceBusyError,

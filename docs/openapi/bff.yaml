@@ -429,7 +429,10 @@ paths:
             (require_change), the check runs after the sign-in that finds the password: that
             sign-in opens a session, the lookup then ends the sessions the account has open and its
             pending second-factor challenges, and the next correct sign-in answers this 403. Where the policy only flags, the sign-in
-            goes on and /session says passwordChangeRequired.
+            goes on and /session says passwordChangeRequired. Or the address has too many wrong
+            passwords in a row, 100 by default (password_reset_required): the password is not
+            checked until a reset, an address without an account gets the same answer, and no link
+            is sent. A browser that signed in before is not stopped.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1312,7 +1315,8 @@ paths:
             Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check
             is needed (human_verification_required). Or the password was right but is known to be
             breached (password_change_required): no cookie is set, and a
-            reset link is sent through the password reset path.
+            reset link is sent through the password reset path. Or the address has too many wrong
+            passwords in a row (password_reset_required), as in POST /password.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -1752,7 +1756,7 @@ components:
         error:
           type: string
           description: Clients branch on this code; unknown future codes must be treated as a generic failure.
-          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_change_required, password_compromised, password_rejected, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_change_required, password_compromised, password_rejected, password_reset_required, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
         reason:
           description: >-
             Only with password_rejected, and with password_compromised (always compromised) for one

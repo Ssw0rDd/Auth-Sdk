@@ -54,10 +54,14 @@ export declare class NodeAuthService {
   requestEmailOtpDelivery(realmId: string, email: string, networkHash?: string | undefined | null, deviceHash?: string | undefined | null): Promise<NodeEmailOtpAccountDelivery | null>
   /** Consumes a passwordless email code and returns opaque SDK session credentials. */
   completeEmailOtp(realmId: string, email: string, code: string, rememberMe: boolean, device?: NodeDeviceContext | undefined | null): Promise<NodeAuthentication>
-  /** Verifies password and either authenticates or requests a second factor. */
-  login(realmId: string, email: string, password: string, rememberMe: boolean, device?: NodeDeviceContext | undefined | null, trustedDeviceToken?: string | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
+  /**
+   * Verifies password and either authenticates or requests a second factor.
+   *
+   * `deviceToken` is the one an earlier sign-in gave this browser.
+   */
+  login(realmId: string, email: string, password: string, rememberMe: boolean, device?: NodeDeviceContext | undefined | null, trustedDeviceToken?: string | undefined | null, deviceToken?: string | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
   /** Verifies a password and commits the grant or MFA challenge with one Flow revision. */
-  loginInFlow(realmId: string, email: string, password: string, rememberMe: boolean, flowId: string, expectedRevision: number, device?: NodeDeviceContext | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
+  loginInFlow(realmId: string, email: string, password: string, rememberMe: boolean, flowId: string, expectedRevision: number, device?: NodeDeviceContext | undefined | null, deviceToken?: string | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
   /**
    * Commits a Flow-bound password attempt once and replays the same result for
    * a trusted server's retry key. Never accept the retry key from the browser.
@@ -451,6 +455,12 @@ export interface NodeAuthentication {
   /** Absolute trusted-device expiration. */
   trustedDeviceExpiresAt?: string
   /**
+   * Marks this browser as one the account uses, for the next `login`. Keep
+   * it in an HttpOnly cookie for about a year. Only on a sign-in, with an
+   * active root key. It opens nothing by itself.
+   */
+  deviceToken?: string
+  /**
    * `false` when the session preset (`aal2`, `aal3`) ignores remember-me:
    * the host must then set a session cookie, with no `Max-Age`. Absent
    * counts as `true`.
@@ -608,6 +618,14 @@ export interface NodeAuthOptions {
    * 250), so its duration does not tell whether the account exists.
    */
   loginFailureFloorMs?: number
+  /**
+   * Wrong passwords in a row, from anywhere, before the account's password
+   * stops being checked until a reset (`PASSWORD_RESET_REQUIRED`): 10 to
+   * 100, or 0 for no limit (the default). Needs an active root key. Turn it
+   * on only if you deliver reset links and hand each `deviceToken` back at
+   * sign-in, or strangers can stop the owner.
+   */
+  loginMaxConsecutiveFailures?: number
   /** Fewest characters a new password may have, 8 to 64 (default 12). */
   passwordMinLength?: number
   /**
@@ -842,6 +860,8 @@ export interface NodeIdempotentPasswordFlowRequest {
   retryKey: string
   /** Optional trusted-host device summary. */
   device?: NodeDeviceContext
+  /** The `deviceToken` an earlier sign-in gave this browser. */
+  deviceToken?: string
 }
 
 /** Server-only second-factor operation bound to a Flow revision and retry key. */
@@ -1022,6 +1042,14 @@ export interface NodePostgresAuthOptions {
    * 250), so its duration does not tell whether the account exists.
    */
   loginFailureFloorMs?: number
+  /**
+   * Wrong passwords in a row, from anywhere, before the account's password
+   * stops being checked until a reset (`PASSWORD_RESET_REQUIRED`): 10 to
+   * 100, or 0 for no limit (the default). Needs an active root key. Turn it
+   * on only if you deliver reset links and hand each `deviceToken` back at
+   * sign-in, or strangers can stop the owner.
+   */
+  loginMaxConsecutiveFailures?: number
   /** Fewest characters a new password may have, 8 to 64 (default 12). */
   passwordMinLength?: number
   /**

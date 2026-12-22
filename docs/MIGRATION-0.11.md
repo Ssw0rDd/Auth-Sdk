@@ -93,6 +93,30 @@ esperam.
 - Um `BlockingExecutor` próprio compila sem mudanças, mas fica sem o piso até
   implementar `wait_until`.
 
+## Limite de senhas erradas seguidas
+
+**O que muda.** Depois de 100 senhas erradas seguidas para um endereço, de
+qualquer rede, o login responde `403 password_reset_required`, com a senha certa
+ou não, até uma redefinição. Um navegador que já entrou na conta guarda o cookie
+`__Host-ska-device` e continua entrando.
+
+**Quem é afetado e o que fazer.**
+
+- **`sdk-auth-server` e `createSdkAuthFromEnv`:** o limite liga sozinho com a
+  raiz ativa e a entrega de redefinição configurada. Sem isso, nada muda e um
+  aviso sai no início. `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES=0` desliga o
+  limite e o aviso.
+- **Telas próprias:** trate `password_reset_required` e leve a pessoa ao
+  "Esqueci a senha". O `@sdk-auth/browser` conhece o código e o `@sdk-auth/ui`
+  tem o texto; um `BrowserAuthClient` da 0.10 lê o código novo como erro genérico.
+- **Política de cookies:** some `__Host-ska-device` à lista de cookies
+  essenciais. Ele dura um ano, sobrevive à saída e só serve à segurança do login.
+- **Rust:** `LoginRequest` ganhou `device_token` (use `None` ou o cookie) e
+  `ErrorCode` ganhou `PasswordResetRequired`. O core e o kit nascem sem limite:
+  veja [a configuração](CONFIGURATION.md#too-many-wrong-passwords).
+- **Backend próprio no BFF:** nada é obrigatório. `BackendSession.deviceToken` e
+  `PasswordResetRequiredError` são opcionais.
+
 ## Recifrar o segundo fator não mexe no contador (Rust)
 
 **O que muda.** `MfaStore::update_rewrapped_factor` gravava também o

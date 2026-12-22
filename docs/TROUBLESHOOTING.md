@@ -310,6 +310,21 @@ passwords or sign-ups from one network, or one of your own guards.
   password lock covers the whole account (it fails closed). Configure the
   network key (`SDK_AUTH_NETWORK_HASH_KEY_B64`) and the client address as above.
 
+## 403 `password_reset_required`
+
+**Cause.** The address has too many wrong passwords in a row (100 by default),
+from any network. The password is no longer checked, even the right one, except
+in a browser that signed in to the account before.
+
+**Fix.**
+
+- The person asks for a reset ("Forgot password") and signs in with the new
+  password. No link is sent by itself.
+- In Rust, `kit.identity().enable(realm, user)` starts the count again.
+- **It comes back often.** Someone is guessing that address: offer a passkey,
+  which the limit does not stop. See
+  [Too many wrong passwords](CONFIGURATION.md#too-many-wrong-passwords).
+
 ## 503 `temporarily_unavailable`
 
 ```text

@@ -29,6 +29,19 @@ export class PasswordChangeRequiredError extends AuthenticationRejectedError {
 }
 
 /**
+ * Too many wrong passwords in a row for the address (`PASSWORD_RESET_REQUIRED`):
+ * the password is not checked until a reset. The BFF answers
+ * `403 password_reset_required`, the same for an address without an account,
+ * and sends no link. Still an AuthenticationRejectedError, as above.
+ */
+export class PasswordResetRequiredError extends AuthenticationRejectedError {
+  constructor() {
+    super()
+    this.name = 'PasswordResetRequiredError'
+  }
+}
+
+/**
  * Input the backend refused before looking up any account, such as a password
  * that fails the realm policy. It is safe to report as `400 invalid_request`
  * because it reveals nothing about which accounts exist. It extends

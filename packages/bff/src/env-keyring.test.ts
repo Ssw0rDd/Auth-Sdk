@@ -128,16 +128,41 @@ describe('an active root key', () => {
   it('is the whole key configuration', async () => {
     const { native, calls, options } = binding()
     const onWarn = vi.fn()
-    await start(root, { native, onWarn, blobs: memoryBlobs().blobs, deliverEmailOtp: async () => undefined })
+    await start(root, { native, onWarn, blobs: memoryBlobs().blobs, deliverEmailOtp: async () => undefined, deliverReset: async () => undefined })
     expect(options()).toMatchObject({
       vaultKeys: [], rootKeys: [{ generation: 1, material: text(ROOT) }], activeGeneration: 1, lookupGeneration: 1,
-      emailOtp: { mode: 'existing_users_only' },
+      emailOtp: { mode: 'existing_users_only' }, loginMaxConsecutiveFailures: 100,
     })
     expect(options()).not.toHaveProperty('activeKeyId')
     expect(options().emailOtp).not.toHaveProperty('pepper')
     expect(onWarn).not.toHaveBeenCalled()
     // The bytes handed over are wiped once the service has its copy.
     expect((calls[0]?.given.rootKeys as Array<{ material: Uint8Array }>)[0]?.material).toEqual(new Uint8Array(32))
+  })
+
+  it('limits wrong passwords in a row only where the owner has a way out', async () => {
+    const { native, options } = binding()
+    const LIMIT = 'SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES'
+    const deliverReset = async () => undefined
+    const limit = async (env: Record<string, string>, extra = {}) => {
+      const onWarn = vi.fn()
+      await start(env, { native, onWarn, ...extra })
+      const warned = onWarn.mock.calls.some(([text]) => String(text).includes(LIMIT))
+      return [options().loginMaxConsecutiveFailures, warned]
+    }
+    expect(await limit(root, { deliverReset })).toEqual([100, false])
+    expect(await limit({ ...root, [LIMIT]: '10' }, { deliverReset })).toEqual([10, false])
+    expect(await limit({ ...root, [LIMIT]: '0' })).toEqual([0, false])
+    expect(await limit(root)).toEqual([0, true])
+    expect(await limit(legacy, { deliverReset })).toEqual([0, true])
+    for (const [env, extra] of [
+      [{ ...root, [LIMIT]: '100' }, {}],
+      [{ ...legacy, [LIMIT]: '100' }, { deliverReset }],
+      [{ ...root, [LIMIT]: '9' }, { deliverReset }],
+      [{ ...root, [LIMIT]: '101' }, { deliverReset }],
+    ] as const) {
+      await expect(start(env, { native, ...extra })).rejects.toThrow(LIMIT)
+    }
   })
 
   it('gives Redis its privacy key', async () => {

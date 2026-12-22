@@ -153,7 +153,8 @@ previous one sealed would stop opening. Move to the document, with both keys:
 4. After 30 days, or the longest remember-me and trusted-device time you set,
    run `reseal` again, see it move 0, and drop `lookup` and generation 1.
    Dropping `lookup` signs every browser out once, forgets trusted devices,
-   voids pending email codes and restarts the counters.
+   voids pending email codes, restarts the counters and voids the device
+   cookies of [Too many wrong passwords](#too-many-wrong-passwords).
 
 ### Per-purpose keys
 
@@ -530,6 +531,38 @@ The wait uses the `BlockingExecutor` of the core, which the kit and the Node
 binding set. A host that builds `AuthService` without one, or whose own
 executor does not implement `wait_until`, has no floor.
 
+### Too many wrong passwords
+
+After 100 wrong passwords in a row for one address, wherever they come from,
+the password stops being checked and the sign-in answers
+`403 password_reset_required` (`PASSWORD_RESET_REQUIRED`), as NIST SP 800-63B
+(3.2.2) asks. An address without an account gets the same answer. It ends with
+a password reset, a new password, a right one from a known browser, or
+`identity().enable(realm, user)` in Rust. Only failures of the last 30 days
+count, and a stopped password stays stopped for 400 days.
+
+Anyone who knows the address can reach the limit, so a browser that signed in
+before does not share it. Each sign-in leaves a signed `__Host-ska-device`
+cookie (HttpOnly, one year) that names no one and opens nothing: with it, a
+browser has 10 tries an hour of its own. A trusted device is not stopped
+either. The other ways in, such as passkeys and email codes, go on working and
+do not end the streak.
+
+`SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` sets the limit, 10 to 100, or 0 for
+none. The default depends on whether the owner has a way out:
+
+| Host | Without the variable |
+|------|----------------------|
+| `sdk-auth-server` | 100 with an active root key (it signs the cookie) and `SDK_AUTH_DELIVERY_WEBHOOK_URL` (it sends the reset link) |
+| `createSdkAuthFromEnv` | 100 with an active root key and the `deliverReset` option |
+| the kit, the core, `NodeAuthService` | none |
+
+Without those conditions the first two warn at start and have no limit, and a
+limit set by hand stops the start. In your own host, set
+`AuthConfig::max_consecutive_failures` (`loginMaxConsecutiveFailures` in Node)
+only after you keep the token of `issue_device_token` (`deviceToken`) in a
+cookie and pass it back in `LoginRequest::device_token`.
+
 ### Argon2id cost
 
 New hashes use 19456 KiB, 2 passes and 1 lane unless `AuthKitBuilder::argon2(..)`
@@ -652,6 +685,7 @@ Cada limite é um `LoginAttemptPolicy` (`max_failures`, `window`, `lockout`,
 | `login_attempts` | conta + rede | 5 / 15 min | Bloqueio duro de 15 min |
 | `network_attempts` | rede | 20 / 15 min | Bloqueio duro de 15 min |
 | `account_attempts` | conta | 50 / 15 min, progressivo | Atraso de 1 s, 2 s, 4 s… até 15 min; dispositivo confiável ignora |
+| `max_consecutive_failures` | conta | `None`; 100 nos servidores prontos | Senhas erradas seguidas até a senha parar de ser conferida; só uma redefinição reabre ([detalhes](#too-many-wrong-passwords)) |
 | `second_factor_attempts` | conta, entre desafios | 10 / 1 h | TOTP e recovery code bloqueados por 15 min |
 | `delivery_attempts` | endereço de e-mail | 5 / 1 h | Cadastro, reenvio de verificação, reset e e-mail de vínculo federado |
 | `signup_network_attempts` | rede | 30 / 1 h | Contas novas por rede, no cadastro por senha e no primeiro login federado |
