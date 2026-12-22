@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::http::{SameSite, iso, js_len, js_trim, random_token, read_json, seconds_until_ceil};
+use super::http::{
+    JsonObject, SameSite, iso, js_len, js_trim, random_token, read_json, seconds_until_ceil,
+};
 use super::session::install;
 use super::{
     Failure, LEASE, Shared, State, failure, invalid_request, request_rejected, unavailable,
@@ -53,8 +55,33 @@ impl StoredTrustedDevice {
     }
 }
 
+/// The body of a password sign-in.
+pub(super) struct PasswordForm {
+    pub(super) email: String,
+    pub(super) password: Zeroizing<String>,
+    pub(super) remember_me: bool,
+}
+
+impl PasswordForm {
+    pub(super) fn read(body: &JsonObject) -> Option<Self> {
+        if !body.only(&["email", "password", "rememberMe"]) {
+            return None;
+        }
+        let remember_me = body.flag("rememberMe")?;
+        let email = js_trim(body.text("email"));
+        let password = body.text("password");
+        ((3..=320).contains(&js_len(email)) && (1..=4_096).contains(&js_len(password))).then(|| {
+            Self {
+                email: email.to_owned(),
+                password: Zeroizing::new(password.to_owned()),
+                remember_me,
+            }
+        })
+    }
+}
+
 // A method a newer core may add is not offered until the routes know it.
-const fn method_name(method: SecondFactorMethod) -> Option<&'static str> {
+pub(super) const fn method_name(method: SecondFactorMethod) -> Option<&'static str> {
     match method {
         SecondFactorMethod::Totp => Some("totp"),
         SecondFactorMethod::RecoveryCode => Some("recovery_code"),
@@ -69,7 +96,7 @@ pub(super) fn authentication_failed() -> Response {
 /// `403 password_change_required`, with no cookie: the password was right
 /// but is known to be breached. When the host delivers mail, a reset link
 /// goes out through the reset path, under its limits.
-async fn password_change_required(state: &State, email: &str) -> Response {
+pub(super) async fn password_change_required(state: &State, email: &str) -> Response {
     if let Some(delivery) = &state.config.delivery {
         let issued = state
             .kit
@@ -103,6 +130,22 @@ fn send_reset_link(
             code = error.code().as_str(),
             "no reset link for a password that must change: the reset path refused"
         ),
+    }
+}
+
+/// Sends the reset link for a sign-in that stopped at its second factor: the
+/// core knows the account from the challenge.
+pub(super) async fn send_reset_link_for_challenge(state: &State, challenge_token: &str) {
+    if let Some(delivery) = &state.config.delivery {
+        let issued = state
+            .kit
+            .recovery()
+            .request_password_reset_for_challenge(
+                state.config.realm_id,
+                &SecretString::new(challenge_token),
+            )
+            .await;
+        send_reset_link(delivery, issued);
     }
 }
 
@@ -206,17 +249,10 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
     let Some(body) = read_json(&parts.headers, body, state.config.max_json_bytes).await else {
         return invalid_request();
     };
-    if !body.only(&["email", "password", "rememberMe"]) {
-        return invalid_request();
-    }
-    let Some(remember_me) = body.flag("rememberMe") else {
+    let Some(form) = PasswordForm::read(&body) else {
         return invalid_request();
     };
-    let email = js_trim(body.text("email"));
-    let password = body.text("password");
-    if !(3..=320).contains(&js_len(email)) || !(1..=4_096).contains(&js_len(password)) {
-        return invalid_request();
-    }
+    let remember_me = form.remember_me;
 
     let trusted_id = state.cookie(&parts.headers, &state.cookies.trusted_device);
     let presented = match &trusted_id {
@@ -228,8 +264,8 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
     };
     let request = LoginRequest {
         realm_id: state.config.realm_id,
-        email: email.to_owned(),
-        password: SecretString::new(password),
+        email: form.email.clone(),
+        password: SecretString::new(form.password.as_str()),
         remember_me,
         device: state.device(&parts),
         trusted_device_token: presented
@@ -253,7 +289,7 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
         Ok(LoginOutcome::SecondFactorRequired(challenge)) => challenge,
         Ok(_) => return unavailable(),
         Err(error) if error.code() == ErrorCode::PasswordChangeRequired => {
-            return password_change_required(&state, email).await;
+            return password_change_required(&state, &form.email).await;
         }
         Err(error) => return login_failure(&error),
     };
@@ -346,6 +382,27 @@ pub(super) fn set_pending_cookie(
     );
 }
 
+/// The core request that redeems a challenge; `method` was checked already.
+pub(super) fn second_factor_request(
+    state: &State,
+    challenge_token: &str,
+    method: &str,
+    proof: &str,
+    trust_device: bool,
+) -> CompleteLoginRequest {
+    let proof = SecretString::new(proof);
+    CompleteLoginRequest {
+        realm_id: state.config.realm_id,
+        challenge_token: SecretString::new(challenge_token),
+        proof: if method == "totp" {
+            SecondFactorProof::Totp(proof)
+        } else {
+            SecondFactorProof::RecoveryCode(proof)
+        },
+        trust_device,
+    }
+}
+
 /// `POST /mfa/complete`: runs under the pending record's lease, so a
 /// challenge is redeemed at most once even across replicas.
 pub(super) async fn complete_second_factor(
@@ -383,17 +440,13 @@ pub(super) async fn complete_second_factor(
     {
         return invalid_request();
     }
-    let proof = SecretString::new(proof);
-    let request = CompleteLoginRequest {
-        realm_id: state.config.realm_id,
-        challenge_token: SecretString::new(pending.challenge_token.as_str()),
-        proof: if method == "totp" {
-            SecondFactorProof::Totp(proof)
-        } else {
-            SecondFactorProof::RecoveryCode(proof)
-        },
-        trust_device: body.is_true("trustDevice"),
-    };
+    let request = second_factor_request(
+        &state,
+        &pending.challenge_token,
+        method,
+        proof,
+        body.is_true("trustDevice"),
+    );
     let authentication = match state.kit.authentication().complete_login(request).await {
         Ok(authentication) => authentication,
         // The password was found breached after it was typed. Still under
@@ -402,17 +455,7 @@ pub(super) async fn complete_second_factor(
         // which this record never holds. Then the sign-in ends, with no
         // session.
         Err(error) if error.code() == ErrorCode::PasswordChangeRequired => {
-            if let Some(delivery) = &state.config.delivery {
-                let issued = state
-                    .kit
-                    .recovery()
-                    .request_password_reset_for_challenge(
-                        state.config.realm_id,
-                        &SecretString::new(pending.challenge_token.as_str()),
-                    )
-                    .await;
-                send_reset_link(delivery, issued);
-            }
+            send_reset_link_for_challenge(&state, &pending.challenge_token).await;
             if state.pending.delete(&pending_id).await.is_err() {
                 tracing::debug!("pending challenge record left to expire");
             }

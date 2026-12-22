@@ -1714,7 +1714,15 @@ impl AuthService {
                 )
             }
             SecondFactorProof::RecoveryCode(code) => {
-                let normalized = normalize_recovery_code(code.expose_secret())?;
+                // A mistyped code is a wrong code, as for TOTP.
+                let Ok(normalized) = normalize_recovery_code(code.expose_secret()) else {
+                    self.raise(SecuritySignal::SecondFactorFailure {
+                        method: SecondFactorKind::RecoveryCode,
+                    });
+                    self.record_mfa_failure(request.realm_id, challenge_digest, now)
+                        .await?;
+                    return Err(second_factor_invalid());
+                };
                 (
                     VerifiedMfaProof::RecoveryCode(digest_token_text(&normalized)),
                     AuthenticationMethod::PasswordRecoveryCode,

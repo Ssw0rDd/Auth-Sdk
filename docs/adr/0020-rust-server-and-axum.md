@@ -321,7 +321,10 @@ passkeys, OAuth e flows no Rust (o grupo 4 fez senha e MFA).
   todos os níveis ao sair de escopo; a prova de `/password/set` leva senha.
 
 **Ainda falta nesta fase:** passkeys, OAuth, flows, OTP por e-mail, troca de
-e-mail, exclusão, exportação e identidades vinculadas, no Rust.
+e-mail, exclusão, exportação e identidades vinculadas, no Rust. **Feito na
+0.11**, cada grupo desligado até a instalação ter o que ele precisa (entrega dos
+links, provedor, domínio de passkey, plano de passos). Continuam só no BFF
+TypeScript `/password/reset/code/*` e `/account-pair`, como diz o contrato.
 
 **Provas.**
 

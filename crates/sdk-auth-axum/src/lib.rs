@@ -23,7 +23,7 @@ pub mod store;
 pub use api::{ApiAuth, AuthUser};
 #[cfg(feature = "oauth")]
 pub use browser::OAuthPaths;
-pub use browser::{BrowserConfig, ClearSiteData, DeviceHook};
+pub use browser::{BrowserConfig, ClearSiteData, DeviceHook, FlowPlan};
 pub use delivery::{Delivery, DeliveryKind, OutboundMessage};
 #[cfg(feature = "redis")]
 pub use redis_store::{RedisBlobStore, RedisBlobStoreConfig};

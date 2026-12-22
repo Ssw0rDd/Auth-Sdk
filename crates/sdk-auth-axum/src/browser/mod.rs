@@ -4,11 +4,13 @@
 //! tokens stay in the [`AtomicBlobStore`], sealed by [`BffKeys`]. Every
 //! mutation requires the exact public `Origin` and a double-submit CSRF token.
 //!
-//! Routes arrive in groups; `GET /capabilities` advertises only what this
-//! version serves, and anything else answers `404 not_found`.
+//! `GET /capabilities` advertises only what this installation serves;
+//! anything else answers `404 not_found`. `/password/reset/code/*` and
+//! `/account-pair` belong to the TypeScript BFF alone.
 
 mod account;
 mod email_code;
+mod flow;
 mod http;
 mod identities;
 mod lifecycle;
@@ -31,7 +33,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 use sdk_auth::types::{DeviceContext, RealmId};
-use sdk_auth::{AuthError, AuthKit, ErrorCode};
+use sdk_auth::{AuthError, AuthFlowIntent, AuthFlowStep, AuthKit, ErrorCode};
 use url::Url;
 
 use crate::delivery::Delivery;
@@ -72,6 +74,10 @@ impl Default for OAuthPaths {
     }
 }
 
+/// Steps of an auth flow for the intent the browser asked for; none when the
+/// site does not offer it.
+pub type FlowPlan = Arc<dyn Fn(AuthFlowIntent) -> Vec<AuthFlowStep> + Send + Sync>;
+
 /// Settings of the browser routes.
 pub struct BrowserConfig {
     origin: String,
@@ -87,6 +93,7 @@ pub struct BrowserConfig {
     delivery: Option<Arc<dyn Delivery>>,
     totp_issuer: String,
     passkey_rp_id: String,
+    auth_flow: Option<FlowPlan>,
     #[cfg(feature = "oauth")]
     oauth_paths: OAuthPaths,
     hsts: Option<HeaderValue>,
@@ -146,6 +153,7 @@ impl BrowserConfig {
             device: None,
             delivery: None,
             passkey_rp_id: host.clone(),
+            auth_flow: None,
             #[cfg(feature = "oauth")]
             oauth_paths: OAuthPaths::default(),
             // A host has no control characters; the longest are cut to fit.
@@ -270,6 +278,18 @@ impl BrowserConfig {
             "{}{}/oauth/{provider}/callback",
             self.origin, self.base_path
         )
+    }
+
+    /// Turns the auth flow routes on (`/flow`, `/flow/password`,
+    /// `/flow/mfa`) with this plan of steps. A second factor the account has
+    /// joins the plan by itself.
+    #[must_use]
+    pub fn auth_flow(
+        mut self,
+        plan: impl Fn(AuthFlowIntent) -> Vec<AuthFlowStep> + Send + Sync + 'static,
+    ) -> Self {
+        self.auth_flow = Some(Arc::new(plan));
+        self
     }
 
     /// Domain the passkeys belong to (default the host of the public origin):
@@ -425,6 +445,7 @@ struct State {
     sessions: Records<session::StoredSession>,
     pending: Records<password::PendingSecondFactor>,
     ceremonies: Records<passkeys::PendingCeremony>,
+    flows: Records<flow::FlowBinding>,
     #[cfg(feature = "oauth")]
     transactions: Records<oauth::Transaction>,
     #[cfg(feature = "oauth")]
@@ -458,6 +479,7 @@ pub fn router(
         sessions: Records::new(Arc::clone(&store), Arc::clone(&keys), "session"),
         pending: Records::new(Arc::clone(&store), Arc::clone(&keys), "pending"),
         ceremonies: Records::new(Arc::clone(&store), Arc::clone(&keys), "ceremony"),
+        flows: Records::new(Arc::clone(&store), Arc::clone(&keys), "auth-flow"),
         #[cfg(feature = "oauth")]
         transactions: Records::new(Arc::clone(&store), Arc::clone(&keys), "oauth"),
         #[cfg(feature = "oauth")]
@@ -567,6 +589,13 @@ pub fn router(
             "/passkey/register/complete",
             only(post(passkeys::registration_complete), "POST"),
         )
+        .route(
+            "/flow",
+            only(get(flow::current).post(flow::start), "GET, POST"),
+        )
+        .route("/flow/password", only(post(flow::password), "POST"))
+        .route("/flow/mfa", only(post(flow::second_factor), "POST"))
+        .route("/flow/cancel", only(post(flow::cancel), "POST"))
         .route("/identities", only(get(identities::list), "GET"))
         .route("/identities/unlink", only(post(identities::unlink), "POST"))
         .route("/passkeys", only(get(passkeys::list), "GET"))

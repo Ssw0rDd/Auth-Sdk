@@ -286,11 +286,22 @@ pub(super) async fn drop_local_access(
     drop_ceremonies(state, headers, response).await;
 }
 
-/// Drops the sign-in steps this browser has under way (a pending second
-/// factor, a passkey ceremony, an auth flow) once its credentials changed or every session
-/// ended. The change is already stored, so cleanup failures only leave
-/// records to expire; the cookies go regardless.
+/// Drops every sign-in this browser has under way, an auth flow included,
+/// once its credentials changed or every session ended. The change is
+/// already stored, so cleanup failures only leave records to expire; the
+/// cookies go regardless.
 pub(super) async fn drop_ceremonies(
+    state: &State,
+    headers: &axum::http::HeaderMap,
+    response: &mut Response,
+) {
+    super::flow::drop_flow(state, headers, response).await;
+    drop_steps(state, headers, response).await;
+}
+
+/// Drops a pending second factor, a passkey ceremony and an identity waiting
+/// to be linked.
+pub(super) async fn drop_steps(
     state: &State,
     headers: &axum::http::HeaderMap,
     response: &mut Response,
@@ -309,12 +320,4 @@ pub(super) async fn drop_ceremonies(
     }
     #[cfg(feature = "oauth")]
     super::oauth::drop_link(state, headers, response).await;
-    if state.cookie(headers, &state.cookies.auth_flow).is_some() {
-        state.clear_cookie(
-            response,
-            &state.cookies.auth_flow,
-            true,
-            super::http::SameSite::Strict,
-        );
-    }
 }

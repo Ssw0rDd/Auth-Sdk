@@ -6,8 +6,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
 use sdk_auth::types::{
-    AssuranceClassification, AssuranceLevel, AuthenticationEvidence, SecretString, Session,
-    SessionId, TokenPair, User,
+    AssuranceClassification, AssuranceLevel, AuthFlowId, AuthenticationEvidence, SecretString,
+    Session, SessionId, TokenPair, User,
 };
 use sdk_auth::{AuthError, Authentication, ErrorCode, RefreshRequest, TrustedDeviceGrant};
 use serde::{Deserialize, Serialize};
@@ -31,15 +31,20 @@ pub(super) struct StoredSession {
     access_expires_at: DateTime<Utc>,
     #[zeroize(skip)]
     expires_at: DateTime<Utc>,
+    /// The auth flow that opened it, if one did.
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_flow: Option<AuthFlowId>,
 }
 
 impl StoredSession {
-    fn new(tokens: &TokenPair, expires_at: DateTime<Utc>) -> Self {
+    fn new(tokens: &TokenPair, expires_at: DateTime<Utc>, source_flow: Option<AuthFlowId>) -> Self {
         Self {
             access_token: tokens.access_token.expose_secret().to_owned(),
             refresh_token: tokens.refresh_token.expose_secret().to_owned(),
             access_expires_at: tokens.access_expires_at,
             expires_at,
+            source_flow,
         }
     }
 
@@ -173,7 +178,7 @@ pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
         "emailOtp": state.email_code().is_some(),
         "registration": linked,
         "passwordReset": linked,
-        "flow": false,
+        "flow": state.config.auth_flow.is_some(),
         "account": {
             "security": true,
             "sessions": true,
@@ -336,7 +341,8 @@ pub(super) async fn resolve_locked(state: &State, id: &str) -> Result<Option<Res
     };
     match state.kit.authentication().refresh(request).await {
         Ok(refreshed) => {
-            let replacement = StoredSession::new(&refreshed.tokens, stored.expires_at);
+            let replacement =
+                StoredSession::new(&refreshed.tokens, stored.expires_at, stored.source_flow);
             state
                 .sessions
                 .put(id, &replacement, stored.expires_at)
@@ -432,10 +438,8 @@ pub(super) async fn install(
     mut response: Response,
 ) -> Response {
     let now = Utc::now();
-    let browser_ttl =
-        TimeDelta::from_std(state.config.browser_session_ttl).unwrap_or_else(|_| TimeDelta::zero());
-    let expires_at = (now + browser_ttl).min(authentication.tokens.session_expires_at);
-    let record = StoredSession::new(&authentication.tokens, expires_at);
+    let expires_at = browser_expiry(state, now, &authentication);
+    let record = StoredSession::new(&authentication.tokens, expires_at, None);
     let Ok(id) = random_token() else {
         state.revoke(&record).await;
         return unavailable();
@@ -444,14 +448,7 @@ pub(super) async fn install(
         state.revoke(&record).await;
         return unavailable();
     }
-    if let Some(previous) = state.cookie(headers, &state.cookies.session)
-        && previous != id
-        && retire(state, &previous).await.is_err()
-    {
-        // The new cookie replaces this browser's access to the old record,
-        // which expires on its own.
-        tracing::debug!("previous browser session could not be retired");
-    }
+    retire_previous(state, headers, &id).await;
     if let Some(grant) = authentication.trusted_device_grant
         && install_trusted_device(state, headers, &grant, &mut response)
             .await
@@ -463,10 +460,51 @@ pub(super) async fn install(
         state.revoke(&record).await;
         return unavailable();
     }
-    state.set_cookie(
+    set_session_cookies(
+        state,
         &mut response,
-        &state.cookies.session,
         &id,
+        expires_at,
+        &authentication.user,
+        remember_me,
+    );
+    response
+}
+
+fn browser_expiry(
+    state: &State,
+    now: DateTime<Utc>,
+    authentication: &Authentication,
+) -> DateTime<Utc> {
+    let browser_ttl =
+        TimeDelta::from_std(state.config.browser_session_ttl).unwrap_or_else(|_| TimeDelta::zero());
+    (now + browser_ttl).min(authentication.tokens.session_expires_at)
+}
+
+/// Ends the session `id` replaces in this browser. A failure is only logged:
+/// the new cookie takes away the browser's access to the old record, which
+/// expires on its own.
+async fn retire_previous(state: &State, headers: &HeaderMap, id: &str) {
+    if let Some(previous) = state.cookie(headers, &state.cookies.session)
+        && previous != id
+        && retire(state, &previous).await.is_err()
+    {
+        tracing::debug!("previous browser session could not be retired");
+    }
+}
+
+fn set_session_cookies(
+    state: &State,
+    response: &mut Response,
+    id: &str,
+    expires_at: DateTime<Utc>,
+    user: &User,
+    remember_me: bool,
+) {
+    state.set_cookie(
+        response,
+        &state.cookies.session,
+        id,
         true,
         // The `aal2` and `aal3` session presets ignore the request: the cookie
         // then ends with the browser, as for a login that did not ask.
@@ -479,10 +517,10 @@ pub(super) async fn install(
     match state
         .kit
         .authentication()
-        .issue_device_token(state.config.realm_id, &authentication.user)
+        .issue_device_token(state.config.realm_id, user)
     {
         Ok(Some(token)) => state.set_cookie(
-            &mut response,
+            response,
             &state.cookies.device,
             token.expose_secret(),
             true,
@@ -492,5 +530,82 @@ pub(super) async fn install(
         Ok(None) => {}
         Err(_) => tracing::debug!("no device cookie: the system random source failed"),
     }
+}
+
+/// Opens the browser session of an auth flow under the handle `id`, chosen
+/// before the sign-in committed. Repeating it sets the same cookie again, so
+/// unlike [`install`] a failure revokes nothing: the browser may retry.
+pub(super) async fn install_flow_session(
+    state: &State,
+    headers: &HeaderMap,
+    authentication: Authentication,
+    remember_me: bool,
+    flow_id: AuthFlowId,
+    id: &str,
+) -> Response {
+    let now = Utc::now();
+    let expires_at = browser_expiry(state, now, &authentication);
+    if expires_at <= now {
+        return unavailable();
+    }
+    let stored = async {
+        let _lease = state.sessions.lease(id, LEASE).await?;
+        match state.sessions.get(id).await? {
+            // Its tokens may have rotated since the first answer.
+            Some(existing) if existing.source_flow == Some(flow_id) => Ok(existing.expires_at),
+            Some(_) => Err(AuthError::dependency_unavailable()),
+            None => {
+                let record = StoredSession::new(&authentication.tokens, expires_at, Some(flow_id));
+                state.sessions.put(id, &record, expires_at).await?;
+                Ok(expires_at)
+            }
+        }
+    }
+    .await;
+    let Ok(expires_at) = stored else {
+        return unavailable();
+    };
+    retire_previous(state, headers, id).await;
+    let mut response = empty(StatusCode::NO_CONTENT);
+    set_session_cookies(
+        state,
+        &mut response,
+        id,
+        expires_at,
+        &authentication.user,
+        remember_me,
+    );
     response
+}
+
+/// Whether this browser's session is the one `flow_id` opened.
+pub(super) async fn session_of_flow(
+    state: &State,
+    headers: &HeaderMap,
+    flow_id: AuthFlowId,
+) -> Result<bool, AuthError> {
+    let Some(id) = state.cookie(headers, &state.cookies.session) else {
+        return Ok(false);
+    };
+    Ok(state
+        .sessions
+        .get(&id)
+        .await?
+        .is_some_and(|stored| stored.source_flow == Some(flow_id)))
+}
+
+/// Ends the session `flow_id` opened under the handle `id`, if it did.
+pub(super) async fn drop_flow_session(
+    state: &State,
+    id: &str,
+    flow_id: AuthFlowId,
+) -> Result<(), AuthError> {
+    let _lease = state.sessions.lease(id, LEASE).await?;
+    if let Some(stored) = state.sessions.get(id).await?
+        && stored.source_flow == Some(flow_id)
+    {
+        state.sessions.delete(id).await?;
+        state.revoke(&stored).await;
+    }
+    Ok(())
 }

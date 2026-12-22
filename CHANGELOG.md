@@ -92,7 +92,13 @@ line when they close a gap; each one below has upgrade steps in
     that already uses the address only after its owner proves control. The
     server takes `SDK_AUTH_GOOGLE_CLIENT_ID`/`_SECRET` and
     `SDK_AUTH_GITHUB_CLIENT_ID`/`_SECRET`.
+  - `/flow`, `/flow/password` and `/flow/mfa`, with the plan of steps given to
+    `BrowserConfig::auth_flow`; a browser that lost the answer repeats the
+    request and gets the same session. `/flow/cancel` is always served. The
+    server has no plan, so there only cancel answers.
 - `BrowserConfig::oauth_paths` and `oauth_callback_url`.
+- `AuthenticationService::login_in_flow_idempotent` and
+  `complete_login_in_flow_idempotent`, until now only on `AuthService`.
 - `AuthKitBuilder::passkey_engine` (a WebAuthn verifier of your own) and
   `BrowserConfig::passkey_rp_id`.
 - `AuthKit::spawn_account_purge`: deletes for good the accounts whose grace
@@ -139,6 +145,9 @@ line when they close a gap; each one below has upgrade steps in
   the one looked up. Before, the revision was read and the sessions revoked in
   separate steps. A prompt open at that moment fails, and the next sign-in gets
   the `403` with the link.
+- A recovery code typed with the wrong length or a character no code has is a
+  wrong code (`SECOND_FACTOR_INVALID`, a `401`), counted like a wrong TOTP code.
+  It was `INVALID_INPUT`, which the browser routes answered with a `503`.
 - TypeScript BFF: a refused `/passkey/login/complete` no longer tells whether
   the address has a passkey. Without one the pending cookie was cleared and the
   answer came at once; with one the cookie stayed and more tries were allowed.

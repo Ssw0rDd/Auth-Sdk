@@ -8,8 +8,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use sdk_auth_error::AuthError;
 use sdk_auth_types::{
-    AuditRecord, AuthEvent, EventId, OutboxClaimId, RealmId, SecretString, Session, SessionId,
-    TrustedDevice, User, UserId,
+    AuditRecord, AuthEvent, AuthFlowId, EventId, OutboxClaimId, RealmId, SecretString, Session,
+    SessionId, TrustedDevice, User, UserId,
 };
 
 use crate::{
@@ -191,6 +191,34 @@ impl AuthenticationService {
         request: CompleteLoginRequest,
     ) -> Result<Authentication, AuthError> {
         self.service.complete_login(request).await
+    }
+
+    /// The password step of an auth flow, repeatable with the same
+    /// `retry_key`; see [`AuthService::login_in_flow_idempotent`].
+    pub async fn login_in_flow_idempotent(
+        &self,
+        request: LoginRequest,
+        flow_id: AuthFlowId,
+        expected_revision: u64,
+        retry_key: &SecretString,
+    ) -> Result<LoginOutcome, AuthError> {
+        self.service
+            .login_in_flow_idempotent(request, flow_id, expected_revision, retry_key)
+            .await
+    }
+
+    /// The second-factor step of an auth flow, repeatable with the same
+    /// `retry_key`; see [`AuthService::complete_login_in_flow_idempotent`].
+    pub async fn complete_login_in_flow_idempotent(
+        &self,
+        request: CompleteLoginRequest,
+        flow_id: AuthFlowId,
+        expected_revision: u64,
+        retry_key: &SecretString,
+    ) -> Result<Authentication, AuthError> {
+        self.service
+            .complete_login_in_flow_idempotent(request, flow_id, expected_revision, retry_key)
+            .await
     }
 
     /// Rotates a refresh token and returns a renewed authentication.

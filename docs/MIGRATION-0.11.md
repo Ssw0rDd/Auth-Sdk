@@ -121,8 +121,9 @@ ou não, até uma redefinição. Um navegador que já entrou na conta guarda o c
 
 **O que muda.** O `sdk-auth-axum` e o `sdk-auth-server` passam a atender a troca
 de e-mail, a exclusão e a restauração da conta, a exportação dos dados, a
-entrada com código por e-mail, as passkeys, a entrada com Google e GitHub e as
-identidades vinculadas.
+entrada com código por e-mail, as passkeys, a entrada com Google e GitHub, as
+identidades vinculadas e, para quem monta o `sdk-auth-axum`, a entrada em
+passos (`/flow`).
 
 **Quem é afetado e o que fazer.**
 
