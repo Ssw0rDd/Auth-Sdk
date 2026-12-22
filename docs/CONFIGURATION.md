@@ -144,7 +144,9 @@ previous one sealed would stop opening. Move to the document, with both keys:
    and Redis counters) on generation 1, so nobody is signed out.
 3. When every instance runs with `"active": 2`, run `sdk-auth-server reseal`
    with the same variables, next to the running servers, one run at a time and
-   once per realm. It prints the key it sealed with (`root:2`), and its log has
+   once per realm. It fails, and names the key, when factors sealed under a key
+   you no longer have are all that is left: bring that key back, or have those
+   people sign in with a recovery code and enroll again. It prints the key it sealed with (`root:2`), and its log has
    the `keyring` line: the `kcv` must be the servers' own. In a host of your
    own, call `rewrap_mfa_secrets` (`rewrapMfaSecrets` in Node) for every realm
    until it returns 0.
@@ -516,7 +518,11 @@ slowest of the last 32 refusals, up to 5 s. An unknown, unverified or disabled
 account, a wrong password and a hash of an older Argon2 cost then answer in the
 same time, as they already answer with the same `401`. `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` (0 to
 5000), `AuthConfig::login_failure_floor` or `loginFailureFloorMs` in Node sets
-the minimum; 0 leaves only the part that follows recent refusals. The wait
+the minimum; 0 leaves only the part that follows recent refusals, which is no
+protection: 32 quick refusals bring it down again. If accounts keep hashes
+heavier than the configured cost, set the minimum to at least 1.25 times the
+time the heaviest one takes. A refusal slower than the floor logs a warning. A
+full hashing queue raises the floor for everyone, up to 5 s. The wait
 holds no hashing slot, thread or database connection. Successes,
 `password_change_required`, rate limits and a full hashing queue are not held.
 

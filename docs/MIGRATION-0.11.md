@@ -101,11 +101,13 @@ TOTP entre a leitura e a gravação, o contador voltava e o mesmo código valia 
 novo até expirar. Agora só o segredo cifrado e o `updated_at` são gravados, na
 memória, no SQLite e no PostgreSQL. Um segundo fator que nenhuma chave
 configurada abre também não para mais os outros: `rewrap_mfa_secrets` move o que
-abre e só falha (`CRYPTO_FAILURE`) quando restam apenas os que não abrem,
-citando a chave que falta.
+abre e só falha (`CRYPTO_FAILURE`) quando restam no realm apenas os que não
+abrem, citando a chave que falta. Para isso, `MfaStore::factors_needing_rewrap`
+ganhou `after: Option<MfaFactorId>` e devolve em ordem de `id`.
 
 **Quem é afetado e o que fazer.** Quem escreveu um store próprio: não grave
-`last_accepted_counter` nesse método. O contrato
+`last_accepted_counter` nesse método, e devolva só os fatores com `id` maior que
+`after`, em ordem crescente. O contrato
 `sdk_auth_testing::contracts` (`exercise_vault_rewrap`) confere isso.
 
 ## Segundo fator e provas com senha vazada (BFF TypeScript)
@@ -118,7 +120,9 @@ do login recebia `401 authentication_failed`. Agora o `@sdk-auth/bff` responde
   e nenhum link é mandado;
 - em `/mfa/complete`, a entrada termina, o cookie do desafio é apagado e o link
   de redefinição sai pelo método novo e opcional
-  `PasswordResetBackend.requestForChallenge`.
+  `PasswordResetBackend.requestForChallenge`;
+- em `/flow/password` e `/flow/mfa`, como em `/password` e `/mfa/complete`. O
+  segundo fator encerra o fluxo.
 
 **Quem é afetado e o que fazer.** Só quem tem um backend próprio que lança esse
 erro. Trate o `403` nessas rotas e, para mandar o link no segundo fator,

@@ -829,10 +829,11 @@ impl MfaStore for PostgresAuthStore {
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError> {
-        let rows = sqlx::query("SELECT id,user_id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=$1 AND key_id<>$2 ORDER BY updated_at LIMIT $3")
-            .bind(realm_id.as_uuid()).bind(active_key_id).bind(i64::from(limit)).fetch_all(&self.pool).await.map_err(mapping::storage)?;
+        let rows = sqlx::query("SELECT id,user_id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=$1 AND key_id<>$2 AND ($3::uuid IS NULL OR id>$3) ORDER BY id LIMIT $4")
+            .bind(realm_id.as_uuid()).bind(active_key_id).bind(after.map(|id| id.as_uuid())).bind(i64::from(limit)).fetch_all(&self.pool).await.map_err(mapping::storage)?;
         rows.iter()
             .map(|row| stored_factor_with_user(row, realm_id))
             .collect()

@@ -2964,18 +2964,23 @@ impl MfaStore for MemoryAuthStore {
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError> {
         let state = self.state.lock().await;
-        Ok(state
+        let mut factors: Vec<_> = state
             .totp_factors
             .values()
             .filter(|factor| {
-                factor.realm_id == realm_id && factor.sealed_seed.key_id() != active_key_id
+                factor.realm_id == realm_id
+                    && factor.sealed_seed.key_id() != active_key_id
+                    && after.is_none_or(|after| factor.id.as_uuid() > after.as_uuid())
             })
-            .take(limit as usize)
             .cloned()
-            .collect())
+            .collect();
+        factors.sort_by_key(|factor| factor.id.as_uuid());
+        factors.truncate(limit as usize);
+        Ok(factors)
     }
 
     async fn update_rewrapped_factor(

@@ -1067,9 +1067,19 @@ impl AuthService {
                     | ErrorCode::AccountUnverified
                     | ErrorCode::AccountDisabled
                     | ErrorCode::Conflict
+                    | ErrorCode::TokenInvalid
+                    | ErrorCode::TokenExpired
             )
         {
-            let hold = self.failure_floor.hold(started.elapsed());
+            let natural = started.elapsed();
+            let hold = self.failure_floor.hold(natural);
+            if natural > hold {
+                tracing::warn!(
+                    natural_ms = natural.as_millis(),
+                    floor_ms = hold.as_millis(),
+                    "a refused sign-in outlasted the floor; raise login_failure_floor"
+                );
+            }
             // The refusal stands even when the wait is cut short.
             let _ = executor.wait_until(started + hold).await;
         }
@@ -2176,7 +2186,7 @@ impl AuthService {
     /// returns how many moved: call it until it returns 0.
     ///
     /// A factor that no configured key opens stays as it is and does not stop
-    /// the others. When only such factors are left in the batch, the call
+    /// the others. When only such factors are left in the realm, the call
     /// fails with `CRYPTO_FAILURE` and names the keys they are sealed under.
     #[tracing::instrument(name = "sdk_auth.rewrap_mfa_secrets", skip_all)]
     pub async fn rewrap_mfa_secrets(
@@ -2187,29 +2197,39 @@ impl AuthService {
         if limit == 0 || limit > 1_000 {
             return Err(AuthError::invalid_input());
         }
-        let factors = self
-            .store
-            .factors_needing_rewrap(realm_id, self.secret_vault.active_key_id(), limit)
-            .await?;
         let mut updated = 0_u32;
         let mut unopened = 0_u32;
         let mut unopened_keys = BTreeSet::new();
-        for mut factor in factors {
-            let previous_key = factor.sealed_seed.key_id().to_owned();
-            let aad = factor_aad(factor.realm_id, factor.user_id, factor.id);
-            let Ok(seed) = self.secret_vault.open(&factor.sealed_seed, &aad) else {
-                unopened += 1;
-                unopened_keys.insert(previous_key);
-                continue;
-            };
-            factor.sealed_seed = self.secret_vault.seal(seed.expose_secret(), &aad)?;
-            factor.updated_at = self.clock.now();
-            if self
+        let mut after = None;
+        while updated < limit {
+            let page = self
                 .store
-                .update_rewrapped_factor(factor, &previous_key)
-                .await?
-            {
-                updated = updated.saturating_add(1);
+                .factors_needing_rewrap(
+                    realm_id,
+                    self.secret_vault.active_key_id(),
+                    after,
+                    limit - updated,
+                )
+                .await?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.id);
+            for mut factor in page {
+                let previous_key = factor.sealed_seed.key_id().to_owned();
+                let aad = factor_aad(factor.realm_id, factor.user_id, factor.id);
+                let Ok(seed) = self.secret_vault.open(&factor.sealed_seed, &aad) else {
+                    unopened += 1;
+                    unopened_keys.insert(previous_key);
+                    continue;
+                };
+                factor.sealed_seed = self.secret_vault.seal(seed.expose_secret(), &aad)?;
+                factor.updated_at = self.clock.now();
+                if self
+                    .store
+                    .update_rewrapped_factor(factor, &previous_key)
+                    .await?
+                {
+                    updated += 1;
+                }
             }
         }
         if updated == 0 && unopened > 0 {

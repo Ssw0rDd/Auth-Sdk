@@ -215,10 +215,16 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
 - **Tempo da falha de login como oráculo.** Depois de trocar o custo do Argon2,
   a senha errada de uma conta antiga demora mais ou menos que a de uma conta
   inexistente. Toda recusa do login por senha que as rotas respondem com o mesmo
-  `401` (senha errada, conta inexistente, não verificada ou desativada) espera
-  até um prazo comum: 250 ms, ou 1,25 vez a mais lenta das últimas 32, no
-  máximo 5 s. Limites: a primeira falha mais lenta que o prazo aparece uma vez,
-  e um host sem `BlockingExecutor` com timer fica sem o piso. Prova:
+  `401` (senha errada, conta inexistente, não verificada ou desativada, fluxo
+  expirado) espera até um prazo comum: 250 ms, ou 1,25 vez a mais lenta das
+  últimas 32, no máximo 5 s. Limites:
+  - uma falha mais lenta que o prazo aparece, e quem manda 32 recusas rápidas
+    devolve o prazo ao mínimo. Só um mínimo de 1,25 vez o hash mais pesado da
+    base esconde sempre; o log avisa quando uma recusa passa do prazo;
+  - fila de hash cheia sobe o prazo de todos, até 5 s. O login certo não espera;
+  - um host sem `BlockingExecutor` com timer fica sem o piso.
+
+  Prova:
   `sdk-auth-testing/tests/login_failure_floor.rs` e os testes de
   `sdk-auth-core/src/failure_floor.rs`.
 - **Chave de assinatura OIDC rotacionada ou provedor fora do ar.** O cache do

@@ -267,7 +267,7 @@ impl AuthenticatorService {
 
     /// Re-encrypts a bounded batch with the active vault key and returns how
     /// many factors moved: call it until it returns 0. It fails when only
-    /// factors that no configured key opens are left.
+    /// factors that no configured key opens are left in the realm.
     pub async fn rewrap_mfa_secrets(
         &self,
         realm_id: RealmId,

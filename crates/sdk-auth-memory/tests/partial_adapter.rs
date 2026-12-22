@@ -485,9 +485,10 @@ impl<const LOGIN: bool> MfaStore for Partial<LOGIN> {
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError> {
-        MfaStore::factors_needing_rewrap(&*self.0, realm_id, active_key_id, limit).await
+        MfaStore::factors_needing_rewrap(&*self.0, realm_id, active_key_id, after, limit).await
     }
 
     async fn update_rewrapped_factor(

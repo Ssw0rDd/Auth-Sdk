@@ -1,5 +1,5 @@
 import { PROVIDER_PATTERN, clearAuthFlow, clearLink, clearPending, cookie, hasOnlyKeys, isRecord, json, problem, randomToken, rateLimited, readCookie, readJson, unavailable, validMutation, validateBackendSession, validatePasswordOutcome } from './core.js'
-import { AuthenticationRejectedError, RateLimitedError } from './errors.js'
+import { AuthenticationRejectedError, PasswordChangeRequiredError, RateLimitedError } from './errors.js'
 import { AUTH_FLOW_ID_PATTERN, TOKEN_PATTERN, parseSecondFactorMethod, validateAuthFlowBinding } from './flow-binding.js'
 import type { AuthFlowIntent, AuthFlowStep, BackendSession, PrimaryAuthMethod, PublicAuthFlow, ResolvedConfig, SecondFactorMethod, StoredPendingFlow } from './core.js'
 
@@ -289,6 +289,11 @@ export async function submitAuthFlowPassword(config: ResolvedConfig, request: Re
     })
   } catch (error) {
     if (error instanceof RateLimitedError) return rateLimited(error)
+    if (error instanceof PasswordChangeRequiredError) {
+      // As in POST /password: the link goes out through the reset path, under its limits.
+      await Promise.resolve().then(() => config.passwordReset?.request({ email })).catch(() => {})
+      return problem(403, 'password_change_required')
+    }
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
       : unavailable(error)
@@ -308,6 +313,7 @@ export async function submitAuthFlowSecondFactor(config: ResolvedConfig, request
   const selector = readCookie(request, config.cookieNames.authFlow)
   if (selector === null || !TOKEN_PATTERN.test(selector)) return problem(409, 'no_pending_flow')
 
+  let challengeToken: string | undefined
   try {
     return await config.pendingFlows.runAuthFlowExclusive(selector, async (tx) => {
       let binding = await tx.get()
@@ -339,6 +345,7 @@ export async function submitAuthFlowSecondFactor(config: ResolvedConfig, request
       }
       const attempt = binding.secondFactorAttempt
       if (attempt === undefined) throw new Error('missing second-factor attempt')
+      challengeToken = challenge.token
       const session = await config.flows!.completeSecondFactorIdempotent!(
         binding.flowId,
         attempt.expectedRevision,
@@ -358,6 +365,14 @@ export async function submitAuthFlowSecondFactor(config: ResolvedConfig, request
     })
   } catch (error) {
     if (error instanceof RateLimitedError) return rateLimited(error)
+    if (error instanceof PasswordChangeRequiredError) {
+      // As in POST /mfa/complete: the sign-in ends, with the link sent for its challenge.
+      if (challengeToken !== undefined) {
+        const token = challengeToken
+        await Promise.resolve().then(() => config.passwordReset?.requestForChallenge?.({ challengeToken: token })).catch(() => {})
+      }
+      return clearAuthFlow(config, problem(403, 'password_change_required'))
+    }
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
       : unavailable(error)

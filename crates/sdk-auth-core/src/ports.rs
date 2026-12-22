@@ -2214,11 +2214,13 @@ pub trait MfaStore: Send + Sync {
         now: DateTime<Utc>,
         event: AuthEvent,
     ) -> Result<bool, AuthError>;
-    /// Returns factors encrypted with a non-active vault key.
+    /// Returns factors encrypted with a non-active vault key, in the order of
+    /// their identifiers, starting after `after`.
     async fn factors_needing_rewrap(
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError>;
     /// Replaces one factor ciphertext if its expected key still matches.

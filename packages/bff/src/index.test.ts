@@ -4760,6 +4760,30 @@ describe('Clear-Site-Data', () => {
 describe('a breached password at sign-in', () => {
   const change = () => vi.fn(async () => { throw new PasswordChangeRequiredError() })
 
+  it('answers the same 403 on the Flow steps, and the second factor ends the Flow', async () => {
+    const flows = new FakeIdempotentFlows(true)
+    const passwordReset = {
+      request: vi.fn(async () => {}), complete: vi.fn(async () => {}), requestForChallenge: vi.fn(async () => {}),
+    }
+    const handle = minimalBff({ flows, passwordReset })
+    const owner = await csrf(handle)
+    const started = await handle(post('/auth/flow', { intent: 'sign_in' }, owner.token, owner.cookie))
+    const cookies = `${owner.cookie}; __Host-ska-auth-flow=${cookieValue(started, '__Host-ska-auth-flow')}`
+    const credentials = { email: 'owner@example.com', password: 'correct password' }
+    flows.passwordIdempotent.mockImplementationOnce(change())
+    const first = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+    expect([first.status, await first.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(passwordReset.request).toHaveBeenCalledExactlyOnceWith({ email: 'owner@example.com' })
+
+    expect((await handle(post('/auth/flow/password', credentials, owner.token, cookies))).status).toBe(200)
+    flows.completeSecondFactorIdempotent.mockImplementationOnce(change())
+    const second = await handle(post('/auth/flow/mfa', { method: 'totp', proof: '123456' }, owner.token, cookies))
+    expect([second.status, await second.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(passwordReset.requestForChallenge).toHaveBeenCalledExactlyOnceWith({ challengeToken: 'c'.repeat(43) })
+    expect(second.headers.getSetCookie().some((value) => value.startsWith('__Host-ska-auth-flow=;'))).toBe(true)
+    expect(flows.createdSessions).toBe(0)
+  })
+
   it('answers 403 password_change_required with no session, and sends the reset link through the reset path', async () => {
     const backend = new FakeBackend()
     backend.password.mockImplementationOnce(change())

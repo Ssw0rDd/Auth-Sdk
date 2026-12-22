@@ -1307,7 +1307,15 @@ paths:
         '204': { description: Same Flow-bound browser session installed or reinstalled as an HttpOnly cookie. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403':
+          description: >-
+            Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check
+            is needed (human_verification_required). Or the password was right but is known to be
+            breached (password_change_required): no cookie is set, and a
+            reset link is sent through the password reset path.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '404': { description: Complete idempotent Flow capability unavailable. }
         '409': { description: No owned Flow or wrong current step. }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -1336,7 +1344,15 @@ paths:
         '204': { description: Same Flow-bound browser session installed or reinstalled as an HttpOnly cookie. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403':
+          description: >-
+            Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check
+            is needed (human_verification_required). Or the password was right but is known to be
+            breached (password_change_required): the Flow ends with no
+            session, and a reset link is sent for its challenge when the host delivers mail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '404': { description: Complete idempotent Flow capability unavailable. }
         '409': { description: No owned active challenge or wrong current step. }
         '429': { $ref: '#/components/responses/RateLimited' }

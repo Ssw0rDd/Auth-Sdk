@@ -42,7 +42,8 @@ impl FailureFloor {
     /// How long a failure that took `natural` must last in all.
     ///
     /// Judged by the failures before it: one that is slower than all of them
-    /// shows once, and raises the ones that follow. `natural` never includes
+    /// shows, and raises the ones that follow until the window forgets it.
+    /// Only a minimum above the heaviest hash hides it always. `natural` never includes
     /// a wait, or each failure would push the next one further.
     pub(crate) fn hold(&self, natural: Duration) -> Duration {
         let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);

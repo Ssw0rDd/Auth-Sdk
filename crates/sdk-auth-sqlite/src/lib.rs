@@ -3653,18 +3653,21 @@ impl MfaStore for SqliteAuthStore {
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError> {
         let active_key_id = active_key_id.to_owned();
+        // Every identifier sorts after the empty text.
+        let after = after.map_or_else(String::new, |id| id.to_string());
         self.run(move |connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT id,user_id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=? AND key_id<>? ORDER BY updated_at LIMIT ?",
+                    "SELECT id,user_id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=? AND key_id<>? AND id>? ORDER BY id LIMIT ?",
                 )
                 .map_err(storage)?;
             let rows = statement
                 .query_map(
-                    params![realm_id.to_string(), active_key_id, i64::from(limit)],
+                    params![realm_id.to_string(), active_key_id, after, i64::from(limit)],
                     |row| stored_factor_with_user(row, realm_id),
                 )
                 .map_err(storage)?;

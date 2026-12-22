@@ -1236,10 +1236,14 @@ pub async fn exercise_vault_rewrap(store: Arc<dyn AuthStore>) -> Result<(), Auth
     // A sign-in may accept a code between the read and the write of a rewrap.
     // The counter it stored stays, or that code would work a second time.
     let mut stale = store
-        .factors_needing_rewrap(realm_id, "new-v2", 10)
+        .factors_needing_rewrap(realm_id, "new-v2", None, 10)
         .await?
         .pop()
         .ok_or_else(AuthError::storage_unavailable)?;
+    let rest = store
+        .factors_needing_rewrap(realm_id, "new-v2", Some(stale.id), 10)
+        .await?;
+    assert!(rest.is_empty());
     let user_id = stale.user_id;
     let accepted = stale.last_accepted_counter.take();
     assert!(accepted.is_some());
@@ -2944,13 +2948,21 @@ async fn sqlite_adapter_rewraps_mfa_vault_keys() -> Result<(), AuthError> {
 }
 
 #[tokio::test]
-async fn a_factor_under_a_lost_key_does_not_stop_the_others() -> Result<(), AuthError> {
-    let store: Arc<dyn AuthStore> = Arc::new(MemoryAuthStore::new());
+async fn factors_under_a_lost_key_do_not_stop_the_others() -> Result<(), AuthError> {
+    lost_key(Arc::new(MemoryAuthStore::new())).await?;
+    lost_key(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+/// The batch is smaller than the number of factors that do not open, whatever
+/// the order in which the store returns them.
+async fn lost_key(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
     let clock = Arc::new(ManualClock::new(Utc::now()));
     let realm_id = RealmId::new();
     for (key_id, fill, email) in [
         ("lost-v0", 0x10, "first@example.com"),
-        ("old-v1", 0x11, "second@example.com"),
+        ("lost-v0", 0x10, "second@example.com"),
+        ("old-v1", 0x11, "third@example.com"),
+        ("lost-v0", 0x10, "fourth@example.com"),
     ] {
         let service = service_with_vault(
             Arc::clone(&store),
@@ -2988,16 +3000,16 @@ async fn a_factor_under_a_lost_key_does_not_stop_the_others() -> Result<(), Auth
         rotating_vault("new-v2", &[("old-v1", 0x11), ("new-v2", 0x22)])?,
     )?;
     assert_eq!(rotated.active_vault_key_id(), "new-v2");
-    assert_eq!(rotated.rewrap_mfa_secrets(realm_id, 10).await?, 1);
+    assert_eq!(rotated.rewrap_mfa_secrets(realm_id, 1).await?, 1);
     let error = rotated
-        .rewrap_mfa_secrets(realm_id, 10)
+        .rewrap_mfa_secrets(realm_id, 1)
         .await
         .err()
         .ok_or_else(AuthError::crypto_failure)?;
     assert_eq!(error.code(), ErrorCode::CryptoFailure);
     assert_eq!(
         error.message(),
-        "1 second factors do not open with the configured keys; sealed under lost-v0"
+        "3 second factors do not open with the configured keys; sealed under lost-v0"
     );
     Ok(())
 }

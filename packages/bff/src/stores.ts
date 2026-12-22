@@ -59,6 +59,11 @@ export interface RedisCommandClient {
   sendCommand(command: string[]): Promise<unknown>
 }
 
+/**
+ * A request waits `acquireAttempts` times `acquireDelayMs`, 1.5 s by default,
+ * for another one of the same browser. A refused `/flow/password` holds its
+ * lease for the failure floor: raise these with a floor above 1 s.
+ */
 export interface RedisLeaseOptions {
   leaseTtlMs?: number
   acquireAttempts?: number
@@ -99,13 +104,13 @@ export function createRedisAtomicBlobStore(
   assertRedisTransport(client)
   const leaseTtlMs = boundedInteger(leaseOptions.leaseTtlMs ?? 30_000, 15, 120_000, 'lease TTL')
   const acquireAttempts = boundedInteger(
-    leaseOptions.acquireAttempts ?? 20,
+    leaseOptions.acquireAttempts ?? 60,
     1,
     1_000,
     'lease attempts',
   )
   const acquireDelayMs = boundedInteger(
-    leaseOptions.acquireDelayMs ?? 10,
+    leaseOptions.acquireDelayMs ?? 25,
     1,
     1_000,
     'lease retry delay',
