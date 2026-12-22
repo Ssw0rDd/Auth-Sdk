@@ -39,17 +39,14 @@ x-server: &server
   environment: &server-env
     SDK_AUTH_PUBLIC_ORIGIN: ${SDK_AUTH_PUBLIC_ORIGIN:?set SDK_AUTH_PUBLIC_ORIGIN in .env}
     SDK_AUTH_REALM_ID: ${SDK_AUTH_REALM_ID:?set SDK_AUTH_REALM_ID in .env (init-secrets.sh prints it)}
-    SDK_AUTH_VAULT_KEY_B64_FILE: /run/secrets/SDK_AUTH_VAULT_KEY_B64
-    SDK_AUTH_BFF_KEY_B64_FILE: /run/secrets/SDK_AUTH_BFF_KEY_B64
-    SDK_AUTH_BFF_INDEX_KEY_B64_FILE: /run/secrets/SDK_AUTH_BFF_INDEX_KEY_B64
-    SDK_AUTH_NETWORK_HASH_KEY_B64_FILE: /run/secrets/SDK_AUTH_NETWORK_HASH_KEY_B64
+    # The one key of the server; every other one is derived from it.
+    SDK_AUTH_ROOT_KEY_B64_FILE: /run/secrets/SDK_AUTH_ROOT_KEY_B64
+    SDK_AUTH_ROOT_KEY_GENERATION: "1"
     # PostgreSQL URL of the runtime role (DML only; host, sslmode=verify-full,
     # sslrootcert).
     SDK_AUTH_POSTGRES_URL_FILE: /run/secrets/postgres_url
-    # Redis URL (rediss://user:password@redis:6379/0) and the key that hides
-    # rate-limit subjects in key names.
+    # Redis URL (rediss://user:password@redis:6379/0).
     SDK_AUTH_REDIS_URL_FILE: /run/secrets/redis_url
-    SDK_AUTH_REDIS_PRIVACY_KEY_B64_FILE: /run/secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64
     # The private CA that signed the PostgreSQL and Redis certificates. Drop
     # it when they chain to a public root.
     SSL_CERT_FILE: /run/secrets/ca.pem
@@ -93,9 +90,8 @@ services:
         for d in server migrate proxy postgres postgres/init redis; do install -d -m 0755 "$$o/$$d"; done
         # put <dir> <uid:gid> <name> [target name]: a 0400 file for its reader.
         put() { install -m 0400 -o "$${2%:*}" -g "$${2#*:}" "$$s/$$3" "$$o/$$1/$${4:-$$3}"; }
-        for n in SDK_AUTH_VAULT_KEY_B64 SDK_AUTH_BFF_KEY_B64 SDK_AUTH_BFF_INDEX_KEY_B64 \
-                 SDK_AUTH_NETWORK_HASH_KEY_B64 SDK_AUTH_REDIS_PRIVACY_KEY_B64 \
-                 SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url redis_url webhook_url ca.pem; do
+        for n in SDK_AUTH_ROOT_KEY_B64 SDK_AUTH_DELIVERY_WEBHOOK_SECRET \
+                 postgres_url redis_url webhook_url ca.pem; do
           put server 65532:65532 "$$n"
         done
         # The migration holds the owner role's URL and the CA, nothing else.
@@ -117,11 +113,7 @@ services:
         put redis 999:999 ca.pem
         put redis 999:999 redis_users.acl
     secrets:
-      - SDK_AUTH_VAULT_KEY_B64
-      - SDK_AUTH_BFF_KEY_B64
-      - SDK_AUTH_BFF_INDEX_KEY_B64
-      - SDK_AUTH_NETWORK_HASH_KEY_B64
-      - SDK_AUTH_REDIS_PRIVACY_KEY_B64
+      - SDK_AUTH_ROOT_KEY_B64
       - SDK_AUTH_DELIVERY_WEBHOOK_SECRET
       - postgres_url
       - postgres_migrate_url
@@ -319,16 +311,8 @@ configs:
 # the ACL) and scripts/dev-certs.sh (a throwaway CA and certificates). In
 # production they come from your secret manager; ./secrets is ignored by git.
 secrets:
-  SDK_AUTH_VAULT_KEY_B64:
-    file: ./secrets/SDK_AUTH_VAULT_KEY_B64
-  SDK_AUTH_BFF_KEY_B64:
-    file: ./secrets/SDK_AUTH_BFF_KEY_B64
-  SDK_AUTH_BFF_INDEX_KEY_B64:
-    file: ./secrets/SDK_AUTH_BFF_INDEX_KEY_B64
-  SDK_AUTH_NETWORK_HASH_KEY_B64:
-    file: ./secrets/SDK_AUTH_NETWORK_HASH_KEY_B64
-  SDK_AUTH_REDIS_PRIVACY_KEY_B64:
-    file: ./secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64
+  SDK_AUTH_ROOT_KEY_B64:
+    file: ./secrets/SDK_AUTH_ROOT_KEY_B64
   SDK_AUTH_DELIVERY_WEBHOOK_SECRET:
     file: ./secrets/SDK_AUTH_DELIVERY_WEBHOOK_SECRET
   postgres_url:

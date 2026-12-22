@@ -32,9 +32,8 @@ sdk-auth-server serve
 ```
 
 `keygen` also prints a fresh `SDK_AUTH_REALM_ID`. Keep it for the life of the
-deployment: every account belongs to that realm. Keys that need another
-setting (the Redis privacy key, the delivery webhook secret) are written too,
-but their lines come commented out with what they need.
+deployment: every account belongs to that realm. The delivery webhook secret is
+written too, but its line comes commented out: it needs the webhook URL.
 
 ## Docker
 
@@ -138,8 +137,8 @@ and Redis under Docker Compose.
 |---|---|
 | `serve` | Validates the configuration, connects the store and Redis, then listens. Stops on `SIGTERM` or Ctrl-C, giving requests in flight 20 s. |
 | `migrate` | Applies the store's schema migrations and exits. Run it before deploying a new version. Idempotent. |
-| `keygen --out <dir>` | Writes fresh keys to `<dir>` (directory `0700`, files `0600` on Unix). Refuses to overwrite: one existing file stops it before anything is written. |
-| `keygen --out <dir> --root` | The same with one root key (`SDK_AUTH_ROOT_KEY_B64`) in place of the per-purpose keys, which are derived from it. For a new deployment; one that already has keys keeps them next to the root. |
+| `keygen --out <dir>` | Writes a fresh [root key](../../docs/CONFIGURATION.md#root-key) and the webhook secret to `<dir>` (directory `0700`, files `0600` on Unix). Refuses to overwrite: one existing key file, of either format, stops it before anything is written. |
+| `keygen --out <dir> --legacy` | One key per purpose instead of the root key. |
 | `health` | Exits `0` when the local server answers `GET /readyz` with `200`. For container health checks, no curl needed. |
 
 Exit codes: `0` success, `1` failure (the message names the variable at fault,

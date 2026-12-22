@@ -116,8 +116,11 @@ fn a_bad_log_setting_stops_before_anything_runs() -> Result<(), AuthError> {
     Ok(())
 }
 
-fn keygen_into(dir: &Path) -> Result<(), AuthError> {
-    let output = run(&["keygen", "--out", &dir.to_string_lossy()], &[])?;
+fn keygen_legacy_into(dir: &Path) -> Result<(), AuthError> {
+    let output = run(
+        &["keygen", "--out", &dir.to_string_lossy(), "--legacy"],
+        &[],
+    )?;
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
     assert!(text.contains("SDK_AUTH_VAULT_KEY_B64_FILE="), "{text}");
@@ -148,14 +151,14 @@ fn keygen_into(dir: &Path) -> Result<(), AuthError> {
 
 #[test]
 fn keygen_prints_file_lines_never_keys_and_never_overwrites() -> Result<(), AuthError> {
-    let dir = scratch("keygen");
-    let outcome = keygen_into(&dir);
+    let dir = scratch("keygen-legacy");
+    let outcome = keygen_legacy_into(&dir);
     remove(&dir);
     outcome
 }
 
-fn keygen_root_into(dir: &Path) -> Result<(), AuthError> {
-    let output = run(&["keygen", "--out", &dir.to_string_lossy(), "--root"], &[])?;
+fn keygen_into(dir: &Path) -> Result<(), AuthError> {
+    let output = run(&["keygen", "--out", &dir.to_string_lossy()], &[])?;
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
     let mut files: Vec<String> = std::fs::read_dir(dir)
@@ -194,9 +197,9 @@ fn keygen_root_into(dir: &Path) -> Result<(), AuthError> {
 }
 
 #[test]
-fn keygen_root_prints_a_configuration_that_starts() -> Result<(), AuthError> {
-    let dir = scratch("keygen-root");
-    let outcome = keygen_root_into(&dir);
+fn keygen_prints_a_configuration_that_starts() -> Result<(), AuthError> {
+    let dir = scratch("keygen");
+    let outcome = keygen_into(&dir);
     remove(&dir);
     outcome
 }

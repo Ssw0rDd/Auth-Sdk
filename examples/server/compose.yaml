@@ -30,7 +30,6 @@ x-server: &server
     SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST: "1"
     SDK_AUTH_REDIS_URL: redis://127.0.0.1:6379/0
     SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST: "1"
-    SDK_AUTH_REDIS_PRIVACY_KEY_B64_FILE: /var/lib/sdk-auth/keys/SDK_AUTH_REDIS_PRIVACY_KEY_B64
   volumes:
     - keys:/var/lib/sdk-auth:ro
 

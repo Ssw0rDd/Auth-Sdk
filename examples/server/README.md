@@ -32,8 +32,8 @@ SDK_AUTH_PUBLIC_ORIGIN=https://app.example.com
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 EOF
 
-# 2. Image and keys. keygen writes one file per key into the `keys` volume
-#    and prints only their paths; it refuses to run twice.
+# 2. Image and keys. keygen writes the root key and the webhook secret into
+#    the `keys` volume and prints only their paths; it refuses to run twice.
 docker compose build
 docker compose run --rm -T keygen > .env.keys
 
@@ -115,7 +115,7 @@ and the [server README](../../crates/sdk-auth-server/README.md).
 - **Secrets:** the keys can come from any secret store that mounts files.
   Point each `*_FILE` variable at the mounted file.
 - **Backups:** the `postgres` volume holds every account; back it up. The
-  `keys` volume holds the vault key: without it, MFA secrets cannot be read.
+  `keys` volume holds the root key: without it, no second factor opens.
   Back it up separately from the database.
 - **Replicas:** with Redis configured, any number of server replicas can
   share the same PostgreSQL and Redis.

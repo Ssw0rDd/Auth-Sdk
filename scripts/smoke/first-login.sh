@@ -87,7 +87,7 @@ stage_done "build image"
 docker volume create "$volume" >/dev/null
 docker run --rm --network none -v "$volume:/var/lib/sdk-auth" "$tag" \
   keygen --out /var/lib/sdk-auth/keys >"$work/sdk-auth.env"
-grep -q '^SDK_AUTH_VAULT_KEY_B64_FILE=' "$work/sdk-auth.env" || fail "keygen printed no vault key line"
+grep -q '^SDK_AUTH_ROOT_KEY_B64_FILE=' "$work/sdk-auth.env" || fail "keygen printed no root key line"
 # Sign-up needs the delivery webhook secret, which keygen writes commented out.
 sed -i 's/^# \(SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE=\)/\1/' "$work/sdk-auth.env"
 grep -q '^SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE=' "$work/sdk-auth.env" || fail "no webhook secret line to enable"

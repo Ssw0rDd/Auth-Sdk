@@ -106,7 +106,9 @@ trusted-device tokens in an `AtomicBlobStore`:
 
 Every record is sealed with XChaCha20-Poly1305 and bound to its storage key.
 Storage keys are keyed BLAKE3 fingerprints of the cookie value, so whoever
-reads the store learns neither cookies nor tokens. `BffKeys` takes:
+reads the store learns neither cookies nor tokens. With a
+[root key](../../docs/CONFIGURATION.md#root-key) the server derives all of
+these. By hand, `BffKeys` takes:
 
 | Key | Purpose | Variable in the servers |
 |---|---|---|

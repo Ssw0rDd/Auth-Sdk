@@ -12,9 +12,9 @@ Before the packages are published, install them from tarballs
 npm install --ignore-scripts
 cat > .env <<EOT
 SDK_AUTH_SQLITE_PATH=./auth.db
-SDK_AUTH_VAULT_KEY_B64=$(openssl rand -base64 32)
+SDK_AUTH_ROOT_KEY_B64=$(openssl rand -base64 32)
+SDK_AUTH_ROOT_KEY_GENERATION=1
 SDK_AUTH_REALM_ID=$(node -e "console.log(crypto.randomUUID())")
-SDK_AUTH_NETWORK_HASH_KEY_B64=$(openssl rand -base64 32)
 SDK_AUTH_PUBLIC_ORIGIN=http://localhost:4402
 SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST=1
 EOT

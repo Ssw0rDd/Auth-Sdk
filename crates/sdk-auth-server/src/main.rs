@@ -15,10 +15,10 @@ usage: sdk-auth-server <command>
 commands:
   serve               run the server (configuration from the environment)
   migrate             apply the store's schema migrations and exit
-  keygen --out <dir> [--root]
-                      write fresh keys to <dir>, one file per variable;
-                      prints the *_FILE lines, never a key. --root writes
-                      one root key in place of the per-purpose keys
+  keygen --out <dir> [--legacy]
+                      write a fresh root key to <dir>, and the webhook
+                      secret; prints the *_FILE lines, never a key.
+                      --legacy writes one key per purpose instead
   health              exit 0 when the local server answers GET /readyz with 200
   --version           print the version
 
@@ -27,7 +27,7 @@ Variables: docs/config/env.schema.json";
 enum Command {
     Serve,
     Migrate,
-    Keygen { dir: PathBuf, root: bool },
+    Keygen { dir: PathBuf, legacy: bool },
     Health,
     Version,
     Help,
@@ -45,14 +45,14 @@ fn parse(args: &[String]) -> Option<Command> {
         [command, flag, dir, rest @ ..]
             if command == "keygen" && flag == "--out" && !dir.is_empty() =>
         {
-            let root = match rest {
+            let legacy = match rest {
                 [] => false,
-                [flag] if flag == "--root" => true,
+                [flag] if flag == "--legacy" => true,
                 _ => return None,
             };
             Some(Command::Keygen {
                 dir: PathBuf::from(dir),
-                root,
+                legacy,
             })
         }
         _ => None,
@@ -106,17 +106,17 @@ async fn run(command: Command) -> Result<(), AuthError> {
                 _ => Err(AuthError::dependency_unavailable()),
             }
         }
-        Command::Keygen { dir, root } => {
+        Command::Keygen { dir, legacy } => {
             println!("# sdk-auth-server keygen: key files, never the keys themselves.");
-            let keys = if root {
-                keygen::GENERATED_ROOT
+            let keys = if legacy {
+                keygen::GENERATED_LEGACY
             } else {
                 keygen::GENERATED
             };
             for line in keygen::generate(&dir, keys)? {
                 println!("{line}");
             }
-            if root {
+            if !legacy {
                 println!(
                     "SDK_AUTH_ROOT_KEY_GENERATION=1\n# A deployment that already has keys: keep them, and first give every instance\n# this root with SDK_AUTH_ROOT_KEY_STATE=standby."
                 );
@@ -179,11 +179,11 @@ mod tests {
         assert!(matches!(parse(&args("health")), Some(Command::Health)));
         assert!(matches!(
             parse(&args("keygen --out keys")),
-            Some(Command::Keygen { dir, root: false }) if dir.as_os_str() == "keys"
+            Some(Command::Keygen { dir, legacy: false }) if dir.as_os_str() == "keys"
         ));
         assert!(matches!(
-            parse(&args("keygen --out keys --root")),
-            Some(Command::Keygen { dir, root: true }) if dir.as_os_str() == "keys"
+            parse(&args("keygen --out keys --legacy")),
+            Some(Command::Keygen { dir, legacy: true }) if dir.as_os_str() == "keys"
         ));
         for bad in [
             "",
@@ -191,9 +191,9 @@ mod tests {
             "keygen",
             "keygen keys",
             "keygen --out",
-            "keygen --out keys --legacy",
-            "keygen --out keys --root now",
-            "keygen --root --out keys",
+            "keygen --out keys --root",
+            "keygen --out keys --legacy now",
+            "keygen --legacy --out keys",
             "Serve",
         ] {
             assert!(parse(&args(bad)).is_none(), "{bad:?}");

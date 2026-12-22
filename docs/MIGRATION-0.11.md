@@ -3,6 +3,81 @@
 A série 0.x aceita quebras quando elas fecham uma falha. Cada item diz o que
 muda, quem é afetado e o que fazer. Este arquivo cresce com a 0.11.
 
+## Uma chave raiz
+
+**O que muda.** `SDK_AUTH_ROOT_KEY_B64`, com `SDK_AUTH_ROOT_KEY_GENERATION`,
+substitui as seis chaves por finalidade, no Rust, no `sdk-auth-server` e no
+`createSdkAuthFromEnv` ([ADR 0021](adr/0021-root-key-and-derived-keys.md),
+[configuração](CONFIGURATION.md#root-key)). O `sdk-auth-server keygen` passou a
+gerar a raiz.
+
+**Quem é afetado e o que fazer.**
+
+- **Quem já tem as chaves por finalidade:** nada é obrigatório. Sem a raiz,
+  tudo funciona como antes, e o servidor avisa no log que essas variáveis vão
+  sair um dia.
+- **Quem chama o `keygen` num script:** acrescente `--legacy` para receber os
+  mesmos arquivos de antes. Sem a opção, saem `SDK_AUTH_ROOT_KEY_B64` e
+  `SDK_AUTH_DELIVERY_WEBHOOK_SECRET`. O `keygen` recusa um diretório que já
+  tenha chaves de qualquer um dos dois formatos.
+- **Quem copiou `examples/production`, `examples/kubernetes` ou
+  `examples/server`:** os modelos novos pedem só a raiz. Numa instalação
+  existente, não troque o seu `compose.yaml` pelo novo: siga a adoção abaixo.
+
+**Para adotar a raiz sem derrubar ninguém.** A ordem importa. Uma instância
+sem a raiz não abre o que ela selou, e o `sdk-auth-server` **apaga** o registro
+de navegador que não consegue abrir.
+
+1. Gere a raiz num diretório novo e guarde uma cópia fora do banco.
+2. Em **todas** as instâncias, acrescente a raiz em standby e mantenha as chaves
+   atuais:
+
+   ```sh
+   SDK_AUTH_ROOT_KEY_B64_FILE=/run/secrets/SDK_AUTH_ROOT_KEY_B64
+   SDK_AUTH_ROOT_KEY_GENERATION=1
+   SDK_AUTH_ROOT_KEY_STATE=standby
+   ```
+
+3. Confira no log de cada uma a linha `keyring source=env generations=[1:standby]`
+   com o mesmo `kcv`.
+4. Remova `SDK_AUTH_ROOT_KEY_STATE` e implante de novo. A raiz passa a selar.
+   Ninguém sai, e nenhum contador zera.
+5. As chaves antigas podem ficar. Para remover cada uma:
+
+   | Chave | Antes de remover | O que acontece ao remover |
+   |---|---|---|
+   | `SDK_AUTH_VAULT_KEY_B64` | rode `rewrap_mfa_secrets` em cada realm até devolver 0 | nada; sem o passo anterior, os segundos fatores antigos param de abrir |
+   | `SDK_AUTH_BFF_KEY_B64` | espere o fim da sessão mais longa | quem ainda tem um registro antigo entra de novo |
+   | `SDK_AUTH_BFF_INDEX_KEY_B64` | nada | todos os navegadores saem uma vez |
+   | `SDK_AUTH_NETWORK_HASH_KEY_B64` | nada | as contagens por rede zeram, e o aviso de dispositivo novo sai mais uma vez |
+   | `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | nada | as contagens e bloqueios no Redis zeram, e as marcas de senha vazada são refeitas no login seguinte |
+   | `SDK_AUTH_EMAIL_OTP_KEY_B64` | nada | os códigos pendentes deixam de valer |
+
+**Para voltar atrás.**
+
+- Com a raiz em standby, é só remover as três variáveis.
+- Depois de ativa, uma versão anterior não abre `root:N`. Volte primeiro para
+  `SDK_AUTH_ROOT_KEY_STATE=standby` com as chaves antigas, rode
+  `rewrap_mfa_secrets` até devolver 0, espere o fim da sessão mais longa e só
+  então troque a versão.
+
+## Segundo fator e provas com senha vazada (BFF TypeScript)
+
+**O que muda.** Um backend próprio que lança `PasswordChangeRequiredError` fora
+do login recebia `401 authentication_failed`. Agora o `@sdk-auth/bff` responde
+`403 password_change_required`, como o servidor Rust:
+
+- nas trocas da conta que pedem a senha e em `/link/complete`, a sessão continua
+  e nenhum link é mandado;
+- em `/mfa/complete`, a entrada termina, o cookie do desafio é apagado e o link
+  de redefinição sai pelo método novo e opcional
+  `PasswordResetBackend.requestForChallenge`.
+
+**Quem é afetado e o que fazer.** Só quem tem um backend próprio que lança esse
+erro. Trate o `403` nessas rotas e, para mandar o link no segundo fator,
+implemente `requestForChallenge`. Sem ele a resposta é a mesma, e a pessoa pede
+o link.
+
 ## Senha vazada não serve de prova (Rust)
 
 **O que muda.** Vale com `SDK_AUTH_COMPROMISED_PASSWORD=require_change`, o

@@ -1,5 +1,35 @@
 # Modelo de ameaças
 
+## Atualização 2026-12-21 — 0.11 (uma chave raiz)
+
+Vale para o Rust, o `sdk-auth-server`, o `@sdk-auth/node` e o
+`createSdkAuthFromEnv`. Decisão na ADR 0021
+(`adr/0021-root-key-and-derived-keys.md`), configuração em `CONFIGURATION.md`
+("Root key") e adoção em `MIGRATION-0.11.md`.
+
+- **Ameaça.** Uma chave usada para duas finalidades, colada no lugar errado ou
+  trocada sem caminho de volta. E a troca de chave em que uma instância velha,
+  ainda no ar, apaga ou deixa de abrir o que a nova selou.
+- **Controles.**
+  - A raiz só alimenta o HKDF. Cada finalidade tem a sua subchave, e saber uma
+    não ajuda a achar a raiz nem as outras.
+  - O id `root:N` acompanha o que foi selado. Um id desse formato em
+    `SDK_AUTH_*_KEY_ID`, em `vaultKeys` ou em `activeKeyId` é recusado: uma raiz
+    em standby nunca sela, nem pelo nome.
+  - Raiz igual a uma chave de finalidade, raiz de zeros e raiz de teste
+    publicada impedem o início. A comparação é em tempo constante no Rust.
+  - No Unix, o arquivo da raiz legível por outros usuários é recusado.
+  - Um binding antigo, que ignoraria a raiz sem avisar, é recusado pelo BFF.
+  - As cópias em memória são zeradas depois do uso, também quando o início é
+    recusado. A variável de ambiente é do sistema: prefira a forma `_FILE`.
+- **O que não cobre.**
+  - Quem lê a memória do processo ou o arquivo da raiz tem todas as chaves. A
+    raiz concentra o que antes eram seis segredos, que quase sempre moravam no
+    mesmo lugar.
+  - Trocar o valor da raiz sem trocar a geração não é detectado no início. O
+    `kcv` do log serve para comparar instâncias.
+  - No Windows, o arquivo herda a ACL do diretório, e o modo não é conferido.
+
 ## Atualização 2026-12-15 — 0.11 (senha vazada não serve de prova)
 
 Vale para o kit Rust (core, `sdk-auth-axum`, `sdk-auth-server`) com
@@ -559,7 +589,8 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   - nunca imprime chave;
   - cria cada arquivo com `create_new`, então arquivo ou link existente
     falha;
-  - recusa tudo se um arquivo já existe;
+  - recusa tudo se um arquivo já existe, também do outro formato (raiz ou uma
+    chave por finalidade);
   - apaga o que escreveu se falhar no meio;
   - no Unix, usa os modos `0700`/`0600`.
 - **Dependência fora do ar.** Com Redis configurado e inacessível, o servidor

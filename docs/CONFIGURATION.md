@@ -89,13 +89,72 @@ Rules:
 
 Example wiring: [integrations/node-typescript.md](integrations/node-typescript.md).
 
-### Cryptographic keys
+### Root key
 
-Generate 32-byte material:
+One key is enough. The vault, browser-record, index, network, Redis and
+email-code keys are derived from it when the process starts, in Rust and in
+`createSdkAuthFromEnv` ([ADR 0021](adr/0021-root-key-and-derived-keys.md)).
 
 ```bash
-openssl rand -base64 32
+echo "SDK_AUTH_ROOT_KEY_B64=$(openssl rand -base64 32)"
+echo "SDK_AUTH_ROOT_KEY_GENERATION=1"
 ```
+
+`sdk-auth-server keygen --out <dir>` writes the same into a file.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_ROOT_KEY_B64` | The root key, base64 of 32 random bytes. |
+| `SDK_AUTH_ROOT_KEY_GENERATION` | Its number, 1 to 32767, required with it. What it seals carries the id `root:N`, so another key needs another number. |
+| `SDK_AUTH_ROOT_KEY_STATE` | `active` (default) or `standby`: it only opens, and the per-purpose keys below stay required. For adopting a root in a deployment that already has keys. |
+| `SDK_AUTH_KEYRING` | Several generations in one JSON document, in place of the three variables above. For rotating. |
+
+- The two keys also have a `_FILE` form. On Unix the file must not be readable
+  by other users: mode `0400` or `0600`, or `defaultMode: 0440` in Kubernetes.
+- **Back it up apart from the database.** Without it no second factor opens and
+  every browser signs in again. Whoever has it and the database has everything
+  the other keys protected.
+- The server logs the generations at start with a short check value (`kcv`) of
+  each: it is the same on every instance that holds the same key.
+- A root key equal to a per-purpose key, all zeros, or one of the published
+  test keys stops the start.
+
+**Adopting it** in a deployment that already has keys: follow
+[MIGRATION-0.11](MIGRATION-0.11.md#uma-chave-raiz). Keep the old keys and go
+through `standby` first.
+
+**Rotating it.** Never replace the value of `SDK_AUTH_ROOT_KEY_B64`: what the
+previous one sealed would stop opening. Move to the document, with both keys:
+
+```json
+{
+  "format": 1,
+  "active": 1,
+  "keys": [
+    { "generation": 1, "material": "<base64 of the key in use>" },
+    { "generation": 2, "material": "<base64 of a new key>" }
+  ]
+}
+```
+
+1. Deploy it to every instance. Generation 2 is above `active`, so it only
+   opens.
+2. Set `"active": 2` and `"lookup": 1`, and deploy again. The new key seals.
+   `lookup` keeps the keys that find data by value (browser sessions, network
+   and Redis counters) on generation 1, so nobody is signed out.
+3. Run `rewrap_mfa_secrets` (`rewrapMfaSecrets` in Node) until it returns 0,
+   for every realm.
+4. When the longest session has ended, drop `lookup` and generation 1. Dropping
+   `lookup` signs every browser out once and restarts the counters.
+
+### Per-purpose keys
+
+Needed only without a root key, while one is on standby, or for what they
+sealed before it. Generate each with `openssl rand -base64 32`, or all with
+`sdk-auth-server keygen --out <dir> --legacy`.
+
+With an active root key, the vault and BFF record keys only open what they
+sealed, and the others win over the derived key while they are set.
 
 | Variable | Purpose |
 |----------|---------|
@@ -373,8 +432,8 @@ server.
 ### Standalone server (`sdk-auth-server`)
 
 `sdk-auth-server` reads the store, vault and Redis variables above plus these.
-`sdk-auth-server keygen --out <dir>` writes every key to its own file and
-prints the `*_FILE` lines, an alternative to `openssl rand`. The
+`sdk-auth-server keygen --out <dir>` writes the root key and the webhook secret
+to files and prints the `*_FILE` lines, an alternative to `openssl rand`. The
 [crate README](../crates/sdk-auth-server/README.md) covers the commands.
 
 | Variable | Purpose |
@@ -395,7 +454,7 @@ prints the `*_FILE` lines, an alternative to `openssl rand`. The
 | `SDK_AUTH_LOG` / `SDK_AUTH_LOG_JSON` | Log level (`error`, `warn`, `info`, `debug`, `off`) and JSON lines. |
 
 In the server, `SDK_AUTH_BFF_KEY_B64` and `SDK_AUTH_BFF_INDEX_KEY_B64` are
-required, `SDK_AUTH_BFF_KEY_ID` defaults to `bff-v1`, and records are sealed
+required unless a root key is active, `SDK_AUTH_BFF_KEY_ID` defaults to `bff-v1`, and records are sealed
 with XChaCha20-Poly1305. The server and the TypeScript BFF do not share
 stored browser state.
 
@@ -673,4 +732,5 @@ Configured on the native service (not typically file-based env):
 - [GETTING_STARTED.md](GETTING_STARTED.md)
 - [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md)
 - [SECURITY.md](../SECURITY.md)
+- [ADR 0021 — one root key](adr/0021-root-key-and-derived-keys.md)
 - [ADR 0010 — public code vs confidential state](adr/0010-public-code-and-confidential-state.md)

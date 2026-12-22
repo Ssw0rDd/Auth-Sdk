@@ -67,13 +67,14 @@ Stop it with `docker compose down` (add `-v` to delete the data volumes too).
    production, create that directory from your secret manager at deploy time
    (it is in `.gitignore`), or use an orchestrator's native secrets. Keep
    backups of it `0700` or encrypted: `init-secrets.sh` creates it owner-only.
-4. **Backups and keys.** Back up the `postgres` volume and the keys.
-   [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md) lists every key and
-   variable.
-5. **Optional keys.** `init-secrets.sh` also writes `SDK_AUTH_EMAIL_OTP_KEY_B64`.
-   Install it for the server (add it to the `secrets-init` list and to
-   `compose.yaml`) and set `SDK_AUTH_EMAIL_OTP_KEY_B64_FILE` only if you
-   enable email one-time codes.
+4. **Backups and the root key.** Back up the `postgres` volume, and
+   `secrets/SDK_AUTH_ROOT_KEY_B64` apart from it: without that key no second
+   factor opens. How to rotate it is in
+   [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md#root-key).
+
+A deployment made from this template before 0.11 has one key per purpose:
+keep them and follow
+[`docs/MIGRATION-0.11.md`](../../docs/MIGRATION-0.11.md#uma-chave-raiz).
 
 ## Client addresses
 

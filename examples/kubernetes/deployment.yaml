@@ -50,11 +50,9 @@ spec:
             - configMapRef:
                 name: sdk-auth-config
           env:
-            - { name: SDK_AUTH_VAULT_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_VAULT_KEY_B64 }
-            - { name: SDK_AUTH_BFF_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_BFF_KEY_B64 }
-            - { name: SDK_AUTH_BFF_INDEX_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_BFF_INDEX_KEY_B64 }
-            - { name: SDK_AUTH_NETWORK_HASH_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_NETWORK_HASH_KEY_B64 }
-            - { name: SDK_AUTH_REDIS_PRIVACY_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64 }
+            # The one key of the server; every other one is derived from it.
+            - { name: SDK_AUTH_ROOT_KEY_B64_FILE, value: /run/secrets/SDK_AUTH_ROOT_KEY_B64 }
+            - { name: SDK_AUTH_ROOT_KEY_GENERATION, value: "1" }
             - { name: SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE, value: /run/secrets/SDK_AUTH_DELIVERY_WEBHOOK_SECRET }
             # postgres://user:pass@host/db?sslmode=verify-full&sslrootcert=/run/secrets/ca.pem
             - { name: SDK_AUTH_POSTGRES_URL_FILE, value: /run/secrets/postgres_url }
@@ -105,11 +103,7 @@ spec:
             # Only what the server needs: not the owner role's URL, which
             # only the migration Job mounts.
             items:
-              - { key: SDK_AUTH_VAULT_KEY_B64, path: SDK_AUTH_VAULT_KEY_B64 }
-              - { key: SDK_AUTH_BFF_KEY_B64, path: SDK_AUTH_BFF_KEY_B64 }
-              - { key: SDK_AUTH_BFF_INDEX_KEY_B64, path: SDK_AUTH_BFF_INDEX_KEY_B64 }
-              - { key: SDK_AUTH_NETWORK_HASH_KEY_B64, path: SDK_AUTH_NETWORK_HASH_KEY_B64 }
-              - { key: SDK_AUTH_REDIS_PRIVACY_KEY_B64, path: SDK_AUTH_REDIS_PRIVACY_KEY_B64 }
+              - { key: SDK_AUTH_ROOT_KEY_B64, path: SDK_AUTH_ROOT_KEY_B64 }
               - { key: SDK_AUTH_DELIVERY_WEBHOOK_SECRET, path: SDK_AUTH_DELIVERY_WEBHOOK_SECRET }
               - { key: postgres_url, path: postgres_url }
               - { key: redis_url, path: redis_url }

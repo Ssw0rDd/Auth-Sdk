@@ -255,7 +255,7 @@ impl ServerConfig {
             return Err(key_required(
                 NETWORK_HASH_KEY_ENV,
                 keyring.as_deref(),
-                ": without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+                ": without it lockouts cannot tell networks apart",
             ));
         }
         let keys = bff_keys(env, keyring.as_deref())?;
@@ -504,7 +504,7 @@ mod tests {
                 NETWORK_HASH_KEY_ENV,
                 &*required(
                     NETWORK_HASH_KEY_ENV,
-                    ": without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+                    ": without it lockouts cannot tell networks apart",
                 ),
             ),
         ] {
