@@ -428,9 +428,14 @@ senha continua valendo, porque vai para a mesma caixa.
 verificação e entra por código: precisa definir a senha outra vez em
 `/password/set` (`setPassword`). Redefinir a senha não verifica o endereço, então
 quem só redefiniu também passa por isso uma vez. Conta já verificada não muda.
+Conta com TOTP também não: o login por código continua recusado (limite descrito
+em [THREAT_MODEL](THREAT_MODEL.md)).
 
 **Store próprio.** Faça essa limpeza em `EmailOtpStore::complete_email_otp`, na
-mesma transação e antes de criar a sessão nova. Os contratos são
+mesma transação e antes de criar a sessão nova. `SetInitialPassword` traz agora
+`session_id`: com a conta travada, recuse (`invalid_credentials`) a primeira senha
+pedida por uma sessão que já acabou. As conclusões de passkey também travam a
+conta antes da cerimônia. Os contratos são
 `exercise_email_otp_ends_unproven_access` e
 `exercise_email_otp_ends_unproven_passkey`.
 
@@ -446,7 +451,8 @@ mesmo dentro da transação de cada operação:
 - **Permissões do papel reservado.** Para conceder, retirar, ligar ou desligar
   uma delas (direto num papel, ou por um papel que a contém), quem faz a mudança
   precisa tê-la. Senão, `PERMISSION_DENIED`. Permissões da sua aplicação não
-  entram nessa regra.
+  entram nessa regra, nem os escopos de chave de conta de serviço, que dependem
+  só de `iam.api_keys:manage`.
 - **Último dono.** O último dono com a conta ativa não agenda a própria exclusão
   nem deixa o papel: `CONFLICT`, que as rotas respondem como
   `409 last_realm_owner`. Um dono bloqueado não conta. Bloquear pela

@@ -800,7 +800,11 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   endereço nunca verificado apaga a senha e encerra sessões, dispositivos,
   passkeys e desafios de antes: quem cadastrou o endereço alheio não fica com
   acesso. Já o link de verificação do cadastro mantém a senha, porque confirma
-  aquele cadastro. Quem não se cadastrou não deve abri-lo.
+  aquele cadastro. Quem não se cadastrou não deve abri-lo. **Limite:** com
+  `require_verified_email` desligado, quem cadastrou o endereço alheio pode
+  também ligar um TOTP. O login por código é recusado para conta com TOTP, e
+  redefinir a senha não tira o segundo fator. O endereço continua não
+  verificado, mas o dono da caixa não entra até o operador intervir.
 - **Token velho de reset ou verificação.** Mudar o e-mail consome os desafios
   pendentes. Um link enviado ao endereço antigo deixa de valer.
 - **Senha em conta só social.** Definir senha exige login recente e falha se a

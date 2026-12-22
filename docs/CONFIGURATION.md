@@ -720,7 +720,7 @@ Configured in host code when calling `createAuthBff` / store factories:
   Unlink requires the same fresh proof as linking and answers `409
   last_access_method` instead of removing the account's last way in.
   `POST /account/delete` answers `409 last_realm_owner` when the account is the
-  realm's last owner who can sign in: another account takes the role first.
+  realm's last owner with an active account: another account takes the role first.
 
 - `humanVerification` — verificação humana (Turnstile, hCaptcha ou outro
   `HumanVerifier`) em cadastro, login por senha (inclusive `/flow/password`),

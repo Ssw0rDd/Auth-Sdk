@@ -654,6 +654,9 @@ pub struct SetInitialPassword {
     pub realm_id: RealmId,
     /// Account receiving the password.
     pub user_id: UserId,
+    /// Session that asked. The store refuses it once it ended: the account may
+    /// have lost its password to a sign-in that closed this very session.
+    pub session_id: SessionId,
     /// Argon2id PHC string.
     pub password_hash: String,
     /// Trusted time.

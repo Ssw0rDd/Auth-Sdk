@@ -3064,6 +3064,7 @@ impl AuthService {
             .set_initial_password(SetInitialPassword {
                 realm_id: request.realm_id,
                 user_id: validated.user.id,
+                session_id: validated.session.id,
                 password_hash: self.seal_password(
                     request.realm_id,
                     validated.user.id,

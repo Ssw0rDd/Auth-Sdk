@@ -185,8 +185,8 @@ line when they close a gap; each one below has upgrade steps in
   deadline only moves earlier, and a key past its deadline cannot be rotated.
 - `iam.roles:manage` or `iam.assignments:manage` alone was enough to become the
   owner of a realm. Nobody hands out, takes away or switches a permission of
-  the reserved role that they do not hold themselves.
-- The last owner of a realm who can still sign in cannot schedule the deletion
+  the reserved role, on any role, that they do not hold themselves.
+- The last owner of a realm whose account is active cannot schedule the deletion
   of their account or give up the role. A blocked co-owner counted as an owner,
   and the deletion was not checked, so a realm could end with nobody able to
   administer it.

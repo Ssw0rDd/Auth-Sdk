@@ -164,6 +164,24 @@ struct EmailChangeRecord {
     consumed_at: Option<DateTime<Utc>>,
 }
 
+/// Whether the session that asked still stands.
+fn session_is_live(
+    state: &State,
+    realm_id: RealmId,
+    user_id: UserId,
+    session_id: SessionId,
+    now: DateTime<Utc>,
+) -> bool {
+    state
+        .sessions
+        .get(&(realm_id, session_id))
+        .is_some_and(|record| {
+            record.session.user_id == user_id
+                && record.session.revoked_at.is_none()
+                && record.session.expires_at > now
+        })
+}
+
 fn is_disabled(state: &State, realm_id: RealmId, user_id: UserId) -> bool {
     state
         .account_states
@@ -901,15 +919,7 @@ impl IdentityStore for MemoryAuthStore {
             return Err(AuthError::account_disabled());
         }
         let now = event.created_at;
-        let session_active = state
-            .sessions
-            .get(&(realm_id, session_id))
-            .is_some_and(|record| {
-                record.session.user_id == challenge.user_id
-                    && record.session.revoked_at.is_none()
-                    && record.session.expires_at > now
-            });
-        if !session_active {
+        if !session_is_live(&state, realm_id, challenge.user_id, session_id, now) {
             return Err(AuthError::invalid_credentials());
         }
         close_email_change(&mut state, realm_id, challenge.user_id, now);
@@ -1033,6 +1043,7 @@ impl IdentityStore for MemoryAuthStore {
         let SetInitialPassword {
             realm_id,
             user_id,
+            session_id,
             password_hash,
             at,
             event,
@@ -1041,6 +1052,9 @@ impl IdentityStore for MemoryAuthStore {
         let Some(email) = state.user_emails.get(&(realm_id, user_id)).cloned() else {
             return Ok(false);
         };
+        if !session_is_live(&state, realm_id, user_id, session_id, at) {
+            return Err(AuthError::invalid_credentials());
+        }
         if is_disabled(&state, realm_id, user_id)
             || state
                 .users

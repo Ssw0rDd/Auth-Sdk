@@ -15,8 +15,8 @@ use sdk_auth_core::{
     ImportLegacyUserRequest, LegacyUserImportOutcome, LoginOutcome, LoginRequest, ManageMfaRequest,
     MfaManagementProof, RefreshRequest, RegisterRequest, RequestEmailChangeRequest,
     RequestEmailOtpRequest, ResetPasswordRequest, RevokeCompromisedPasswordAccess,
-    RevokeTrustedDeviceRequest, RevokedAccess, SecondFactorProof, SetPasswordRequest,
-    StoredEmailOtpChallenge,
+    RevokeTrustedDeviceRequest, RevokedAccess, SecondFactorProof, SetInitialPassword,
+    SetPasswordRequest, StoredEmailOtpChallenge,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Blake3EmailOtpEngine, EmailOtpCodeEngine, OsTokenGenerator, TokenDigest,
@@ -27,7 +27,7 @@ use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_sqlite::{SqliteAuthStore, SqliteMigrator};
 use sdk_auth_testing::ManualClock;
 use sdk_auth_types::{
-    AuditRecord, AuthEvent, AuthEventKind, AuthenticationMethod, DeviceContext, RealmId,
+    AuditRecord, AuthEvent, AuthEventKind, AuthenticationMethod, DeviceContext, EventId, RealmId,
     SecretBytes, SecretString, UserId,
 };
 #[path = "support/totp.rs"]
@@ -659,7 +659,7 @@ pub async fn exercise_email_otp_ends_unproven_access(
     otp_store: Arc<dyn EmailOtpStore>,
 ) -> Result<(), AuthError> {
     let service = email_otp_service_with(
-        auth_store,
+        auth_store.clone(),
         otp_store,
         AuthConfig {
             email_otp_mode: EmailOtpMode::SignInOrSignUp,
@@ -745,6 +745,26 @@ pub async fn exercise_email_otp_ends_unproven_access(
         ),
         Some(ErrorCode::TokenInvalid)
     );
+    // A first password the squatter asked for just before, saved just after.
+    let at = Utc::now();
+    let late = auth_store
+        .set_initial_password(SetInitialPassword {
+            realm_id,
+            user_id: squatter.user.id,
+            session_id: squatter.session.id,
+            password_hash: "$argon2id$late".to_owned(),
+            at,
+            event: AuthEvent {
+                id: EventId::new(),
+                realm_id,
+                user_id: squatter.user.id,
+                kind: AuthEventKind::PasswordSet,
+                payload: "{}".to_owned(),
+                created_at: at,
+            },
+        })
+        .await;
+    assert_eq!(error_code(late), Some(ErrorCode::InvalidCredentials));
     service
         .set_password(SetPasswordRequest {
             realm_id,
