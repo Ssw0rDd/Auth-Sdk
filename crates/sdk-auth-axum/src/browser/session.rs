@@ -69,6 +69,12 @@ struct PublicUser {
     assurance_level: &'static str,
     assurance: PublicAssurance,
     expires_at: String,
+    /// Only on `GET /session`, and only when true: the account's password
+    /// is known to be breached and must be replaced.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    password_change_required: bool,
+    #[serde(skip)]
+    account: User,
 }
 
 #[derive(Serialize)]
@@ -122,6 +128,8 @@ fn public_user(user: &User, session: &Session) -> PublicUser {
             step_up_expires_at: assurance.step_up_expires_at.map(|time| time.to_rfc3339()),
         },
         expires_at: session.expires_at.to_rfc3339(),
+        password_change_required: false,
+        account: user.clone(),
     }
 }
 
@@ -172,7 +180,7 @@ pub(super) async fn capabilities(Extract(state): Extract<Shared>) -> Response {
             "identities": false,
         },
         "humanVerification": null,
-        "passwordBreachCheck": false,
+        "passwordBreachCheck": state.kit.recovery().breach_check_counts().is_some(),
     });
     let mut response = json(StatusCode::OK, &body);
     response.headers_mut().insert(
@@ -192,13 +200,20 @@ pub(super) async fn current(Extract(state): Extract<Shared>, headers: HeaderMap)
         return json(StatusCode::OK, &anonymous);
     };
     match inspect(&state, &id).await {
-        Ok(Some(user)) => json(
-            StatusCode::OK,
-            &SessionView {
-                authenticated: true,
-                user: Some(user),
-            },
-        ),
+        Ok(Some(mut user)) => {
+            user.password_change_required = state
+                .kit
+                .authentication()
+                .password_change_required(state.config.realm_id, &user.account)
+                .await;
+            json(
+                StatusCode::OK,
+                &SessionView {
+                    authenticated: true,
+                    user: Some(user),
+                },
+            )
+        }
         // Missing, expired, revoked, or sealed with a key no longer held: the
         // cookie leaves, so the browser is not stuck retrying.
         Ok(None) => {
@@ -355,7 +370,7 @@ pub(super) async fn logout(Extract(state): Extract<Shared>, headers: HeaderMap) 
         return unavailable();
     }
     let mut response = empty(StatusCode::NO_CONTENT);
-    state.clear_session_cookie(&mut response);
+    state.end_browser_session(&mut response);
     state.clear_cookie(
         &mut response,
         &state.cookies.auth_flow,
@@ -442,7 +457,10 @@ pub(super) async fn install(
         &state.cookies.session,
         &id,
         true,
-        remember_me.then(|| seconds_until_floor(expires_at)),
+        // The `aal2` and `aal3` session presets ignore the request: the cookie
+        // then ends with the browser, as for a login that did not ask.
+        (remember_me && state.kit.sessions().remember_me_available())
+            .then(|| seconds_until_floor(expires_at)),
         SameSite::Lax,
     );
     response

@@ -8,10 +8,10 @@
 // argument reaches napi as one argv entry, so a value with a space or a shell
 // metacharacter is neither split nor interpreted.
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 import { stripPlatformRequires } from './strip-platform-requires.mjs'
 
@@ -32,7 +32,18 @@ export function runNapi(args, { cli = napiCli(), ...options } = {}) {
   })
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+/** True when this file is the script node was started with, also through a junction or symlink. */
+function isMain(url) {
+  const entry = process.argv[1]
+  if (entry === undefined) return false
+  try {
+    return realpathSync(fileURLToPath(url)) === realpathSync(entry)
+  } catch {
+    return false
+  }
+}
+
+if (isMain(import.meta.url)) {
   const build = runNapi(process.argv.slice(2))
   if (build.error) throw build.error
   if (build.status !== 0) process.exit(build.status ?? 1)

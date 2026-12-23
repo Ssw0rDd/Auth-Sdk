@@ -59,6 +59,7 @@ fn code(error: Result<AuthKit, AuthError>) -> Option<ErrorCode> {
 #[tokio::test]
 async fn memory_kit_runs_the_full_account_lifecycle() -> Result<(), AuthError> {
     let auth = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
         .build()
@@ -101,10 +102,15 @@ async fn memory_kit_runs_the_full_account_lifecycle() -> Result<(), AuthError> {
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn keys_and_store_are_required() {
-    let without_store = AuthKit::builder().ephemeral_dev_keys().build().await;
+    let without_store = AuthKit::builder()
+        .breach_check_off()
+        .ephemeral_dev_keys()
+        .build()
+        .await;
     assert_eq!(code(without_store), Some(ErrorCode::Misconfigured));
 
     let without_key = AuthKit::builder()
+        .breach_check_off()
         .store(sdk_auth::storage::memory())
         .build()
         .await;
@@ -116,6 +122,7 @@ async fn keys_and_store_are_required() {
 async fn an_explicit_vault_key_is_accepted() -> Result<(), AuthError> {
     let key = sdk_auth::crypto::VaultKey::new("auth-2026-12", sdk_auth::keys::random_secret())?;
     let auth = AuthKit::builder()
+        .breach_check_off()
         .vault_key(key)
         .retired_vault_key(sdk_auth::crypto::VaultKey::new(
             "auth-2026-06",
@@ -132,6 +139,7 @@ async fn an_explicit_vault_key_is_accepted() -> Result<(), AuthError> {
 #[tokio::test]
 async fn email_otp_policy_without_the_feature_fails_closed() {
     let result = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
         .configure(|policy| policy.email_otp_mode = EmailOtpMode::ExistingUsersOnly)
@@ -148,6 +156,7 @@ mod email_otp {
     #[tokio::test]
     async fn email_codes_sign_in_existing_accounts() -> Result<(), AuthError> {
         let auth = AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .email_otp(EmailOtpMode::ExistingUsersOnly)
@@ -191,6 +200,7 @@ mod email_otp {
     #[tokio::test]
     async fn email_codes_need_a_key_outside_development() {
         let result = AuthKit::builder()
+            .breach_check_off()
             .vault_key(match sdk_auth::keys::ephemeral_vault_key() {
                 Ok(key) => key,
                 Err(_) => return,
@@ -205,6 +215,7 @@ mod email_otp {
     #[tokio::test]
     async fn a_store_without_email_otp_capability_is_rejected() {
         let result = AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .custom_store(sdk_auth::storage::memory())
             .email_otp(EmailOtpMode::ExistingUsersOnly)
@@ -218,6 +229,7 @@ mod email_otp {
 #[tokio::test]
 async fn sqlite_kit_signs_in_and_out() -> Result<(), AuthError> {
     let auth = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::sqlite_in_memory()?)
         .build()
@@ -272,6 +284,7 @@ mod providers {
     #[tokio::test]
     async fn registered_providers_are_listed_as_login_methods() -> Result<(), AuthError> {
         let auth = AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .provider(
@@ -296,6 +309,7 @@ mod providers {
     #[tokio::test]
     async fn a_provider_key_cannot_be_registered_twice() {
         let result = AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .provider(
@@ -316,6 +330,7 @@ mod providers {
     async fn invalid_provider_settings_fail_before_any_network_call() {
         // A plaintext non-loopback redirect URI is rejected while building.
         let result = AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .google(
@@ -332,6 +347,7 @@ mod providers {
     #[tokio::test]
     async fn github_needs_no_discovery() -> Result<(), AuthError> {
         let auth = AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .github(
@@ -354,6 +370,7 @@ mod providers {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn maintenance_refuses_unsafe_settings_and_stops_on_drop() -> Result<(), AuthError> {
     let auth = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(sdk_auth::storage::memory())
         .build()
@@ -437,6 +454,7 @@ mod hashing_queue {
         let timeout = Duration::from_millis(200);
         let auth = Arc::new(
             AuthKit::builder()
+                .breach_check_off()
                 .ephemeral_dev_keys()
                 .store(sdk_auth::storage::memory())
                 .password_engine(Arc::new(HeldEngine {
@@ -490,6 +508,7 @@ mod hashing_queue {
         let (release, held) = mpsc::channel();
         let auth = Arc::new(
             AuthKit::builder()
+                .breach_check_off()
                 .ephemeral_dev_keys()
                 .store(sdk_auth::storage::memory())
                 .password_engine(Arc::new(HeldEngine {
@@ -551,6 +570,7 @@ mod hashing_queue {
         let (release, held) = mpsc::channel();
         let auth = Arc::new(
             AuthKit::builder()
+                .breach_check_off()
                 .ephemeral_dev_keys()
                 .store(sdk_auth::storage::memory())
                 .password_engine(Arc::new(HeldEngine {
@@ -607,6 +627,7 @@ mod hashing_queue {
     #[tokio::test]
     async fn builder_refuses_limits_out_of_range() {
         let too_many = AuthKit::builder()
+            .breach_check_off()
             .ephemeral_dev_keys()
             .store(sdk_auth::storage::memory())
             .max_concurrent_hashes(
@@ -617,6 +638,7 @@ mod hashing_queue {
         assert_eq!(code(too_many), Some(ErrorCode::Misconfigured));
         for wait in [Duration::from_millis(99), Duration::from_millis(30_001)] {
             let result = AuthKit::builder()
+                .breach_check_off()
                 .ephemeral_dev_keys()
                 .store(sdk_auth::storage::memory())
                 .hash_queue_timeout(wait)
@@ -632,6 +654,7 @@ mod hashing_queue {
 async fn session_floor_refuses_sessions_created_before_it() -> Result<(), AuthError> {
     let store = sdk_auth::storage::memory();
     let first = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(store.clone())
         .build()
@@ -643,6 +666,7 @@ async fn session_floor_refuses_sessions_created_before_it() -> Result<(), AuthEr
     // A restarted process with a floor just after the old session.
     let floor = old.session.created_at + sdk_auth::chrono::Duration::milliseconds(1);
     let restarted = AuthKit::builder()
+        .breach_check_off()
         .ephemeral_dev_keys()
         .store(store)
         .configure(|policy| policy.session_issued_after = Some(old.session.created_at))

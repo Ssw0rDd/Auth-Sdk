@@ -98,15 +98,27 @@ pub fn generate(dir: &Path) -> Result<Vec<String>, AuthError> {
             return Err(error);
         }
         match needs {
-            None => lines.push(format!("{name}_FILE={}", path.display())),
+            None => lines.push(format!("{name}_FILE={}", shown(&path))),
             Some(needs) => {
                 lines.push(format!("# {needs}:"));
-                lines.push(format!("# {name}_FILE={}", path.display()));
+                lines.push(format!("# {name}_FILE={}", shown(&path)));
             }
         }
         written.push(path);
     }
     Ok(lines)
+}
+
+/// The path as it goes into a `_FILE` line. On Windows the separators are `/`,
+/// which Windows accepts and which `. ./sdk-auth.env` in a POSIX shell does not
+/// eat the way it eats a backslash.
+fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), AuthError> {
@@ -162,6 +174,16 @@ mod tests {
             "sdk-auth-keygen-{name}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_printed_path_has_no_backslash_on_windows() -> Result<(), AuthError> {
+        let lines = generate(&scratch("slashes").join("keys"))?;
+        for line in lines.iter().filter(|line| line.contains("_FILE=")) {
+            assert!(!line.contains('\\'), "{line}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -91,6 +91,35 @@ the server refuses plaintext off loopback and reports only
 network namespace; see
 [Database and Redis at startup](../../docs/TROUBLESHOOTING.md#database-and-redis-at-startup).
 
+**Where the database is.** Pick the row that matches your machine:
+
+| Setup | Reaches the database | Reaches the server from your browser |
+|---|---|---|
+| The compose example ([`examples/server`](../../examples/server/README.md)): PostgreSQL and Redis in the same pod | yes, over the pod's own loopback | yes, on the published `127.0.0.1` port |
+| A database with TLS (a managed service, or your own certificate), any container | yes, with certificate checks | yes, on a published port |
+| The binary on the host (`cargo install`, or `cargo build --release`) and PostgreSQL on `127.0.0.1` | yes, with `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST=1` | yes |
+
+On Docker Desktop (Windows, macOS) one more setup does not work: a container
+with a published port and a PostgreSQL on the host. `host.docker.internal` is
+not loopback, so the server refuses plaintext and answers only
+`authentication dependency is unavailable (DEPENDENCY_UNAVAILABLE)`. With
+`--network host` the container does reach `127.0.0.1` on the host (`migrations
+applied`, `healthy`), but your browser cannot reach the server's port. Use one of
+the three rows above.
+
+**Windows with Git Bash.** The shell rewrites any argument that starts with a
+`/`: `docker run ... keygen --out /var/lib/sdk-auth/keys` writes the keys to
+`C:/Program Files/Git/var/lib/sdk-auth/keys` inside the container, and `serve` stops
+with `SDK_AUTH_..._FILE: an SDK-Auth secret file cannot be read (MISCONFIGURED)`. Set
+`MSYS_NO_PATHCONV=1` for the command (or use PowerShell). The error names the
+variable (`SDK_AUTH_..._FILE: an SDK-Auth secret file cannot be read`), never the
+path. The `*_FILE` lines a Windows binary prints use `/`, so `. ./sdk-auth.env`
+reads them as they are.
+
+The compose example builds and tags `sdk-auth-server:example`, so each
+`docker compose build` replaces that tag; `compose.dev.yaml` uses
+`sdk-auth-server:example-dev` instead.
+
 The image runs the server and nothing else:
 
 - **Base:** distroless (glibc and CA roots; no shell, no package manager).
@@ -115,6 +144,10 @@ and Redis under Docker Compose.
 Exit codes: `0` success, `1` failure (the message names the variable at fault,
 never its value), `2` usage error.
 
+The first `migrate` on an empty database logs `relation "sdk_migrations" already
+exists, skipping`. It is a PostgreSQL notice from `CREATE TABLE IF NOT EXISTS`,
+not an error; `migrations applied` follows.
+
 ## What it serves
 
 **Public listener** (`SDK_AUTH_LISTEN_ADDR`, default `127.0.0.1:8080`; use
@@ -127,8 +160,11 @@ never its value), `2` usage error.
   so the endpoint cannot be used to load the database.
 
 **Administration listener** (`SDK_AUTH_ADMIN_ADDR`, default `127.0.0.1:8081`,
-or `off`): loopback addresses only, refused otherwise. It answers `404` until
-the admin API lands.
+or `off`): loopback addresses only, refused otherwise.
+
+- `GET /metrics`: the attack-signal counters in the Prometheus text format
+  (see [Attack signals](../../docs/CONFIGURATION.md#attack-signals-and-metrics)).
+  The public listener answers `404` for it. Every other path answers `404`.
 
 Every response carries `Cache-Control: no-store`, a `default-src 'none'` CSP,
 `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, same-origin CORP and COOP,

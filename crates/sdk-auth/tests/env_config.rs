@@ -203,7 +203,12 @@ async fn a_rotation_pair_builds_a_working_kit() -> Result<(), AuthError> {
 async fn sqlite_from_the_environment_migrates_and_signs_in() -> Result<(), AuthError> {
     let path = scratch_path("sqlite");
     let file = path.to_string_lossy().into_owned();
-    let source = vars(&[(VAULT_KEY_ENV, KEY), (SQLITE_PATH_ENV, file.as_str())]);
+    // The sign-up below must not reach the Pwned Passwords API.
+    let source = vars(&[
+        (VAULT_KEY_ENV, KEY),
+        (SQLITE_PATH_ENV, file.as_str()),
+        (env::BREACH_CHECK_ENV, "off"),
+    ]);
     let result = async {
         env::migrate(&source).await?;
         assert!(path.exists(), "migrate creates the database file");
@@ -379,6 +384,7 @@ mod redis {
             (REDIS_URL_ENV, url.as_str()),
             (REDIS_PRIVACY_KEY_ENV, OTHER_KEY),
             (REDIS_INSECURE_LOCALHOST_ENV, "1"),
+            (env::BREACH_CHECK_ENV, "off"),
         ]))
         .await?
         .build()

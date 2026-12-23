@@ -30,7 +30,8 @@
     "node:build": "npm run build --workspace @sdk-auth/node",
     "node:build:vendored": "npm run build --workspace @sdk-auth/node -- --features vendored-openssl",
     "oauth-node:build": "npm run build --workspace @sdk-auth/oauth-node",
-    "bundle:budget": "node scripts/bundle-budget.mjs"
+    "bundle:budget": "node scripts/bundle-budget.mjs",
+    "openapi:lint": "npm ci --ignore-scripts --prefix tools/openapi-lint && npm exec --prefix tools/openapi-lint -- redocly lint docs/openapi/bff.yaml"
   },
   "engines": {
     "node": ">=22"

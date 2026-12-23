@@ -260,6 +260,7 @@ async fn exercise_credential_race(
                 realm_id: realm,
                 reset_token: SecretString::new(reset_dispatch.token.expose_secret()),
                 new_password: SecretString::new(NEW),
+                device: Default::default(),
             })
             .await
     } else {
@@ -614,6 +615,7 @@ pub async fn exercise_management_reset_race(
             realm_id: realm,
             reset_token: SecretString::new(dispatch.token.expose_secret()),
             new_password: SecretString::new(NEW),
+            device: Default::default(),
         })
         .await;
     gate.release()?;
@@ -712,6 +714,7 @@ pub async fn exercise_mfa_late_grant(
                 realm_id: realm,
                 reset_token: SecretString::new(dispatch.token.expose_secret()),
                 new_password: SecretString::new(NEW),
+                device: Default::default(),
             })
             .await
     } else {

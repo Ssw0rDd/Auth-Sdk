@@ -19,7 +19,7 @@ use sdk_auth_crypto::{
     Argon2PasswordEngine, Blake3EmailOtpEngine, EmailOtpCodeEngine, OsTokenGenerator, TokenDigest,
     VaultKey, XChaCha20Vault,
 };
-use sdk_auth_error::{AuthError, ErrorCode};
+use sdk_auth_error::{AuthError, ErrorCode, PasswordRejectedReason};
 use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_sqlite::{SqliteAuthStore, SqliteMigrator};
 use sdk_auth_testing::ManualClock;
@@ -331,6 +331,7 @@ pub async fn exercise_password_reset_retires_email_otp(
             realm_id,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new("new correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     let retired = service
@@ -424,6 +425,7 @@ pub async fn exercise_session_revocation_race(store: Arc<dyn AuthStore>) -> Resu
                         realm_id,
                         reset_token: SecretString::new(reset.token.expose_secret()),
                         new_password: SecretString::new("new correct horse battery staple"),
+                        device: Default::default(),
                     }),
                     service.revoke_all_sessions(realm_id, &everywhere),
                     service.refresh(refresh(&second)),
@@ -636,6 +638,7 @@ pub async fn exercise_password_reset_races_email_otp(
                 realm_id,
                 reset_token: SecretString::new(reset_token),
                 new_password: SecretString::new("new correct horse battery staple"),
+                device: Default::default(),
             }),
         )
     })
@@ -1102,6 +1105,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
             realm_id,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new("new correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     let post_reset_challenge = second_factor(
@@ -1497,6 +1501,7 @@ pub async fn exercise_reset_closes_pending_mfa(
         realm_id,
         reset_token: SecretString::new(token),
         new_password: SecretString::new(new),
+        device: Default::default(),
     };
     // Rejected tokens must not erase a valid pending challenge or enrollment.
     for request in [
@@ -1672,6 +1677,175 @@ pub async fn exercise_reset_closes_pending_mfa(
     Ok(())
 }
 
+fn rejected(result: Result<(), AuthError>) -> Option<PasswordRejectedReason> {
+    result
+        .err()
+        .and_then(|error| error.password_rejected_reason())
+}
+
+fn error_code<T>(result: Result<T, AuthError>) -> Option<ErrorCode> {
+    result.err().map(|error| error.code())
+}
+
+/// A refused password carries one reason, and each check runs at its place:
+/// sign-up with the request's address before any account lookup, a change
+/// after the session check, and a reset with the rules that only look at the
+/// password, then the token, then the account's email, before the token is
+/// consumed.
+pub async fn exercise_password_rejected_order(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let service = service_with_clock(store, Arc::clone(&clock))?;
+    let realm = RealmId::new();
+    let email = "maria.silva@exemplo.com";
+    let strong = "Correct-Horse-Battery-9";
+    let in_context = "maria.silva2026";
+    let register = |address: &str, password: &str| RegisterRequest {
+        realm_id: realm,
+        email: address.to_owned(),
+        password: SecretString::new(password),
+        device: DeviceContext::default(),
+    };
+
+    let registration = service.register(register(email, strong)).await?;
+    service
+        .verify_email(
+            realm,
+            &SecretString::new(registration.verification.token.expose_secret()),
+        )
+        .await?;
+    // Sign-up: the request's address, the same answer for a taken and a free one.
+    for address in [email, "maria.silva@outro.example"] {
+        assert_eq!(
+            service
+                .register(register(address, in_context))
+                .await
+                .err()
+                .and_then(|error| error.password_rejected_reason()),
+            Some(PasswordRejectedReason::Context),
+            "{address}"
+        );
+    }
+    // The pre-check: no email, no context; the rules that only look at the
+    // password still apply.
+    let check = |email: Option<&str>, password: &str| {
+        service.check_password(realm, email, &SecretString::new(password))
+    };
+    assert_eq!(
+        rejected(check(Some(email), in_context)),
+        Some(PasswordRejectedReason::Context)
+    );
+    check(None, in_context)?;
+    assert_eq!(
+        rejected(check(None, "short")),
+        Some(PasswordRejectedReason::TooShort)
+    );
+
+    // A change: the session first, then the account's email.
+    let signed_in = authenticated(
+        service
+            .login(LoginRequest {
+                realm_id: realm,
+                email: email.to_owned(),
+                password: SecretString::new(strong),
+                remember_me: false,
+                trusted_device_token: None,
+                device: DeviceContext::default(),
+            })
+            .await?,
+    )?;
+    let change = |access_token: &str, new_password: &str| ChangePasswordRequest {
+        realm_id: realm,
+        access_token: SecretString::new(access_token),
+        current_password: SecretString::new(strong),
+        second_factor: None,
+        new_password: SecretString::new(new_password),
+    };
+    let refused = service
+        .change_password(change("not-a-session", in_context))
+        .await;
+    assert_eq!(rejected(refused), None, "no session, no password verdict");
+    assert_eq!(
+        rejected(
+            service
+                .change_password(change(
+                    signed_in.tokens.access_token.expose_secret(),
+                    in_context
+                ))
+                .await
+        ),
+        Some(PasswordRejectedReason::Context)
+    );
+
+    // A reset: the rules that only look at the password come first, so a
+    // live and an unknown token get the same refusal.
+    let reset = service
+        .request_password_reset(realm, email.to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let live = reset.token.expose_secret();
+    let reset_with = |token: &str, password: &str| ResetPasswordRequest {
+        realm_id: realm,
+        reset_token: SecretString::new(token),
+        new_password: SecretString::new(password),
+        device: Default::default(),
+    };
+    for token in [live, "unknown-reset"] {
+        assert_eq!(
+            rejected(service.reset_password(reset_with(token, "short")).await),
+            Some(PasswordRejectedReason::TooShort)
+        );
+    }
+    // The account's email only for a live token.
+    assert_eq!(
+        error_code(
+            service
+                .reset_password(reset_with("unknown-reset", in_context))
+                .await
+        ),
+        Some(ErrorCode::TokenInvalid)
+    );
+    assert_eq!(
+        rejected(service.reset_password(reset_with(live, in_context)).await),
+        Some(PasswordRejectedReason::Context)
+    );
+    // The refusal left the token usable.
+    service
+        .reset_password(reset_with(live, "Another-Strong-Pass-77"))
+        .await?;
+    assert_eq!(
+        error_code(service.reset_password(reset_with(live, in_context)).await),
+        Some(ErrorCode::TokenReused)
+    );
+    assert_eq!(
+        rejected(service.reset_password(reset_with(live, "short")).await),
+        Some(PasswordRejectedReason::TooShort)
+    );
+    let expiring = service
+        .request_password_reset(realm, email.to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    clock.advance(Duration::minutes(31))?;
+    assert_eq!(
+        error_code(
+            service
+                .reset_password(reset_with(expiring.token.expose_secret(), in_context))
+                .await
+        ),
+        Some(ErrorCode::TokenExpired)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_password_rejected_order() -> Result<(), AuthError> {
+    exercise_password_rejected_order(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_password_rejected_order() -> Result<(), AuthError> {
+    exercise_password_rejected_order(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
 #[tokio::test]
 async fn memory_reset_closes_pending_mfa_login() -> Result<(), AuthError> {
     exercise_reset_closes_pending_mfa(Arc::new(MemoryAuthStore::new()), false).await
@@ -1749,7 +1923,8 @@ async fn exercise_password_change(store: Arc<dyn AuthStore>) -> Result<(), AuthE
             .reset_password(ResetPasswordRequest {
                 realm_id: realm,
                 reset_token: SecretString::new(reset.token.expose_secret()),
-                new_password: SecretString::new(old)
+                new_password: SecretString::new(old),
+                device: Default::default(),
             })
             .await
             .is_err()
@@ -2017,6 +2192,7 @@ pub async fn exercise_reissue_keeps_stored_recipient(
                 realm_id,
                 reset_token: SecretString::new(retired_reset),
                 new_password: SecretString::new("another sufficiently long passphrase"),
+                device: Default::default(),
             })
             .await
             .err()
@@ -2028,6 +2204,7 @@ pub async fn exercise_reissue_keeps_stored_recipient(
             realm_id,
             reset_token: SecretString::new(replacement_reset.token.expose_secret()),
             new_password: SecretString::new("another sufficiently long passphrase"),
+            device: Default::default(),
         })
         .await?;
     Ok(())
@@ -2517,6 +2694,7 @@ async fn password_reset_revokes_sessions_and_is_single_use() -> Result<(), AuthE
             realm_id,
             reset_token: SecretString::new(reset_token.clone()),
             new_password: SecretString::new("a different secure passphrase"),
+            device: Default::default(),
         })
         .await?;
     let old_session = service
@@ -2531,6 +2709,7 @@ async fn password_reset_revokes_sessions_and_is_single_use() -> Result<(), AuthE
             realm_id,
             reset_token: SecretString::new(reset_token),
             new_password: SecretString::new("another different passphrase"),
+            device: Default::default(),
         })
         .await;
     assert_eq!(
@@ -2607,6 +2786,7 @@ async fn legacy_import_preserves_uuid_but_requires_verification_and_password_res
             realm_id,
             reset_token: SecretString::new(reset.token.expose_secret()),
             new_password: SecretString::new("correct horse battery staple"),
+            device: Default::default(),
         })
         .await?;
     let authenticated = authenticated(

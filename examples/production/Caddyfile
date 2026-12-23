@@ -1,0 +1,47 @@
+# The TLS terminator in front of sdk-auth-server.
+#
+# SDK_AUTH_TRUSTED_PROXY_HOPS=1 means: "the last X-Forwarded-For entry is the
+# client, because exactly one proxy, this one, appended it". So this file
+# always sends ONE entry: the client address Caddy works out itself, and
+# nothing a client or a CDN wrote. Keep the hops at 1 with this file, with or
+# without a CDN: raising it makes the server find no client address and
+# switches off the per-network limits; leaving a CDN out of `trusted_proxies`
+# makes every visitor share the CDN's edge addresses.
+{
+	admin off
+	auto_https off
+	servers {
+		# Only these sources may tell Caddy the client's address through
+		# X-Forwarded-For. 192.0.2.0/24 is a documentation range (RFC 5737)
+		# that no real host uses: with it, nobody is trusted, and the client is
+		# the TCP peer. Behind a CDN or load balancer, replace it with that
+		# service's published address ranges, and nothing else.
+		trusted_proxies static 192.0.2.0/24
+		# Read the header from the right and stop at the first address that
+		# is not trusted, so entries a visitor adds on the left are ignored.
+		trusted_proxies_strict
+		client_ip_headers X-Forwarded-For
+		# Only TCP is published, so do not advertise HTTP/3 (Alt-Svc).
+		protocols h1 h2
+	}
+}
+
+:8443 {
+	# The certificate and key are Docker secrets. For automatic certificates,
+	# remove `auto_https off` above, use your host name as the site address
+	# instead of :8443, delete this line and keep /data on a volume (README.md).
+	tls /run/secrets/proxy_cert.pem /run/secrets/proxy_key.pem
+
+	header -Server
+
+	reverse_proxy {$SDK_AUTH_UPSTREAM} {
+		# One entry: the client as Caddy resolved it, replacing whatever came in.
+		header_up X-Forwarded-For {client_ip}
+	}
+}
+
+# Health check of the proxy itself, reachable only from inside the container.
+:8081 {
+	bind 127.0.0.1
+	respond /healthz 200
+}

@@ -3,8 +3,12 @@
 // bundler ships it: the built entry is bundled again with rolldown (the
 // bundler inside Vite), minified, and the entry chunk plus every chunk it
 // imports statically is gzipped. Lazy `import()` chunks are not counted,
-// since they load only when used. Bare imports (`lit`, `react`) stay external:
-// they are the app's dependencies and are listed apart.
+// since they load only when used. An entry whose own function always loads its
+// lazy chunk sets `"includeLazy": true`: the entry chunk's own `import()`
+// targets, and what they import statically, are counted too, so the split
+// cannot hide that code.
+// Bare imports (`lit`, `react`) stay external: they are the app's dependencies
+// and are listed apart.
 //
 //   node scripts/bundle-budget.mjs            check against scripts/bundle-budget.json
 //   node scripts/bundle-budget.mjs --report   print sizes without failing
@@ -22,7 +26,7 @@ const budgets = JSON.parse(readFileSync(join(root, 'scripts/bundle-budget.json')
 const report = process.argv.includes('--report')
 const gzip = (code) => gzipSync(code, { level: 9 }).length
 
-async function measure(file, platform) {
+async function measure(file, platform, includeLazy) {
   if (file.endsWith('.css')) return { bytes: gzip(readFileSync(file)), chunks: 1, external: [] }
   const bundle = await rolldown({
     input: file,
@@ -48,6 +52,9 @@ async function measure(file, platform) {
       }
       counted.add(name)
       pending.push(...chunk.imports)
+      // Only the entry's own lazy chunks: the lazy chunks those pull in (the
+      // BFF's per-capability routes) still load only when used.
+      if (includeLazy && name === entry.fileName) pending.push(...chunk.dynamicImports)
     }
     const bytes = [...counted].reduce((sum, name) => sum + gzip(chunks.get(name).code), 0)
     return { bytes, chunks: counted.size, external: [...external].sort() }
@@ -58,10 +65,10 @@ async function measure(file, platform) {
 
 let failures = 0
 const kb = (bytes) => (bytes / 1000).toFixed(2)
-for (const [label, { file, platform = 'browser', maxGzipBytes }] of Object.entries(budgets)) {
+for (const [label, { file, platform = 'browser', maxGzipBytes, includeLazy = false }] of Object.entries(budgets)) {
   const path = join(root, file)
   if (!existsSync(path)) throw new Error(`${file} is missing; build the package first`)
-  const { bytes, chunks, external } = await measure(path, platform)
+  const { bytes, chunks, external } = await measure(path, platform, includeLazy)
   const over = bytes > maxGzipBytes
   if (over) failures += 1
   const deps = external.length > 0 ? `  (+ ${external.join(', ')})` : ''

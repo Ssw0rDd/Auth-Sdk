@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-sqlite"
 description = "Transactional SQLite adapter for SDK-Auth"
+readme = "README.md"
+keywords = ["sqlite", "authentication", "session", "storage"]
+categories = ["authentication", "database"]
+documentation = "https://docs.rs/sdk-auth-sqlite"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -24,6 +28,10 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

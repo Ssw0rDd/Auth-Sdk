@@ -2,7 +2,9 @@
 //!
 //! N-API glue is a translation boundary only; authentication rules remain in
 //! `sdk-auth-core`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -43,6 +45,7 @@ use sdk_auth_types::{
     DeviceContext, MfaEnrollmentId, Passkey, PasskeyId, PermissionId, RealmId, RoleId, SecretBytes,
     SecretString, ServiceAccountId, Session, SessionId, TrustedDevice, TrustedDeviceId, UserId,
 };
+use sdk_auth_validation::PasswordPolicy;
 #[cfg(feature = "webauthn")]
 use sdk_auth_webauthn::{WebAuthnRealmConfig, WebAuthnRegistry};
 #[cfg(feature = "webauthn")]
@@ -129,6 +132,33 @@ fn hash_executor(
     Ok(executor)
 }
 
+/// Argon2id cost for new password hashes. It must sit on the OWASP equivalence
+/// table (at least 46 MiB with 1 pass, 19 MiB with 2, 12 MiB with 3, 9 MiB with 4,
+/// 7 MiB with 5), at most 1 GiB, 10 passes and 8 lanes. Anything else is refused at
+/// construction with `MISCONFIGURED:`; there is no clamp and no fallback.
+#[napi(object)]
+pub struct NodeArgon2Options {
+    /// Memory in KiB.
+    pub memory_kib: u32,
+    /// Passes over the memory.
+    pub iterations: u32,
+    /// Lanes, 1 to 8. It does not count toward the floor.
+    pub parallelism: u32,
+}
+
+/// The engine for `options`, or the default cost (19456 KiB, 2 passes, 1 lane).
+fn argon2_engine(options: Option<NodeArgon2Options>) -> Result<Argon2PasswordEngine> {
+    match options {
+        None => Argon2PasswordEngine::recommended(),
+        Some(cost) => Argon2PasswordEngine::new(sdk_auth_crypto::Argon2Settings {
+            memory_kib: cost.memory_kib,
+            iterations: cost.iterations,
+            parallelism: cost.parallelism,
+        }),
+    }
+    .map_err(node_error)
+}
+
 /// Constructor options for the server-side authentication service.
 #[napi(object)]
 pub struct NodeAuthOptions {
@@ -149,6 +179,41 @@ pub struct NodeAuthOptions {
     /// Milliseconds a login waits for a hashing slot, 100 to 30000 (default 2000).
     /// Past it the call fails with the retryable `POOL_EXHAUSTED`.
     pub hash_queue_timeout_ms: Option<u32>,
+    /// Fewest characters a new password may have, 8 to 64 (default 12).
+    pub password_min_length: Option<u32>,
+    /// Words a new password must not be, such as product, company or brand
+    /// names: at most 100, each of 3 to 64 characters.
+    pub password_context_words: Option<Vec<String>>,
+    /// Name users see for the service, which a new password must not be
+    /// either. Pass the TOTP issuer when there is no other.
+    pub app_name: Option<String>,
+    /// Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+    /// `aal2` and `aal3` end a session sooner and ignore remember-me, as NIST
+    /// SP 800-63B-4 asks. Out-of-range times fail at construction.
+    pub session_preset: Option<String>,
+    /// Access token lifetime in seconds (default 600).
+    pub access_ttl_seconds: Option<u32>,
+    /// Session lifetime without remember-me, in seconds (default 604800).
+    pub session_ttl_seconds: Option<u32>,
+    /// Session lifetime with remember-me, in seconds (default 2592000);
+    /// `aal2` and `aal3` accept none.
+    pub remember_me_ttl_seconds: Option<u32>,
+    /// Seconds without use after which a session ends (default 259200, 72 h);
+    /// `0` turns it off, which only `custom` accepts.
+    pub idle_timeout_seconds: Option<u32>,
+    /// Seconds between two writes of a session's last use (default 60).
+    pub touch_interval_seconds: Option<u32>,
+    /// Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
+    /// 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
+    pub argon2: Option<NodeArgon2Options>,
+    /// What a correct sign-in does when the account's password is found
+    /// breached. The native service has no breach source, so only `off` is
+    /// accepted: `require_change` and `flag` fail with `MISCONFIGURED`, since
+    /// the sign-in check runs in the Rust server.
+    pub compromised_password: Option<String>,
+    /// Days a sign-in's clean breach mark is trusted before the password is
+    /// looked up again, 1 to 90 (default 30). Only checked here.
+    pub breach_recheck_days: Option<u32>,
 }
 
 /// Asynchronous PostgreSQL composition options for a server-side Node host.
@@ -175,6 +240,41 @@ pub struct NodePostgresAuthOptions {
     /// Milliseconds a login waits for a hashing slot, 100 to 30000 (default 2000).
     /// Past it the call fails with the retryable `POOL_EXHAUSTED`.
     pub hash_queue_timeout_ms: Option<u32>,
+    /// Fewest characters a new password may have, 8 to 64 (default 12).
+    pub password_min_length: Option<u32>,
+    /// Words a new password must not be, such as product, company or brand
+    /// names: at most 100, each of 3 to 64 characters.
+    pub password_context_words: Option<Vec<String>>,
+    /// Name users see for the service, which a new password must not be
+    /// either. Pass the TOTP issuer when there is no other.
+    pub app_name: Option<String>,
+    /// Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+    /// `aal2` and `aal3` end a session sooner and ignore remember-me, as NIST
+    /// SP 800-63B-4 asks. Out-of-range times fail at construction.
+    pub session_preset: Option<String>,
+    /// Access token lifetime in seconds (default 600).
+    pub access_ttl_seconds: Option<u32>,
+    /// Session lifetime without remember-me, in seconds (default 604800).
+    pub session_ttl_seconds: Option<u32>,
+    /// Session lifetime with remember-me, in seconds (default 2592000);
+    /// `aal2` and `aal3` accept none.
+    pub remember_me_ttl_seconds: Option<u32>,
+    /// Seconds without use after which a session ends (default 259200, 72 h);
+    /// `0` turns it off, which only `custom` accepts.
+    pub idle_timeout_seconds: Option<u32>,
+    /// Seconds between two writes of a session's last use (default 60).
+    pub touch_interval_seconds: Option<u32>,
+    /// Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
+    /// 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
+    pub argon2: Option<NodeArgon2Options>,
+    /// What a correct sign-in does when the account's password is found
+    /// breached. The native service has no breach source, so only `off` is
+    /// accepted: `require_change` and `flag` fail with `MISCONFIGURED`, since
+    /// the sign-in check runs in the Rust server.
+    pub compromised_password: Option<String>,
+    /// Days a sign-in's clean breach mark is trusted before the password is
+    /// looked up again, 1 to 90 (default 30). Only checked here.
+    pub breach_recheck_days: Option<u32>,
 }
 
 /// Rows removed by one `purgeExpired` call.
@@ -574,6 +674,10 @@ pub struct NodeAuthentication {
     pub trusted_device_token: Option<String>,
     /// Absolute trusted-device expiration.
     pub trusted_device_expires_at: Option<String>,
+    /// `false` when the session preset (`aal2`, `aal3`) ignores remember-me:
+    /// the host must then set a session cookie, with no `Max-Age`. Absent
+    /// counts as `true`.
+    pub persistent: Option<bool>,
 }
 
 /// Allowlisted public session metadata resolved from an access token.
@@ -597,6 +701,9 @@ pub struct NodeAccessValidation {
     pub step_up_expires_at: Option<String>,
     /// Absolute server-side session expiration.
     pub session_expires_at: String,
+    /// Whether the password must change: the check after a sign-in found it
+    /// breached. Always `false` while the native service has no breach source.
+    pub password_change_required: bool,
 }
 
 /// Secret-free account security capabilities.
@@ -1026,7 +1133,19 @@ pub async fn migrate_postgres(
 #[napi]
 pub struct NodeAuthService {
     inner: Arc<SdkAuth>,
+    counters: Arc<sdk_auth_core::AtomicSecurityCounters>,
     postgres_store: Option<Arc<PostgresAuthStore>>,
+}
+
+/// One attack-signal counter series.
+#[napi(object)]
+pub struct NodeSecurityCounter {
+    /// The metric name, ending in `_total`.
+    pub name: String,
+    /// The labels of the series, with closed values; empty for none.
+    pub labels: HashMap<String, String>,
+    /// Occurrences since the service was built.
+    pub value: f64,
 }
 
 impl NodeAuthService {
@@ -1049,6 +1168,10 @@ impl NodeAuthService {
     /// Opens a migrated SQLite database using a host-provided versioned vault.
     #[napi(constructor)]
     pub fn new(options: NodeAuthOptions) -> Result<Self> {
+        check_login_breach(
+            options.compromised_password.as_deref(),
+            options.breach_recheck_days,
+        )?;
         let store = Arc::new(SqliteAuthStore::open(options.sqlite_path).map_err(node_error)?);
         build_node_service(
             store,
@@ -1063,6 +1186,22 @@ impl NodeAuthService {
                 hashing: hash_executor(
                     options.max_concurrent_hashes,
                     options.hash_queue_timeout_ms,
+                )?,
+                password_policy: password_policy(
+                    options.password_min_length,
+                    options.password_context_words,
+                    options.app_name,
+                )?,
+                password_engine: argon2_engine(options.argon2)?,
+                auth_config: session_config(
+                    options.session_preset,
+                    [
+                        options.access_ttl_seconds,
+                        options.session_ttl_seconds,
+                        options.remember_me_ttl_seconds,
+                        options.idle_timeout_seconds,
+                        options.touch_interval_seconds,
+                    ],
                 )?,
             },
         )
@@ -1080,6 +1219,26 @@ impl NodeAuthService {
         let email_otp = own_email_otp(options.email_otp);
         let session_issued_after = parse_session_floor(options.session_issued_after)?;
         let hashing = hash_executor(options.max_concurrent_hashes, options.hash_queue_timeout_ms)?;
+        let password_policy = password_policy(
+            options.password_min_length,
+            options.password_context_words,
+            options.app_name,
+        )?;
+        let password_engine = argon2_engine(options.argon2)?;
+        let auth_config = session_config(
+            options.session_preset,
+            [
+                options.access_ttl_seconds,
+                options.session_ttl_seconds,
+                options.remember_me_ttl_seconds,
+                options.idle_timeout_seconds,
+                options.touch_interval_seconds,
+            ],
+        )?;
+        check_login_breach(
+            options.compromised_password.as_deref(),
+            options.breach_recheck_days,
+        )?;
         let mut postgres_config = PostgresConfig::new(SecretString::new(options.database_url));
         postgres_config.allow_insecure_localhost =
             options.allow_insecure_localhost.unwrap_or(false);
@@ -1120,6 +1279,9 @@ impl NodeAuthService {
                     email_otp,
                     session_issued_after,
                     hashing,
+                    password_policy,
+                    password_engine,
+                    auth_config,
                 },
             )
         })
@@ -1452,7 +1614,7 @@ impl NodeAuthService {
             })
             .await
             .map_err(node_error)?;
-        login_result(result)
+        login_result(result, self.auth().remember_me_available())
     }
 
     /// Verifies a password and commits the grant or MFA challenge with one Flow revision.
@@ -1486,7 +1648,7 @@ impl NodeAuthService {
             )
             .await
             .map_err(node_error)?;
-        login_result(result)
+        login_result(result, self.auth().remember_me_available())
     }
 
     /// Commits a Flow-bound password attempt once and replays the same result for
@@ -1518,7 +1680,7 @@ impl NodeAuthService {
             )
             .await
             .map_err(node_error)?;
-        login_result(result)
+        login_result(result, self.auth().remember_me_available())
     }
 
     /// Resolves claims produced by a trusted OAuth/OIDC adapter.
@@ -2163,24 +2325,29 @@ impl NodeAuthService {
         realm_id: String,
         access_token: String,
     ) -> Result<NodeAccessValidation> {
-        self.auth()
-            .validate_access(parse_realm(&realm_id)?, &SecretString::new(access_token))
+        let realm = parse_realm(&realm_id)?;
+        let validated = self
+            .auth()
+            .validate_access(realm, &SecretString::new(access_token))
             .await
-            .map(|validated| {
-                let assurance = node_session_assurance(&validated.session);
-                NodeAccessValidation {
-                    user_id: validated.user.id.to_string(),
-                    email: validated.user.email.as_str().to_owned(),
-                    email_verified: validated.user.email_verified,
-                    assurance_level: assurance_name(validated.session.assurance().level).to_owned(),
-                    assurance_classification: assurance.classification,
-                    authentication_methods: assurance.methods,
-                    authenticated_at: assurance.authenticated_at,
-                    step_up_expires_at: assurance.step_up_expires_at,
-                    session_expires_at: validated.session.expires_at.to_rfc3339(),
-                }
-            })
-            .map_err(node_error)
+            .map_err(node_error)?;
+        let password_change_required = self
+            .auth()
+            .password_change_required(realm, &validated.user)
+            .await;
+        let assurance = node_session_assurance(&validated.session);
+        Ok(NodeAccessValidation {
+            user_id: validated.user.id.to_string(),
+            email: validated.user.email.as_str().to_owned(),
+            email_verified: validated.user.email_verified,
+            assurance_level: assurance_name(validated.session.assurance().level).to_owned(),
+            assurance_classification: assurance.classification,
+            authentication_methods: assurance.methods,
+            authenticated_at: assurance.authenticated_at,
+            step_up_expires_at: assurance.step_up_expires_at,
+            session_expires_at: validated.session.expires_at.to_rfc3339(),
+            password_change_required,
+        })
     }
 
     /// Returns verified account capabilities without credential material.
@@ -2580,19 +2747,79 @@ impl NodeAuthService {
             .map_err(node_error)
     }
 
+    /// Checks a new password against the policy without side effects: no
+    /// store read, no attempt counted, no hash. Call it before a breach
+    /// lookup so no hash prefix leaves for a password the policy refuses.
+    ///
+    /// `email` is the request's address at sign-up and the account's when
+    /// setting or changing a password; pass `null` for a reset, whose
+    /// account is only known from the token. A refusal throws
+    /// `INVALID_INPUT:password_rejected:<reason>`. The mutations apply the
+    /// whole policy again.
+    #[napi]
+    pub async fn check_password(
+        &self,
+        realm_id: String,
+        email: Option<String>,
+        password: String,
+    ) -> Result<()> {
+        self.auth()
+            .check_password(
+                parse_realm(&realm_id)?,
+                email.as_deref(),
+                &SecretString::new(password),
+            )
+            .map_err(node_error)
+    }
+
+    /// The attack-signal counters of this service: reused refresh tokens and
+    /// trusted-device tokens, failed sign-ins, wrong second factors, refusals
+    /// by a limit, and the breach check's. A read of atomic counters: no
+    /// callback and no cost on the sign-in path. Label values are closed words;
+    /// none carries an address, an email or a session.
+    #[napi]
+    pub fn security_counters(&self) -> Vec<NodeSecurityCounter> {
+        self.counters
+            .snapshot_with(self.auth().breach_metrics())
+            .into_iter()
+            .map(|counter| NodeSecurityCounter {
+                name: counter.name.to_owned(),
+                labels: counter
+                    .labels
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+                #[allow(clippy::cast_precision_loss)]
+                value: counter.value as f64,
+            })
+            .collect()
+    }
+
+    /// Whether a login can ask to be remembered: `false` for the `aal2` and
+    /// `aal3` session presets, which take the request and ignore it. A host
+    /// that sets a persistent cookie must leave it a session cookie then.
+    #[napi]
+    pub fn remember_me_available(&self) -> bool {
+        self.auth().remember_me_available()
+    }
+
     /// Replaces a password and revokes sessions and trusted-device grants.
+    ///
+    /// `device.networkHash` feeds the per-network reset limit.
     #[napi]
     pub async fn reset_password(
         &self,
         realm_id: String,
         reset_token: String,
         new_password: String,
+        device: Option<NodeDeviceContext>,
     ) -> Result<()> {
         self.auth()
             .reset_password(ResetPasswordRequest {
                 realm_id: parse_realm(&realm_id)?,
                 reset_token: SecretString::new(reset_token),
                 new_password: SecretString::new(new_password),
+                device: device.map_or_else(DeviceContext::default, node_device),
             })
             .await
             .map_err(node_error)
@@ -3045,6 +3272,82 @@ struct NodeServiceInputs {
     email_otp: Option<OwnedNodeEmailOtpOptions>,
     session_issued_after: Option<DateTime<Utc>>,
     hashing: sdk_auth_crypto::TokioBlockingExecutor,
+    password_policy: PasswordPolicy,
+    password_engine: Argon2PasswordEngine,
+    /// The session lifetimes, on top of the default configuration.
+    auth_config: AuthConfig,
+}
+
+/// The default configuration with the session preset and times of the options,
+/// checked against the preset's limits by the core (the message names the
+/// option, never the value). `times` is access, session, remember-me, idle
+/// (`0` is off) and touch, in seconds.
+fn session_config(preset: Option<String>, times: [Option<u32>; 5]) -> Result<AuthConfig> {
+    let preset = match preset.as_deref() {
+        None => sdk_auth_core::SessionPreset::Aal1,
+        Some(text) => sdk_auth_core::SessionPreset::parse(text)
+            .ok_or_else(|| misconfigured("sessionPreset must be aal1, aal2, aal3 or custom"))?,
+    };
+    let seconds = |value: Option<u32>| value.map(|value| Duration::seconds(i64::from(value)));
+    let overrides = sdk_auth_core::SessionOverrides {
+        access_token_ttl: seconds(times[0]),
+        session_ttl: seconds(times[1]),
+        remember_me_ttl: seconds(times[2]),
+        idle_timeout: times[3].map(|idle| (idle > 0).then(|| Duration::seconds(i64::from(idle)))),
+        touch_interval: seconds(times[4]),
+    };
+    AuthConfig::default()
+        .with_session(preset, overrides)
+        .map_err(node_error)
+}
+
+/// The default password policy with the host's minimum, context words and
+/// service name.
+fn password_policy(
+    min_length: Option<u32>,
+    context_words: Option<Vec<String>>,
+    app_name: Option<String>,
+) -> Result<PasswordPolicy> {
+    let mut policy = AuthConfig::default().password_policy;
+    if let Some(chars) = min_length {
+        policy = usize::try_from(chars)
+            .ok()
+            .and_then(|chars| policy.with_min_chars(chars).ok())
+            .ok_or_else(|| misconfigured("passwordMinLength must be 8 to 64"))?;
+    }
+    if let Some(words) = context_words {
+        policy = policy.with_context_words(&words).map_err(|_| {
+            misconfigured("passwordContextWords: at most 100, each of 3 to 64 characters")
+        })?;
+    }
+    if let Some(name) = app_name {
+        policy = policy.with_app_name(&name);
+    }
+    Ok(policy)
+}
+
+/// Checks `compromisedPassword` and `breachRecheckDays`. The native service
+/// has no breach source, so it looks nothing up after a sign-in: a policy
+/// that asks for that check is refused rather than ignored, and `off` or no
+/// policy passes.
+fn check_login_breach(policy: Option<&str>, recheck_days: Option<u32>) -> Result<()> {
+    match policy {
+        None | Some("off") => {}
+        Some("require_change" | "flag") => {
+            return Err(misconfigured(
+                "the Node binding has no breach source; the sign-in check runs in the Rust server",
+            ));
+        }
+        Some(_) => {
+            return Err(misconfigured(
+                "compromisedPassword must be require_change, flag or off",
+            ));
+        }
+    }
+    if recheck_days.is_some_and(|days| !(1..=90).contains(&days)) {
+        return Err(misconfigured("breachRecheckDays must be 1 to 90"));
+    }
+    Ok(())
 }
 
 fn build_node_service<T>(
@@ -3063,8 +3366,10 @@ where
         email_otp,
         session_issued_after,
         hashing,
+        password_policy,
+        password_engine,
+        auth_config,
     } = inputs;
-    let password_engine = Argon2PasswordEngine::recommended().map_err(node_error)?;
     let mut keys = Vec::with_capacity(vault_keys.len());
     for key in vault_keys {
         keys.push(VaultKey::new(key.key_id, key.material).map_err(node_error)?);
@@ -3072,7 +3377,8 @@ where
     let vault = XChaCha20Vault::new(active_key_id, keys).map_err(node_error)?;
     let mut auth_config = AuthConfig {
         session_issued_after,
-        ..AuthConfig::default()
+        password_policy,
+        ..auth_config
     };
     let email_otp_engine = email_otp
         .map(|options| {
@@ -3128,9 +3434,14 @@ where
             "MISCONFIGURED:this binary was built without the webauthn feature",
         ));
     }
-    let service = builder.build().map_err(node_error)?;
+    let counters = Arc::new(sdk_auth_core::AtomicSecurityCounters::new());
+    let service = builder
+        .security_signals(Arc::clone(&counters) as _)
+        .build()
+        .map_err(node_error)?;
     Ok(NodeAuthService {
         inner: Arc::new(service),
+        counters,
         postgres_store,
     })
 }
@@ -3143,12 +3454,15 @@ fn node_device(value: NodeDeviceContext) -> DeviceContext {
     }
 }
 
-fn login_result(result: LoginOutcome) -> Result<NodeLoginOutcome> {
+fn login_result(result: LoginOutcome, remember_me_available: bool) -> Result<NodeLoginOutcome> {
     #[allow(unreachable_patterns)]
     match result {
         LoginOutcome::Authenticated(authentication) => Ok(NodeLoginOutcome {
             kind: "authenticated".to_owned(),
-            authentication: Some(authentication_result(*authentication)),
+            authentication: Some(NodeAuthentication {
+                persistent: (!remember_me_available).then_some(false),
+                ..authentication_result(*authentication)
+            }),
             challenge_token: None,
             methods: Vec::new(),
             challenge_expires_at: None,
@@ -3413,6 +3727,7 @@ fn authentication_result(result: sdk_auth_core::Authentication) -> NodeAuthentic
         trusted_device_id,
         trusted_device_token,
         trusted_device_expires_at,
+        persistent: None,
     }
 }
 
@@ -3897,5 +4212,29 @@ mod config_option_tests {
             assert!(!message.contains(&value), "{message}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn password_options_are_bounded_and_never_echo_the_value() {
+        let words = |count: usize, word: &str| Some(vec![word.to_owned(); count]);
+        assert!(password_policy(None, None, None).is_ok());
+        assert!(password_policy(Some(8), words(100, "abc"), Some("Ax".to_owned())).is_ok());
+        assert!(password_policy(Some(64), words(1, &"w".repeat(64)), None).is_ok());
+        for (min_length, context_words, field) in [
+            (Some(7), None, "passwordMinLength"),
+            (Some(65), None, "passwordMinLength"),
+            (Some(u32::MAX), None, "passwordMinLength"),
+            (None, words(101, "abc"), "passwordContextWords"),
+            (None, words(1, "zq"), "passwordContextWords"),
+            (None, words(1, &"zq".repeat(33)), "passwordContextWords"),
+        ] {
+            let message = misconfigured_message(password_policy(min_length, context_words, None))
+                .unwrap_or_default();
+            assert!(message.contains(field), "{message}");
+            assert!(
+                !message.contains("65") && !message.contains("zq"),
+                "{message}"
+            );
+        }
     }
 }

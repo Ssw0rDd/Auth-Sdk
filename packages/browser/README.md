@@ -10,6 +10,8 @@ tokens to JavaScript.
 npm install @sdk-auth/browser
 ```
 
+The flow, passkey and account methods load a second file on first use: deploy the whole `dist` folder, and keep the previous build's files for a while after a deploy, so a page opened before it can still load them.
+
 ```ts
 import { BrowserAuthClient } from '@sdk-auth/browser'
 
@@ -79,6 +81,44 @@ Unlinking the last way into the account fails with `409 last_access_method`.
 Changing the password revokes every session, including this browser's; send the
 user back to sign in. Subjects and IDs returned here are public handles, never
 bearers.
+
+Cancellation, timeouts and rate limits. Every method takes
+`{ signal?: AbortSignal }` as its last argument, and the client takes
+`timeoutMs` (milliseconds per HTTP request, response body included; default
+30000, `0` turns it off, at most 2147483647):
+
+```ts
+const controller = new AbortController()
+const auth = new BrowserAuthClient({ timeoutMs: 10_000 })
+try {
+  await auth.sessions(undefined, { signal: controller.signal })
+} catch (error) {
+  if (isBrowserAuthError(error, 'aborted')) return // you cancelled; not an outage
+  if (isBrowserAuthError(error, 'network_error')) showOffline() // includes a timeout
+  if (isBrowserAuthError(error) && error.retryAfter !== undefined) {
+    // Wait, and let the user cancel the wait (`waitCancel` is an AbortSignal of yours).
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, error.retryAfter! * 1000)
+      waitCancel.addEventListener('abort', () => { clearTimeout(timer); resolve(undefined) }, { once: true })
+    })
+  }
+}
+```
+
+- `aborted` is raised only for a cancel by the caller, never read from a
+  response: a proxy that answers `{"error":"aborted"}` gives `request_failed`,
+  as does any code the BFF does not send. A mutation that was already sent may
+  still have taken effect on the server.
+- `retryAfter` is the `Retry-After` of a `429` or `503`, in whole seconds from
+  1 to 3600 (`0` reads as 1, larger values are capped); `undefined` when the
+  header is absent or is not a plain number of seconds (an HTTP date is not
+  read).
+- The client never retries on its own. A mutation is sent once: repeating a
+  password change or a code submission is the host's decision, and a request
+  that timed out may have reached the server. A `GET` is not repeated either,
+  so a short outage shows up at once and the host picks its own backoff using
+  `retryAfter`.
+- The signal and the timeout also cut a response body that stops arriving.
 
 Serve it only with the same-origin BFF over HTTPS. Do not persist credentials,
 OAuth tokens or backend refresh tokens in `localStorage`/`sessionStorage`.

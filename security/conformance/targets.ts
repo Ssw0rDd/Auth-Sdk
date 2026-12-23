@@ -11,8 +11,9 @@
  * selected target that cannot start fails the run; nothing is skipped.
  */
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
@@ -27,6 +28,8 @@ import {
   MemoryPendingFlowStore,
   MemoryTrustedDeviceStore,
   createAuthBff,
+  createPasswordResetCode,
+  hibpBreachChecker,
 } from '../../packages/bff/src/index'
 import {
   createNodeAccountManagementBackend,
@@ -48,6 +51,28 @@ export interface Target {
   /** Mount point of the browser routes. */
   path: string
   close(): Promise<void>
+  /** Breach lookups made so far, when the target can count them. */
+  breachLookups?: () => number
+  /**
+   * Present when the target serves the reset by code (`/password/reset/code/*`).
+   * The Rust server does not until Phase 4, so those cases skip there. `advance`
+   * moves the target's clock, to expire a code without waiting ten minutes.
+   */
+  resetByCode?: { advance(ms: number): void }
+  /**
+   * Present when the target checks passwords against a breach source: an
+   * in-process checker on the TypeScript target, a loopback stand-in for the
+   * Pwned Passwords range API on the Rust server.
+   */
+  breachSource?: true
+  /**
+   * Present when the target checks the password at sign-in (the Rust server in
+   * 0.10): `serve` makes the stand-in range API answer for that password from now on.
+   * The answer comes `LATE_ANSWER_MS` late, so the sign-in that queues the lookup has
+   * committed its session before the finding can end it: the case checks the sessions the
+   * finding ends, not the race with the one that found it.
+   */
+  signInBreach?: { serve(password: string): void }
 }
 
 export type TargetName = 'typescript' | 'rust'
@@ -65,7 +90,54 @@ export function selectedTargets(): TargetName[] {
 
 const key = () => randomBytes(32).toString('base64')
 
-async function typescript(mailbox: Mailbox): Promise<Target> {
+/** One vector of `password-rejected.json`, shared with the Rust suite. */
+export interface PasswordVector {
+  name: string
+  password: string
+  email: string
+  context_words: string[]
+  expected_reason: 'too_short' | 'too_long' | 'pattern' | 'too_common' | 'context' | 'compromised' | null
+}
+
+export const PASSWORD_VECTORS: PasswordVector[] = JSON.parse(
+  readFileSync(new URL('./password-rejected.json', import.meta.url), 'utf8'),
+)
+
+/**
+ * The words the host configures (`SDK_AUTH_PASSWORD_CONTEXT_WORDS` on the
+ * Rust server) and the passwords the breach source reports: both are fixed per
+ * run, so the vectors name what each target has to be given.
+ */
+const HOST_CONTEXT_WORDS = [...new Set(PASSWORD_VECTORS.flatMap((vector) => vector.context_words))]
+const BREACHED = new Set(
+  PASSWORD_VECTORS.filter((vector) => vector.expected_reason === 'compromised').map((vector) => vector.password),
+)
+
+/** How late the stand-in answers for a password served after the start (see `Target.signInBreach`). */
+const LATE_ANSWER_MS = 300
+
+/** What a target is started with. */
+export interface StartOptions {
+  /**
+   * The breach source is down and the policy is strict: the target is pointed
+   * at a loopback port nothing listens on, with a refusing (not a fail-open) policy.
+   */
+  breachOutage?: true
+  /** The policy for a password found breached at sign-in; the server's default is `require_change`. */
+  compromisedPassword?: 'flag'
+  /** The session preset (`SDK_AUTH_SESSION_PRESET`, `sessionPreset`); the default is aal1. */
+  sessionPreset?: 'aal2'
+}
+
+/** A loopback URL of the range API shape on a port nothing listens on. */
+async function closedRangeUrl(): Promise<string> {
+  const stub = await rangeStub(new Set())
+  await stub.close()
+  return stub.url
+}
+
+async function typescript(mailbox: Mailbox, options: StartOptions): Promise<Target> {
+  const outageUrl = options.breachOutage === true ? await closedRangeUrl() : undefined
   const require = createRequire(import.meta.url)
   const binding = resolve(ROOT, process.env.SDK_AUTH_CONFORMANCE_NODE_BINDING ?? 'crates/sdk-auth-node/index.js')
   const native = require(binding) as {
@@ -79,7 +151,12 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
     sqlitePath,
     activeKeyId: 'conformance',
     vaultKeys: [{ keyId: 'conformance', material: randomBytes(32) }],
+    passwordContextWords: HOST_CONTEXT_WORDS,
+    ...(options.sessionPreset === undefined ? {} : { sessionPreset: options.sessionPreset }),
   })
+  let breachLookups = 0
+  let skew = 0
+  const resetBackend = createNodePasswordResetBackend({ realmId: REALM, service, deliverReset: async () => {} })
   const handle = createAuthBff({
     publicOrigin: ORIGIN,
     providers: {},
@@ -97,6 +174,26 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
         mailbox.deliver({ type: 'password_reset', recipient: email, token }),
     }),
     management: createNodeAccountManagementBackend({ realmId: REALM, service, totpIssuer: TOTP_ISSUER }),
+    passwordResetCode: createPasswordResetCode({
+      store: new MemoryPendingFlowStore(1024),
+      allowUnsealedStore: true,
+      indexKey: randomBytes(32),
+      issue: async (email) => {
+        const challenge = await service.requestPasswordResetDelivery(REALM, email)
+        return challenge === null || challenge === undefined
+          ? null
+          : { email: challenge.recipientEmail, token: challenge.token, expiresAt: challenge.expiresAt }
+      },
+      deliver: async ({ email, code }) => mailbox.deliver({ type: 'password_reset_code', recipient: email, token: code }),
+      complete: (token, newPassword, device) =>
+        resetBackend.complete({ token, newPassword, ...(device === undefined ? {} : { device }) }),
+      // The native policy pre-check, through the same adapter a host uses.
+      checkPassword: (request) => resetBackend.checkPassword!(request),
+      now: () => Date.now() + skew,
+    }),
+    passwordBreach: outageUrl === undefined
+      ? { checker: { isBreached: async (password: string) => (breachLookups += 1, BREACHED.has(password)) } }
+      : { checker: hibpBreachChecker({ endpoint: outageUrl, timeoutMs: 2_000 }), onUnavailable: 'reject' },
     transactions: new MemoryOAuthTransactionStore(1024),
     sessions: new MemoryBrowserSessionStore(1024),
     pendingFlows: new MemoryPendingFlowStore(1024),
@@ -109,6 +206,9 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
     name: 'typescript',
     base: new URL(`http://127.0.0.1:${port}`),
     path: '/auth',
+    breachLookups: () => breachLookups,
+    breachSource: true,
+    resetByCode: { advance: (ms) => { skew += ms } },
     async close() {
       server.closeAllConnections()
       await new Promise<void>((done) => server.close(() => done()))
@@ -123,10 +223,56 @@ async function typescript(mailbox: Mailbox): Promise<Target> {
   }
 }
 
-async function rust(mailbox: Mailbox): Promise<Target> {
+/**
+ * A loopback stand-in for the Pwned Passwords range API. `GET /range/<PREFIX>`
+ * with `Add-Padding: true` answers the suffixes of `passwords` under that
+ * prefix (count 3) and one padding line (count 0); anything else is a 400.
+ * `lookups` counts the answered requests; the Rust client caches a prefix for
+ * five minutes, so a repeated prefix may not count again.
+ */
+async function rangeStub(passwords: Set<string>) {
+  const sha1 = (password: string) => createHash('sha1').update(password, 'utf8').digest('hex').toUpperCase()
+  const hashes = [...passwords].map(sha1)
+  let lookups = 0
+  // The prefixes of the passwords served after the start answer late (see `serve`).
+  const late = new Set<string>()
+  const server = createServer((request, response) => {
+    const prefix = /^\/range\/([0-9A-F]{5})$/.exec(request.url ?? '')?.[1]
+    if (request.method !== 'GET' || prefix === undefined || request.headers['add-padding'] !== 'true') {
+      response.writeHead(400).end()
+      return
+    }
+    lookups += 1
+    const lines = hashes.filter((hash) => hash.startsWith(prefix)).map((hash) => `${hash.slice(5)}:3`)
+    lines.push('0018A45C4D1DEF81644B54AB7F969B88D65:0')
+    const answer = () => response.writeHead(200, { 'content-type': 'text/plain' }).end(lines.join('\r\n'))
+    if (late.has(prefix)) setTimeout(answer, LATE_ANSWER_MS)
+    else answer()
+  })
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()))
+  const { port } = server.address() as AddressInfo
+  return {
+    url: `http://127.0.0.1:${port}/range/`,
+    lookups: () => lookups,
+    serve: (password: string) => {
+      const hash = sha1(password)
+      hashes.push(hash)
+      late.add(hash.slice(0, 5))
+    },
+    close: () =>
+      new Promise<void>((done) => {
+        server.closeAllConnections()
+        server.close(() => done())
+      }),
+  }
+}
+
+async function rust(mailbox: Mailbox, options: StartOptions): Promise<Target> {
   const executable = process.platform === 'win32' ? 'sdk-auth-server.exe' : 'sdk-auth-server'
   const binary = resolve(ROOT, process.env.SDK_AUTH_CONFORMANCE_SERVER_BIN ?? join('target', 'debug', executable))
   const webhook = await mailbox.listen()
+  const breach = await rangeStub(BREACHED)
+  const outageUrl = options.breachOutage === true ? await closedRangeUrl() : undefined
   const env: Record<string, string> = {}
   for (const [name, value] of Object.entries(process.env)) {
     if (value !== undefined && !name.startsWith('SDK_AUTH_')) env[name] = value
@@ -145,8 +291,14 @@ async function rust(mailbox: Mailbox): Promise<Target> {
     SDK_AUTH_DELIVERY_WEBHOOK_SECRET: WEBHOOK_SECRET,
     SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_TOTP_ISSUER: TOTP_ISSUER,
+    SDK_AUTH_PASSWORD_CONTEXT_WORDS: HOST_CONTEXT_WORDS.join(','),
+    SDK_AUTH_BREACH_CHECK: outageUrl === undefined ? 'api' : 'strict',
+    SDK_AUTH_BREACH_CHECK_URL: outageUrl ?? breach.url,
+    SDK_AUTH_BREACH_CHECK_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_LOG: 'info',
     SDK_AUTH_LOG_JSON: '1',
+    ...(options.compromisedPassword === undefined ? {} : { SDK_AUTH_COMPROMISED_PASSWORD: options.compromisedPassword }),
+    ...(options.sessionPreset === undefined ? {} : { SDK_AUTH_SESSION_PRESET: options.sessionPreset }),
   })
   const child = spawn(binary, ['serve'], { env, stdio: ['ignore', 'ignore', 'pipe'] })
   const listen = await new Promise<string>((done, fail) => {
@@ -173,18 +325,25 @@ async function rust(mailbox: Mailbox): Promise<Target> {
         }
       }
     })
+  }).catch(async (error: unknown) => {
+    await breach.close()
+    throw error
   })
   return {
     name: 'rust',
     base: new URL(`http://${listen}`),
     path: '/auth',
+    breachLookups: breach.lookups,
+    breachSource: true,
+    signInBreach: { serve: breach.serve },
     async close() {
       child.kill()
+      await breach.close()
       await mailbox.close()
     },
   }
 }
 
-export function start(name: TargetName, mailbox: Mailbox): Promise<Target> {
-  return name === 'typescript' ? typescript(mailbox) : rust(mailbox)
+export function start(name: TargetName, mailbox: Mailbox, options: StartOptions = {}): Promise<Target> {
+  return name === 'typescript' ? typescript(mailbox, options) : rust(mailbox, options)
 }

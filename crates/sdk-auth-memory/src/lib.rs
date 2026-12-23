@@ -2,6 +2,7 @@
 //!
 //! This adapter is process-local and intentionally non-durable. It implements
 //! the same atomic contract as persistent adapters and is suitable for tests.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -1812,6 +1813,24 @@ impl ChallengeStore for MemoryAuthStore {
         push_events(&mut state, vec![event]);
         Ok(OneTimeOutcome::Consumed(user_id))
     }
+
+    async fn find_password_reset_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .challenges
+            .get(&(
+                realm_id,
+                digest,
+                sdk_auth_core::ChallengeKind::PasswordReset,
+            ))
+            .filter(|record| record.consumed_at.is_none() && record.challenge.expires_at > now)
+            .map(|record| record.challenge.user_id))
+    }
 }
 
 #[async_trait]
@@ -2272,6 +2291,11 @@ impl AuditStore for MemoryAuthStore {
         });
         records.truncate(limit as usize);
         Ok(records)
+    }
+
+    async fn append_audit(&self, audit: AuditRecord) -> Result<(), AuthError> {
+        self.state.lock().await.record_audit(audit);
+        Ok(())
     }
 }
 

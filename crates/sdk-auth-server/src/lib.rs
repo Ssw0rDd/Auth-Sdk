@@ -6,6 +6,7 @@
 //! TypeScript `@sdk-auth/bff`, so any stack can put SDK-Auth behind a reverse
 //! proxy without writing Rust. See the crate README for the commands and
 //! `docs/adr/0020-rust-server-and-axum.md` for the design.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod app;
 pub mod config;

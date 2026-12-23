@@ -226,7 +226,9 @@ async fn login(
 type Cleanup = Box<dyn FnOnce()>;
 
 async fn kit(store: &str) -> Result<(AuthKit, Cleanup), AuthError> {
-    let builder = AuthKit::builder().ephemeral_dev_keys();
+    // The harness measures hashing and storage: a Pwned Passwords lookup per
+    // sign-up would add the network to every number.
+    let builder = AuthKit::builder().breach_check_off().ephemeral_dev_keys();
     let (builder, cleanup): (AuthKitBuilder, Cleanup) = match store {
         "memory" => (builder.store(sdk_auth::storage::memory()), Box::new(|| {})),
         #[cfg(feature = "sqlite")]

@@ -118,10 +118,100 @@ async fn a_weak_sign_up_password_is_reported_instead_of_a_silent_204() -> TestRe
         )
         .await?;
     assert_eq!(
-        (reply.status, reply.error()),
-        (StatusCode::BAD_REQUEST, Some("invalid_request"))
+        (reply.status, reply.body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "password_rejected", "reason": "too_short" })
+        )
+    );
+    // The request's address counts at sign-up, before any account lookup.
+    let reply = browser
+        .post(
+            &harness.app,
+            "/register",
+            &json!({ "email": "maria.silva@example.com", "password": "maria.silva2026" }),
+        )
+        .await?;
+    assert_eq!(
+        (reply.status, reply.body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "password_rejected", "reason": "context" })
+        )
     );
     assert!(harness.no_message().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reset_refusal_names_the_reason_and_keeps_the_link() -> TestResult {
+    let harness = harness().await?;
+    let email = "maria.silva@example.com";
+    harness.account(email).await?;
+    let mut browser = Browser::ready(&harness).await?;
+    browser
+        .post(
+            &harness.app,
+            "/password/reset/request",
+            &json!({ "email": email }),
+        )
+        .await?;
+    let (kind, _, token) = harness.next_message().await?;
+    assert_eq!(kind, DeliveryKind::PasswordReset);
+    let complete =
+        |token: String, password: &str| json!({ "token": token, "newPassword": password });
+    // The rules that only look at the password answer before the token is
+    // read: a live and an unknown link get the same body.
+    for link in [token.clone(), "u".repeat(43)] {
+        let reply = browser
+            .post(
+                &harness.app,
+                "/password/reset/complete",
+                &complete(link, "short"),
+            )
+            .await?;
+        assert_eq!(
+            (reply.status, reply.body),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "password_rejected", "reason": "too_short" })
+            )
+        );
+    }
+    // The account's email only for a live link.
+    let unknown = browser
+        .post(
+            &harness.app,
+            "/password/reset/complete",
+            &complete("u".repeat(43), "maria.silva2026"),
+        )
+        .await?;
+    assert_eq!(
+        (unknown.status, unknown.error()),
+        (StatusCode::BAD_REQUEST, Some("reset_failed"))
+    );
+    let refused = browser
+        .post(
+            &harness.app,
+            "/password/reset/complete",
+            &complete(token.clone(), "maria.silva2026"),
+        )
+        .await?;
+    assert_eq!(
+        (refused.status, refused.body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "password_rejected", "reason": "context" })
+        )
+    );
+    let reset = browser
+        .post(
+            &harness.app,
+            "/password/reset/complete",
+            &complete(token, NEW_PASSWORD),
+        )
+        .await?;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT, "the link still works");
     Ok(())
 }
 

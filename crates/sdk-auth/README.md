@@ -39,6 +39,7 @@ dependency.
 | `postgres` | multi-instance store, PostgreSQL 16–18 | `sqlx`, Rustls |
 | `redis` | shared, fail-closed login rate limiting | `redis`, Rustls |
 | `tokio` | runs Argon2 off async worker threads | `tokio` |
+| `breach-check` *(default)* | looks new passwords up in HIBP Pwned Passwords (k-anonymity) or a mirror; `AuthKitBuilder::breach_check_off()` turns it off | `reqwest`, Rustls |
 | `portable-full` | everything except `passkey` | — |
 | `full` | everything | OpenSSL |
 

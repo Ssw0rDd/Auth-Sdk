@@ -4,6 +4,9 @@ version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Standalone SDK-Auth server: the token-blind browser routes of docs/openapi/bff.yaml, configured entirely from the environment"
+keywords = ["authentication", "server", "axum", "session", "passkey"]
+categories = ["authentication", "web-programming"]
+documentation = "https://docs.rs/sdk-auth-server"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -33,7 +36,7 @@ base64.workspace = true
 chrono.workspace = true
 hmac.workspace = true
 rand_core.workspace = true
-sdk-auth = { path = "../sdk-auth", version = "=0.9.0", default-features = false, features = ["tokio", "webhooks"] }
+sdk-auth = { path = "../sdk-auth", version = "=0.9.0", default-features = false, features = ["tokio", "webhooks", "breach-check"] }
 sdk-auth-axum = { path = "../sdk-auth-axum", version = "=0.9.0" }
 serde_json.workspace = true
 sha2 = "0.11.0"
@@ -46,6 +49,10 @@ zeroize.workspace = true
 http-body-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

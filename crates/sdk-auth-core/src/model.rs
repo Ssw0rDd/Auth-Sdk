@@ -335,6 +335,10 @@ pub struct ResetPasswordRequest {
     pub reset_token: SecretString,
     /// Replacement password held in zeroizing memory.
     pub new_password: SecretString,
+    /// Request metadata. Its network fingerprint feeds the per-network reset
+    /// limit (`AuthConfig::signup_network_attempts`, key `reset:net:`), which
+    /// is spent before the breach source and the hash are asked.
+    pub device: DeviceContext,
 }
 
 /// Asks to move the account to a new email address.

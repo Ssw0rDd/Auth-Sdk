@@ -305,6 +305,7 @@ pub(crate) fn event_name(kind: AuthEventKind) -> Result<&'static str, AuthError>
         AuthEventKind::EmailChangeReverted => "email_change_reverted",
         AuthEventKind::PasswordSet => "password_set",
         AuthEventKind::NewDeviceSignIn => "new_device_sign_in",
+        AuthEventKind::PasswordCompromised => "password_compromised",
         _ => return Err(AuthError::storage_unavailable()),
     })
 }
@@ -350,6 +351,7 @@ pub(crate) fn parse_event_name(value: &str) -> Result<AuthEventKind, AuthError> 
         "email_change_reverted" => Ok(AuthEventKind::EmailChangeReverted),
         "password_set" => Ok(AuthEventKind::PasswordSet),
         "new_device_sign_in" => Ok(AuthEventKind::NewDeviceSignIn),
+        "password_compromised" => Ok(AuthEventKind::PasswordCompromised),
         _ => Err(AuthError::storage_unavailable()),
     }
 }

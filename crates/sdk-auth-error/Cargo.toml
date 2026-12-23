@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-error"
 description = "Stable, typed errors for SDK-Auth"
+readme = "README.md"
+keywords = ["errors", "authentication", "error-codes"]
+categories = ["rust-patterns", "authentication"]
+documentation = "https://docs.rs/sdk-auth-error"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -17,6 +21,10 @@ thiserror.workspace = true
 [dev-dependencies]
 insta.workspace = true
 serde_json.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

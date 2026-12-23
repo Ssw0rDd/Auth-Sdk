@@ -17,11 +17,15 @@ use sdk_auth_types::{
     EmailAddress, EventId, MfaEnrollmentId, MfaFactorId, OpaqueToken, RealmId, SecretString,
     Session, SessionId, TokenFamilyId, TokenPair, TrustedDevice, TrustedDeviceId, User, UserId,
 };
-use sdk_auth_validation::Validator as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::breach::{BreachGuard, BreachMetrics, LoginBreachCheck, LoginBreachWorker, LoginStage};
 use crate::flow::{FlowOperation, warn_if_clock_behind};
+use crate::signals::{
+    LoginFailureMethod, LoginFailureReason, NoSecuritySignals, RateLimitScope, SecondFactorKind,
+    SecuritySignal, SecuritySignals, raise,
+};
 use crate::{
     AccessTokenRecord, AccessValidation, AuthConfig, Authentication, BeginTotpEnrollmentRequest,
     BeginTotpReplacementRequest, BlockingExecutor, ChallengeDispatch, ChallengeKind,
@@ -34,15 +38,16 @@ use crate::{
     SecondFactorProof, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
     ports::{
         AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuthFlowMutation, AuthStore,
-        Clock, CompleteEmailChange, CompleteEmailOtp, CompleteMfaLogin, CreateSession,
-        CreateTrustedDevice, CreateUser, DeleteAccount, DisableAccount, EmailChangeChallenge,
-        EmailChangeKind, EmailChangeOutcome, EmailOtpCompletionOutcome, EmailOtpLookup,
-        EmailOtpStore, EnableAccount, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
-        FlowBoundPasswordLogin, FlowReceiptGrant, FlowReceiptOperation, MfaChallengeLookup,
-        MfaCompletionOutcome, MfaEnrollmentOutcome, MfaFlowBinding, MutateAuthFlow,
-        OneTimeChallenge, OneTimeOutcome, PasswordLoginCommit, PasswordLoginGrant,
-        PasswordLoginGuard, PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore,
-        RefreshRotation, RotateRefresh, RotateTrustedLogin, SessionCheck, SetInitialPassword,
+        BreachCheckCounts, BreachCheckMode, BreachMarkKey, Clock, CompleteEmailChange,
+        CompleteEmailOtp, CompleteMfaLogin, CreateSession, CreateTrustedDevice, CreateUser,
+        DeleteAccount, DisableAccount, EmailChangeChallenge, EmailChangeKind, EmailChangeOutcome,
+        EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpStore, EnableAccount,
+        FlowBoundMfaCompletion, FlowBoundPasswordChallenge, FlowBoundPasswordLogin,
+        FlowReceiptGrant, FlowReceiptOperation, MfaChallengeLookup, MfaCompletionOutcome,
+        MfaEnrollmentOutcome, MfaFlowBinding, MutateAuthFlow, OneTimeChallenge, OneTimeOutcome,
+        PasswordBreachChecker, PasswordLoginCommit, PasswordLoginGrant, PasswordLoginGuard,
+        PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
+        RotateRefresh, RotateTrustedLogin, SessionCheck, SetInitialPassword,
         StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge, StoredTotpFactor,
         SystemClock, TrustedLoginOutcome, VerifiedManagementProof, VerifiedMfaProof,
         validate_device,
@@ -75,6 +80,15 @@ struct OpenedAuthentication {
 }
 
 /// Authentication application service.
+///
+/// The core makes no network call of its own. A breach source for new
+/// passwords is injected with
+/// [`AuthServiceBuilder::password_breach_checker`]; without one, no password
+/// is looked up. The same source screens passwords after a correct sign-in
+/// when [`AuthServiceBuilder::login_breach_check`] is set, from a queue the
+/// host drains with [`LoginBreachWorker`]. The `sdk-auth` crate's
+/// `AuthKitBuilder` injects HIBP Pwned Passwords and both stages by default
+/// when its feature `breach-check` is on.
 pub struct AuthService {
     store: Arc<dyn AuthStore>,
     rate_limit_store: Option<Arc<dyn RateLimitStore>>,
@@ -86,9 +100,59 @@ pub struct AuthService {
     secret_vault: Arc<dyn SecretVault>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
+    breach: Option<Arc<BreachGuard>>,
+    login_breach: Option<Arc<LoginStage>>,
+    signals: Arc<dyn SecuritySignals>,
 }
 
 impl AuthService {
+    /// Counts and logs one attack signal; see [`SecuritySignals`].
+    pub(crate) fn raise(&self, signal: SecuritySignal) {
+        raise(&self.signals, signal);
+    }
+
+    /// Raises the signal a refused attempt stands for, and hands the result
+    /// back unchanged. `second_factor` is the scope of a rate limit.
+    pub(crate) fn note_refusal<T>(
+        &self,
+        result: Result<T, AuthError>,
+        method: Option<LoginFailureMethod>,
+        second_factor: bool,
+    ) -> Result<T, AuthError> {
+        if let Err(error) = &result {
+            let signal = match (error.code(), method) {
+                (ErrorCode::RateLimited, _) => Some(SecuritySignal::RateLimited {
+                    scope: if second_factor {
+                        RateLimitScope::SecondFactor
+                    } else {
+                        RateLimitScope::Account
+                    },
+                }),
+                (ErrorCode::InvalidCredentials, Some(method)) => {
+                    Some(SecuritySignal::LoginFailure {
+                        method,
+                        reason: LoginFailureReason::InvalidCredentials,
+                    })
+                }
+                (ErrorCode::AccountUnverified, Some(method)) => {
+                    Some(SecuritySignal::LoginFailure {
+                        method,
+                        reason: LoginFailureReason::Unverified,
+                    })
+                }
+                (ErrorCode::AccountDisabled, Some(method)) => Some(SecuritySignal::LoginFailure {
+                    method,
+                    reason: LoginFailureReason::Disabled,
+                }),
+                _ => None,
+            };
+            if let Some(signal) = signal {
+                self.raise(signal);
+            }
+        }
+        result
+    }
+
     /// Starts a builder that requires every security-sensitive dependency.
     #[must_use]
     pub fn builder() -> AuthServiceBuilder {
@@ -124,14 +188,129 @@ impl AuthService {
         .await
     }
 
+    /// Applies the password policy to a new password, with the account's
+    /// email when there is one. A refusal is
+    /// [`AuthError::password_rejected`] with the first reason in precedence;
+    /// the issues themselves stay here.
+    fn check_new_password(
+        &self,
+        email: Option<&str>,
+        password: &SecretString,
+    ) -> Result<(), AuthError> {
+        self.config
+            .password_policy
+            .validate_with_context("password", password.expose_secret(), email)
+            .map_err(|errors| {
+                errors
+                    .password_rejected_reason()
+                    .map_or_else(AuthError::invalid_input, AuthError::password_rejected)
+            })
+    }
+
+    /// Checks a new password against the policy without side effects: no
+    /// store read, no attempt counted, no hash.
+    ///
+    /// Hosts call it before a breach lookup, so no hash prefix leaves for a
+    /// password the policy refuses. `email` is the request's address at
+    /// sign-up and the account's when setting or changing a password. A
+    /// reset passes `None`: the account is only known from the token, and
+    /// [`Self::reset_password`] checks its email after the token. The
+    /// mutations apply the whole policy again; this never replaces them.
+    /// Every realm shares the configured policy today; the realm is taken so
+    /// a per-realm policy does not change the signature.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::password_rejected`] with one reason.
+    pub fn check_password(
+        &self,
+        _realm_id: RealmId,
+        email: Option<&str>,
+        password: &SecretString,
+    ) -> Result<(), AuthError> {
+        self.check_new_password(email.map(str::trim), password)
+    }
+
+    /// Looks a new password up in the breach source, when there is one. Runs
+    /// after every local rule and before the hashing queue, so a breached
+    /// password never takes a hashing slot. `holder` is the network
+    /// (`net:{fingerprint}`) or the account (`user:{id}`) asking; see
+    /// [`BREACH_LOOKUPS_PER_HOLDER`](crate::BREACH_LOOKUPS_PER_HOLDER).
+    async fn check_breach(
+        &self,
+        password: &SecretString,
+        holder: Option<&str>,
+    ) -> Result<(), AuthError> {
+        match &self.breach {
+            Some(guard) => guard.check(password, holder).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Breach lookups since the service was built, by outcome, or `None`
+    /// when no breach source is configured.
+    #[must_use]
+    pub fn breach_check_counts(&self) -> Option<BreachCheckCounts> {
+        self.breach.as_deref().map(BreachGuard::counts)
+    }
+
+    /// Both stages' breach counters, or `None` when no breach source is
+    /// configured.
+    #[must_use]
+    pub fn breach_metrics(&self) -> Option<BreachMetrics> {
+        self.breach.as_deref().map(BreachGuard::metrics)
+    }
+
+    /// A handle that drains the login stage's queue, or `None` when the
+    /// login stage is off. See [`LoginBreachWorker`].
+    #[must_use]
+    pub fn login_breach_worker(&self) -> Option<LoginBreachWorker> {
+        self.login_breach
+            .as_ref()
+            .map(|stage| LoginBreachWorker::new(Arc::clone(stage), Arc::clone(&self.clock)))
+    }
+
+    /// What a correct sign-in with a password marked breached does: `Off`
+    /// when the login stage is off.
+    #[must_use]
+    pub fn compromised_password(&self) -> crate::CompromisedPasswordPolicy {
+        self.login_breach
+            .as_ref()
+            .map_or(crate::CompromisedPasswordPolicy::Off, |stage| stage.policy)
+    }
+
+    /// Whether `user`'s current password is marked compromised by the login
+    /// stage, for a session to show. False when the stage is off, the
+    /// account has no password, or the marks cannot be read.
+    pub async fn password_change_required(&self, realm_id: RealmId, user: &User) -> bool {
+        let Some(stage) = &self.login_breach else {
+            return false;
+        };
+        let Ok(Some(stored)) = self
+            .store
+            .find_password_user_by_email(realm_id, user.email.normalized())
+            .await
+        else {
+            return false;
+        };
+        if stored.stored.user.id != user.id || stored.stored.password_hash.is_none() {
+            return false;
+        }
+        let key = BreachMarkKey {
+            realm_id,
+            user_id: user.id,
+            revision: stored.revision,
+        };
+        stage.is_compromised(key, self.clock.now()).await
+    }
+
     /// Registers a unique email and returns a verification secret to the trusted host.
     #[tracing::instrument(name = "sdk_auth.register", skip_all)]
     pub async fn register(&self, request: RegisterRequest) -> Result<Registration, AuthError> {
         let email = EmailAddress::parse(request.email)?;
-        self.config
-            .password_policy
-            .validate("password", request.password.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        // The request's address, before any account lookup: the answer is
+        // the same whether the account exists or not.
+        self.check_new_password(Some(email.as_str()), &request.password)?;
         let device = self.validate_external_device(request.device)?;
         // Sign-up mails a verification link, so it spends the same per-address
         // budget as a resend, and it creates an account, so it spends the
@@ -156,6 +335,25 @@ impl AuthService {
         if matches!(decision, AttemptDecision::BlockedUntil(_)) {
             return Err(rate_limited());
         }
+        // Still before any account lookup: a breached password gets the same
+        // answer whether the address is taken or not. A source that could not
+        // answer, or a lookup refused as busy, checked nothing, so the attempt
+        // is released, as for a busy hash. A network past its own lookups is
+        // rate limited and keeps the attempt.
+        let holder = device
+            .network_hash
+            .as_deref()
+            .map(|network| format!("net:{network}"));
+        let breach = self
+            .check_breach(&request.password, holder.as_deref())
+            .await;
+        if let Err(error) = &breach
+            && (error.is_breach_check_unavailable() || error.code() == ErrorCode::PoolExhausted)
+            && let Err(release) = self.release_keys(request.realm_id, &keys, now).await
+        {
+            tracing::warn!(code = ?release.code(), "attempt release failed after a breach outage");
+        }
+        breach?;
         let hashed = self.hash_password(&request.password).await;
         let password_hash = self
             .unless_hashing_busy(request.realm_id, &keys, now, hashed)
@@ -435,6 +633,14 @@ impl AuthService {
     /// Consumes a code and atomically creates at most one user and one session.
     #[tracing::instrument(name = "sdk_auth.complete_email_otp", skip_all)]
     pub async fn complete_email_otp(
+        &self,
+        request: CompleteEmailOtpRequest,
+    ) -> Result<Authentication, AuthError> {
+        let result = self.complete_email_otp_attempt(request).await;
+        self.note_refusal(result, Some(LoginFailureMethod::EmailOtp), false)
+    }
+
+    async fn complete_email_otp_attempt(
         &self,
         request: CompleteEmailOtpRequest,
     ) -> Result<Authentication, AuthError> {
@@ -838,6 +1044,16 @@ impl AuthService {
         flow: Option<(AuthFlowId, u64)>,
         receipt: Option<PendingFlowReceipt>,
     ) -> Result<LoginOutcome, AuthError> {
+        let result = self.login_attempt(request, flow, receipt).await;
+        self.note_refusal(result, Some(LoginFailureMethod::Password), false)
+    }
+
+    async fn login_attempt(
+        &self,
+        request: LoginRequest,
+        flow: Option<(AuthFlowId, u64)>,
+        receipt: Option<PendingFlowReceipt>,
+    ) -> Result<LoginOutcome, AuthError> {
         let email = EmailAddress::parse(request.email)?;
         let device = validate_device(
             request.device,
@@ -903,6 +1119,31 @@ impl AuthService {
                 "email verification is required",
                 false,
             ));
+        }
+        if let Some(stage) = &self.login_breach {
+            let key = BreachMarkKey {
+                realm_id: request.realm_id,
+                user_id: stored.user.id,
+                revision,
+            };
+            // Only an active account is told: a disabled one answers as a
+            // wrong password does, whatever its password, at the commit. That
+            // holds for what the stage refuses with as well as for the `403`:
+            // marks that cannot be read under `require_change` fail the
+            // sign-in of an active account, not of a disabled one. A store
+            // that cannot say fails the sign-in: going on would open a
+            // session with a password that may be breached.
+            let verdict = stage.must_change(key, &request.password, now).await;
+            if !matches!(verdict, Ok(false)) {
+                let status = self
+                    .store
+                    .account_status(request.realm_id, stored.user.id)
+                    .await?;
+                if status.is_some_and(|status| status.disabled_at.is_none()) {
+                    verdict?;
+                    return Err(AuthError::password_change_required());
+                }
+            }
         }
         if self.password_engine.needs_rehash(password_hash) {
             let replacement = self.hash_password(&request.password).await?;
@@ -1169,6 +1410,7 @@ impl AuthService {
             let PasswordLoginCommit::Trusted(outcome) = outcome else {
                 return Err(AuthError::storage_unavailable());
             };
+            let replayed = matches!(outcome, TrustedLoginOutcome::Reused);
             if let TrustedLoginOutcome::Authenticated {
                 session,
                 trusted_device,
@@ -1183,6 +1425,9 @@ impl AuthService {
                         token: replacement,
                     }),
                 })));
+            }
+            if replayed {
+                self.raise(SecuritySignal::TrustedDeviceReplay);
             }
         }
         let challenge_token = self.token_generator.generate()?;
@@ -1316,6 +1561,16 @@ impl AuthService {
         flow: Option<(AuthFlowId, u64)>,
         receipt: Option<PendingFlowReceipt>,
     ) -> Result<Authentication, AuthError> {
+        let result = self.complete_login_attempt(request, flow, receipt).await;
+        self.note_refusal(result, None, true)
+    }
+
+    async fn complete_login_attempt(
+        &self,
+        request: CompleteLoginRequest,
+        flow: Option<(AuthFlowId, u64)>,
+        receipt: Option<PendingFlowReceipt>,
+    ) -> Result<Authentication, AuthError> {
         if request.challenge_token.is_empty() {
             return Err(second_factor_invalid());
         }
@@ -1364,6 +1619,9 @@ impl AuthService {
                     factor.last_accepted_counter,
                 )?
                 else {
+                    self.raise(SecuritySignal::SecondFactorFailure {
+                        method: SecondFactorKind::Totp,
+                    });
                     self.record_mfa_failure(request.realm_id, challenge_digest, now)
                         .await?;
                     return Err(second_factor_invalid());
@@ -1519,6 +1777,13 @@ impl AuthService {
                 })
             }
             MfaCompletionOutcome::Invalid => {
+                self.raise(SecuritySignal::SecondFactorFailure {
+                    method: if recovery_used {
+                        SecondFactorKind::RecoveryCode
+                    } else {
+                        SecondFactorKind::Totp
+                    },
+                });
                 self.record_mfa_failure(request.realm_id, challenge_digest, now)
                     .await?;
                 Err(second_factor_invalid())
@@ -1908,6 +2173,7 @@ impl AuthService {
         let AccessValidation { session, user } = match rotation {
             RefreshRotation::Rotated(validation) => *validation,
             RefreshRotation::Reused => {
+                self.raise(SecuritySignal::RefreshTokenReuse);
                 return Err(AuthError::new(
                     ErrorCode::TokenReused,
                     "refresh token is invalid",
@@ -2490,11 +2756,12 @@ impl AuthService {
         let validated = self
             .validate_access(request.realm_id, &request.access_token)
             .await?;
-        self.config
-            .password_policy
-            .validate("new_password", request.new_password.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
         self.verify_authenticator_management(&validated, &request.proof, &self.config)
+            .await?;
+        // After the proof: a caller who cannot prove anything gets no lookup.
+        let holder = format!("user:{}", validated.user.id);
+        self.check_breach(&request.new_password, Some(&holder))
             .await?;
         let now = self.clock.now();
         let set = self
@@ -2688,10 +2955,9 @@ impl AuthService {
         let validated = self
             .validate_access(request.realm_id, &request.access_token)
             .await?;
-        self.config
-            .password_policy
-            .validate("new_password", request.new_password.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
+        // The source is asked only after the current password and the second
+        // factor are proven: `reauth:{user}` limits the wrong guesses first.
         let expected = self
             .verify_current_password(&validated, &request.current_password)
             .await?;
@@ -2708,6 +2974,9 @@ impl AuthService {
             (false, Some(_)) => return Err(AuthError::invalid_input()),
             (false, None) => {}
         }
+        let holder = format!("user:{}", validated.user.id);
+        self.check_breach(&request.new_password, Some(&holder))
+            .await?;
         let now = self.clock.now();
         let changed = self
             .store
@@ -2734,19 +3003,78 @@ impl AuthService {
     }
 
     /// Changes a password, closes pending MFA, revokes access, and preserves active MFA.
+    ///
+    /// The order is fixed: the rules that only look at the password, then
+    /// the token, then the account's email, then the breach source, then the
+    /// reset. A refusal before the token cannot tell whether the token is
+    /// valid; the email check runs only for a live token and leaves it
+    /// usable. The breach source runs for any token, so a breached password
+    /// gets the same answer with a live and an unknown one. Routes that check
+    /// a reset code before calling here rely on the same order.
+    ///
+    /// A network that sends a fingerprint spends `reset:net:{network}` of
+    /// `AuthConfig::signup_network_attempts` for every call, whatever the
+    /// token, before the breach source and the hash are asked; without a
+    /// fingerprint there is no per-network limit.
     #[tracing::instrument(name = "sdk_auth.reset_password", skip_all)]
     pub async fn reset_password(&self, request: ResetPasswordRequest) -> Result<(), AuthError> {
-        self.config
-            .password_policy
-            .validate("new_password", request.new_password.expose_secret())
-            .map_err(|_| AuthError::invalid_input())?;
+        self.check_new_password(None, &request.new_password)?;
+        let device = self.validate_external_device(request.device)?;
         let now = self.clock.now();
-        let hash = self.hash_password(&request.new_password).await?;
+        let network = device
+            .network_hash
+            .as_deref()
+            .map(|network| format!("reset:net:{network}"));
+        let keys: Vec<AttemptKey<'_>> = network
+            .iter()
+            .map(|subject| AttemptKey {
+                subject,
+                policy: self.config.signup_network_attempts,
+            })
+            .collect();
+        if !keys.is_empty() {
+            let decision = self.record_keys(request.realm_id, &keys, now).await?;
+            if matches!(decision, AttemptDecision::BlockedUntil(_)) {
+                return Err(rate_limited());
+            }
+        }
+        let digest = digest_token_text(&request.reset_token);
+        let owner = self
+            .store
+            .find_password_reset_owner(request.realm_id, digest, now)
+            .await?;
+        if let Some(owner) = owner {
+            // A token whose account is gone has no email to check; the reset
+            // below decides on it.
+            if let Some(stored) = self.store.find_user_by_id(request.realm_id, owner).await? {
+                self.check_new_password(Some(stored.user.email.as_str()), &request.new_password)?;
+            }
+        }
+        // A source that could not answer, or a lookup refused as busy, checked
+        // nothing, so the attempt is released, as for sign-up.
+        let holder = device
+            .network_hash
+            .as_deref()
+            .map(|network| format!("net:{network}"));
+        let breach = self
+            .check_breach(&request.new_password, holder.as_deref())
+            .await;
+        if let Err(error) = &breach
+            && (error.is_breach_check_unavailable() || error.code() == ErrorCode::PoolExhausted)
+            && let Err(release) = self.release_keys(request.realm_id, &keys, now).await
+        {
+            tracing::warn!(code = ?release.code(), "attempt release failed after a breach outage");
+        }
+        breach?;
+        let hashed = self.hash_password(&request.new_password).await;
+        let hash = self
+            .unless_hashing_busy(request.realm_id, &keys, now, hashed)
+            .await?;
         let outcome = self
             .store
             .reset_password(
                 request.realm_id,
-                digest_token_text(&request.reset_token),
+                digest,
                 hash,
                 now,
                 event(
@@ -3403,6 +3731,13 @@ impl AuthService {
         Ok(())
     }
 
+    /// Whether a login can ask to be remembered: false for the `aal2` and
+    /// `aal3` presets, which take the request and ignore it.
+    #[must_use]
+    pub fn remember_me_available(&self) -> bool {
+        self.config.session_preset.allows_remember_me()
+    }
+
     fn prepare_session(
         &self,
         user: &User,
@@ -3414,12 +3749,7 @@ impl AuthService {
     ) -> Result<PreparedSession, AuthError> {
         let access_token = self.token_generator.generate()?;
         let refresh_token = self.token_generator.generate()?;
-        let session_expires_at = now
-            + if remember_me {
-                self.config.remember_me_ttl
-            } else {
-                self.config.session_ttl
-            };
+        let session_expires_at = now + self.config.session_lifetime(remember_me);
         let session = Session {
             realm_id: user.realm_id,
             id: SessionId::new(),
@@ -3624,9 +3954,47 @@ pub struct AuthServiceBuilder {
     secret_vault: Option<Arc<dyn SecretVault>>,
     clock: Option<Arc<dyn Clock>>,
     config: Option<AuthConfig>,
+    breach: Option<(Arc<dyn PasswordBreachChecker>, BreachCheckMode)>,
+    login_breach: Option<LoginBreachCheck>,
+    signals: Option<Arc<dyn SecuritySignals>>,
 }
 
 impl AuthServiceBuilder {
+    /// Sends attack signals (reused tokens, failed sign-ins, wrong second
+    /// factors, refusals by a limit) to `signals`. Without it they are only
+    /// logged, on the target `sdk_auth::audit`.
+    #[must_use]
+    pub fn security_signals(mut self, signals: Arc<dyn SecuritySignals>) -> Self {
+        self.signals = Some(signals);
+        self
+    }
+
+    /// Looks every new password up in `checker` after the local rules and
+    /// before hashing: sign-up, set, change and reset. `mode` decides what an
+    /// outage of the source does. Without it, no breach lookup is made.
+    #[must_use]
+    pub fn password_breach_checker(
+        mut self,
+        checker: Arc<dyn PasswordBreachChecker>,
+        mode: BreachCheckMode,
+    ) -> Self {
+        self.breach = Some((checker, mode));
+        self
+    }
+
+    /// Also looks the account's password up after a correct password
+    /// sign-in, with the source of [`Self::password_breach_checker`]; without
+    /// that source, or with the policy `off`, nothing changes. The lookup is
+    /// queued, never made on the sign-in path, and a breached password is
+    /// marked: the next correct sign-in follows `check`'s policy. Under
+    /// `require_change` the finding also revokes the account's open
+    /// sessions.
+    #[must_use]
+    pub fn login_breach_check(mut self, check: LoginBreachCheck) -> Self {
+        self.login_breach = Some(check);
+        self
+    }
+
     /// Supplies the composite persistence adapter.
     #[must_use]
     pub fn store(mut self, store: Arc<dyn AuthStore>) -> Self {
@@ -3701,6 +4069,21 @@ impl AuthServiceBuilder {
     pub fn build(self) -> Result<AuthService, AuthError> {
         let config = self.config.unwrap_or_default();
         config.validate()?;
+        let breach = self
+            .breach
+            .map(|(checker, mode)| Arc::new(BreachGuard::new(checker, mode)));
+        let login_breach = match (&breach, self.login_breach) {
+            (Some(guard), Some(check))
+                if check.policy() != crate::CompromisedPasswordPolicy::Off =>
+            {
+                Some(Arc::new(LoginStage::new(
+                    Arc::clone(guard),
+                    check,
+                    self.store.clone(),
+                )))
+            }
+            _ => None,
+        };
         if config.email_otp_mode != EmailOtpMode::Disabled
             && (self.email_otp_engine.is_none() || self.email_otp_store.is_none())
         {
@@ -3717,6 +4100,9 @@ impl AuthServiceBuilder {
             secret_vault: self.secret_vault.ok_or_else(misconfigured)?,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             config,
+            breach,
+            login_breach,
+            signals: self.signals.unwrap_or_else(|| Arc::new(NoSecuritySignals)),
         })
     }
 }
@@ -3918,7 +4304,7 @@ fn mfa_not_enrolled() -> AuthError {
     AuthError::new(ErrorCode::MfaNotEnrolled, "MFA is not enrolled", false)
 }
 
-fn rate_limited() -> AuthError {
+pub(crate) fn rate_limited() -> AuthError {
     AuthError::new(
         ErrorCode::RateLimited,
         "authentication is temporarily rate limited",

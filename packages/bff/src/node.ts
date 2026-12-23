@@ -1,9 +1,5 @@
 import {
-  AccountConstraintError,
-  AuthenticationRejectedError,
-  InvalidInputError,
-  RateLimitedError,
-  ServiceBusyError,
+  type PasswordRejectedReason,
   type AccountManagementBackend,
   type AccountSecurityView,
   type AccountSessionPage,
@@ -31,6 +27,14 @@ import {
   type RegistrationBackend,
   type SecondFactorMethod,
 } from './index.js'
+import {
+  AccountConstraintError,
+  AuthenticationRejectedError,
+  InvalidInputError,
+  PasswordChangeRequiredError,
+  RateLimitedError,
+  ServiceBusyError,
+} from './errors.js'
 import { dispatchDelivery, type DeliveryErrorHandler } from './delivery.js'
 
 type AssuranceLevel = PublicSession['assuranceLevel']
@@ -416,6 +420,8 @@ export interface NodeAuthenticationLike {
   refreshToken: string
   accessExpiresAt: string
   sessionExpiresAt: string
+  /** `false` when the session preset turns remember-me off. */
+  persistent?: boolean
   trustedDeviceId?: string
   trustedDeviceToken?: string
   trustedDeviceExpiresAt?: string
@@ -478,6 +484,8 @@ export interface NodeAuthServiceLike {
     userId: string
     email: string
     emailVerified?: boolean
+    /** Present when the password was found breached after a sign-in (policy `flag`). */
+    passwordChangeRequired?: boolean
     assuranceLevel: string
     assuranceClassification?: string
     authenticationMethods?: string[]
@@ -629,6 +637,7 @@ export function createNodeAuthBackend(options: NodeAuthBackendOptions): AuthBack
             userId: inspected.userId,
             email: inspected.email,
             ...(inspected.emailVerified === undefined ? {} : { emailVerified: inspected.emailVerified }),
+            ...(inspected.passwordChangeRequired === true ? { passwordChangeRequired: true as const } : {}),
             assuranceLevel: parseAssurance(inspected.assuranceLevel),
             ...nativeAssurance(inspected),
             expiresAt: inspected.sessionExpiresAt,
@@ -673,6 +682,7 @@ function nativeSession(authentication: NodeAuthenticationLike): BackendSession {
     refreshToken: authentication.refreshToken,
     expiresAt: authentication.accessExpiresAt,
     sessionExpiresAt: authentication.sessionExpiresAt,
+    ...(authentication.persistent === false ? { persistent: false } : {}),
     ...(authentication.trustedDeviceId === undefined
       ? {}
       : {
@@ -769,6 +779,14 @@ function linkDelivery(delivery: NodeEmailDeliveryLike): AccountLinkDelivery {
   }
 }
 
+const PASSWORD_REASON = /^INVALID_INPUT:password_rejected:(too_short|too_long|pattern|too_common|context|compromised)$/u
+
+/** The closed reason of a native `password_rejected` error; anything else, native text included, is dropped. */
+function passwordReason(error: unknown): PasswordRejectedReason | undefined {
+  const reason = error instanceof Error ? PASSWORD_REASON.exec(error.message)?.[1] : undefined
+  return reason as PasswordRejectedReason | undefined
+}
+
 /** The code of a native error (`CODE:message`), or empty. */
 function nativeCode(error: unknown): string {
   return error instanceof Error ? /^([A-Z_]+):/u.exec(error.message)?.[1] ?? '' : ''
@@ -807,7 +825,8 @@ async function translateNativeError<T>(operation: () => Promise<T>): Promise<T> 
     }
     // Still an AuthenticationRejectedError, so existing handlers are unchanged;
     // registration and reset can tell a policy rejection apart from a refusal.
-    if (code === 'INVALID_INPUT') throw new InvalidInputError()
+    if (code === 'PASSWORD_CHANGE_REQUIRED') throw new PasswordChangeRequiredError()
+    if (code === 'INVALID_INPUT') throw new InvalidInputError(passwordReason(error))
     if (code === 'RATE_LIMITED') throw new RateLimitedError()
     // Busy, not broken: the hashing queue or the connection pool is full.
     if (code === 'POOL_EXHAUSTED') throw new ServiceBusyError()
@@ -826,6 +845,8 @@ export interface NodeRegistrationServiceLike {
     verificationToken: string
     verificationExpiresAt: string
   }>
+  /** The native policy pre-check (`NodeAuthService.checkPassword`); optional for older bindings. */
+  checkPassword?(realmId: string, email: string | null, password: string): Promise<void>
   verifyEmail(realmId: string, token: string): Promise<void>
   requestEmailVerificationDelivery(
     realmId: string,
@@ -871,6 +892,10 @@ export function createNodeRegistrationBackend(
 ): RegistrationBackend {
   if (!/^[A-Za-z0-9_-]{1,128}$/u.test(options.realmId)) throw new Error('invalid realmId')
   return {
+    ...(options.service.checkPassword === undefined ? {} : {
+      checkPassword: (request: { email: string; password: string }) =>
+        translateNativeError(() => options.service.checkPassword!(options.realmId, request.email, request.password)),
+    }),
     async register(request) {
       const registration = await translateNativeError(() =>
         options.service.register(options.realmId, request.email, request.password, request.device),
@@ -971,7 +996,9 @@ export interface NodePasswordResetServiceLike {
     realmId: string,
     email: string,
   ): Promise<{ recipientEmail: string; token: string; expiresAt: string } | null>
-  resetPassword(realmId: string, resetToken: string, newPassword: string): Promise<void>
+  resetPassword(realmId: string, resetToken: string, newPassword: string, device?: DeviceMetadata): Promise<void>
+  /** The native policy pre-check; a reset passes `null`, its account is known only from the token. */
+  checkPassword?(realmId: string, email: string | null, password: string): Promise<void>
 }
 
 export interface NodePasswordResetBackendOptions {
@@ -990,6 +1017,10 @@ export function createNodePasswordResetBackend(
 ): PasswordResetBackend {
   if (!/^[A-Za-z0-9_-]{1,128}$/u.test(options.realmId)) throw new Error('invalid realmId')
   return {
+    ...(options.service.checkPassword === undefined ? {} : {
+      checkPassword: (request: { newPassword: string }) =>
+        translateNativeError(() => options.service.checkPassword!(options.realmId, null, request.newPassword)),
+    }),
     async request(request) {
       const deliver = options.service.requestPasswordResetDelivery
       if (typeof deliver !== 'function') throw new Error('trusted delivery contract unavailable')
@@ -1005,7 +1036,7 @@ export function createNodePasswordResetBackend(
     },
     async complete(request) {
       await translateNativeError(() =>
-        options.service.resetPassword(options.realmId, request.token, request.newPassword),
+        options.service.resetPassword(options.realmId, request.token, request.newPassword, request.device),
       )
     },
   }
@@ -1051,6 +1082,12 @@ interface NodePasskeyChallengeLike {
 }
 
 export interface NodeAccountManagementServiceLike {
+  /**
+   * The native policy pre-check. The BFF cannot name the session's address, so
+   * it passes `null`: the rules that need the address (its local part as a
+   * password) still run in `changePassword` and `setPassword`.
+   */
+  checkPassword?(realmId: string, email: string | null, password: string): Promise<void>
   accountSecurity?(realmId: string, accessToken: string): Promise<AccountSecurityView>
   listSessions?(realmId: string, accessToken: string, cursor?: string): Promise<AccountSessionPage>
   revokeSession?(realmId: string, accessToken: string, id: string): Promise<{ revoked: boolean; current: boolean }>
@@ -1187,6 +1224,10 @@ export function createNodeAccountManagementBackend(
   ) throw new Error('invalid TOTP issuer')
 
   return {
+    ...(service.checkPassword === undefined ? {} : {
+      checkPassword: (_session: BackendSession, request: { newPassword: string }) =>
+        translateNativeError(() => service.checkPassword!(realmId, null, request.newPassword)),
+    }),
     ...(service.accountSecurity === undefined ? {} : {
       accountSecurity: (session: BackendSession) => translateNativeError(() => service.accountSecurity!(realmId, session.accessToken)),
     }),

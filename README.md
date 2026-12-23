@@ -15,22 +15,29 @@
   <img src="https://img.shields.io/badge/status-0.9.0--alpha-red" alt="Alpha status" />
 </p>
 
-Modular authentication SDK with a **Rust core** and adapters for Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API), WebAssembly, plus a **token-blind TypeScript BFF**, browser client, and Lit/React login UI.
+Modular, **headless** authentication SDK: a **Rust core** with adapters for Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API) and WebAssembly, served to the browser through a **token-blind backend** (the Rust server or a TypeScript BFF). You build your own login page, with the small `@sdk-auth/browser` client or plain `fetch`; ready-made screens (`@sdk-auth/ui`) are an optional extra.
 
 Current line: `0.9.0`, one version for every crate and npm package (not published yet). Crates remain `publish = false` until independent API and security review. TypeScript packages ship as workspace alphas and are **not** approved for production-critical use yet.
 
 ## Choose your path
 
-| If you want... | Use | Start at |
+Pick one **backend**, then build the **login page** your way.
+
+| Backend: if you want... | Use | Start at |
 |---|---|---|
-| Auth as a library in a Rust app, with an axum extractor | `sdk-auth` crate (and `sdk-auth-axum`) | [`crates/sdk-auth/README.md`](crates/sdk-auth/README.md), [`crates/sdk-auth-axum/README.md`](crates/sdk-auth-axum/README.md) |
-| A Node/TypeScript BFF | `@sdk-auth/bff` + `@sdk-auth/node` | [Node + TypeScript integration](docs/integrations/node-typescript.md) |
 | A ready-made server in Docker, no Rust to write | `sdk-auth-server` | [`crates/sdk-auth-server/README.md`](crates/sdk-auth-server/README.md), [`examples/server`](examples/server/README.md) |
+| A Node/TypeScript BFF | `@sdk-auth/bff` + `@sdk-auth/node` | [Node + TypeScript integration](docs/integrations/node-typescript.md) |
+| Auth as a library in a Rust app, with an axum extractor | `sdk-auth` crate (and `sdk-auth-axum`) | [`crates/sdk-auth/README.md`](crates/sdk-auth/README.md), [`crates/sdk-auth-axum/README.md`](crates/sdk-auth-axum/README.md) |
 | Another language (Python, Go, Java...) | the server or the BFF as a sidecar behind your proxy | [Other languages](docs/integrations/other-languages.md) |
 
-The Node BFF and the Rust server serve the same browser contract
-([`bff.yaml`](docs/openapi/bff.yaml)), so the front end built on
-`@sdk-auth/browser` and `@sdk-auth/ui` does not change.
+| Front end: if you want... | Use | Start at |
+|---|---|---|
+| Your own login page, any framework | `@sdk-auth/browser`, or plain `fetch` | **[Your own login page](docs/guides/your-own-login-page.md)** |
+| Ready-made screens (optional extra) | `@sdk-auth/ui` | [Ready-made screens](#ready-made-screens-optional) |
+
+Every backend serves the same browser contract
+([`bff.yaml`](docs/openapi/bff.yaml)), so the page you write does not change
+when you move from the Node BFF to the Rust server.
 
 ## Why SDK-Auth
 
@@ -42,7 +49,9 @@ The Node BFF and the Rust server serve the same browser contract
 
 ```mermaid
 flowchart LR
-  Browser["Browser / UI"] -->|same-origin| BFF["@sdk-auth/bff"]
+  Page["Your login page"] -->|"@sdk-auth/browser or fetch"| Browser["Browser"]
+  UI["@sdk-auth/ui (optional)"] -.-> Page
+  Browser -->|same-origin| BFF["@sdk-auth/bff"]
   Browser -->|"same-origin, same contract"| Server["sdk-auth-server / sdk-auth-axum (Rust)"]
   BFF --> Node["N-API Node binding"]
   Node --> Core["sdk-auth-core"]
@@ -66,7 +75,7 @@ Details: [Architecture](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODE
 | Federation | Google, GitHub, Microsoft (personal / Entra) with PKCE S256 |
 | AuthZ | Exact RBAC, API keys with scopes, service accounts, IAM bootstrap |
 | Scale | PostgreSQL multi-instance, Redis rate limit, outbox lease workers |
-| Frontend | `@sdk-auth/browser` + `@sdk-auth/ui` (Web Components / React) |
+| Frontend | `@sdk-auth/browser` headless client (or plain `fetch`); optional `@sdk-auth/ui` screens (Web Components / React) |
 
 ## Quick start
 
@@ -74,7 +83,7 @@ Details: [Architecture](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODE
 
 - **Node.js 22 or later.** `.nvmrc` pins 22 (`nvm use`), and CI runs 24. npm 11.16.0 comes from `packageManager` in `package.json`.
 - **Rust via rustup.** `rust-toolchain.toml` pins 1.97.1, and rustup installs it on the first `cargo` command. The MSRV is 1.94.
-- **OpenSSL: not needed for the steps below.** Only passkeys (WebAuthn) and the default `@sdk-auth/node` build need it. They take OpenSSL 3 development files, or Perl and a C compiler for the vendored build. On Windows, see [Troubleshooting](docs/TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows).
+- **OpenSSL: not needed for the Rust steps below, but needed for the Node backend.** The default `@sdk-auth/node` build (the one your own login page's backend uses) and passkeys link OpenSSL 3. Give them its development files, or build with `--no-default-features` for a backend without passkeys, or compile OpenSSL in with Perl and a C compiler (`--features vendored-openssl`). On Windows, see [Troubleshooting](docs/TROUBLESHOOTING.md#building-with-openssl-and-perl-on-windows).
 
 ```bash
 git clone https://github.com/Ssw0rDd/Auth-Sdk.git
@@ -148,7 +157,30 @@ fn build(key_material: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
 
 Provide a **host-owned 32-byte vault key**. Never persist that key in the database.
 
-### Browser + UI (token-blind)
+### Your own login page (headless)
+
+```ts
+import { BrowserAuthClient, isBrowserAuthError } from '@sdk-auth/browser'
+
+const auth = new BrowserAuthClient() // same-origin, `${location.origin}/auth`
+try {
+  const outcome = await auth.password({ email, password })
+  if (outcome.status === 'second_factor_required') showCodeForm(outcome.methods)
+  else location.assign('/app')
+} catch (error) {
+  if (isBrowserAuthError(error, 'password_rejected')) show(error.reason) // too_short, too_common, ...
+}
+```
+
+Sign-up, email verification, second factor, passkeys, password reset, sign-out,
+every error and accessible forms, written twice (with `@sdk-auth/browser` and
+with plain `fetch`): **[Your own login page](docs/guides/your-own-login-page.md)**.
+
+Production BFF stores must use `@sdk-auth/bff/stores` (`createEncryptedBffStores`) over a truly distributed atomic KV. In-memory stores are single-process / test only.
+
+### Ready-made screens (optional)
+
+You do not need these: [your own login page](docs/guides/your-own-login-page.md) is the main path. `@sdk-auth/ui` is an optional extra that gets maintenance and security fixes, with no new features.
 
 ```ts
 import { BrowserAuthClient } from '@sdk-auth/browser'
@@ -178,12 +210,11 @@ if (login) {
 <sdk-auth-challenge></sdk-auth-challenge>
 ```
 
-Production BFF stores must use `@sdk-auth/bff/stores` (`createEncryptedBffStores`) over a truly distributed atomic KV. In-memory stores are single-process / test only.
-
 ## Documentation
 
 | Guide | Description |
 |-------|-------------|
+| [Your own login page](docs/guides/your-own-login-page.md) | Sign-up, sign-in, second factor, passkey, reset and errors, with `@sdk-auth/browser` or plain `fetch` |
 | [Getting started](docs/GETTING_STARTED.md) | Prerequisites, clone, first build |
 | [Configuration](docs/CONFIGURATION.md) | `.env.example`, vault/BFF keys, OAuth, cookies |
 | [Local development](docs/LOCAL_DEVELOPMENT.md) | npm scripts, tests, Postgres/Redis, pentest |

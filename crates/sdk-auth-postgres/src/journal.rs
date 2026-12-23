@@ -157,4 +157,10 @@ impl AuditStore for PostgresAuthStore {
         .map_err(mapping::storage)?;
         rows.iter().map(mapping::stored_audit).collect()
     }
+
+    async fn append_audit(&self, audit: AuditRecord) -> Result<(), AuthError> {
+        let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        mapping::insert_audit(&mut transaction, &audit).await?;
+        transaction.commit().await.map_err(mapping::storage)
+    }
 }

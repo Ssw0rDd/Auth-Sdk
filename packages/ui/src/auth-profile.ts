@@ -1,6 +1,10 @@
 import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 
 import { LocaleController, msg, msgParts } from './i18n.js'
+import { themeScheme } from './theme-scheme.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /**
  * Fresh owner proof, built from the fields the screen shows: the current
@@ -132,13 +136,13 @@ export class SdkAuthProfile extends LitElement {
   private proofFields(id: string) {
     return html`
       ${this.hasPassword
-        ? html`<label for=${`${id}-password`}>${msg('common.currentPassword')}</label>
-            <input id=${`${id}-password`} name="password" type="password" autocomplete="current-password"
+        ? html`<label part="label" for=${`${id}-password`}>${msg('common.currentPassword')}</label>
+            <input part="input" id=${`${id}-password`} name="password" type="password" autocomplete="current-password"
               required maxlength="4096" data-secret ?disabled=${this.busy} />`
         : html`<p class="hint">${msg('profile.proof.noPassword')}</p>`}
       ${this.mfaEnabled
-        ? html`<label for=${`${id}-code`}>${msg('profile.proof.code')}</label>
-            <input id=${`${id}-code`} name="code" inputmode="numeric" autocomplete="one-time-code"
+        ? html`<label part="label" for=${`${id}-code`}>${msg('profile.proof.code')}</label>
+            <input part="input" id=${`${id}-code`} name="code" inputmode="numeric" autocomplete="one-time-code"
               required maxlength="512" data-secret ?disabled=${this.busy} />`
         : nothing}
     `
@@ -147,83 +151,74 @@ export class SdkAuthProfile extends LitElement {
   protected render(): TemplateResult {
     const caps = this.capabilities
     return html`
-      <section class="profile" aria-busy=${String(this.busy)} aria-labelledby="profile-heading">
+      <section class="profile" part="container" aria-busy=${String(this.busy)} aria-labelledby="profile-heading">
         <div class="edge" aria-hidden="true"></div>
         <header><span class="index">${msg('profile.index')}</span></header>
-        <h2 id="profile-heading">${msg('profile.heading')}</h2>
+        <h2 part="heading" id="profile-heading">${msg('profile.heading')}</h2>
         ${this.email
           ? html`<p class="lede">${msgParts('profile.account', { email: html`<strong>${this.email}</strong>` })}</p>`
           : nothing}
 
         ${caps.emailChange
-          ? html`<form class="card" @submit=${(event: SubmitEvent) => this.submit('email', event)}>
+          ? html`<form part="form" class="card" @submit=${(event: SubmitEvent) => this.submit('email', event)}>
               <h3>${msg('profile.email.heading')}</h3>
               <p class="hint">${msg('profile.email.hint')}</p>
-              <label for="email-new">${msg('profile.email.label')}</label>
-              <input id="email-new" name="newEmail" type="email" autocomplete="email" required
+              <label part="label" for="email-new">${msg('profile.email.label')}</label>
+              <input part="input" id="email-new" name="newEmail" type="email" autocomplete="email" required
                 minlength="3" maxlength="320" ?disabled=${this.busy} />
               ${this.proofFields('email')}
-              <button type="submit" ?disabled=${this.busy}>${msg('profile.email.submit')}</button>
+              <button part="button-primary" type="submit" ?disabled=${this.busy}>${msg('profile.email.submit')}</button>
             </form>`
           : nothing}
 
         ${caps.passwordSet && !this.hasPassword
-          ? html`<form class="card" @submit=${(event: SubmitEvent) => this.submit('password', event)}>
+          ? html`<form part="form" class="card" @submit=${(event: SubmitEvent) => this.submit('password', event)}>
               <h3>${msg('profile.password.heading')}</h3>
               <p class="hint">${msg('profile.password.hint')}</p>
-              <label for="password-new">${msg('common.newPassword')}</label>
-              <input id="password-new" name="newPassword" type="password" autocomplete="new-password"
+              <label part="label" for="password-new">${msg('common.newPassword')}</label>
+              <input part="input" id="password-new" name="newPassword" type="password" autocomplete="new-password"
                 required minlength="1" maxlength="4096" data-secret ?disabled=${this.busy} />
               ${this.proofFields('password')}
-              <button type="submit" ?disabled=${this.busy}>${msg('profile.password.submit')}</button>
+              <button part="button-primary" type="submit" ?disabled=${this.busy}>${msg('profile.password.submit')}</button>
             </form>`
           : nothing}
 
         ${caps.dataExport
-          ? html`<form class="card" @submit=${(event: SubmitEvent) => this.submit('export', event)}>
+          ? html`<form part="form" class="card" @submit=${(event: SubmitEvent) => this.submit('export', event)}>
               <h3>${msg('profile.export.heading')}</h3>
               <p class="hint">${msg('profile.export.hint')}</p>
               ${this.proofFields('export')}
-              <button type="submit" ?disabled=${this.busy}>${msg('profile.export.submit')}</button>
+              <button part="button-primary" type="submit" ?disabled=${this.busy}>${msg('profile.export.submit')}</button>
             </form>`
           : nothing}
 
         ${caps.deletion
-          ? html`<form class="card danger-zone" @submit=${(event: SubmitEvent) => this.submit('delete', event)}>
+          ? html`<form part="form" class="card danger-zone" @submit=${(event: SubmitEvent) => this.submit('delete', event)}>
               <h3>${msg('profile.delete.heading')}</h3>
               <p class="hint">${msg('profile.delete.hint')}</p>
-              <label class="confirm">
-                <input name="confirm" type="checkbox" required ?disabled=${this.busy} />
+              <label part="label" class="confirm">
+                <input part="checkbox" name="confirm" type="checkbox" required ?disabled=${this.busy} />
                 ${msg('profile.delete.confirm')}
               </label>
               ${this.proofFields('delete')}
-              <button type="submit" class="danger" ?disabled=${this.busy}>${msg('profile.delete.submit')}</button>
+              <button part="button-primary" type="submit" class="danger" ?disabled=${this.busy}>${msg('profile.delete.submit')}</button>
             </form>`
           : nothing}
 
         ${this.error
-          ? html`<p id="profile-error" class="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
+          ? html`<p id="profile-error" class="error" part="error" role="alert" tabindex="-1"><span aria-hidden="true">!</span>${this.error}</p>`
           : html`<p class="status" aria-live="polite">${this.busy ? msg('profile.busy') : this.notice}</p>`}
       </section>
     `
   }
 
-  static styles = css`
+  static styles = [css`
     :host {
-      --_void: var(--ska-void, #050608);
-      --_steel: var(--ska-steel, #1c212b);
-      --_ember: var(--ska-ember, #f23a4a);
-      --_flare: var(--ska-flare, #ff6a5c);
-      --_bone: var(--ska-bone, #f3efe8);
-      --_ash: var(--ska-ash, #8b929e);
-      --_mist: var(--ska-mist, #b6bcc6);
-      --_danger: var(--ska-danger, #ff7a83);
       --_ease: var(--ska-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
       display: block;
       min-width: 0;
       color: var(--_bone);
       font-family: var(--ska-font-body, 'Manrope', sans-serif);
-      color-scheme: dark;
       container-type: inline-size;
     }
 
@@ -310,7 +305,7 @@ export class SdkAuthProfile extends LitElement {
     input:not([type='checkbox']) {
       min-height: 2.75rem;
       padding: 0 0.85rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: var(--_void);
       color: var(--_bone);
@@ -327,7 +322,7 @@ export class SdkAuthProfile extends LitElement {
       min-height: 2.75rem;
       margin-top: 0.25rem;
       padding: 0 1rem;
-      border: 1px solid color-mix(in srgb, var(--_ash) 35%, transparent);
+      border: 1px solid var(--_control);
       border-radius: 0.65rem;
       background: transparent;
       color: var(--_bone);
@@ -379,7 +374,7 @@ export class SdkAuthProfile extends LitElement {
         transition: none !important;
       }
     }
-  `
+  `, themeScheme]
 }
 
 if (!customElements.get('sdk-auth-profile')) {

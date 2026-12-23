@@ -916,6 +916,25 @@ impl ChallengeStore for PostgresAuthStore {
         transaction.commit().await.map_err(mapping::storage)?;
         Ok(OneTimeOutcome::Consumed(user_id))
     }
+
+    async fn find_password_reset_owner(
+        &self,
+        realm_id: RealmId,
+        digest: TokenDigest,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UserId>, AuthError> {
+        let owner = sqlx::query_scalar::<_, Uuid>(
+            "SELECT user_id FROM challenges WHERE realm_id=$1 AND digest=$2 AND kind=$3 AND consumed_at IS NULL AND expires_at>$4",
+        )
+        .bind(realm_id.as_uuid())
+        .bind(digest.as_bytes().as_slice())
+        .bind(mapping::challenge_name(ChallengeKind::PasswordReset))
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(mapping::storage)?;
+        Ok(owner.map(UserId::from_uuid))
+    }
 }
 
 /// Takes the address lock and then the user lock, as password and email OTP

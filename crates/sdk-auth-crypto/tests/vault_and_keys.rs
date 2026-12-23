@@ -271,8 +271,9 @@ fn argon2_parameters_below_any_floor_are_refused() {
 }
 
 #[test]
-fn argon2_parameters_argon2_itself_rejects_fail_closed() {
-    // Above every floor, but Argon2 needs at least 8 KiB per lane.
+fn lanes_above_the_ceiling_fail_closed() {
+    // Argon2 needs 8 KiB per lane, so 4096 lanes would fail inside the primitive;
+    // the ceiling of eight lanes refuses them first.
     let settings = Argon2Settings {
         memory_kib: 19_456,
         iterations: 2,
@@ -280,7 +281,7 @@ fn argon2_parameters_argon2_itself_rejects_fail_closed() {
     };
     assert_eq!(
         code_of(Argon2PasswordEngine::new(settings)),
-        Some(ErrorCode::CryptoFailure)
+        Some(ErrorCode::Misconfigured)
     );
 }
 

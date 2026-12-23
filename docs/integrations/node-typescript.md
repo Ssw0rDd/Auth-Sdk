@@ -164,6 +164,25 @@ const native = await NodeAuthService.connectPostgres({
 })
 ```
 
+Both constructors also take `argon2`, the cost of new password hashes:
+
+```ts
+const native = new NodeAuthService({
+  sqlitePath,
+  activeKeyId,
+  vaultKeys,
+  // Default: { memoryKib: 19_456, iterations: 2, parallelism: 1 }.
+  argon2: { memoryKib: 7_168, iterations: 5, parallelism: 1 },
+})
+```
+
+The three fields are required together and must sit on the OWASP equivalence
+table (at least 47104 KiB with 1 pass, 19456 with 2, 12288 with 3, 9216 with 4,
+7168 with 5 to 10), with at most 1 GiB, 10 passes and 8 lanes. Anything else
+fails the constructor with `MISCONFIGURED:` and never falls back to the default.
+Hashes already stored keep verifying and are rehashed at login when they are
+below the new cost.
+
 A value outside its range fails the constructor with `MISCONFIGURED:` and names
 the option, never its value. A login that waits longer than the timeout, or a
 request that finds the connection pool full, fails with the retryable
@@ -195,6 +214,17 @@ native error instead: map `POOL_EXHAUSTED` to the same answer.
 - **Guards that cannot run.** When the human check or the breached-password
   source is down, the BFF's `observe` event carries `guardUnavailable`, a list
   of the guards that did not run. Alert on it.
+- **Attack counters.** The `observe` event also carries `signals`, one entry per
+  event the BFF itself decided on that request, every value from a closed set
+  (no user, network or path text), so it is safe as a metric label. Count them
+  by `name` and the other fields:
+  `sdk_auth_human_verification_total{action, outcome}` (`pass`, `required`,
+  `failed`, `unavailable`, `open`), `sdk_auth_breach_check_total{stage="set",
+  outcome}` (`clean`, `breached`, `unavailable`, `busy`) and
+  `sdk_auth_password_compromised_total{stage="set"}`. `busy` is this process
+  refusing a 33rd lookup, `unavailable` is the source being down: they call for
+  different fixes. What the core decides (token reuse, second factor, lockout)
+  comes from `service.securityCounters()`, so nothing is counted twice.
 
 ## Framework adapters (`@sdk-auth/bff/adapters`)
 

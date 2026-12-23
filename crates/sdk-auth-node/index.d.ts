@@ -226,8 +226,38 @@ export declare class NodeAuthService {
    * `None` means nothing should be sent.
    */
   requestPasswordResetDelivery(realmId: string, email: string): Promise<NodeAccountEmailDelivery | null>
-  /** Replaces a password and revokes sessions and trusted-device grants. */
-  resetPassword(realmId: string, resetToken: string, newPassword: string): Promise<void>
+  /**
+   * Checks a new password against the policy without side effects: no
+   * store read, no attempt counted, no hash. Call it before a breach
+   * lookup so no hash prefix leaves for a password the policy refuses.
+   *
+   * `email` is the request's address at sign-up and the account's when
+   * setting or changing a password; pass `null` for a reset, whose
+   * account is only known from the token. A refusal throws
+   * `INVALID_INPUT:password_rejected:<reason>`. The mutations apply the
+   * whole policy again.
+   */
+  checkPassword(realmId: string, email: string | undefined | null, password: string): Promise<void>
+  /**
+   * Whether a login can ask to be remembered: `false` for the `aal2` and
+   * `aal3` session presets, which take the request and ignore it. A host
+   * that sets a persistent cookie must leave it a session cookie then.
+   */
+  rememberMeAvailable(): boolean
+  /**
+   * The attack-signal counters of this service: reused refresh tokens and
+   * trusted-device tokens, failed sign-ins, wrong second factors, refusals
+   * by a limit, and the breach check's. A read of atomic counters: no
+   * callback and no cost on the sign-in path. Label values are closed words;
+   * none carries an address, an email or a session.
+   */
+  securityCounters(): Array<NodeSecurityCounter>
+  /**
+   * Replaces a password and revokes sessions and trusted-device grants.
+   *
+   * `device.networkHash` feeds the per-network reset limit.
+   */
+  resetPassword(realmId: string, resetToken: string, newPassword: string, device?: NodeDeviceContext | undefined | null): Promise<void>
   /** Performs one-time IAM bootstrap with fresh password and MFA proof. */
   bootstrapIam(admin: NodeIamAdminProof): Promise<void>
   /**
@@ -302,6 +332,11 @@ export interface NodeAccessValidation {
   stepUpExpiresAt?: string
   /** Absolute server-side session expiration. */
   sessionExpiresAt: string
+  /**
+   * Whether the password must change: the check after a sign-in found it
+   * breached. Always `false` while the native service has no breach source.
+   */
+  passwordChangeRequired: boolean
 }
 
 /** Verification or reset material bound to the account address. */
@@ -368,6 +403,21 @@ export interface NodeApplicationPermissionSpec {
   description: string
 }
 
+/**
+ * Argon2id cost for new password hashes. It must sit on the OWASP equivalence
+ * table (at least 46 MiB with 1 pass, 19 MiB with 2, 12 MiB with 3, 9 MiB with 4,
+ * 7 MiB with 5), at most 1 GiB, 10 passes and 8 lanes. Anything else is refused at
+ * construction with `MISCONFIGURED:`; there is no clamp and no fallback.
+ */
+export interface NodeArgon2Options {
+  /** Memory in KiB. */
+  memoryKib: number
+  /** Passes over the memory. */
+  iterations: number
+  /** Lanes, 1 to 8. It does not count toward the floor. */
+  parallelism: number
+}
+
 /** Successful authentication or refresh result. */
 export interface NodeAuthentication {
   /** Authenticated user identifier. */
@@ -400,6 +450,12 @@ export interface NodeAuthentication {
   trustedDeviceToken?: string
   /** Absolute trusted-device expiration. */
   trustedDeviceExpiresAt?: string
+  /**
+   * `false` when the session preset (`aal2`, `aal3`) ignores remember-me:
+   * the host must then set a session cookie, with no `Max-Age`. Absent
+   * counts as `true`.
+   */
+  persistent?: boolean
 }
 
 /** Fresh proof for passkey registration or revocation. */
@@ -526,6 +582,57 @@ export interface NodeAuthOptions {
    * Past it the call fails with the retryable `POOL_EXHAUSTED`.
    */
   hashQueueTimeoutMs?: number
+  /** Fewest characters a new password may have, 8 to 64 (default 12). */
+  passwordMinLength?: number
+  /**
+   * Words a new password must not be, such as product, company or brand
+   * names: at most 100, each of 3 to 64 characters.
+   */
+  passwordContextWords?: Array<string>
+  /**
+   * Name users see for the service, which a new password must not be
+   * either. Pass the TOTP issuer when there is no other.
+   */
+  appName?: string
+  /**
+   * Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+   * `aal2` and `aal3` end a session sooner and ignore remember-me, as NIST
+   * SP 800-63B-4 asks. Out-of-range times fail at construction.
+   */
+  sessionPreset?: string
+  /** Access token lifetime in seconds (default 600). */
+  accessTtlSeconds?: number
+  /** Session lifetime without remember-me, in seconds (default 604800). */
+  sessionTtlSeconds?: number
+  /**
+   * Session lifetime with remember-me, in seconds (default 2592000);
+   * `aal2` and `aal3` accept none.
+   */
+  rememberMeTtlSeconds?: number
+  /**
+   * Seconds without use after which a session ends (default 259200, 72 h);
+   * `0` turns it off, which only `custom` accepts.
+   */
+  idleTimeoutSeconds?: number
+  /** Seconds between two writes of a session's last use (default 60). */
+  touchIntervalSeconds?: number
+  /**
+   * Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
+   * 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
+   */
+  argon2?: NodeArgon2Options
+  /**
+   * What a correct sign-in does when the account's password is found
+   * breached. The native service has no breach source, so only `off` is
+   * accepted: `require_change` and `flag` fail with `MISCONFIGURED`, since
+   * the sign-in check runs in the Rust server.
+   */
+  compromisedPassword?: string
+  /**
+   * Days a sign-in's clean breach mark is trusted before the password is
+   * looked up again, 1 to 90 (default 30). Only checked here.
+   */
+  breachRecheckDays?: number
 }
 
 /** Successful authorization result. */
@@ -837,6 +944,57 @@ export interface NodePostgresAuthOptions {
    * Past it the call fails with the retryable `POOL_EXHAUSTED`.
    */
   hashQueueTimeoutMs?: number
+  /** Fewest characters a new password may have, 8 to 64 (default 12). */
+  passwordMinLength?: number
+  /**
+   * Words a new password must not be, such as product, company or brand
+   * names: at most 100, each of 3 to 64 characters.
+   */
+  passwordContextWords?: Array<string>
+  /**
+   * Name users see for the service, which a new password must not be
+   * either. Pass the TOTP issuer when there is no other.
+   */
+  appName?: string
+  /**
+   * Session lifetimes preset: `aal1` (default), `aal2`, `aal3` or `custom`.
+   * `aal2` and `aal3` end a session sooner and ignore remember-me, as NIST
+   * SP 800-63B-4 asks. Out-of-range times fail at construction.
+   */
+  sessionPreset?: string
+  /** Access token lifetime in seconds (default 600). */
+  accessTtlSeconds?: number
+  /** Session lifetime without remember-me, in seconds (default 604800). */
+  sessionTtlSeconds?: number
+  /**
+   * Session lifetime with remember-me, in seconds (default 2592000);
+   * `aal2` and `aal3` accept none.
+   */
+  rememberMeTtlSeconds?: number
+  /**
+   * Seconds without use after which a session ends (default 259200, 72 h);
+   * `0` turns it off, which only `custom` accepts.
+   */
+  idleTimeoutSeconds?: number
+  /** Seconds between two writes of a session's last use (default 60). */
+  touchIntervalSeconds?: number
+  /**
+   * Argon2id cost for new hashes; see [`NodeArgon2Options`]. Default: 19456 KiB,
+   * 2 passes, 1 lane. Stored hashes keep verifying and are rehashed at login.
+   */
+  argon2?: NodeArgon2Options
+  /**
+   * What a correct sign-in does when the account's password is found
+   * breached. The native service has no breach source, so only `off` is
+   * accepted: `require_change` and `flag` fail with `MISCONFIGURED`, since
+   * the sign-in check runs in the Rust server.
+   */
+  compromisedPassword?: string
+  /**
+   * Days a sign-in's clean breach mark is trusted before the password is
+   * looked up again, 1 to 90 (default 30). Only checked here.
+   */
+  breachRecheckDays?: number
 }
 
 /** Non-secret PostgreSQL pool occupancy exposed for readiness and load gates. */
@@ -925,6 +1083,16 @@ export interface NodeScheduledAccountDeletion {
   deleteAt: string
   /** Send this to the account address: it restores the account until `delete_at`. */
   restore: NodeAccountEmailDelivery
+}
+
+/** One attack-signal counter series. */
+export interface NodeSecurityCounter {
+  /** The metric name, ending in `_total`. */
+  name: string
+  /** The labels of the series, with closed values; empty for none. */
+  labels: Record<string, string>
+  /** Occurrences since the service was built. */
+  value: number
 }
 
 /** Public service-account metadata. */

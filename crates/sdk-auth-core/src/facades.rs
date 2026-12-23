@@ -130,6 +130,30 @@ impl IdentityService {
 }
 
 impl AuthenticationService {
+    /// A handle that drains the login stage's breach queue, or `None` when
+    /// that stage is off. See [`crate::LoginBreachWorker`].
+    #[must_use]
+    pub fn login_breach_worker(&self) -> Option<crate::LoginBreachWorker> {
+        self.service.login_breach_worker()
+    }
+
+    /// What a correct sign-in with a password marked breached does. See
+    /// [`AuthService::compromised_password`].
+    #[must_use]
+    pub fn compromised_password(&self) -> crate::CompromisedPasswordPolicy {
+        self.service.compromised_password()
+    }
+
+    /// Whether `user`'s current password is marked compromised by the login
+    /// stage. See [`AuthService::password_change_required`].
+    pub async fn password_change_required(
+        &self,
+        realm_id: RealmId,
+        user: &sdk_auth_types::User,
+    ) -> bool {
+        self.service.password_change_required(realm_id, user).await
+    }
+
     /// Starts a passwordless email-code flow with enumeration-resistant semantics.
     pub async fn request_email_otp(
         &self,
@@ -242,6 +266,14 @@ impl AuthenticatorService {
 }
 
 impl SessionService {
+    /// Whether a login can ask to be remembered: false for the `aal2` and
+    /// `aal3` session presets, which ignore the request. A browser host leaves
+    /// the cookie without `Max-Age` then.
+    #[must_use]
+    pub fn remember_me_available(&self) -> bool {
+        self.service.remember_me_available()
+    }
+
     /// Revokes the session associated with an access token.
     pub async fn logout(
         &self,
@@ -394,6 +426,34 @@ impl IdentityService {
 }
 
 impl RecoveryService {
+    /// Checks a new password against the policy without side effects. See
+    /// [`AuthService::check_password`](crate::AuthService::check_password).
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::password_rejected`] with one reason.
+    pub fn check_password(
+        &self,
+        realm_id: RealmId,
+        email: Option<&str>,
+        password: &SecretString,
+    ) -> Result<(), AuthError> {
+        self.service.check_password(realm_id, email, password)
+    }
+
+    /// Breach lookups since the service was built, by outcome, or `None`
+    /// when no breach source is configured.
+    #[must_use]
+    pub fn breach_check_counts(&self) -> Option<crate::BreachCheckCounts> {
+        self.service.breach_check_counts()
+    }
+
+    /// Both stages' breach counters, or `None` without a breach source.
+    #[must_use]
+    pub fn breach_metrics(&self) -> Option<crate::BreachMetrics> {
+        self.service.breach_metrics()
+    }
+
     /// Sets the first password of an account that has none.
     pub async fn set_password(&self, request: crate::SetPasswordRequest) -> Result<(), AuthError> {
         self.service.set_password(request).await

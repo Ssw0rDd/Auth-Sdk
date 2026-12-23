@@ -1,0 +1,6 @@
+# The OAuth callbacks answer only with a redirect (303) or an error: the browser
+# is sent back to the app, so there is no 2XX to declare.
+docs/openapi/bff.yaml:
+  operation-2xx-response:
+    - '#/paths/~1oauth~1{provider}~1callback/get/responses'
+    - '#/paths/~1oauth~1{provider}~1callback/post/responses'

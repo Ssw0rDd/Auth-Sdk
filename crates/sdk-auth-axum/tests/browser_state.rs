@@ -755,6 +755,7 @@ async fn sessions_ended_elsewhere_close_the_account_routes() -> TestResult {
 }
 
 fn short_access(config: &mut AuthConfig) {
+    config.session_preset = sdk_auth::SessionPreset::Custom;
     config.access_token_ttl = sdk_auth::chrono::TimeDelta::seconds(20);
 }
 

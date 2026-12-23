@@ -47,6 +47,14 @@ aqui, antes de chegar a um navegador.
   - cursor de sessão que acabou responde `400`, não derruba o login;
   - revogar outra sessão, as outras, a atual (este navegador sai) e todas
     (`/logout/all`).
+- **Senha vazada no login (só o servidor Rust na 0.10):** o login com a
+  senha certa consulta a senha depois de responder. Em `require_change`
+  (padrão), a consulta que a acha encerra as sessões abertas da conta, o login
+  seguinte responde `403 password_change_required` sem cookie e um link de
+  redefinição chega pela caixa de correio, e a redefinição libera o login. Em
+  `flag`, nenhuma sessão é encerrada e `/session` traz
+  `user.passwordChangeRequired: true`. Uma senha limpa não é consultada de
+  novo, nem depois de um login com senha errada.
 - **Em toda resposta:** os cabeçalhos de segurança e nenhum bearer token no
   corpo.
 

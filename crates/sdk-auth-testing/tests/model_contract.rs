@@ -304,6 +304,7 @@ pub async fn replay(store: Arc<dyn AuthStore>, steps: &[Step]) -> Result<Vec<Str
                                 realm_id,
                                 reset_token: SecretString::new(token),
                                 new_password: SecretString::new(&replacement),
+                                device: Default::default(),
                             })
                             .await;
                         if result.is_ok() {

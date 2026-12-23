@@ -1,0 +1,186 @@
+[
+  {
+    "name": "the default row 2",
+    "memory_kib": 19456,
+    "iterations": 2,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": true
+  },
+  {
+    "name": "row 1",
+    "memory_kib": 47104,
+    "iterations": 1,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": true
+  },
+  {
+    "name": "row 3",
+    "memory_kib": 12288,
+    "iterations": 3,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": true
+  },
+  {
+    "name": "row 4 is outside appendix C",
+    "memory_kib": 9216,
+    "iterations": 4,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": false
+  },
+  {
+    "name": "row 5 is outside appendix C",
+    "memory_kib": 7168,
+    "iterations": 5,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": false
+  },
+  {
+    "name": "memory above row 5 with t=5",
+    "memory_kib": 8192,
+    "iterations": 5,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": false
+  },
+  {
+    "name": "between rows, t=3",
+    "memory_kib": 15000,
+    "iterations": 3,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": true
+  },
+  {
+    "name": "more memory than row 1",
+    "memory_kib": 65536,
+    "iterations": 1,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": true
+  },
+  {
+    "name": "more passes than row 5",
+    "memory_kib": 7168,
+    "iterations": 6,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": false
+  },
+  {
+    "name": "eight lanes",
+    "memory_kib": 12288,
+    "iterations": 3,
+    "parallelism": 8,
+    "accepted": true,
+    "asvs_appendix_c": true
+  },
+  {
+    "name": "memory ceiling 1 GiB",
+    "memory_kib": 1048576,
+    "iterations": 1,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": true
+  },
+  {
+    "name": "iteration ceiling 10",
+    "memory_kib": 19456,
+    "iterations": 10,
+    "parallelism": 1,
+    "accepted": true,
+    "asvs_appendix_c": true
+  },
+  {
+    "name": "one pass short of row 4",
+    "memory_kib": 7168,
+    "iterations": 4,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "one pass short of row 3",
+    "memory_kib": 12288,
+    "iterations": 2,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "memory short of row 1",
+    "memory_kib": 46000,
+    "iterations": 1,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "memory short of row 5 at any t",
+    "memory_kib": 6144,
+    "iterations": 10,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "above the iteration ceiling",
+    "memory_kib": 19456,
+    "iterations": 11,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "above the memory ceiling",
+    "memory_kib": 1048577,
+    "iterations": 1,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "a byte count written as KiB",
+    "memory_kib": 19456000,
+    "iterations": 2,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "zero lanes",
+    "memory_kib": 19456,
+    "iterations": 2,
+    "parallelism": 0,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "nine lanes",
+    "memory_kib": 19456,
+    "iterations": 2,
+    "parallelism": 9,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "zero passes",
+    "memory_kib": 19456,
+    "iterations": 0,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  },
+  {
+    "name": "zero memory",
+    "memory_kib": 0,
+    "iterations": 2,
+    "parallelism": 1,
+    "accepted": false,
+    "asvs_appendix_c": null
+  }
+]

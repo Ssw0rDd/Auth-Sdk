@@ -49,6 +49,31 @@ Platforms (`napi.targets` in each native `package.json`):
 | `linux-x64-musl` | `x86_64-unknown-linux-musl` | Alpine container | Alpine container |
 | `linux-arm64-musl` | `aarch64-unknown-linux-musl` | Alpine container, arm64 runner | Alpine container |
 
+## Server image: reproducibility, signature, provenance
+
+`scripts/release/check-reproducible.sh [ref]` builds the `sdk-auth-server`
+image twice from a `git archive` of the ref (so local edits cannot leak in),
+with `docker buildx build --no-cache`, `SOURCE_DATE_EPOCH` set to the commit
+time and `rewrite-timestamp=true`, then compares the sha256 of the server
+binary and the digest of the image manifest. Each build gets its own cargo
+target cache id (`TARGET_CACHE_ID`), because a cache mount survives
+`--no-cache`. The `image-reproducible` job of this workflow runs it on manual
+and weekly runs and never pushes.
+
+The `publish-image` job has the same gate as `publish` (manual run with
+`publish` checked, `SDK_AUTH_RELEASE_ENABLED`, reviewers of the `release`
+environment). It pushes the image to GHCR, signs it by digest with cosign
+(keyless, through the workflow's OIDC identity, recorded in Rekor), checks the
+signature with `cosign verify`, and attaches a build provenance attestation.
+A consumer checks it with:
+
+```bash
+cosign verify ghcr.io/ssw0rdd/auth-sdk/sdk-auth-server@sha256:<digest> \
+  --certificate-identity "https://github.com/Ssw0rDd/Auth-Sdk/.github/workflows/release.yml@refs/heads/main" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/ssw0rdd/auth-sdk/sdk-auth-server@sha256:<digest> --repo Ssw0rDd/Auth-Sdk
+```
+
 ## Running the packaging locally
 
 The scripts in [`scripts/release`](../scripts/release) are plain Node with no

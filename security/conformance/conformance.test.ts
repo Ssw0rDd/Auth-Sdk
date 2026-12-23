@@ -5,13 +5,13 @@
  * contract promises, so the TypeScript BFF and the Rust server must answer
  * the same. A divergence fails here before it reaches a browser.
  */
-import { createHmac, randomUUID } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { CookieJar, send, type Headers, type Reply } from './http'
 import { Mailbox } from './mailbox'
-import { ORIGIN, TOTP_ISSUER, selectedTargets, start, type Target } from './targets'
+import { ORIGIN, PASSWORD_VECTORS, TOTP_ISSUER, selectedTargets, start, type Target } from './targets'
 
 const PASSWORD = 'correct horse battery staple 1'
 const NEW_PASSWORD = 'another long passphrase 22'
@@ -283,8 +283,14 @@ describe.each(selectedTargets())('%s target', (name) => {
     expect(current.json().authenticated).toBe(true)
     expect(current.json().user.email).toBe(email)
 
+    // Clear-Site-Data: only on the answer that ends this browser's session.
+    expect(current.header('clear-site-data')).toBeUndefined()
+    const forgedLogout = await post('/logout', [['Origin', 'https://evil.example'], ['Content-Type', 'application/json']], '{}')
+    expect(forgedLogout.status).toBe(403)
+    expect(forgedLogout.header('clear-site-data')).toBeUndefined()
     const logout = await mutate(session, '/logout', {})
     expect(logout.status).toBe(204)
+    expect(logout.header('clear-site-data')).toBe('"storage"')
     expect(session.jar.values.has('__Host-ska-session')).toBe(false)
     const after = await get('/session', [['Cookie', session.jar.header()]])
     expect(after.json().authenticated).toBe(false)
@@ -311,6 +317,182 @@ describe.each(selectedTargets())('%s target', (name) => {
       expect(reply.json()).toEqual({ error: 'authentication_failed' })
       expect(session.jar.values.has('__Host-ska-session')).toBe(false)
     }
+  })
+
+  describe('a refused password names one reason from a closed set', () => {
+    // The Rust core applies the policy. Until it sends `INVALID_INPUT:password_rejected:<reason>`
+    // (and reads the host's context words), the vectors that expect a reason fail on both targets.
+    it.for(PASSWORD_VECTORS)('$name', async (vector, context) => {
+      // Skipped, not dropped: the vector stays in the file for the target that gains a source.
+      if (vector.expected_reason === 'compromised' && target.breachSource === undefined) {
+        return context.skip('the target has no breach source')
+      }
+      const session = await browser()
+      const reply = await mutate(session, '/register', { email: vector.email, password: vector.password })
+      if (vector.expected_reason === null) {
+        expect(reply.status).toBe(204)
+        return
+      }
+      expect(reply.status).toBe(400)
+      // A breached password keeps its old code for one release, with the same reason.
+      expect(reply.json()).toEqual({
+        error: vector.expected_reason === 'compromised' ? 'password_compromised' : 'password_rejected',
+        reason: vector.expected_reason,
+      })
+      // Only the reason leaves: nothing of the password, the address or the host's words.
+      for (const secret of [vector.password, vector.email.split('@')[0]!, vector.email.split('@')[1]!.split('.')[0]!, ...vector.context_words]) {
+        expect(reply.body).not.toContain(secret)
+      }
+    })
+  })
+
+  describe('the password policy on the reset and change routes', () => {
+    const REFUSED = 'short'
+    const refusal = { error: 'password_rejected', reason: 'too_short' }
+
+    it('answers a reset the same for a live and an unknown token, before any breach lookup', async () => {
+      const email = await verifiedAccount()
+      const session = await browser()
+      expect((await mutate(session, '/password/reset/request', { email })).status).toBe(204)
+      const letter = await mailbox.take('password_reset', email)
+      const lookups = target.breachLookups?.()
+      const live = await mutate(session, '/password/reset/complete', { token: letter.token, newPassword: REFUSED })
+      const unknown = await mutate(session, '/password/reset/complete', { token: randomBytes(32).toString('base64url'), newPassword: REFUSED })
+      expect([live.status, live.json()]).toEqual([400, refusal])
+      expect([unknown.status, unknown.body]).toEqual([live.status, live.body])
+      if (lookups !== undefined) expect(target.breachLookups?.()).toBe(lookups)
+      // The refused attempt did not spend the link.
+      expect((await mutate(session, '/password/reset/complete', { token: letter.token, newPassword: NEW_PASSWORD })).status).toBe(204)
+    })
+
+    it('names the reason when a signed-in account changes to a refused password', async () => {
+      const email = await verifiedAccount()
+      const session = await browser()
+      expect((await mutate(session, '/password', { email, password: PASSWORD })).status).toBe(204)
+      // The Rust server looks the sign-in password up in the background: let that finish before counting.
+      await new Promise((done) => setTimeout(done, 1_000))
+      const lookups = target.breachLookups?.()
+      const reply = await mutate(session, '/password/change', { currentPassword: PASSWORD, newPassword: REFUSED })
+      expect([reply.status, reply.json()]).toEqual([400, refusal])
+      if (lookups !== undefined) expect(target.breachLookups?.()).toBe(lookups)
+    })
+  })
+
+  describe('the reset by code', () => {
+    // `target.resetByCode` is the capability flag: the Rust server serves no
+    // /password/reset/code/* routes until Phase 4, so these cases skip there.
+    const REFUSED = 'short'
+    const refusal = { error: 'password_rejected', reason: 'too_short' }
+    const failed = { error: 'reset_failed' }
+    const unknownSelector = () => randomBytes(32).toString('base64url')
+
+    async function started(email: string) {
+      const session = await browser()
+      const reply = await mutate(session, '/password/reset/code/request', { email })
+      expect(reply.status).toBe(204)
+      const selector = session.jar.values.get('__Host-ska-reset-code')
+      expect(selector).toMatch(TOKEN_PATTERN)
+      return { session, selector: selector!, code: (await mailbox.take('password_reset_code', email)).token }
+    }
+    const complete = (session: Browser, selector: string | null, code: string, newPassword: string) => {
+      if (selector === null) session.jar.values.delete('__Host-ska-reset-code')
+      else session.jar.values.set('__Host-ska-reset-code', selector)
+      return mutate(session, '/password/reset/code/complete', { code, newPassword })
+    }
+    const wrongCode = (code: string) => (code === '00000000' ? '11111111' : '00000000')
+
+    it('checks the syntax first', async (context) => {
+      if (target.resetByCode === undefined) return context.skip()
+      const { session, selector, code } = await started(await verifiedAccount())
+      for (const [name, reply] of [
+        ['no selector cookie', await complete(session, null, code, NEW_PASSWORD)],
+        ['malformed selector', await complete(session, 'short', code, NEW_PASSWORD)],
+        ['short code', await complete(session, selector, '1234', NEW_PASSWORD)],
+        ['letters in the code', await complete(session, selector, 'abcdefgh', NEW_PASSWORD)],
+        ['empty password', await complete(session, selector, code, '')],
+        ['oversize password', await complete(session, selector, code, 'x'.repeat(4_097))],
+        // A refused password with bad syntax is still a syntax failure.
+        ['bad code, refused password', await complete(session, selector, '1234', REFUSED)],
+      ] as const) {
+        expect([name, reply.status, reply.json()]).toEqual([name, 400, { error: 'invalid_request' }])
+      }
+      const extra = await mutate(session, '/password/reset/code/complete', { code, newPassword: NEW_PASSWORD, token: 'x' })
+      expect([extra.status, extra.json()]).toEqual([400, { error: 'invalid_request' }])
+    })
+
+    it('answers a refused password the same for a right, a wrong and an unknown code, and spends nothing', async (context) => {
+      if (target.resetByCode === undefined) return context.skip()
+      const email = await verifiedAccount()
+      const { session, selector, code } = await started(email)
+      const lookups = target.breachLookups?.()
+      const replies = [
+        await complete(session, selector, code, REFUSED),
+        await complete(session, selector, wrongCode(code), REFUSED),
+        await complete(session, unknownSelector(), wrongCode(code), REFUSED),
+      ]
+      for (const reply of replies) expect([reply.status, reply.json()]).toEqual([400, refusal])
+      expect(new Set(replies.map((reply) => reply.body)).size).toBe(1)
+      if (lookups !== undefined) expect(target.breachLookups?.()).toBe(lookups)
+      // Not one attempt was spent: the right code still works.
+      expect((await complete(session, selector, code, NEW_PASSWORD)).status).toBe(204)
+    })
+
+    it('answers reset_failed for a wrong, an unknown and an expired code', async (context) => {
+      if (target.resetByCode === undefined) return context.skip()
+      const email = await verifiedAccount()
+      const live = await started(email)
+      for (const reply of [
+        await complete(live.session, live.selector, wrongCode(live.code), NEW_PASSWORD),
+        await complete(live.session, unknownSelector(), live.code, NEW_PASSWORD),
+      ]) expect([reply.status, reply.json()]).toEqual([400, failed])
+
+      // An address with no account looks the same: a cookie, no letter, reset_failed.
+      const ghost = await browser()
+      expect((await mutate(ghost, '/password/reset/code/request', { email: address() })).status).toBe(204)
+      const ghostReply = await complete(ghost, ghost.jar.values.get('__Host-ska-reset-code')!, '12345678', NEW_PASSWORD)
+      expect([ghostReply.status, ghostReply.json()]).toEqual([400, failed])
+
+      const old = await started(await verifiedAccount())
+      target.resetByCode.advance(11 * 60 * 1000)
+      const expired = await complete(old.session, old.selector, old.code, NEW_PASSWORD)
+      expect([expired.status, expired.json()]).toEqual([400, failed])
+    })
+
+    it('burns the code after five wrong ones', async (context) => {
+      if (target.resetByCode === undefined) return context.skip()
+      const email = await verifiedAccount()
+      const { session, selector, code } = await started(email)
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const reply = await complete(session, selector, wrongCode(code), NEW_PASSWORD)
+        expect([attempt, reply.status, reply.json()]).toEqual([attempt, 400, failed])
+      }
+      const right = await complete(session, selector, code, NEW_PASSWORD)
+      expect([right.status, right.json()]).toEqual([400, failed])
+      expect((await mutate(await browser(), '/password', { email, password: PASSWORD })).status).toBe(204)
+    })
+
+    it('replaces the password, clears the cookie and ends this browser\'s session, once', async (context) => {
+      if (target.resetByCode === undefined) return context.skip()
+      const email = await verifiedAccount()
+      const { session, selector, code } = await started(email)
+      // This browser is signed in when it resets: the session must go.
+      expect((await mutate(session, '/password', { email, password: PASSWORD })).status).toBe(204)
+      expect(session.jar.values.has('__Host-ska-session')).toBe(true)
+      const done = await complete(session, selector, code, NEW_PASSWORD)
+      expect(done.status).toBe(204)
+      expect(done.body).toBe('')
+      expect(done.all('set-cookie').some((line) => /^__Host-ska-reset-code=;/u.test(line) && /max-age=0/iu.test(line))).toBe(true)
+      expect(session.jar.values.has('__Host-ska-reset-code')).toBe(false)
+      expect(session.jar.values.has('__Host-ska-session')).toBe(false)
+      const probe = await get('/session', [['Cookie', session.jar.header()]])
+      expect(probe.json().authenticated).toBe(false)
+
+      expect((await mutate(await browser(), '/password', { email, password: PASSWORD })).status).toBe(401)
+      expect((await mutate(await browser(), '/password', { email, password: NEW_PASSWORD })).status).toBe(204)
+      // The code is single use.
+      const replay = await complete(session, selector, code, PASSWORD)
+      expect([replay.status, replay.json()]).toEqual([400, failed])
+    })
   })
 
   it('does not reveal whether an address is registered', async () => {
@@ -454,7 +636,9 @@ describe.each(selectedTargets())('%s target', (name) => {
       // Everywhere, this browser included.
       const fourth = await signedIn(email)
       const fifth = await signedIn(email)
-      expect((await mutate(fourth, '/logout/all', {})).status).toBe(204)
+      const everywhere = await mutate(fourth, '/logout/all', {})
+      expect(everywhere.status).toBe(204)
+      expect(everywhere.header('clear-site-data')).toBe('"storage"')
       expect(fourth.jar.values.has('__Host-ska-session')).toBe(false)
       expect(await signedOut(fifth)).toBe(true)
     })
@@ -586,7 +770,7 @@ describe.each(selectedTargets())('%s target', (name) => {
         ...(proof === undefined ? {} : { method: 'recovery_code', proof }),
       })
       const weak = await mutate(session, '/password/change', change('short', codes[0]))
-      expect([weak.status, weak.json()]).toEqual([400, { error: 'invalid_request' }])
+      expect([weak.status, weak.json()]).toEqual([400, { error: 'password_rejected', reason: 'too_short' }])
       expect(await signedOut(session)).toBe(false)
       expect((await mutate(session, '/password/change', change(NEW_PASSWORD))).status).toBe(401)
       expect((await mutate(session, '/password/change', change(NEW_PASSWORD, codes[0]))).status).toBe(204)
@@ -612,5 +796,217 @@ describe.each(selectedTargets())('%s target', (name) => {
 
   it('never accepted a forged delivery', () => {
     expect(mailbox.forged).toBe(0)
+  })
+})
+
+describe.each(selectedTargets())('%s target with a strict policy and the breach source down', (name) => {
+  const mailbox = new Mailbox()
+  let target: Target
+
+  beforeAll(async () => {
+    target = await start(name, mailbox, { breachOutage: true })
+  })
+  afterAll(async () => {
+    await target?.close()
+  })
+
+  it('answers a sign-up 503 with Retry-After: 5 and registers nothing', async () => {
+    const csrf = await send(target.base, 'GET', `${target.path}/csrf`)
+    const jar = new CookieJar()
+    jar.absorb(csrf)
+    const email = address()
+    const attempt = () =>
+      send(
+        target.base,
+        'POST',
+        `${target.path}/register`,
+        [
+          ['Origin', ORIGIN],
+          ['Sec-Fetch-Site', 'same-origin'],
+          ['Cookie', jar.header()],
+          ['X-CSRF-Token', csrf.json().csrfToken],
+          ['Content-Type', 'application/json'],
+        ],
+        JSON.stringify({ email, password: PASSWORD }),
+      )
+    const reply = await attempt()
+    expect(reply.status).toBe(503)
+    expect(reply.header('retry-after')).toBe('5')
+    expect(reply.json()).toEqual({ error: 'temporarily_unavailable' })
+    expect(reply.body).not.toContain(PASSWORD)
+    // A second try meets the same refusal: no account was created behind it.
+    expect((await attempt()).status).toBe(503)
+  })
+})
+
+// The password found breached at sign-in (docs/openapi/bff.yaml, `password_change_required`).
+// In 0.10 only the Rust server checks at sign-in: the Node binding has no breach source.
+for (const [title, options] of [
+  ['with the default policy, require_change', {}],
+  ['with the flag policy', { compromisedPassword: 'flag' }],
+] as const) {
+  describe.each(selectedTargets())(`%s target, a breached password at sign-in ${title}`, (name) => {
+    // A debug build hashes slowly, and each case signs in several times.
+    vi.setConfig({ testTimeout: 60_000 })
+    const mailbox = new Mailbox()
+    let target: Target
+
+    beforeAll(async () => {
+      target = await start(name, mailbox, options)
+    })
+    afterAll(async () => {
+      await target?.close()
+    })
+
+    const SKIP = 'sign-in breach check: Rust server only in 0.10'
+    const get = (path: string, headers: Headers = []) => send(target.base, 'GET', `${target.path}${path}`, headers)
+
+    async function browser(): Promise<Browser> {
+      const jar = new CookieJar()
+      const reply = await get('/csrf')
+      jar.absorb(reply)
+      return { jar, csrf: reply.json().csrfToken }
+    }
+    async function mutate(session: Browser, path: string, body: unknown): Promise<Reply> {
+      const reply = await send(
+        target.base,
+        'POST',
+        `${target.path}${path}`,
+        [
+          ['Origin', ORIGIN],
+          ['Sec-Fetch-Site', 'same-origin'],
+          ['Cookie', session.jar.header()],
+          ['X-CSRF-Token', session.csrf],
+          ['Content-Type', 'application/json'],
+        ],
+        JSON.stringify(body),
+      )
+      session.jar.absorb(reply)
+      expectSecure(reply)
+      expectNoTokens(reply)
+      return reply
+    }
+    async function account(password: string): Promise<string> {
+      const email = address()
+      const session = await browser()
+      expect((await mutate(session, '/register', { email, password })).status).toBe(204)
+      const letter = await mailbox.take('email_verification', email)
+      expect((await mutate(session, '/email/verify', { token: letter.token })).status).toBe(204)
+      return email
+    }
+    const signIn = async (email: string, password: string): Promise<[Browser, Reply]> => {
+      const session = await browser()
+      return [session, await mutate(session, '/password', { email, password })]
+    }
+    const flagged = async (session: Browser) => (await get('/session', [['Cookie', session.jar.header()]])).json().user?.passwordChangeRequired === true
+
+    if (options.compromisedPassword === undefined) {
+      it('ends the open sessions, turns the next sign-in into a 403 with a reset mail, and a reset clears it', async (context) => {
+        if (target.signInBreach === undefined) return context.skip(SKIP)
+        const password = 'sign-in breach passphrase 701'
+        const email = await account(password)
+        target.signInBreach.serve(password)
+        // The first sign-in is let through; the check runs after its answer.
+        const [first, opened] = await signIn(email, password)
+        expect(opened.status).toBe(204)
+        let blocked: [Browser, Reply] | undefined
+        await expect.poll(async () => (blocked = await signIn(email, password))[1].status, { timeout: 5_000, interval: 200 }).toBe(403)
+        const [session, reply] = blocked!
+        expect(reply.json()).toEqual({ error: 'password_change_required' })
+        expect(session.jar.values.has('__Host-ska-session')).toBe(false)
+        // The lookup that found the password also ended the sessions the account had open.
+        await expect
+          .poll(async () => (await get('/session', [['Cookie', first.jar.header()]])).json().authenticated, { timeout: 5_000, interval: 200 })
+          .toBe(false)
+        const letter = await mailbox.take('password_reset', email)
+        expect((await signIn(email, `${password} wrong`))[1].status).toBe(401)
+        expect((await mutate(session, '/password/reset/complete', { token: letter.token, newPassword: NEW_PASSWORD })).status).toBe(204)
+        expect((await signIn(email, NEW_PASSWORD))[1].status).toBe(204)
+      })
+    } else {
+      it('lets the next sign-in in, ends no session and marks them passwordChangeRequired', async (context) => {
+        if (target.signInBreach === undefined) return context.skip(SKIP)
+        const password = 'sign-in breach passphrase 702'
+        const email = await account(password)
+        target.signInBreach.serve(password)
+        const [first, opened] = await signIn(email, password)
+        expect(opened.status).toBe(204)
+        let marked: Browser | undefined
+        await expect
+          .poll(async () => {
+            const [session, reply] = await signIn(email, password)
+            marked = session
+            return reply.status === 204 && (await flagged(session))
+          }, { timeout: 5_000, interval: 200 })
+          .toBe(true)
+        expect(await flagged(marked!)).toBe(true)
+        // The flag policy ends no session: the first one is still open, and says so too.
+        const open = await get('/session', [['Cookie', first.jar.header()]])
+        expect([open.json().authenticated, open.json().user?.passwordChangeRequired]).toEqual([true, true])
+      })
+    }
+
+    if (options.compromisedPassword === undefined) {
+      it('does not ask the source again within 30 days of a clean answer, nor on a failed sign-in', async (context) => {
+        if (target.signInBreach === undefined || target.breachLookups === undefined) return context.skip(SKIP)
+        const password = 'sign-in breach passphrase 703'
+        const email = await account(password)
+        const before = target.breachLookups()
+        expect((await signIn(email, password))[1].status).toBe(204)
+        await expect.poll(() => target.breachLookups!(), { timeout: 5_000 }).toBeGreaterThan(before)
+        const asked = target.breachLookups()
+        expect((await signIn(email, password))[1].status).toBe(204)
+        expect((await signIn(email, `${password} wrong`))[1].status).toBe(401)
+        await new Promise((done) => setTimeout(done, 500))
+        expect(target.breachLookups()).toBe(asked)
+      })
+    }
+  })
+}
+
+// A session preset (spec 1 of the session design): aal2 and aal3 sessions end with the
+// browser, whatever the sign-in asks for, so remember-me cannot make the cookie persistent.
+describe.each(selectedTargets())('%s target with the aal2 session preset', (name) => {
+  const mailbox = new Mailbox()
+  let target: Target
+
+  beforeAll(async () => {
+    target = await start(name, mailbox, { sessionPreset: 'aal2' })
+  })
+  afterAll(async () => {
+    await target?.close()
+  })
+
+  it('answers a remember-me sign-in with a session cookie, without Max-Age or Expires', async () => {
+    vi.setConfig({ testTimeout: 60_000 })
+    const email = address()
+    const session = new CookieJar()
+    const csrf = await send(target.base, 'GET', `${target.path}/csrf`)
+    session.absorb(csrf)
+    const call = (path: string, body: unknown) =>
+      send(
+        target.base,
+        'POST',
+        `${target.path}${path}`,
+        [
+          ['Origin', ORIGIN],
+          ['Sec-Fetch-Site', 'same-origin'],
+          ['Cookie', session.header()],
+          ['X-CSRF-Token', csrf.json().csrfToken],
+          ['Content-Type', 'application/json'],
+        ],
+        JSON.stringify(body),
+      )
+    const register = await call('/register', { email, password: PASSWORD })
+    session.absorb(register)
+    expect(register.status).toBe(204)
+    const letter = await mailbox.take('email_verification', email)
+    expect((await call('/email/verify', { token: letter.token })).status).toBe(204)
+    const login = await call('/password', { email, password: PASSWORD, rememberMe: true })
+    expect(login.status).toBe(204)
+    const cookie = login.all('set-cookie').find((line) => line.startsWith('__Host-ska-session=')) ?? ''
+    expect(cookie).not.toBe('')
+    expect(cookie).not.toMatch(/Max-Age=/iu)
+    expect(cookie).not.toMatch(/Expires=/iu)
   })
 })

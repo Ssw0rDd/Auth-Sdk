@@ -1,0 +1,41 @@
+# Development override of compose.yaml, for a page on http://localhost:5173
+# (examples/headless-login). Not for production.
+#
+#   docker compose -f compose.yaml -f compose.dev.yaml up -d
+#
+# What it adds:
+# - an http://localhost origin (set SDK_AUTH_PUBLIC_ORIGIN=http://localhost:5173 in .env);
+# - the delivery webhook, to a mail catcher inside the pod: sign-up, email
+#   verification and password reset answer 404 without one, and the webhook may
+#   only be http to a loopback address, which is the pod's own;
+# - its own image tag, so it never replaces `sdk-auth-server:example`.
+# `docker compose logs -f mail` shows each link token.
+x-dev: &dev
+  SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST: "1"
+  SDK_AUTH_DELIVERY_WEBHOOK_URL: http://127.0.0.1:9099/
+  SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST: "1"
+  SDK_AUTH_DELIVERY_WEBHOOK_SECRET_FILE: /var/lib/sdk-auth/keys/SDK_AUTH_DELIVERY_WEBHOOK_SECRET
+
+services:
+  keygen:
+    image: sdk-auth-server:example-dev
+  migrate:
+    image: sdk-auth-server:example-dev
+    environment: *dev
+  sdk-auth:
+    image: sdk-auth-server:example-dev
+    environment: *dev
+  mail:
+    image: node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
+    network_mode: service:pod
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532"
+    command: ["node", "/mail-catcher.mjs"]
+    environment:
+      WEBHOOK_SECRET_FILE: /var/lib/sdk-auth/keys/SDK_AUTH_DELIVERY_WEBHOOK_SECRET
+    volumes:
+      - ./mail-catcher.mjs:/mail-catcher.mjs:ro
+      - keys:/var/lib/sdk-auth:ro
+    restart: unless-stopped

@@ -1,0 +1,62 @@
+# Applies the schema, then exits. Run it before a new version's pods take
+# traffic: `kubectl wait --for=condition=complete job/sdk-auth-migrate`
+# (README.md). A finished Job is removed after ten minutes, so the next
+# `kubectl apply` creates it again; delete it first if it is still there.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sdk-auth-migrate
+  labels:
+    app.kubernetes.io/name: sdk-auth-migrate
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sdk-auth-migrate
+    spec:
+      restartPolicy: Never
+      serviceAccountName: sdk-auth
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: sdk-auth-server
+          args: ["migrate"]
+          # The owner role's URL and the CA: nothing else, not even the keys.
+          env:
+            - { name: SDK_AUTH_POSTGRES_URL_FILE, value: /run/secrets/postgres_url }
+            - { name: SSL_CERT_FILE, value: /run/secrets/ca.pem }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          volumeMounts:
+            - { name: secrets, mountPath: /run/secrets, readOnly: true }
+      volumes:
+        - name: secrets
+          secret:
+            secretName: sdk-auth-secrets
+            defaultMode: 0440
+            items:
+              - { key: postgres_migrate_url, path: postgres_url }
+              - { key: ca.pem, path: ca.pem }

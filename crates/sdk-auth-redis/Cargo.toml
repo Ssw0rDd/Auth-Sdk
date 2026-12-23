@@ -1,6 +1,10 @@
 [package]
 name = "sdk-auth-redis"
 description = "Redis rate-limit adapter for SDK-Auth"
+readme = "README.md"
+keywords = ["redis", "rate-limit", "throttling", "authentication"]
+categories = ["authentication", "caching"]
+documentation = "https://docs.rs/sdk-auth-redis"
 version.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -24,6 +28,10 @@ uuid.workspace = true
 
 [dev-dependencies]
 sdk-auth-testing = { path = "../sdk-auth-testing", version = "=0.9.0", features = ["contracts"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

@@ -2941,6 +2941,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hmac 0.13.0",
+ "libc",
  "rand_core 0.6.4",
  "reqwest",
  "sdk-auth-core",
@@ -2958,7 +2959,9 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
+ "winapi-util",
  "zeroize",
 ]
 
@@ -2996,6 +2999,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "url",
  "zeroize",
 ]
@@ -3015,6 +3019,7 @@ dependencies = [
  "sdk-auth-validation",
  "serde",
  "serde_json",
+ "sha1",
  "tracing",
  "url",
  "uuid",
@@ -3032,8 +3037,11 @@ dependencies = [
  "rand_core 0.6.4",
  "sdk-auth-error",
  "sdk-auth-types",
+ "serde",
+ "serde_json",
  "subtle",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -3059,6 +3067,7 @@ dependencies = [
  "sdk-auth-error",
  "sdk-auth-types",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3110,6 +3119,7 @@ dependencies = [
  "sdk-auth-redis",
  "sdk-auth-sqlite",
  "sdk-auth-types",
+ "sdk-auth-validation",
  "sdk-auth-webauthn",
  "serde_json",
  "url",
@@ -3231,6 +3241,7 @@ dependencies = [
 name = "sdk-auth-testing"
 version = "0.9.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "hmac 0.13.0",
  "proptest",
@@ -3241,10 +3252,13 @@ dependencies = [
  "sdk-auth-memory",
  "sdk-auth-sqlite",
  "sdk-auth-types",
+ "sdk-auth-validation",
+ "serde_json",
  "sha1",
  "tempfile",
  "tokio",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -3266,6 +3280,7 @@ dependencies = [
  "async-trait",
  "proptest",
  "regex",
+ "sdk-auth-error",
  "serde",
  "serde_json",
  "tokio",

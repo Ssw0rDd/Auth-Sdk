@@ -173,6 +173,18 @@ impl State {
         self.clear_cookie(response, &self.cookies.session, true, SameSite::Lax);
     }
 
+    /// This browser's session ends by its own request: the session cookie goes
+    /// and, when configured, `Clear-Site-Data` asks the browser to drop the
+    /// site's local data. Never call it for a passive expiry or a refusal.
+    pub(super) fn end_browser_session(&self, response: &mut Response) {
+        self.clear_session_cookie(response);
+        if let Some(value) = &self.config.clear_site_data {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("clear-site-data"), value.clone());
+        }
+    }
+
     pub(super) fn clear_pending_cookie(&self, response: &mut Response) {
         self.clear_cookie(response, &self.cookies.pending, true, SameSite::Strict);
     }

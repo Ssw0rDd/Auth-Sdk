@@ -1,5 +1,8 @@
 import type { LinkProof, LinkSubmitDetail, SdkAuthLink } from './auth-link.js'
 import { isProof, run, type Failure } from './connect-shared.js'
+import { useExtraMessages } from './i18n-extra.js'
+
+useExtraMessages()
 
 /** Client surface the link screen needs; `@sdk-auth/browser` satisfies it. */
 export interface TokenBlindLinkClient {

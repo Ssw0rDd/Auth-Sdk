@@ -66,18 +66,19 @@ export async function isPwnedPassword(
     signal: AbortSignal.timeout(timeoutMs),
   })
   if (!response.ok) throw new Error('breach source unavailable')
-  const text = await readCapped(response, 2_000_000)
+  const text = await readCapped(response, 262_144)
   // A real answer is a list of `<35 hex>:<count>` lines (hundreds, with
   // padding). Anything else, such as a proxy's block page, is an outage.
   const suffix = hex.slice(5)
   let lines = 0
   let hits = -1
   for (const line of text.split('\n')) {
-    const entry = line.trim()
+    // One trailing CR is a line ending; any other space is not, as in the Rust parser.
+    const entry = line.endsWith('\r') ? line.slice(0, -1) : line
     if (entry === '') continue
     if (!/^[0-9A-F]{35}:\d{1,10}$/u.test(entry)) throw new Error('breach source unavailable')
     lines += 1
-    if (entry.startsWith(suffix)) hits = Number.parseInt(entry.slice(36), 10)
+    if (entry.slice(0, 35) === suffix) hits = Number.parseInt(entry.slice(36), 10)
   }
   if (lines === 0) throw new Error('breach source unavailable')
   return hits >= 0 && hits >= minimumCount

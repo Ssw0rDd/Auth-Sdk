@@ -51,6 +51,7 @@ impl Fixture {
         let sdk = sdk_with(
             Arc::clone(&clock),
             AuthConfig {
+                session_preset: sdk_auth_core::SessionPreset::Custom,
                 access_token_ttl: Duration::hours(4),
                 ..AuthConfig::default()
             },

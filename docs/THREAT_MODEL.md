@@ -1,5 +1,80 @@
 # Modelo de ameaças
 
+## Atualização 2026-12-13 — 0.10 (senha vazada descoberta depois do login)
+
+Com a checagem de vazamento ligada, o login com a senha certa também consulta a
+senha da conta (`SDK_AUTH_COMPROMISED_PASSWORD`, padrão `require_change`).
+Configuração em `CONFIGURATION.md` ("Breached password after a sign-in").
+
+- **Ameaça.** Credential stuffing com senhas de listas: quem acerta uma senha
+  vazada de uma conta que a reutiliza.
+- **Controles.**
+  - A consulta roda fora do caminho do login, em tarefas do kit: o login não
+    espera a fonte, e quem observa a rede não correlaciona a consulta com um
+    login. Só o SHA-1 da senha chega ao mesmo verificador do cadastro (prefixo
+    de 5 caracteres, `Add-Padding`); o e-mail nunca sai.
+  - A resposta vira uma marca por realm, usuário e revisão da senha. No Redis,
+    a chave é `<namespace>:pwmark:` mais um BLAKE3 com chave privada: sem
+    e-mail, sem hash de senha, valor `clean` ou `compromised`. Troca de senha
+    (reset, troca, definição) muda a revisão e, com ela, a marca; o rehash não.
+  - A marca `compromised` dura 400 dias e não é consultada de novo: a senha não
+    sai das listas, e uma marca que expirasse com o período de recheque (1 a 90
+    dias) deixaria o login seguinte abrir sessão antes da nova consulta.
+  - Em `require_change`, o `403 password_change_required` só sai depois de
+    `verify_password` correto e antes do segundo fator e de qualquer commit,
+    então não cria sessão nem avança Flow. Senha errada, e-mail inexistente e
+    conta sem senha seguem `401` idêntico: o `403` não vira oráculo de conta ou
+    de senha para quem não sabe a senha. Conta desabilitada não recebe o `403`.
+  - Em `require_change`, a descoberta revoga as sessões abertas da conta,
+    registradas como `sessions_revoked` do sistema, e só se a revisão da senha
+    ainda for a que foi consultada (uma troca de senha no meio preserva as
+    sessões novas).
+  - Marcas ilegíveis recusam o login de conta ativa em `require_change` (`503
+    temporarily_unavailable`); conta desabilitada segue respondendo como
+    desabilitada, e em `flag` o login segue. Uma queda da fonte nunca recusa o
+    login, em nenhum `SDK_AUTH_BREACH_CHECK`.
+  - Uma revogação que falha depois de a marca gravada é tentada 3 vezes na
+    tarefa do kit (pausas de 1 s e 2 s); depois disso vira erro no log e conta
+    em `revocations_failed`. O login recusado nunca revoga: quem sabe a senha
+    vazada derrubaria as sessões da vítima a cada tentativa.
+  - Auditoria e log sem PII: `password_compromised` com `{"stage":"login"}`,
+    `sessions_revoked` com o motivo, contadores sem rótulo e um `Debug` da fila
+    que omite o digest. O digest fica em memória (`Zeroizing`) até a tarefa
+    pegar.
+- **Janela que sobra.** O login que enfileira a consulta abre sessão. A
+  revogação alcança as sessões abertas quando a marca chega, não a que um
+  segundo fator conclui depois (contas com TOTP) nem a de um commit que chega
+  depois. O login seguinte é recusado, e o `/session` dessas sessões traz
+  `passwordChangeRequired`. Uma marca perdida (reinício com marcas em memória,
+  `FLUSHDB`, despejo no Redis, réplicas sem Redis) devolve um login livre por
+  conta até a próxima consulta; o Redis das marcas precisa de `noeviction`.
+- **Limites aceitos.**
+  - Quem sabe a senha vazada gasta, a cada login, o orçamento de reset da
+    vítima (5 por hora por endereço), como o `/password/reset` anônimo já
+    permite. A recusa do reset por limite é logada em `debug`; qualquer outra
+    recusa, como aviso.
+  - Duas réplicas que acham a mesma senha ao mesmo tempo gravam duas marcas e
+    dois eventos `password_compromised`. Marcas de revisões antigas ficam órfãs
+    até o TTL.
+  - O `GET /session` lê a revisão da senha e a marca em toda chamada.
+  - Se as 3 tentativas de revogação falham, as sessões abertas valem até
+    expirar (o login seguinte já é recusado). O contador
+    `revocations_failed` é o aviso.
+- **Para a 0.11.**
+  - Em conta com segundo fator, a sessão do primeiro login sobrevive à
+    revogação: reconsultar a marca ao concluir o segundo fator (uma leitura
+    fora do caminho do login) e responder o mesmo `403`.
+  - No BFF TypeScript com backend próprio, o `403` espera o envio do link de
+    redefinição, sem piso de tempo e sem log (a rota `/password/reset/request`
+    usa o piso). Só ocorre depois da senha certa, então não é oráculo, mas um
+    envio lento atrasa o `403`.
+- **Prova.** `sdk-auth-testing/tests/login_breach.rs` (marca, revogação,
+  revisão trocada no meio, marca perdida, marcas ilegíveis, TTL de cada marca),
+  `sdk-auth-axum/tests/browser_breach.rs` (`403` sem cookie, `401` idêntico,
+  sessão revogada, logs), `sdk-auth/tests/kit_login_stage.rs` (política nomeada,
+  pânico da fonte) e `sdk-auth-redis/tests/distributed_contract.rs` (TTL das
+  marcas lido do Redis).
+
 ## Atualização 2026-12-08 — plano v4, Fase 1 (0.9: endurecimento)
 
 Cada controle cita o teste que o prova. A lista completa, por camada, está em
