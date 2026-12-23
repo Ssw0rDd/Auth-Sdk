@@ -608,15 +608,19 @@ recusado (limite descrito em [THREAT_MODEL](THREAT_MODEL.md)).
 - `change_password` e `reset_password` consomem os desafios de confirmação
   (`EmailChangeKind::Confirm`) da conta.
 - `EmailOtpStore::complete_email_otp` faz a limpeza da conta nunca verificada
-  antes de criar a sessão nova.
+  antes de criar a sessão nova. Ela inclui o TOTP e os códigos de recuperação que
+  tenham sido confirmados enquanto o código era aceito. Conta bloqueada é recusada
+  sem mudar nada.
 - `authenticate_api_key` recusa a chave de uma conta desabilitada.
-- O registro de passkey trava a conta antes da cerimônia e confere a sessão que o
-  começou.
+- O registro e o login de passkey travam a conta antes da cerimônia. O registro
+  confere também a sessão que o começou.
 
 Os contratos são `exercise_blocked_owner_key`,
 `exercise_new_password_closes_email_change`,
-`exercise_email_otp_ends_unproven_access` e
-`exercise_email_otp_ends_unproven_passkey`, em `sdk_auth_testing::contracts`.
+`exercise_email_otp_ends_unproven_access`,
+`exercise_email_otp_ends_unproven_totp`,
+`exercise_email_otp_ends_unproven_passkey` e
+`exercise_email_otp_of_a_blocked_account`, em `sdk_auth_testing::contracts`.
 
 ### Checklist
 

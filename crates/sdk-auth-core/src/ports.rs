@@ -882,8 +882,9 @@ pub trait EmailOtpStore: Send + Sync {
     /// proof of the mailbox, and what was there may belong to someone else.
     /// The same transaction, before the new session, removes the password
     /// (raising its revision), revokes sessions, trusted devices and passkeys,
-    /// and closes pending second-factor sign-ins, enrollments, passkey
-    /// ceremonies, provider links and an unconfirmed email change.
+    /// deletes a second factor with its recovery codes, and closes pending
+    /// second-factor sign-ins, enrollments, passkey ceremonies, provider links
+    /// and an unconfirmed email change. A blocked account is refused unchanged.
     async fn complete_email_otp(
         &self,
         command: CompleteEmailOtp,

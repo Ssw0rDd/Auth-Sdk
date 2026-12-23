@@ -60,6 +60,9 @@ contract_tests! {
     password_reset_retires_email_otp => |store, database| {
         auth_contract::exercise_password_reset_retires_email_otp(store.clone(), store)
     };
+    email_otp_of_a_blocked_account => |store, database| {
+        auth_contract::exercise_email_otp_of_a_blocked_account(store.clone(), store)
+    };
     email_otp_ends_unproven_access => |store, database| {
         auth_contract::exercise_email_otp_ends_unproven_access(store.clone(), store)
     };

@@ -576,7 +576,6 @@ pub async fn exercise_new_password_closes_email_change(
                         realm_id,
                         reset_token: secret(&reset.token),
                         new_password: new_password(),
-                        device: DeviceContext::default(),
                     })
                     .await?;
             }

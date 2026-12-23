@@ -491,6 +491,10 @@ async fn sqlite_session_revocation_race() -> Result<(), AuthError> {
     exercise_session_revocation_race(Arc::new(SqliteAuthStore::in_memory()?)).await
 }
 
+fn error_code<T>(result: Result<T, AuthError>) -> Option<ErrorCode> {
+    result.err().map(|error| error.code())
+}
+
 /// Completes as if the core had looked for a TOTP factor just before one was
 /// confirmed.
 struct LateTotp(Arc<dyn EmailOtpStore>);
@@ -792,6 +796,83 @@ async fn memory_email_otp_ends_unproven_access() -> Result<(), AuthError> {
 async fn sqlite_email_otp_ends_unproven_access() -> Result<(), AuthError> {
     let store = Arc::new(SqliteAuthStore::in_memory()?);
     exercise_email_otp_ends_unproven_access(store.clone(), store).await
+}
+
+/// A code sent to a blocked account signs nobody in and changes nothing: the
+/// password works again once the block is lifted.
+pub async fn exercise_email_otp_of_a_blocked_account(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+) -> Result<(), AuthError> {
+    let service = email_otp_service_with(
+        auth_store,
+        otp_store,
+        AuthConfig {
+            email_otp_mode: EmailOtpMode::ExistingUsersOnly,
+            require_verified_email: false,
+            ..AuthConfig::default()
+        },
+    )?;
+    let realm_id = RealmId::new();
+    let email = "blocked-otp@example.test";
+    let password = || SecretString::new("correct horse battery staple");
+    let user_id = service
+        .register(RegisterRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: password(),
+            device: Default::default(),
+        })
+        .await?
+        .user
+        .id;
+    assert!(service.disable_account(realm_id, user_id).await?);
+    let delivery = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let refused = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            code: SecretString::new(delivery.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await;
+    assert_eq!(error_code(refused), Some(ErrorCode::AccountDisabled));
+    assert!(service.enable_account(realm_id, user_id).await?);
+    authenticated(
+        service
+            .login(LoginRequest {
+                realm_id,
+                email: email.to_owned(),
+                password: password(),
+                remember_me: false,
+                device: DeviceContext::default(),
+                trusted_device_token: None,
+            })
+            .await?,
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_email_otp_of_a_blocked_account() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    exercise_email_otp_of_a_blocked_account(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn sqlite_email_otp_of_a_blocked_account() -> Result<(), AuthError> {
+    let store = Arc::new(SqliteAuthStore::in_memory()?);
+    exercise_email_otp_of_a_blocked_account(store.clone(), store).await
 }
 
 pub async fn exercise_password_change_retires_email_otp(

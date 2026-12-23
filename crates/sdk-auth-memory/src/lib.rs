@@ -1972,6 +1972,10 @@ impl EmailOtpStore for MemoryAuthStore {
         {
             return Err(conflict("authentication token identifier already exists"));
         }
+        // Nothing here rolls back: refuse a blocked account before the clean-up.
+        if is_disabled(&state, command.realm_id, user.id) {
+            return Err(AuthError::account_disabled());
+        }
         if unproven {
             end_unproven_access(&mut state, command.realm_id, user.id, command.now)?;
         }
