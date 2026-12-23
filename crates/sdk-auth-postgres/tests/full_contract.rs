@@ -42,6 +42,9 @@ contract_tests! {
     account_block => |store, database| account_contract::exercise_account_block(shared(store));
     account_deletion => |store, database| account_contract::exercise_account_deletion(shared(store));
     email_change => |store, database| account_contract::exercise_email_change(shared(store));
+    new_password_closes_email_change => |store, database| {
+        account_contract::exercise_new_password_closes_email_change(shared(store))
+    };
     security_events => |store, database| account_contract::exercise_security_events(shared(store));
     passwordless_account => |store, database| {
         account_contract::exercise_passwordless_account(store.clone(), store)
@@ -56,6 +59,12 @@ contract_tests! {
     email_otp => |store, database| auth_contract::exercise_email_otp(store.clone(), store);
     password_reset_retires_email_otp => |store, database| {
         auth_contract::exercise_password_reset_retires_email_otp(store.clone(), store)
+    };
+    email_otp_of_a_blocked_account => |store, database| {
+        auth_contract::exercise_email_otp_of_a_blocked_account(store.clone(), store)
+    };
+    email_otp_ends_unproven_access => |store, database| {
+        auth_contract::exercise_email_otp_ends_unproven_access(store.clone(), store)
     };
     password_change_retires_email_otp => |store, database| {
         auth_contract::exercise_password_change_retires_email_otp(store.clone(), store)
@@ -97,8 +106,15 @@ contract_tests! {
         result
     };
     iam => |store, database| iam_contract::exercise(store);
+    iam_blocked_owner_key => |store, database| iam_contract::exercise_blocked_owner_key(store);
     iam_bootstrap_race => |store, database| iam_contract::bootstrap_race(store);
     passkey => |store, database| passkey_contract::exercise(store);
+    email_otp_ends_unproven_totp => |store, database| {
+        auth_contract::exercise_email_otp_ends_unproven_totp(store.clone(), store)
+    };
+    email_otp_ends_unproven_passkey => |store, database| {
+        passkey_contract::exercise_email_otp_ends_unproven_passkey(store)
+    };
     throttle_pair_lock_spares_other_networks => |store, database| {
         throttle_contract::exercise_pair_lock_spares_other_networks(shared(store))
     };
@@ -758,6 +774,37 @@ async fn federation_commit_boundary_failure(
     Ok(())
 }
 
+/// Runs `finish` while another transaction holds the account and then runs
+/// `close` on `id`, as the first code sign-in of an unproven address does.
+/// Returns how `finish` was refused: it must wait for the account and hold
+/// nothing meanwhile, or PostgreSQL reports a deadlock instead.
+async fn finish_while_closing<T>(
+    pool: &sqlx::PgPool,
+    user_id: sdk_auth_types::UserId,
+    (close, id): (&'static str, uuid::Uuid),
+    finish: impl Future<Output = Result<T, AuthError>>,
+) -> Result<Option<sdk_auth_error::ErrorCode>, AuthError> {
+    let storage = |_| AuthError::storage_unavailable();
+    let mut closing = pool.begin().await.map_err(storage)?;
+    sqlx::query("SELECT 1 FROM users WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(user_id.as_uuid())
+        .execute(&mut *closing)
+        .await
+        .map_err(storage)?;
+    let close = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query(close)
+            .bind(id)
+            .execute(&mut *closing)
+            .await
+            .map_err(storage)?;
+        closing.commit().await.map_err(storage)
+    };
+    let (finished, closed) = tokio::join!(finish, close);
+    closed?;
+    Ok(finished.err().map(|error| error.code()))
+}
+
 /// Finishing a passkey login updates the credential and inserts the session
 /// in one commit. The credential id is outside the shared contract's ids.
 async fn passkey_commit_boundary_failure(
@@ -765,13 +812,14 @@ async fn passkey_commit_boundary_failure(
     database_url: &str,
 ) -> Result<(), AuthError> {
     use sdk_auth_core::{
-        AuthConfig, AuthenticatorManagementProof, BeginPasskeyLoginRequest,
+        AuthConfig, Authentication, AuthenticatorManagementProof, BeginPasskeyLoginRequest,
         BeginPasskeyRegistrationRequest, FinishPasskeyLoginRequest,
         FinishPasskeyRegistrationRequest, LoginOutcome, LoginRequest, PasskeyStore,
         RegisterRequest, SdkAuth, VersionedPasskeyCredential, WebAuthnAuthenticationResult,
         WebAuthnCeremony, WebAuthnEngine, WebAuthnProviderMetadata, WebAuthnRegistrationResult,
     };
     use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
+    use sdk_auth_error::ErrorCode;
     use sdk_auth_types::{DeviceContext, RealmId, SecretBytes, UserId};
 
     struct BoundaryWebAuthn;
@@ -892,41 +940,87 @@ async fn passkey_commit_boundary_failure(
             &SecretString::new(registration.verification.token.expose_secret()),
         )
         .await?;
-    let logged_in = sdk
-        .authentication()
-        .login(LoginRequest {
-            realm_id,
-            email: email.to_owned(),
-            password: SecretString::new("correct horse battery staple"),
-            remember_me: false,
-            trusted_device_token: None,
-            device: DeviceContext::default(),
-        })
-        .await?;
-    let LoginOutcome::Authenticated(logged_in) = logged_in else {
-        return Err(AuthError::storage_unavailable());
-    };
-    let access = logged_in.tokens.access_token.expose_secret().to_owned();
-    let passkeys = sdk.passkeys().ok_or_else(AuthError::storage_unavailable)?;
-    let started = passkeys
-        .begin_registration(BeginPasskeyRegistrationRequest {
-            realm_id,
-            access_token: SecretString::new(access.clone()),
-            label: "Commit boundary".to_owned(),
-            proof: AuthenticatorManagementProof::Password {
+    let sign_in = async || {
+        let outcome = sdk
+            .authentication()
+            .login(LoginRequest {
+                realm_id,
+                email: email.to_owned(),
                 password: SecretString::new("correct horse battery staple"),
-                second_factor: None,
-            },
-        })
-        .await?;
-    passkeys
-        .finish_registration(FinishPasskeyRegistrationRequest {
+                remember_me: false,
+                trusted_device_token: None,
+                device: DeviceContext::default(),
+            })
+            .await?;
+        let LoginOutcome::Authenticated(authenticated) = outcome else {
+            return Err(AuthError::storage_unavailable());
+        };
+        Ok(authenticated)
+    };
+    let logged_in = sign_in().await?;
+    let ending = sign_in().await?;
+    let user_id = logged_in.user.id;
+    let passkeys = sdk.passkeys().ok_or_else(AuthError::storage_unavailable)?;
+    let register = async |session: &Authentication, closing: Option<(&'static str, uuid::Uuid)>| {
+        let access = session.tokens.access_token.expose_secret();
+        let started = passkeys
+            .begin_registration(BeginPasskeyRegistrationRequest {
+                realm_id,
+                access_token: SecretString::new(access),
+                label: "Commit boundary".to_owned(),
+                proof: AuthenticatorManagementProof::Password {
+                    password: SecretString::new("correct horse battery staple"),
+                    second_factor: None,
+                },
+            })
+            .await?;
+        let finish = passkeys.finish_registration(FinishPasskeyRegistrationRequest {
             realm_id,
             access_token: SecretString::new(access),
             ceremony_token: SecretString::new(started.ceremony_token.expose_secret()),
             response_json: "{\"id\":1}".to_owned(),
+        });
+        if let Some(closing) = closing {
+            finish_while_closing(&pool, user_id, closing, finish).await
+        } else {
+            finish.await.map(|_| None)
+        }
+    };
+    let ceremonies = (
+        "UPDATE passkey_ceremonies SET consumed_at=now() WHERE user_id=$1 AND consumed_at IS NULL",
+        user_id.as_uuid(),
+    );
+    // The clean-up may miss a ceremony started meanwhile, never the session.
+    let session = (
+        "UPDATE sessions SET revoked_at=now() WHERE id=$1",
+        ending.session.id.as_uuid(),
+    );
+    assert_eq!(
+        register(&ending, Some(ceremonies)).await?,
+        Some(ErrorCode::TokenReused)
+    );
+    assert_eq!(
+        register(&ending, Some(session)).await?,
+        Some(ErrorCode::InvalidCredentials)
+    );
+    assert_eq!(register(&logged_in, None).await?, None);
+    let late = passkeys
+        .begin_login(BeginPasskeyLoginRequest {
+            realm_id,
+            email: email.to_owned(),
+            remember_me: false,
+            device: DeviceContext::default(),
         })
         .await?;
+    let finish = passkeys.finish_login(FinishPasskeyLoginRequest {
+        realm_id,
+        ceremony_token: SecretString::new(late.ceremony_token.expose_secret()),
+        response_json: "{\"credential\":1,\"counter\":1}".to_owned(),
+    });
+    assert_eq!(
+        finish_while_closing(&pool, user_id, ceremonies, finish).await?,
+        Some(ErrorCode::TokenReused)
+    );
     let login = passkeys
         .begin_login(BeginPasskeyLoginRequest {
             realm_id,

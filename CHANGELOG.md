@@ -18,6 +18,14 @@ Todas as mudanças relevantes são registradas neste arquivo.
 
 ### Changed
 
+- The first sign-in with an email code on an address that was never verified
+  removes the account's password. Its owner sets a new one with
+  `/password/set`, or keeps using codes.
+- Custom stores: `IdentityStore::replace_email_change`, `SetInitialPassword` and
+  `DisableAccount` carry the `session_id` that asked (`None` for an
+  administrative block), and the store refuses it (`INVALID_CREDENTIALS`) once
+  that session ended. A store that ignores the two command fields compiles and
+  stays open to a request already in flight.
 - SQLite/PostgreSQL schema v7 permits federated accounts without a local
   password and enforces unique issuer/subject identities.
 - Main Node WebAuthn dependency is feature-gated; session inspection now returns
@@ -27,6 +35,16 @@ Todas as mudanças relevantes são registradas neste arquivo.
 
 ### Security
 
+- A personal API key stops working while its owner is blocked or waiting for
+  deletion. The block ended every session, but the keys kept their access.
+- A new password (changed or reset) also closes the account's pending email
+  change. Someone who had used the old password could still confirm a move to
+  their own address afterwards, which marks it verified and ends the owner's
+  sessions. Undo links keep working.
+- Signing in with an email code on an address nobody had proven ends what the
+  account held before: password, sessions, trusted devices, passkeys and pending
+  challenges. Whoever registered the address first kept a working password on
+  the owner's account.
 - Verified email never authenticates or auto-links an external subject.
 - OAuth state is bound to one browser and atomically consumed; PKCE/nonce and SDK
   tokens never cross the BFF boundary.

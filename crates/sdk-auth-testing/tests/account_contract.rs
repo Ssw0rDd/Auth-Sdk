@@ -10,19 +10,22 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
 use sdk_auth_core::{
     AccountDeletionRequest, AccountStatus, AuthConfig, AuthService, AuthStore, Authentication,
-    AuthenticatorManagementProof, BeginTotpEnrollmentRequest, CompleteEmailOtpRequest,
-    EmailOtpMode, EmailOtpStore, LoginOutcome, LoginRequest, RegisterRequest,
-    RequestEmailChangeRequest, RequestEmailOtpRequest, SetPasswordRequest,
+    AuthenticatorManagementProof, BeginTotpEnrollmentRequest, ChangePasswordRequest, Clock as _,
+    CompleteEmailOtpRequest, EmailChangeChallenge, EmailChangeKind, EmailOtpMode, EmailOtpStore,
+    LoginOutcome, LoginRequest, RegisterRequest, RequestEmailChangeRequest, RequestEmailOtpRequest,
+    ResetPasswordRequest, SetPasswordRequest,
 };
 use sdk_auth_crypto::{
-    Argon2PasswordEngine, Blake3EmailOtpEngine, OsTokenGenerator, VaultKey, XChaCha20Vault,
+    Argon2PasswordEngine, Blake3EmailOtpEngine, OsTokenGenerator, TokenDigest, VaultKey,
+    XChaCha20Vault,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_sqlite::SqliteAuthStore;
 use sdk_auth_testing::ManualClock;
 use sdk_auth_types::{
-    AuthEventKind, DeviceContext, OpaqueToken, RealmId, SecretBytes, SecretString, UserId,
+    AuthEvent, AuthEventKind, DeviceContext, EmailAddress, EventId, OpaqueToken, RealmId,
+    SecretBytes, SecretString, UserId,
 };
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -517,6 +520,108 @@ pub async fn exercise_email_change(store: Arc<dyn AuthStore>) -> Result<(), Auth
     Ok(())
 }
 
+/// A new password closes the email change still waiting for its confirmation.
+/// The undo link of a change already made keeps working.
+pub async fn exercise_new_password_closes_email_change(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(start()?));
+    let service = service(Arc::clone(&store), None, clock.clone())?;
+    let realm_id = RealmId::new();
+    let new_password = || SecretString::new("another correct horse battery staple");
+    for case in ["changed", "reset"] {
+        let home = format!("{case}@example.com");
+        let moved = format!("{case}-moved@example.com");
+        let request = |session: &Authentication, new_email: String| RequestEmailChangeRequest {
+            realm_id,
+            access_token: access(session),
+            new_email,
+            proof: password_proof(),
+        };
+        let owner = sign_in(&service, realm_id, &home).await?;
+        let first = service
+            .request_email_change(request(&owner, moved.clone()))
+            .await?
+            .ok_or_else(AuthError::storage_unavailable)?;
+        let undo = service
+            .confirm_email_change(realm_id, &secret(&first.token))
+            .await?
+            .revert;
+        let session = login(&service, realm_id, &moved)
+            .await
+            .map_err(|code| AuthError::new(code, "login failed", false))?;
+        let pending = service
+            .request_email_change(request(&session, format!("{case}-thief@example.com")))
+            .await?
+            .ok_or_else(AuthError::storage_unavailable)?;
+        match case {
+            "changed" => {
+                service
+                    .change_password(ChangePasswordRequest {
+                        realm_id,
+                        access_token: access(&session),
+                        current_password: SecretString::new(PASSWORD),
+                        second_factor: None,
+                        new_password: new_password(),
+                    })
+                    .await?;
+            }
+            _ => {
+                let reset = service
+                    .request_password_reset(realm_id, moved.clone())
+                    .await?
+                    .ok_or_else(AuthError::storage_unavailable)?;
+                service
+                    .reset_password(ResetPasswordRequest {
+                        realm_id,
+                        reset_token: secret(&reset.token),
+                        new_password: new_password(),
+                    })
+                    .await?;
+            }
+        }
+        assert_eq!(
+            code(
+                service
+                    .confirm_email_change(realm_id, &secret(&pending.token))
+                    .await
+            ),
+            Some(ErrorCode::TokenInvalid),
+            "{case}"
+        );
+        // A request still on its way when its session ended writes nothing.
+        let now = clock.now();
+        let late = store
+            .replace_email_change(
+                realm_id,
+                session.session.id,
+                EmailChangeChallenge {
+                    digest: TokenDigest::from_slice(&[7; 32])?,
+                    user_id: session.user.id,
+                    kind: EmailChangeKind::Confirm,
+                    old_email: session.user.email.clone(),
+                    new_email: EmailAddress::parse(format!("{case}-late@example.com"))?,
+                    expires_at: now + Duration::hours(1),
+                },
+                AuthEvent {
+                    id: EventId::new(),
+                    realm_id,
+                    user_id: session.user.id,
+                    kind: AuthEventKind::EmailChangeRequested,
+                    payload: "{}".to_owned(),
+                    created_at: now,
+                },
+            )
+            .await;
+        assert_eq!(code(late), Some(ErrorCode::InvalidCredentials), "{case}");
+        let reverted = service
+            .revert_email_change(realm_id, &secret(&undo.token))
+            .await?;
+        assert_eq!(reverted.email.as_str(), home);
+    }
+    Ok(())
+}
+
 /// An account created by an email code sets its first password, and enrolls
 /// TOTP, with a fresh sign-in instead of a password.
 pub async fn exercise_passwordless_account(
@@ -780,6 +885,7 @@ account_tests! {
     account_block => exercise_account_block,
     account_deletion => exercise_account_deletion,
     email_change => exercise_email_change,
+    new_password_closes_email_change => exercise_new_password_closes_email_change,
     security_events => exercise_security_events,
 }
 

@@ -526,6 +526,65 @@ where
     Ok(())
 }
 
+/// A personal API key stops working while its owner is blocked, and works again
+/// once the block is lifted.
+pub async fn exercise_blocked_owner_key<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 7, 29, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let sdk = sdk(store, Arc::clone(&clock))?;
+    let admin = enrolled_admin(&sdk, clock).await?;
+    sdk.iam().bootstrap_realm(admin.proof()?).await?;
+    let scope = PermissionKey::parse("iam.audit:read")?;
+    let issued = sdk
+        .iam()
+        .create_api_key(
+            admin.proof()?,
+            PrincipalId::User(admin.user_id),
+            "personal",
+            vec![scope.clone()],
+            None,
+        )
+        .await?;
+    let authorize = || {
+        sdk.authorization().authorize(AuthorizeRequest::new(
+            admin.realm_id,
+            AuthorizationCredential::ApiKey(SecretString::new(issued.credential.expose_secret())),
+            scope.clone(),
+        ))
+    };
+    authorize().await?;
+    let accounts = sdk.compatibility_auth_service();
+    assert!(
+        accounts
+            .disable_account(admin.realm_id, admin.user_id)
+            .await?
+    );
+    assert!(authorize().await.is_err());
+    assert!(
+        accounts
+            .enable_account(admin.realm_id, admin.user_id)
+            .await?
+    );
+    authorize().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_blocked_owner_key() -> Result<(), AuthError> {
+    exercise_blocked_owner_key(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_blocked_owner_key() -> Result<(), AuthError> {
+    exercise_blocked_owner_key(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
 #[tokio::test]
 async fn memory_iam_contract() -> Result<(), AuthError> {
     exercise(Arc::new(MemoryAuthStore::new())).await

@@ -2176,6 +2176,7 @@ impl AuthService {
             .disable_account(DisableAccount {
                 realm_id,
                 user_id,
+                session_id: None,
                 at: now,
                 delete_after: None,
                 restore: None,
@@ -2224,6 +2225,7 @@ impl AuthService {
             .disable_account(DisableAccount {
                 realm_id: request.realm_id,
                 user_id: validated.user.id,
+                session_id: Some(validated.session.id),
                 at: now,
                 delete_after: Some(delete_at),
                 restore: Some((digest_token(&token), delete_at)),
@@ -2336,6 +2338,7 @@ impl AuthService {
         self.store
             .replace_email_change(
                 request.realm_id,
+                validated.session.id,
                 EmailChangeChallenge {
                     digest: digest_token(&token),
                     user_id: validated.user.id,
@@ -2464,6 +2467,7 @@ impl AuthService {
             .set_initial_password(SetInitialPassword {
                 realm_id: request.realm_id,
                 user_id: validated.user.id,
+                session_id: validated.session.id,
                 password_hash: self.hash_password(&request.new_password).await?,
                 at: now,
                 event: event(

@@ -3226,6 +3226,7 @@ dependencies = [
 name = "sdk-auth-testing"
 version = "0.8.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "hmac 0.13.0",
  "proptest",

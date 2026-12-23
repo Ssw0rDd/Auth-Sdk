@@ -108,6 +108,24 @@ struct EmailChangeRecord {
     consumed_at: Option<DateTime<Utc>>,
 }
 
+/// Whether the session that asked still stands.
+fn session_is_live(
+    state: &State,
+    realm_id: RealmId,
+    user_id: UserId,
+    session_id: SessionId,
+    now: DateTime<Utc>,
+) -> bool {
+    state
+        .sessions
+        .get(&(realm_id, session_id))
+        .is_some_and(|record| {
+            record.session.user_id == user_id
+                && record.session.revoked_at.is_none()
+                && record.session.expires_at > now
+        })
+}
+
 fn is_disabled(state: &State, realm_id: RealmId, user_id: UserId) -> bool {
     state
         .account_states
@@ -581,6 +599,7 @@ impl IdentityStore for MemoryAuthStore {
             }
         }
         consume_email_otp(&mut state, c.realm_id, c.user_id, c.now);
+        close_email_change(&mut state, c.realm_id, c.user_id, c.now);
         push_events(&mut state, vec![c.event]);
         Ok(true)
     }
@@ -607,6 +626,7 @@ impl IdentityStore for MemoryAuthStore {
         let DisableAccount {
             realm_id,
             user_id,
+            session_id,
             at,
             delete_after,
             restore,
@@ -615,6 +635,9 @@ impl IdentityStore for MemoryAuthStore {
         let mut state = self.state.lock().await;
         if !state.user_emails.contains_key(&(realm_id, user_id)) {
             return Ok(false);
+        }
+        if session_id.is_some_and(|id| !session_is_live(&state, realm_id, user_id, id, at)) {
+            return Err(AuthError::invalid_credentials());
         }
         let status = state.account_states.entry((realm_id, user_id)).or_default();
         status.disabled_at.get_or_insert(at);
@@ -827,6 +850,7 @@ impl IdentityStore for MemoryAuthStore {
     async fn replace_email_change(
         &self,
         realm_id: RealmId,
+        session_id: SessionId,
         challenge: EmailChangeChallenge,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -839,14 +863,10 @@ impl IdentityStore for MemoryAuthStore {
             return Err(AuthError::account_disabled());
         }
         let now = event.created_at;
-        for ((realm, _), record) in &mut state.email_changes {
-            if *realm == realm_id
-                && record.challenge.user_id == challenge.user_id
-                && record.challenge.kind == EmailChangeKind::Confirm
-            {
-                record.consumed_at.get_or_insert(now);
-            }
+        if !session_is_live(&state, realm_id, challenge.user_id, session_id, now) {
+            return Err(AuthError::invalid_credentials());
         }
+        close_email_change(&mut state, realm_id, challenge.user_id, now);
         state.email_changes.insert(
             (realm_id, challenge.digest),
             EmailChangeRecord {
@@ -967,6 +987,7 @@ impl IdentityStore for MemoryAuthStore {
         let SetInitialPassword {
             realm_id,
             user_id,
+            session_id,
             password_hash,
             at,
             event,
@@ -975,6 +996,9 @@ impl IdentityStore for MemoryAuthStore {
         let Some(email) = state.user_emails.get(&(realm_id, user_id)).cloned() else {
             return Ok(false);
         };
+        if !session_is_live(&state, realm_id, user_id, session_id, at) {
+            return Err(AuthError::invalid_credentials());
+        }
         if is_disabled(&state, realm_id, user_id)
             || state
                 .users
@@ -1789,6 +1813,7 @@ impl ChallengeStore for MemoryAuthStore {
             }
         }
         consume_email_otp(&mut state, realm_id, user_id, now);
+        close_email_change(&mut state, realm_id, user_id, now);
         event.user_id = user_id;
         push_events(&mut state, vec![event]);
         Ok(OneTimeOutcome::Consumed(user_id))
@@ -1933,6 +1958,7 @@ impl EmailOtpStore for MemoryAuthStore {
             }
             _ => return Ok(EmailOtpCompletionOutcome::Invalid),
         };
+        let unproven = !user.email_verified;
         user.email_verified = true;
         user.updated_at = command.now;
         let session_key = (command.realm_id, command.session.session.id);
@@ -1945,6 +1971,13 @@ impl EmailOtpStore for MemoryAuthStore {
                 .contains_key(&(command.realm_id, command.session.refresh_digest))
         {
             return Err(conflict("authentication token identifier already exists"));
+        }
+        // Nothing here rolls back: refuse a blocked account before the clean-up.
+        if is_disabled(&state, command.realm_id, user.id) {
+            return Err(AuthError::account_disabled());
+        }
+        if unproven {
+            end_unproven_access(&mut state, command.realm_id, user.id, command.now)?;
         }
         if let Some(new_user) = command.new_user {
             state.user_emails.insert(
@@ -1960,6 +1993,9 @@ impl EmailOtpStore for MemoryAuthStore {
             );
         } else if let Some(stored) = state.users.get_mut(&user_key) {
             stored.user = user.clone();
+            if unproven {
+                stored.password_hash = None;
+            }
         }
         let Some(record) = state.email_otp_challenges.get_mut(&key) else {
             return Err(AuthError::storage_unavailable());
@@ -3839,7 +3875,9 @@ fn principal_exists(state: &State, realm_id: RealmId, principal: PrincipalId) ->
 
 fn principal_active(state: &State, realm_id: RealmId, principal: PrincipalId) -> bool {
     match principal {
-        PrincipalId::User(id) => state.user_emails.contains_key(&(realm_id, id)),
+        PrincipalId::User(id) => {
+            state.user_emails.contains_key(&(realm_id, id)) && !is_disabled(state, realm_id, id)
+        }
         PrincipalId::ServiceAccount(id) => state
             .service_accounts
             .get(&(realm_id, id))
@@ -4154,6 +4192,63 @@ fn consume_email_otp(state: &mut State, realm_id: RealmId, user_id: UserId, now:
             record.consumed_at = Some(now);
         }
     }
+}
+
+/// Closes the email change still waiting for its confirmation. Undo links stay.
+fn close_email_change(state: &mut State, realm_id: RealmId, user_id: UserId, now: DateTime<Utc>) {
+    for ((realm, _), record) in &mut state.email_changes {
+        if *realm == realm_id
+            && record.challenge.user_id == user_id
+            && record.challenge.kind == EmailChangeKind::Confirm
+        {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+}
+
+/// Ends what an account opened before anyone proved its address: the mailbox
+/// owner is signing in, and the rest may belong to whoever registered it.
+/// Password-reset links stay, because they go to the same mailbox. The caller
+/// clears the password itself.
+fn end_unproven_access(
+    state: &mut State,
+    realm_id: RealmId,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    let revision = next_password_revision(state, realm_id, user_id)?;
+    state
+        .password_revisions
+        .insert((realm_id, user_id), revision);
+    revoke_user_state(state, realm_id, user_id, now);
+    for ((realm, _), stored) in &mut state.passkeys {
+        if *realm == realm_id && stored.passkey.user_id == user_id {
+            stored.passkey.revoked_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.mfa_login_challenges {
+        if *realm == realm_id && record.challenge.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.passkey_ceremonies {
+        if *realm == realm_id && record.ceremony.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    for ((realm, _), record) in &mut state.federated_links {
+        if *realm == realm_id && record.pending.user_id == user_id {
+            record.consumed_at.get_or_insert(now);
+        }
+    }
+    close_email_change(state, realm_id, user_id, now);
+    // The core refuses an account with TOTP, but one may be confirmed since.
+    state.totp_enrollments.remove(&(realm_id, user_id));
+    state.totp_factors.remove(&(realm_id, user_id));
+    state
+        .recovery_codes
+        .retain(|(realm, user, _), _| *realm != realm_id || *user != user_id);
+    Ok(())
 }
 
 fn revoke_user_state(state: &mut State, realm_id: RealmId, user_id: UserId, now: DateTime<Utc>) {
