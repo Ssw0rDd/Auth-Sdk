@@ -793,7 +793,20 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   endereço novo. A confirmação revoga todas as sessões e todos os desafios de
   reset e verificação. O endereço antigo recebe um link de desfazer por 7 dias;
   desfazer também revoga os dispositivos confiáveis. Se o endereço novo já
-  existe, o pedido não envia nada, e a resposta é igual.
+  existe, o pedido não envia nada, e a resposta é igual. Trocar ou redefinir a
+  senha fecha a confirmação pendente, e um pedido cuja sessão acabou no caminho
+  não grava nada: quem tinha a senha antiga não leva a conta depois.
+- **Conta criada com o e-mail de outra pessoa.** O primeiro login por código num
+  endereço nunca verificado apaga a senha e encerra sessões, dispositivos,
+  passkeys e desafios de antes: quem cadastrou o endereço alheio não fica com
+  acesso. Já o link de verificação do cadastro mantém a senha, porque confirma
+  aquele cadastro. Quem não se cadastrou não deve abri-lo. **Limite:** com
+  `require_verified_email` desligado, quem cadastrou o endereço alheio pode
+  também ligar um TOTP. O login por código é recusado para conta com TOTP, e
+  redefinir a senha não tira o segundo fator. O endereço continua não
+  verificado, e o dono da caixa não entra. A biblioteca não tem operação que tire
+  o TOTP de outra pessoa: o operador pode só bloquear a conta
+  (`disable_account`).
 - **Token velho de reset ou verificação.** Mudar o e-mail consome os desafios
   pendentes. Um link enviado ao endereço antigo deixa de valer.
 - **Senha em conta só social.** Definir senha exige login recente e falha se a
@@ -1002,11 +1015,16 @@ isolamento entre realms.
 - RBAC exato e deny-by-default, sem wildcard ou herança implícita;
 - catálogo isolado por realm e limites de cardinalidade contra abuso de memória;
 - API keys aleatórias de 256 bits, digest BLAKE3, expiração máxima de 365 dias,
-  scopes obrigatórios e grace period de rotação limitado a 24 horas;
-- roles, scopes e status do principal reavaliados em toda autorização;
+  scopes obrigatórios e grace period de rotação limitado a 24 horas, que uma
+  segunda rotação não estende;
+- roles, scopes e status do principal reavaliados em toda autorização; a chave
+  de uma conta bloqueada ou com exclusão agendada não autoriza;
 - somente usuário com email verificado, sessão, senha e MFA frescos opera IAM;
 - permissão administrativa revalidada dentro da transação da mutação;
-- proteção atômica do bootstrap e do último owner humano;
+- ninguém concede, retira ou liga uma permissão do papel reservado que não tem:
+  gerir papéis ou atribuições não basta para virar dono do realm;
+- proteção atômica do bootstrap e do último owner humano com a conta ativa,
+  também contra a exclusão da própria conta;
 - outbox `FOR UPDATE SKIP LOCKED`, lease limitado e acknowledgement claim-bound;
 - schema checksummed, conjunto de tabelas validado e import status fail-closed;
 - `unsafe` proibido no código próprio, exceto código gerado pela fronteira N-API;

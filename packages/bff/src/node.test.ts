@@ -878,6 +878,8 @@ describe('background delivery', () => {
     await vi.waitFor(() => expect(deliverEmailChangeRevert).toHaveBeenCalledWith(expect.objectContaining({ email: 'old@example.com' })))
     await expect(management.requestAccountDeletion!(session, { proof })).resolves.toEqual({ deleteAt: '2026-12-21T12:00:00Z' })
     await vi.waitFor(() => expect(deliverAccountRestore).toHaveBeenCalledOnce())
+    service.requestAccountDeletion.mockRejectedValueOnce(new Error('CONFLICT: the last realm owner cannot be removed'))
+    await expect(management.requestAccountDeletion!(session, { proof })).rejects.toMatchObject({ code: 'last_realm_owner' })
     await expect(management.setPassword!(session, { newPassword: 'weak', proof })).rejects.toBeInstanceOf(InvalidInputError)
   })
 

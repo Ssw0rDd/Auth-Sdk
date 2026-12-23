@@ -1280,7 +1280,7 @@ export function createNodeAccountManagementBackend(
     }),
     ...(service.requestAccountDeletion === undefined || options.deliverAccountRestore === undefined ? {} : {
       requestAccountDeletion: async (session: BackendSession, request: { proof: ManagementProof }) => {
-        const scheduled = await translateNativeError(() =>
+        const scheduled = await translateConstraint(() =>
           service.requestAccountDeletion!(realmId, session.accessToken, nativeManagementProof(request.proof)))
         const deliver = options.deliverAccountRestore!
         dispatchDelivery('account_restore', () => deliver(linkDelivery(scheduled.restore)), options.onDeliveryError)
@@ -1419,7 +1419,7 @@ export function createNodeAccountManagementBackend(
       },
     }),
     ...(service.unlinkFederatedIdentity === undefined ? {} : {
-      unlinkFederatedIdentity: (session, issuer, subject, proof) => translateUnlink(() =>
+      unlinkFederatedIdentity: async (session, issuer, subject, proof) => { await translateConstraint(() =>
         service.unlinkFederatedIdentity!(
           realmId,
           session.accessToken,
@@ -1427,21 +1427,21 @@ export function createNodeAccountManagementBackend(
           subject,
           nativeManagementProof(proof),
         ),
-      ),
+      ) },
     }),
   }
 }
 
-async function translateUnlink(operation: () => Promise<unknown>): Promise<void> {
+async function translateConstraint<T>(operation: () => Promise<T>): Promise<T> {
   try {
-    await operation()
+    return await operation()
   } catch (error) {
     const message = error instanceof Error ? error.message : ''
     const code = /^([A-Z_]+):/u.exec(message)?.[1] ?? ''
-    if (code === 'CONFLICT' && message.includes('last access method')) {
-      throw new AccountConstraintError('last_access_method')
-    }
-    await translateNativeError(() => {
+    const constraint = (['last_access_method', 'last_realm_owner'] as const)
+      .find((name) => message.includes(name.replaceAll('_', ' ')))
+    if (code === 'CONFLICT' && constraint !== undefined) throw new AccountConstraintError(constraint)
+    return translateNativeError(() => {
       throw error
     })
   }

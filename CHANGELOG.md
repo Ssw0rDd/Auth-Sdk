@@ -38,12 +38,29 @@ line when they close a gap; each one below has upgrade steps in
   `password_revision`, and `SessionStore` a new required method,
   `revoke_compromised_password_access`, with no default. The memory, SQLite and
   PostgreSQL stores implement both.
+- Custom stores: `IdentityStore::replace_email_change` takes the `session_id`
+  that asked for the change and refuses it (`INVALID_CREDENTIALS`) when that
+  session is no longer alive. So do the new `SetInitialPassword::session_id` and
+  `DisableAccount::session_id` (`None` for an administrative block): a store
+  that ignores them may still compile, and stays open to a request already in
+  flight.
+- The first sign-in with an email code on an address that was never verified
+  removes the account's password. Its owner sets a new one with
+  `/password/set`, or keeps using codes.
+- An administrator who manages roles or assignments without holding the
+  permission at stake now gets `PERMISSION_DENIED` for the permissions of the
+  reserved role. Application permissions are unaffected.
+- `POST /account/delete` can answer `409 last_realm_owner`, and
+  `AccountConstraintError.code` can be `last_realm_owner`: an exhaustive
+  `switch` over either needs the new case.
 - `PurgeExpired`, the command of a custom store, has a new field,
   `attempts_before`: the cutoff of the attempt counters, now older than the one
   of the other rows.
 - Schema v15 (PostgreSQL and SQLite): run the migrations before deploying. It
-  adds one table, and 0.10 can still read and write the database. A custom
-  store implements the new `RootKeyStore`.
+  adds one table, and a 0.10 process can still read and write a PostgreSQL
+  database. The 0.10 migrator refuses it, so going back means skipping the
+  migration step; the 0.10 server and Rust kit do not open a migrated SQLite
+  file, so keep a copy. A custom store implements the new `RootKeyStore`.
 - Custom stores: `ChangePassword` carries `expected_revision`, the password
   revision that was proven, instead of `expected_password_hash`. A login that
   upgrades the stored hash, or `reseal`, no longer makes a password change fail.
@@ -157,6 +174,25 @@ line when they close a gap; each one below has upgrade steps in
 
 ### Security
 
+- A personal API key stops working while its owner is blocked or waiting for
+  deletion. The block ended every session, but the keys kept their access.
+- A new password (changed, reset, or forced by a breach) also closes the
+  account's pending email change. Someone who had used the old password could
+  still confirm a move to their own address afterwards, which marks it verified
+  and ends the owner's sessions. Undo links keep working.
+- Signing in with an email code on an address nobody had proven ends what the
+  account held before: password, sessions, trusted devices, passkeys and pending
+  challenges. Whoever registered the address first kept a working password on
+  the owner's account.
+- Rotating an API key twice no longer gives the first secret more time: its
+  deadline only moves earlier, and a key past its deadline cannot be rotated.
+- `iam.roles:manage` or `iam.assignments:manage` alone was enough to become the
+  owner of a realm. Nobody hands out, takes away or switches a permission of
+  the reserved role, on any role, that they do not hold themselves.
+- The last owner of a realm whose account is active cannot schedule the deletion
+  of their account or give up the role. A blocked co-owner counted as an owner,
+  and the deletion was not checked, so a realm could end with nobody able to
+  administer it.
 - `/passkey/login/start` answered with a deadline read after the lookup, or, for
   an address without a passkey, a made-up one. It is now read before the lookup
   in both cases, in the Rust router and in the TypeScript BFF.

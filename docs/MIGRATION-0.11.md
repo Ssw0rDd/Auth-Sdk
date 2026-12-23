@@ -59,7 +59,10 @@ de navegador que não consegue abrir.
    | `SDK_AUTH_EMAIL_OTP_KEY_B64` | nada | os códigos pendentes deixam de valer |
 
 **Esquema v15.** Só acrescenta a tabela `crypto_key_checks`. Rode a migração antes
-de implantar. A 0.10 continua lendo e gravando no mesmo banco. Loja própria em
+de implantar. Um processo da 0.10 que já está no ar continua lendo e gravando no
+mesmo PostgreSQL, mas o **migrador** da 0.10 recusa o banco novo
+(`SCHEMA_INCOMPATIBLE`): veja [Para voltar atrás](#voltar-esquema-v15). Em
+SQLite, guarde uma cópia do arquivo antes de migrar. Loja própria em
 Rust: implemente `RootKeyStore` e, para selar senhas,
 `IdentityStore::password_hashes`. `ChangePassword::expected_password_hash` virou
 `expected_revision`: compare a revisão da senha, não o texto guardado.
@@ -72,10 +75,19 @@ em [CONFIGURATION](CONFIGURATION.md#sealed-passwords). Só ligue depois de decid
 ficar na 0.11, e em **todos** os processos que usam o banco: **uma versão anterior não lê uma senha selada**, e não há comando
 que tire o selo.
 
+<a id="voltar-esquema-v15"></a>
 **Para voltar atrás.**
 
+- **O esquema v15 fica.** Não rode o passo de migração da 0.10 num banco que a
+  0.11 já migrou:
+  - PostgreSQL com Compose: suba só o servidor, com
+    `docker compose up -d --no-deps sdk-auth`. No Kubernetes, não aplique o Job
+    de migração. Num host Node, tire `migrate: true`.
+  - SQLite: o servidor e o kit Rust da 0.10 sempre migram ao abrir, então não
+    abrem o arquivo novo. Volte com a cópia feita antes da migração; o que foi
+    gravado depois dela se perde. Um host Node sem `migrate: true` abre o arquivo.
 - Com `SDK_AUTH_PASSWORD_SEAL` já usado, não há volta para uma versão anterior.
-- Com a raiz em standby, é só remover as três variáveis.
+- Com a raiz em standby, remova também as três variáveis.
 - Depois de ativa, uma versão anterior não abre `root:N`. Antes de trocar a
   versão:
   1. volte para `SDK_AUTH_ROOT_KEY_STATE=standby` com as chaves antigas (com o
@@ -384,6 +396,75 @@ própria:
   `503` pela marca, em vez de ser recusado como inválido.
 - **Para manter o comportamento antigo:** não há. Revogar só as sessões, fora
   de transação, era o que a 0.10 fazia, e é a falha que esta versão fecha.
+
+## Senha nova fecha a troca de e-mail pendente
+
+**O que muda.** Trocar ou redefinir a senha, ou descobrir que ela vazou, também
+consome a confirmação de troca de e-mail que estiver pendente. Os links de
+desfazer continuam valendo. Quem tinha pedido a troca pede de novo.
+
+**Store próprio.** `IdentityStore::replace_email_change` recebe o `session_id`
+de quem pediu, entre `realm_id` e `challenge`. Na mesma transação, com a conta
+travada:
+
+- em `replace_email_change`, recuse com `INVALID_CREDENTIALS` se a sessão foi
+  revogada ou expirou;
+- em `change_password`, `reset_password` e `revoke_compromised_password_access`,
+  consuma os desafios de confirmação (`EmailChangeKind::Confirm`) da conta. Não
+  os some em `RevokedAccess::challenges`.
+
+O contrato é `exercise_new_password_closes_email_change`, em
+`sdk_auth_testing::contracts::account`.
+
+## Código por e-mail numa conta nunca verificada
+
+**O que muda.** Entrar com um código prova que a caixa de entrada é sua. Se o
+endereço ainda não estava verificado, a conta pode ter sido criada por outra
+pessoa. Por isso esse primeiro login apaga a senha e encerra sessões,
+dispositivos confiáveis, passkeys e desafios pendentes. O link de redefinição de
+senha continua valendo, porque vai para a mesma caixa.
+
+**Quem é afetado.** Quem se cadastrou com senha, nunca abriu o link de
+verificação e entra por código: precisa definir a senha outra vez em
+`/password/set` (`setPassword`). Redefinir a senha não verifica o endereço, então
+quem só redefiniu também passa por isso uma vez. Conta já verificada não muda.
+Conta com TOTP também não: o login por código continua recusado (limite descrito
+em [THREAT_MODEL](THREAT_MODEL.md)).
+
+**Store próprio.** Faça essa limpeza em `EmailOtpStore::complete_email_otp`, na
+mesma transação e antes de criar a sessão nova. `SetInitialPassword` e
+`DisableAccount` trazem agora `session_id`: com a conta travada, recuse
+(`invalid_credentials`) o que foi pedido por uma sessão que já acabou. Em
+`DisableAccount` ele é `None` quando a administração bloqueia a conta. Se começar
+uma cerimônia de passkey não trava a conta no seu store, como no PostgreSQL, a
+conclusão do registro precisa travar a conta primeiro e conferir a sessão que o
+começou; os contratos não cobrem esse caso. Os contratos são
+`exercise_email_otp_ends_unproven_access` e
+`exercise_email_otp_ends_unproven_passkey`.
+
+## Papéis reservados e último dono do realm
+
+**O que muda.** Vale para todos os stores, e um store próprio precisa fazer o
+mesmo dentro da transação de cada operação:
+
+- **Chave pessoal.** Uma chave de API de pessoa não autoriza enquanto a conta
+  estiver bloqueada ou com exclusão agendada.
+- **Rotação.** O prazo da chave antiga é o menor entre o novo, a expiração dela
+  e o prazo que ela já tinha. Chave com prazo vencido não gira mais.
+- **Permissões do papel reservado.** Para conceder, retirar, ligar ou desligar
+  uma delas (direto num papel, ou por um papel que a contém), quem faz a mudança
+  precisa tê-la. Senão, `PERMISSION_DENIED`. Permissões da sua aplicação não
+  entram nessa regra. Os escopos de uma chave de conta de serviço também não:
+  basta `iam.api_keys:manage` e que a conta de serviço já tenha a permissão.
+- **Último dono.** O último dono com a conta ativa não agenda a própria exclusão
+  nem deixa o papel: `CONFLICT`, que as rotas respondem como
+  `409 last_realm_owner`. Um dono bloqueado não conta. Bloquear pela
+  administração (`disable_account`) continua permitido.
+
+**O que fazer.** Se você delega `iam.roles:manage` ou `iam.assignments:manage`,
+conceda também as permissões `iam.*` que essa pessoa deve poder repassar. Trate
+`last_realm_owner` onde você já trata `last_access_method`. Os contratos ficam em
+`sdk_auth_testing::contracts::iam`.
 
 ## A mensagem do `AuthError` pertence ao erro (Rust)
 

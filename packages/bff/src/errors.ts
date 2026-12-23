@@ -1,6 +1,6 @@
-/** The authenticated account cannot complete this change without losing access. */
+/** The change would leave the account with no way in, or the realm with no owner. */
 export class AccountConstraintError extends Error {
-  constructor(readonly code: 'last_access_method') {
+  constructor(readonly code: 'last_access_method' | 'last_realm_owner') {
     super(code)
     this.name = 'AccountConstraintError'
   }

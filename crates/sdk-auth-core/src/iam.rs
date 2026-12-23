@@ -26,6 +26,16 @@ const SERVICE_ACCOUNT_MANAGE: &str = "iam.service_accounts:manage";
 const API_KEY_MANAGE: &str = "iam.api_keys:manage";
 const API_KEY_SELF: &str = "iam.api_keys:self";
 const AUDIT_READ: &str = "iam.audit:read";
+/// The permissions of the reserved role, with their descriptions.
+const BUILT_IN_PERMISSIONS: [(&str, &str); 7] = [
+    (PERMISSION_CATALOG_MANAGE, "Manage the permission catalog"),
+    (ROLE_MANAGE, "Manage roles and their permissions"),
+    (ASSIGNMENT_MANAGE, "Manage principal role assignments"),
+    (SERVICE_ACCOUNT_MANAGE, "Manage service accounts"),
+    (API_KEY_MANAGE, "Manage service-account API keys"),
+    (API_KEY_SELF, "Manage personal API keys"),
+    (AUDIT_READ, "Read IAM audit events"),
+];
 
 /// Security-sensitive authorization configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,9 +524,22 @@ impl IamService {
             self.require_actor_permission(admin.realm_id, actor, required)
                 .await?;
         }
+        for permission in &desired.permissions {
+            let key = permission.key.as_str();
+            if BUILT_IN_PERMISSIONS
+                .iter()
+                .any(|(built_in, _)| *built_in == key)
+            {
+                self.require_actor_permission(admin.realm_id, actor, key)
+                    .await?;
+            }
+        }
 
-        let mut catalog = self.store.list_permissions(admin.realm_id).await?;
+        // Built whole before the first durable write: a malformed intent leaves
+        // nothing behind.
+        let catalog = self.store.list_permissions(admin.realm_id).await?;
         let mut resolved = Vec::with_capacity(desired.permissions.len());
+        let mut missing = Vec::new();
         for specification in desired.permissions {
             if let Some(existing) = catalog
                 .iter()
@@ -543,22 +566,7 @@ impl IamService {
                 now,
                 now,
             )?;
-            self.store
-                .create_permission(CreatePermission {
-                    actor_user_id: actor,
-                    required_permission: permission_key(PERMISSION_CATALOG_MANAGE)?,
-                    permission: permission.clone(),
-                    event: iam_event(
-                        admin.realm_id,
-                        actor,
-                        AuthEventKind::IamPermissionChanged,
-                        "created",
-                        permission.id(),
-                        now,
-                    ),
-                })
-                .await?;
-            catalog.push(permission.clone());
+            missing.push(permission.clone());
             resolved.push(permission);
         }
 
@@ -608,27 +616,9 @@ impl IamService {
             role
         };
 
-        for permission in &resolved {
-            let now = self.clock.now();
-            self.store
-                .set_role_permission(
-                    admin.realm_id,
-                    actor,
-                    permission_key(ROLE_MANAGE)?,
-                    role.id(),
-                    permission.id(),
-                    true,
-                    iam_event(
-                        admin.realm_id,
-                        actor,
-                        AuthEventKind::IamRoleChanged,
-                        "permission_granted",
-                        role.id(),
-                        now,
-                    ),
-                )
-                .await?;
-        }
+        // Before the permissions: the store refuses an actor who lacks a reserved
+        // permission this role already carries. After this, barring a concurrent
+        // change or a storage failure, only the store's size limits can stop it.
         for principal in desired.principals {
             let now = self.clock.now();
             self.store
@@ -644,6 +634,47 @@ impl IamService {
                         actor,
                         AuthEventKind::IamAssignmentChanged,
                         "granted",
+                        role.id(),
+                        now,
+                    ),
+                )
+                .await?;
+        }
+
+        for permission in missing {
+            let now = self.clock.now();
+            self.store
+                .create_permission(CreatePermission {
+                    actor_user_id: actor,
+                    required_permission: permission_key(PERMISSION_CATALOG_MANAGE)?,
+                    permission: permission.clone(),
+                    event: iam_event(
+                        admin.realm_id,
+                        actor,
+                        AuthEventKind::IamPermissionChanged,
+                        "created",
+                        permission.id(),
+                        now,
+                    ),
+                })
+                .await?;
+        }
+
+        for permission in &resolved {
+            let now = self.clock.now();
+            self.store
+                .set_role_permission(
+                    admin.realm_id,
+                    actor,
+                    permission_key(ROLE_MANAGE)?,
+                    role.id(),
+                    permission.id(),
+                    true,
+                    iam_event(
+                        admin.realm_id,
+                        actor,
+                        AuthEventKind::IamRoleChanged,
+                        "permission_granted",
                         role.id(),
                         now,
                     ),
@@ -1039,7 +1070,12 @@ impl IamService {
         self.require_actor_permission(admin.realm_id, actor, required)
             .await?;
         let now = self.clock.now();
-        if previous.revoked_at().is_some() || previous.expires_at() <= now {
+        if previous.revoked_at().is_some()
+            || previous.expires_at() <= now
+            || previous
+                .grace_expires_at()
+                .is_some_and(|deadline| deadline <= now)
+        {
             return Err(AuthError::invalid_credentials());
         }
         let generated = generate_api_key(self.token_generator.as_ref())?;
@@ -1276,28 +1312,20 @@ fn built_in_permissions(
     realm_id: RealmId,
     now: DateTime<Utc>,
 ) -> Result<Vec<PermissionDefinition>, AuthError> {
-    [
-        (PERMISSION_CATALOG_MANAGE, "Manage the permission catalog"),
-        (ROLE_MANAGE, "Manage roles and their permissions"),
-        (ASSIGNMENT_MANAGE, "Manage principal role assignments"),
-        (SERVICE_ACCOUNT_MANAGE, "Manage service accounts"),
-        (API_KEY_MANAGE, "Manage service-account API keys"),
-        (API_KEY_SELF, "Manage personal API keys"),
-        (AUDIT_READ, "Read IAM audit events"),
-    ]
-    .into_iter()
-    .map(|(key, description)| {
-        PermissionDefinition::from_parts(
-            realm_id,
-            PermissionId::new(),
-            permission_key(key)?,
-            description,
-            true,
-            now,
-            now,
-        )
-    })
-    .collect()
+    BUILT_IN_PERMISSIONS
+        .into_iter()
+        .map(|(key, description)| {
+            PermissionDefinition::from_parts(
+                realm_id,
+                PermissionId::new(),
+                permission_key(key)?,
+                description,
+                true,
+                now,
+                now,
+            )
+        })
+        .collect()
 }
 
 fn required_key_permission(

@@ -10,11 +10,11 @@ use chrono::{Duration, TimeZone as _, Utc};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sdk_auth_authorization::{PermissionDefinition, PermissionKey, PrincipalId, Role, RoleKey};
 use sdk_auth_core::{
-    ApplicationPermissionSpec, AuthConfig, AuthorizationCredential, AuthorizeRequest,
-    BeginTotpEnrollmentRequest, BootstrapIam, ClaimEventsRequest, Clock,
-    ConfirmTotpEnrollmentRequest, IamAdminProof, ImportLegacyUserRequest, LoginOutcome,
-    LoginRequest, MfaManagementProof, ReconcileApplicationRole, RegisterRequest, SdkAuth, SdkStore,
-    SecondFactorProof,
+    AccountDeletionRequest, ApplicationPermissionSpec, AuthConfig, AuthenticatorManagementProof,
+    AuthorizationCredential, AuthorizeRequest, BeginTotpEnrollmentRequest, BootstrapIam,
+    ClaimEventsRequest, Clock, ConfirmTotpEnrollmentRequest, IamAdminProof,
+    ImportLegacyUserRequest, LoginOutcome, LoginRequest, MfaManagementProof,
+    ReconcileApplicationRole, RegisterRequest, SdkAuth, SdkStore, SecondFactorProof,
 };
 use sdk_auth_crypto::{Argon2PasswordEngine, OsTokenGenerator, VaultKey, XChaCha20Vault};
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -73,12 +73,20 @@ where
 }
 
 async fn enrolled_admin(sdk: &SdkAuth, clock: Arc<ManualClock>) -> Result<AdminFixture, AuthError> {
-    let realm_id = RealmId::new();
+    enrolled_user(sdk, clock, RealmId::new(), "owner@example.com").await
+}
+
+async fn enrolled_user(
+    sdk: &SdkAuth,
+    clock: Arc<ManualClock>,
+    realm_id: RealmId,
+    email: &str,
+) -> Result<AdminFixture, AuthError> {
     let registration = sdk
         .identity()
         .register(RegisterRequest {
             realm_id,
-            email: "owner@example.com".to_owned(),
+            email: email.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             device: Default::default(),
         })
@@ -93,7 +101,7 @@ async fn enrolled_admin(sdk: &SdkAuth, clock: Arc<ManualClock>) -> Result<AdminF
         .authentication()
         .login(LoginRequest {
             realm_id,
-            email: "owner@example.com".to_owned(),
+            email: email.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             remember_me: false,
             device: DeviceContext::default(),
@@ -526,6 +534,386 @@ where
     }));
     assert_ne!(admin.user_id, sdk_auth_types::UserId::new());
     Ok(())
+}
+
+/// A personal API key stops working while its owner is blocked, and works again
+/// once the block is lifted.
+pub async fn exercise_blocked_owner_key<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 7, 29, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let sdk = sdk(store, Arc::clone(&clock))?;
+    let admin = enrolled_admin(&sdk, clock).await?;
+    sdk.iam().bootstrap_realm(admin.proof()?).await?;
+    let scope = PermissionKey::parse("iam.audit:read")?;
+    let issued = sdk
+        .iam()
+        .create_api_key(
+            admin.proof()?,
+            PrincipalId::User(admin.user_id),
+            "personal",
+            vec![scope.clone()],
+            None,
+        )
+        .await?;
+    let authorize = || {
+        sdk.authorization().authorize(AuthorizeRequest::new(
+            admin.realm_id,
+            AuthorizationCredential::ApiKey(SecretString::new(issued.credential.expose_secret())),
+            scope.clone(),
+        ))
+    };
+    authorize().await?;
+    let accounts = sdk.compatibility_auth_service();
+    assert!(
+        accounts
+            .disable_account(admin.realm_id, admin.user_id)
+            .await?
+    );
+    assert!(authorize().await.is_err());
+    assert!(
+        accounts
+            .enable_account(admin.realm_id, admin.user_id)
+            .await?
+    );
+    authorize().await?;
+    Ok(())
+}
+
+/// Rotating a key again never gives the retired one more time than its first
+/// rotation did, and a key already past its deadline cannot be rotated.
+pub async fn exercise_rotation_keeps_the_first_deadline<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 7, 29, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let sdk = sdk(store, Arc::clone(&clock))?;
+    let admin = enrolled_admin(&sdk, Arc::clone(&clock)).await?;
+    sdk.iam().bootstrap_realm(admin.proof()?).await?;
+    let scope = PermissionKey::parse("iam.audit:read")?;
+    let issued = sdk
+        .iam()
+        .create_api_key(
+            admin.proof()?,
+            PrincipalId::User(admin.user_id),
+            "personal",
+            vec![scope.clone()],
+            None,
+        )
+        .await?;
+    let works = async |key: &str| {
+        sdk.authorization()
+            .authorize(AuthorizeRequest::new(
+                admin.realm_id,
+                AuthorizationCredential::ApiKey(SecretString::new(key)),
+                scope.clone(),
+            ))
+            .await
+            .is_ok()
+    };
+    let first = issued.credential.expose_secret();
+    let rotate = async |grace| {
+        sdk.iam()
+            .rotate_api_key(admin.proof()?, issued.key.id(), grace, None)
+            .await
+    };
+    rotate(Duration::hours(1)).await?;
+    // The answer of the first rotation was lost: a second one still works.
+    let replacement = rotate(Duration::hours(24)).await?;
+    assert!(works(first).await);
+    clock.advance(Duration::hours(1) + Duration::seconds(1))?;
+    assert!(!works(first).await);
+    assert!(works(replacement.credential.expose_secret()).await);
+    assert_eq!(
+        rotate(Duration::hours(24))
+            .await
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    assert!(!works(first).await);
+    Ok(())
+}
+
+/// Managing roles and assignments is not enough to own the realm: nobody hands
+/// out, takes away or switches a permission of the reserved role that they do
+/// not hold. Application roles stay theirs to manage.
+pub async fn exercise_reserved_permissions_need_a_holder<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 7, 29, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let sdk = sdk(store, Arc::clone(&clock))?;
+    let owner = enrolled_admin(&sdk, Arc::clone(&clock)).await?;
+    let helper = enrolled_user(&sdk, clock, owner.realm_id, "helper@example.com").await?;
+    let iam = sdk.iam();
+    iam.bootstrap_realm(owner.proof()?).await?;
+    let catalog = iam.list_permissions(owner.proof()?).await?;
+    let reserved = |key: &str| {
+        catalog
+            .iter()
+            .find(|permission| permission.key().as_str() == key)
+            .map(PermissionDefinition::id)
+            .ok_or_else(AuthError::storage_unavailable)
+    };
+    let role = async |key: &str| {
+        iam.create_role(owner.proof()?, RoleKey::parse(key)?, key, "Contract role")
+            .await
+    };
+    let me = PrincipalId::User(helper.user_id);
+    let helpdesk = role("helpdesk").await?;
+    for key in [
+        "iam.permissions:manage",
+        "iam.roles:manage",
+        "iam.assignments:manage",
+    ] {
+        iam.set_role_permission(owner.proof()?, helpdesk.id(), reserved(key)?, true)
+            .await?;
+    }
+    iam.set_principal_role(owner.proof()?, me, helpdesk.id(), true)
+        .await?;
+    let auditor = role("auditor").await?;
+    iam.set_role_permission(
+        owner.proof()?,
+        auditor.id(),
+        reserved("iam.audit:read")?,
+        true,
+    )
+    .await?;
+    iam.set_role_enabled(owner.proof()?, auditor.id(), false)
+        .await?;
+    let owner_role = iam
+        .list_roles(owner.proof()?)
+        .await?
+        .into_iter()
+        .find(Role::reserved)
+        .ok_or_else(AuthError::storage_unavailable)?;
+
+    let refused = [
+        iam.set_principal_role(helper.proof()?, me, owner_role.id(), true)
+            .await,
+        iam.set_principal_role(
+            helper.proof()?,
+            PrincipalId::User(owner.user_id),
+            owner_role.id(),
+            false,
+        )
+        .await,
+        iam.set_principal_role(helper.proof()?, me, auditor.id(), true)
+            .await,
+        iam.set_role_enabled(helper.proof()?, auditor.id(), true)
+            .await,
+        iam.set_role_permission(
+            helper.proof()?,
+            helpdesk.id(),
+            reserved("iam.audit:read")?,
+            true,
+        )
+        .await,
+    ];
+    for result in refused {
+        assert_eq!(
+            result.err().map(|error| error.code()),
+            Some(ErrorCode::PermissionDenied)
+        );
+    }
+    // A reconciliation is refused before it writes anything, whether the
+    // reserved permission is asked for or the role already carries it.
+    let inspector = role("inspector").await?;
+    iam.set_role_permission(
+        owner.proof()?,
+        inspector.id(),
+        reserved("iam.audit:read")?,
+        true,
+    )
+    .await?;
+    let refused: [(&str, &[&str]); 2] = [
+        ("operations", &["orders:read", "iam.audit:read"]),
+        ("inspector", &["orders:read"]),
+    ];
+    for (key, permissions) in refused {
+        let permissions = permissions
+            .iter()
+            .map(|key| {
+                Ok(ApplicationPermissionSpec {
+                    key: PermissionKey::parse(*key)?,
+                    description: "Contract permission".to_owned(),
+                })
+            })
+            .collect::<Result<_, AuthError>>()?;
+        let reconciled = iam
+            .reconcile_application_role(
+                helper.proof()?,
+                ReconcileApplicationRole {
+                    role_key: RoleKey::parse(key)?,
+                    name: "Application".to_owned(),
+                    description: "Application role".to_owned(),
+                    permissions,
+                    principals: vec![me],
+                },
+            )
+            .await;
+        assert_eq!(
+            reconciled.err().map(|error| error.code()),
+            Some(ErrorCode::PermissionDenied),
+            "{key}"
+        );
+        assert_eq!(
+            iam.list_permissions(owner.proof()?).await?.len(),
+            catalog.len(),
+            "{key}"
+        );
+    }
+    assert!(
+        iam.list_roles(owner.proof()?)
+            .await?
+            .iter()
+            .all(|role| role.key().as_str() != "operations")
+    );
+    let reader = iam
+        .create_role(
+            helper.proof()?,
+            RoleKey::parse("reader")?,
+            "Reader",
+            "Application role",
+        )
+        .await?;
+    assert!(
+        iam.set_principal_role(helper.proof()?, me, reader.id(), true)
+            .await?
+    );
+    Ok(())
+}
+
+/// The last owner who can still sign in neither deletes their account nor
+/// gives the role up; a blocked co-owner does not count.
+pub async fn exercise_last_owner_stays<T>(store: Arc<T>) -> Result<(), AuthError>
+where
+    T: SdkStore + 'static,
+{
+    let instant = Utc
+        .with_ymd_and_hms(2026, 7, 29, 12, 0, 0)
+        .single()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let clock = Arc::new(ManualClock::new(instant));
+    let sdk = sdk(store, Arc::clone(&clock))?;
+    let owner = enrolled_admin(&sdk, Arc::clone(&clock)).await?;
+    let realm_id = owner.realm_id;
+    let second = enrolled_user(&sdk, Arc::clone(&clock), realm_id, "second@example.com").await?;
+    sdk.iam().bootstrap_realm(owner.proof()?).await?;
+    let accounts = sdk.compatibility_auth_service();
+    let leave = async || {
+        clock.advance(Duration::seconds(30))?;
+        accounts
+            .request_account_deletion(AccountDeletionRequest {
+                realm_id,
+                access_token: SecretString::new(&owner.access_token),
+                proof: AuthenticatorManagementProof::Password {
+                    password: SecretString::new("correct horse battery staple"),
+                    second_factor: Some(SecondFactorProof::Totp(SecretString::new(test_totp(
+                        &owner.totp_seed,
+                        clock.now().timestamp(),
+                    )?))),
+                },
+            })
+            .await
+    };
+    let conflict = Some(ErrorCode::Conflict);
+    let refused = leave().await.err();
+    assert_eq!(refused.as_ref().map(AuthError::code), conflict);
+    // The Node adapter tells this conflict from others by its text.
+    assert!(refused.is_some_and(|error| error.message().contains("last realm owner")));
+
+    let owner_role = sdk
+        .iam()
+        .list_roles(owner.proof()?)
+        .await?
+        .into_iter()
+        .find(Role::reserved)
+        .ok_or_else(AuthError::storage_unavailable)?;
+    sdk.iam()
+        .set_principal_role(
+            owner.proof()?,
+            PrincipalId::User(second.user_id),
+            owner_role.id(),
+            true,
+        )
+        .await?;
+    assert!(accounts.disable_account(realm_id, second.user_id).await?);
+    assert_eq!(leave().await.err().map(|error| error.code()), conflict);
+    let resigned = sdk
+        .iam()
+        .set_principal_role(
+            owner.proof()?,
+            PrincipalId::User(owner.user_id),
+            owner_role.id(),
+            false,
+        )
+        .await;
+    assert_eq!(resigned.err().map(|error| error.code()), conflict);
+
+    // The blocked owner's role can still be taken away and given back.
+    for granted in [false, true] {
+        assert!(
+            sdk.iam()
+                .set_principal_role(
+                    owner.proof()?,
+                    PrincipalId::User(second.user_id),
+                    owner_role.id(),
+                    granted,
+                )
+                .await?
+        );
+    }
+
+    assert!(accounts.enable_account(realm_id, second.user_id).await?);
+    leave().await?;
+    Ok(())
+}
+
+macro_rules! iam_tests {
+    ($($memory:ident, $sqlite:ident => $exercise:ident;)+) => {$(
+        #[tokio::test]
+        async fn $memory() -> Result<(), AuthError> {
+            $exercise(Arc::new(MemoryAuthStore::new())).await
+        }
+
+        #[tokio::test]
+        async fn $sqlite() -> Result<(), AuthError> {
+            $exercise(Arc::new(SqliteAuthStore::in_memory()?)).await
+        }
+    )+};
+}
+
+iam_tests! {
+    memory_rotation_keeps_the_first_deadline, sqlite_rotation_keeps_the_first_deadline
+        => exercise_rotation_keeps_the_first_deadline;
+    memory_reserved_permissions_need_a_holder, sqlite_reserved_permissions_need_a_holder
+        => exercise_reserved_permissions_need_a_holder;
+    memory_last_owner_stays, sqlite_last_owner_stays => exercise_last_owner_stays;
+}
+
+#[tokio::test]
+async fn memory_blocked_owner_key() -> Result<(), AuthError> {
+    exercise_blocked_owner_key(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_blocked_owner_key() -> Result<(), AuthError> {
+    exercise_blocked_owner_key(Arc::new(SqliteAuthStore::in_memory()?)).await
 }
 
 #[tokio::test]

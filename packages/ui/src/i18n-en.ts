@@ -75,6 +75,8 @@ export const enBase = {
   'error.temporarily_unavailable': 'The service is temporarily unavailable. Try again in a moment.',
   'error.last_access_method':
     'This is the only way to sign in to the account. Add a password or another account before unlinking.',
+  'error.last_realm_owner':
+    'You are the only owner of this service. Give the role to another account before deleting yours.',
   'error.authentication_failed': 'We could not sign you in. Check your details and try again.',
   'error.authentication_required': 'Your session ended. Sign in again to continue.',
   'error.ceremony_cancelled': 'The authenticator was cancelled. Nothing was changed.',

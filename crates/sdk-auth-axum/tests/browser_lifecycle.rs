@@ -5,9 +5,13 @@ mod support;
 
 use axum::http::StatusCode;
 use sdk_auth::types::SecretString;
+use sdk_auth::{
+    CompleteLoginRequest, IamAdminProof, LoginOutcome, LoginRequest, MfaManagementProof,
+    SecondFactorProof,
+};
 use sdk_auth_axum::DeliveryKind;
 use serde_json::{Value, json};
-use support::{Browser, Harness, PASSWORD, Setup, TestResult, harness, harness_with};
+use support::{Browser, Harness, PASSWORD, Setup, TestResult, enroll_totp, harness, harness_with};
 
 const EMAIL: &str = "owner@example.com";
 const NEW_EMAIL: &str = "owner@new.example";
@@ -181,6 +185,64 @@ async fn a_deleted_account_signs_out_and_its_link_restores_it() -> TestResult {
         .await?;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.body, json!({ "error": "restore_failed" }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_last_realm_owner_cannot_delete_the_account() -> TestResult {
+    let harness = linked().await?;
+    let mut browser = harness.signed_in(EMAIL).await?;
+    let (_, codes) = enroll_totp(&harness, &mut browser, false).await?;
+    let [first, second, third, ..] = codes.as_slice() else {
+        return Err("three recovery codes".into());
+    };
+    let recovery = |code: &str| SecondFactorProof::RecoveryCode(SecretString::new(code));
+    let LoginOutcome::SecondFactorRequired(challenge) = harness
+        .kit
+        .authentication()
+        .login(LoginRequest {
+            realm_id: harness.realm,
+            email: EMAIL.to_owned(),
+            password: SecretString::new(PASSWORD),
+            remember_me: false,
+            device: Default::default(),
+            trusted_device_token: None,
+            device_token: None,
+        })
+        .await?
+    else {
+        return Err("no second factor asked".into());
+    };
+    let session = harness
+        .kit
+        .authentication()
+        .complete_login(CompleteLoginRequest {
+            realm_id: harness.realm,
+            challenge_token: SecretString::new(challenge.token.expose_secret()),
+            proof: recovery(first),
+            trust_device: false,
+        })
+        .await?;
+    harness
+        .kit
+        .iam()
+        .bootstrap_realm(IamAdminProof::new(
+            harness.realm,
+            SecretString::new(session.tokens.access_token.expose_secret()),
+            MfaManagementProof {
+                password: SecretString::new(PASSWORD),
+                second_factor: recovery(second),
+            },
+        ))
+        .await?;
+    let mut body = json!({ "proof": proof(PASSWORD) });
+    body["proof"]["secondFactorMethod"] = json!("recovery_code");
+    body["proof"]["secondFactor"] = json!(third);
+    let reply = browser.post(&harness.app, "/account/delete", &body).await?;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+    assert_eq!(reply.body, json!({ "error": "last_realm_owner" }));
+    assert!(browser.has("session"));
+    assert!(harness.no_message().await?);
     Ok(())
 }
 

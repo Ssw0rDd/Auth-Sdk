@@ -9,7 +9,7 @@ use sdk_auth_core::{
     CreateServiceAccount, IamStore, RotateApiKey, StoredApiKey,
 };
 use sdk_auth_crypto::{ParsedApiKey, TokenDigest};
-use sdk_auth_error::AuthError;
+use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{
     ApiKeyId, AuthEvent, PermissionId, RealmId, RoleId, ServiceAccountId, UserId,
 };
@@ -235,6 +235,14 @@ impl IamStore for PostgresAuthStore {
         if reserved {
             return Err(conflict());
         }
+        ensure_holds(
+            &mut transaction,
+            realm_id,
+            actor_user_id,
+            ROLE_KEYS,
+            role_id.as_uuid(),
+        )
+        .await?;
         let changed = sqlx::query(
             "UPDATE iam_roles SET enabled=$1,updated_at=$2 WHERE realm_id=$3 AND id=$4 AND enabled<>$1",
         )
@@ -308,6 +316,14 @@ impl IamStore for PostgresAuthStore {
         if !permission_exists {
             return Ok(false);
         }
+        ensure_holds(
+            &mut transaction,
+            realm_id,
+            actor_user_id,
+            PERMISSION_KEY,
+            permission_id.as_uuid(),
+        )
+        .await?;
         let changed = if granted {
             enforce_role_permission_limit(&mut transaction, realm_id, role_id, permission_id)
                 .await?;
@@ -377,6 +393,14 @@ impl IamStore for PostgresAuthStore {
         if reserved && kind != "user" {
             return Err(permission_denied());
         }
+        ensure_holds(
+            &mut transaction,
+            realm_id,
+            actor_user_id,
+            ROLE_KEYS,
+            role_id.as_uuid(),
+        )
+        .await?;
         let changed = if granted {
             enforce_principal_role_limit(&mut transaction, realm_id, kind, principal_id, role_id)
                 .await?;
@@ -393,18 +417,8 @@ impl IamStore for PostgresAuthStore {
             .map_err(storage)?
             .rows_affected()
         } else {
-            if reserved {
-                let owners: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM iam_principal_roles WHERE realm_id=$1 AND principal_kind='user' AND role_id=$2",
-                )
-                .bind(realm_id.as_uuid())
-                .bind(role_id.as_uuid())
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(storage)?;
-                if owners <= 1 {
-                    return Err(conflict());
-                }
+            if reserved && is_last_owner(&mut transaction, realm_id, principal_id).await? {
+                return Err(last_owner());
             }
             sqlx::query(
                 "DELETE FROM iam_principal_roles WHERE realm_id=$1 AND principal_kind=$2 AND principal_id=$3 AND role_id=$4",
@@ -602,6 +616,11 @@ impl IamStore for PostgresAuthStore {
         let grace = command
             .previous_grace_expires_at
             .min(previous.key.expires_at());
+        // A second rotation never gives a retired key more time.
+        let grace = previous
+            .key
+            .grace_expires_at()
+            .map_or(grace, |earlier| grace.min(earlier));
         sqlx::query(
             "UPDATE iam_api_keys SET grace_expires_at=$1 WHERE realm_id=$2 AND id=$3 AND revoked_at IS NULL",
         )
@@ -688,7 +707,10 @@ impl IamStore for PostgresAuthStore {
     }
 }
 
-async fn lock_realm(connection: &mut PgConnection, realm_id: RealmId) -> Result<(), AuthError> {
+pub(crate) async fn lock_realm(
+    connection: &mut PgConnection,
+    realm_id: RealmId,
+) -> Result<(), AuthError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,0))")
         .bind(realm_id.as_uuid())
         .execute(connection)
@@ -716,6 +738,67 @@ async fn effective_permissions(
     .await
     .map_err(storage)?;
     values.into_iter().map(PermissionKey::parse).collect()
+}
+
+/// Permissions of the reserved role that a role carries.
+const ROLE_KEYS: &str = "SELECT p.key FROM iam_role_permissions rp JOIN iam_permissions p ON p.realm_id=rp.realm_id AND p.id=rp.permission_id WHERE rp.realm_id=$1 AND rp.role_id=$2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=rp.realm_id AND o.permission_id=rp.permission_id AND r.reserved)";
+/// The key of one permission, when the reserved role has it.
+const PERMISSION_KEY: &str = "SELECT p.key FROM iam_permissions p WHERE p.realm_id=$1 AND p.id=$2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=p.realm_id AND o.permission_id=p.id AND r.reserved)";
+
+/// Nobody hands out or takes away a permission of the reserved role that they
+/// do not hold: managing roles or assignments alone must not be enough to own
+/// the realm. Disabled roles count, because they can be enabled later.
+async fn ensure_holds(
+    connection: &mut PgConnection,
+    realm_id: RealmId,
+    actor: UserId,
+    keys: &'static str,
+    id: Uuid,
+) -> Result<(), AuthError> {
+    let needed = sqlx::query_scalar::<_, String>(keys)
+        .bind(realm_id.as_uuid())
+        .bind(id)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(storage)?;
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let held = effective_permissions(connection, realm_id, PrincipalId::User(actor)).await?;
+    if needed
+        .iter()
+        .all(|key| held.iter().any(|permission| permission.as_str() == key))
+    {
+        Ok(())
+    } else {
+        Err(permission_denied())
+    }
+}
+
+/// Whether the user holds the reserved role and no other enabled account does.
+/// The caller holds the realm lock.
+pub(crate) async fn is_last_owner(
+    connection: &mut PgConnection,
+    realm_id: RealmId,
+    user_id: Uuid,
+) -> Result<bool, AuthError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM iam_principal_roles pr JOIN iam_roles r ON r.realm_id=pr.realm_id AND r.id=pr.role_id WHERE pr.realm_id=$1 AND pr.principal_kind='user' AND pr.principal_id=$2 AND r.reserved)
+         AND NOT EXISTS(SELECT 1 FROM iam_principal_roles pr JOIN iam_roles r ON r.realm_id=pr.realm_id AND r.id=pr.role_id JOIN users u ON u.realm_id=pr.realm_id AND u.id=pr.principal_id WHERE pr.realm_id=$1 AND pr.principal_kind='user' AND pr.principal_id<>$2 AND r.reserved AND u.disabled_at IS NULL)",
+    )
+    .bind(realm_id.as_uuid())
+    .bind(user_id)
+    .fetch_one(connection)
+    .await
+    .map_err(storage)
+}
+
+pub(crate) fn last_owner() -> AuthError {
+    AuthError::new(
+        ErrorCode::Conflict,
+        "the last realm owner cannot be removed",
+        false,
+    )
 }
 
 async fn ensure_actor(
@@ -786,7 +869,7 @@ async fn principal_active(
 ) -> Result<bool, AuthError> {
     match principal {
         PrincipalId::User(id) => sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=$1 AND id=$2)",
+            "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=$1 AND id=$2 AND disabled_at IS NULL)",
         )
         .bind(realm_id.as_uuid())
         .bind(id.as_uuid())

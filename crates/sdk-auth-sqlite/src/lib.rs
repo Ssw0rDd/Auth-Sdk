@@ -1153,6 +1153,7 @@ impl IdentityStore for SqliteAuthStore {
                 params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string(), challenge_name(ChallengeKind::PasswordReset)]).map_err(storage)?;
             tx.execute("UPDATE email_otp_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
                 params![ts(c.now), c.realm_id.to_string(), c.user_id.to_string()]).map_err(storage)?;
+            close_email_change(&tx, &c.realm_id.to_string(), &c.user_id.to_string(), c.now)?;
             insert_event(&tx, &c.event)?;
             tx.commit().map_err(storage)?;
             Ok(true)
@@ -1192,9 +1193,17 @@ impl IdentityStore for SqliteAuthStore {
     async fn disable_account(&self, command: DisableAccount) -> Result<bool, AuthError> {
         self.run(move |connection| {
             let tx = immediate(connection)?;
-            let DisableAccount { realm_id, user_id, at, delete_after, restore, event } = command;
+            let DisableAccount { realm_id, user_id, session_id, at, delete_after, restore, event } = command;
             let realm = realm_id.to_string();
             let user = user_id.to_string();
+            if let Some(session_id) = session_id
+                && !session_is_live(&tx, realm_id, user_id, session_id, at)?
+            {
+                return Err(AuthError::invalid_credentials());
+            }
+            if delete_after.is_some() && is_last_owner(&tx, &realm, &user)? {
+                return Err(conflict(LAST_OWNER));
+            }
             let changed = tx.execute(
                 "UPDATE users SET disabled_at=COALESCE(disabled_at,?1),deletion_scheduled_at=?2,updated_at=?1 WHERE realm_id=?3 AND id=?4",
                 params![ts(at), delete_after.map(ts), realm, user],
@@ -1333,6 +1342,7 @@ impl IdentityStore for SqliteAuthStore {
     async fn replace_email_change(
         &self,
         realm_id: RealmId,
+        session_id: SessionId,
         challenge: EmailChangeChallenge,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -1348,10 +1358,10 @@ impl IdentityStore for SqliteAuthStore {
             if !active {
                 return Err(AuthError::account_disabled());
             }
-            tx.execute(
-                "UPDATE email_change_challenges SET consumed_at=? WHERE realm_id=? AND user_id=? AND kind='confirm' AND consumed_at IS NULL",
-                params![ts(event.created_at), realm, user],
-            ).map_err(storage)?;
+            if !session_is_live(&tx, realm_id, challenge.user_id, session_id, event.created_at)? {
+                return Err(AuthError::invalid_credentials());
+            }
+            close_email_change(&tx, &realm, &user, event.created_at)?;
             tx.execute(
                 "INSERT INTO email_change_challenges(realm_id,digest,user_id,kind,old_email,new_email,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
                 params![realm, challenge.digest.as_bytes().as_slice(), user, challenge.kind.as_str(), challenge.old_email.as_str(), challenge.new_email.as_str(), ts(challenge.expires_at), ts(event.created_at)],
@@ -1458,6 +1468,9 @@ impl IdentityStore for SqliteAuthStore {
     async fn set_initial_password(&self, command: SetInitialPassword) -> Result<bool, AuthError> {
         self.run(move |connection| {
             let tx = immediate(connection)?;
+            if !session_is_live(&tx, command.realm_id, command.user_id, command.session_id, command.at)? {
+                return Err(AuthError::invalid_credentials());
+            }
             let changed = tx.execute(
                 "UPDATE users SET password_hash=?1,updated_at=?2,password_revision=password_revision+1 WHERE realm_id=?3 AND id=?4 AND password_hash IS NULL AND disabled_at IS NULL",
                 params![command.password_hash, ts(command.at), command.realm_id.to_string(), command.user_id.to_string()],
@@ -2304,6 +2317,7 @@ impl SessionStore for SqliteAuthStore {
                 "UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
                 params![ts(now), realm, user],
             ).map_err(storage)?;
+            close_email_change(&transaction, &realm, &user, now)?;
             if sessions > 0 {
                 insert_audit(&transaction, &audit)?;
             }
@@ -2461,6 +2475,7 @@ impl ChallengeStore for SqliteAuthStore {
                 "UPDATE email_otp_challenges SET consumed_at=? WHERE realm_id=? AND user_id=? AND consumed_at IS NULL",
                 params![ts(now),realm_id.to_string(),user_id.to_string()],
             ).map_err(storage)?;
+            close_email_change(&transaction, &realm_id.to_string(), &user_id.to_string(), now)?;
             event.user_id = user_id;
             insert_event(&transaction,&event)?;
             transaction.commit().map_err(storage)?;
@@ -2639,6 +2654,9 @@ impl EmailOtpStore for SqliteAuthStore {
                 if stored.user.id != challenge.user_id { return Ok(EmailOtpCompletionOutcome::Invalid); }
                 stored.user
             };
+            if !user.email_verified {
+                end_unproven_access(&transaction, &command.realm_id.to_string(), &user.id.to_string(), command.now)?;
+            }
             user.email_verified = true;
             user.updated_at = command.now;
             transaction.execute(
@@ -4400,6 +4418,7 @@ impl IamStore for SqliteAuthStore {
             ).optional().map_err(storage)?;
             let Some(reserved) = reserved else { return Ok(false); };
             if reserved == 1 { return Err(conflict("reserved role cannot be changed")); }
+            ensure_holds(&transaction, realm_id, actor_user_id, ROLE_KEYS, &role_id.to_string())?;
             let changed = transaction.execute(
                 "UPDATE iam_roles SET enabled=?,updated_at=? WHERE realm_id=? AND id=? AND enabled<>?",
                 params![i64::from(enabled), ts(now), realm_id.to_string(), role_id.to_string(), i64::from(enabled)],
@@ -4444,6 +4463,7 @@ impl IamStore for SqliteAuthStore {
                 params![realm_id.to_string(), permission_id.to_string()], |row| row.get(0),
             ).map_err(storage)?;
             if permission_exists != 1 { return Ok(false); }
+            ensure_holds(&transaction, realm_id, actor_user_id, PERMISSION_KEY, &permission_id.to_string())?;
             let changed = if granted {
                 let count: usize = transaction.query_row(
                     "SELECT COUNT(*) FROM iam_role_permissions WHERE realm_id=? AND role_id=?",
@@ -4493,6 +4513,7 @@ impl IamStore for SqliteAuthStore {
             if !principal_exists(&transaction, realm_id, principal)? { return Ok(false); }
             let (kind, id) = principal_parts(principal);
             if reserved == 1 && kind != "user" { return Err(permission_denied()); }
+            ensure_holds(&transaction, realm_id, actor_user_id, ROLE_KEYS, &role_id.to_string())?;
             let changed = if granted {
                 let count: usize = transaction.query_row(
                     "SELECT COUNT(*) FROM iam_principal_roles WHERE realm_id=? AND principal_kind=? AND principal_id=?",
@@ -4510,12 +4531,8 @@ impl IamStore for SqliteAuthStore {
                     params![realm_id.to_string(), kind, id, role_id.to_string(), ts(event.created_at)],
                 ).map_err(storage)?
             } else {
-                if reserved == 1 {
-                    let owners: usize = transaction.query_row(
-                        "SELECT COUNT(*) FROM iam_principal_roles WHERE realm_id=? AND principal_kind='user' AND role_id=?",
-                        params![realm_id.to_string(), role_id.to_string()], |row| row.get(0),
-                    ).map_err(storage)?;
-                    if owners <= 1 { return Err(conflict("the last human realm owner cannot be removed")); }
+                if reserved == 1 && is_last_owner(&transaction, &realm_id.to_string(), &id)? {
+                    return Err(conflict(LAST_OWNER));
                 }
                 transaction.execute(
                     "DELETE FROM iam_principal_roles WHERE realm_id=? AND principal_kind=? AND principal_id=? AND role_id=?",
@@ -4681,6 +4698,8 @@ impl IamStore for SqliteAuthStore {
                 || previous.key.revoked_at().is_some()
             { return Err(AuthError::invalid_credentials()); }
             let grace = command.previous_grace_expires_at.min(previous.key.expires_at());
+            // A second rotation never gives a retired key more time.
+            let grace = previous.key.grace_expires_at().map_or(grace, |earlier| grace.min(earlier));
             transaction.execute(
                 "UPDATE iam_api_keys SET grace_expires_at=? WHERE realm_id=? AND id=? AND revoked_at IS NULL",
                 params![ts(grace), realm_id.to_string(), command.previous_id.to_string()],
@@ -4771,6 +4790,55 @@ fn effective_permissions(
     Ok(values)
 }
 
+/// Permissions of the reserved role that a role carries.
+const ROLE_KEYS: &str = "SELECT p.key FROM iam_role_permissions rp JOIN iam_permissions p ON p.realm_id=rp.realm_id AND p.id=rp.permission_id WHERE rp.realm_id=?1 AND rp.role_id=?2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=rp.realm_id AND o.permission_id=rp.permission_id AND r.reserved=1)";
+/// The key of one permission, when the reserved role has it.
+const PERMISSION_KEY: &str = "SELECT p.key FROM iam_permissions p WHERE p.realm_id=?1 AND p.id=?2 AND EXISTS(SELECT 1 FROM iam_role_permissions o JOIN iam_roles r ON r.realm_id=o.realm_id AND r.id=o.role_id WHERE o.realm_id=p.realm_id AND o.permission_id=p.id AND r.reserved=1)";
+const LAST_OWNER: &str = "the last realm owner cannot be removed";
+
+/// Nobody hands out or takes away a permission of the reserved role that they
+/// do not hold: managing roles or assignments alone must not be enough to own
+/// the realm. Disabled roles count, because they can be enabled later.
+fn ensure_holds(
+    transaction: &Connection,
+    realm_id: RealmId,
+    actor: UserId,
+    keys: &str,
+    id: &str,
+) -> Result<(), AuthError> {
+    let mut statement = transaction.prepare(keys).map_err(storage)?;
+    let needed = statement
+        .query_map(params![realm_id.to_string(), id], |row| {
+            row.get::<_, String>(0)
+        })
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(storage)?;
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let held = effective_permissions(transaction, realm_id, PrincipalId::User(actor))?;
+    if needed
+        .iter()
+        .all(|key| held.iter().any(|permission| permission.as_str() == key))
+    {
+        Ok(())
+    } else {
+        Err(permission_denied())
+    }
+}
+
+/// Whether the user holds the reserved role and no other enabled account does.
+fn is_last_owner(connection: &Connection, realm: &str, user: &str) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM iam_principal_roles pr JOIN iam_roles r ON r.realm_id=pr.realm_id AND r.id=pr.role_id WHERE pr.realm_id=?1 AND pr.principal_kind='user' AND pr.principal_id=?2 AND r.reserved=1)
+             AND NOT EXISTS(SELECT 1 FROM iam_principal_roles pr JOIN iam_roles r ON r.realm_id=pr.realm_id AND r.id=pr.role_id JOIN users u ON u.realm_id=pr.realm_id AND u.id=pr.principal_id WHERE pr.realm_id=?1 AND pr.principal_kind='user' AND pr.principal_id<>?2 AND r.reserved=1 AND u.disabled_at IS NULL)",
+            params![realm, user],
+            |row| row.get(0),
+        )
+        .map_err(storage)
+}
+
 fn ensure_actor(
     transaction: &Connection,
     realm_id: RealmId,
@@ -4823,7 +4891,9 @@ fn principal_active(
 ) -> Result<bool, AuthError> {
     let (kind, id) = principal_parts(principal);
     let query = match kind {
-        "user" => "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=? AND id=?)",
+        "user" => {
+            "SELECT EXISTS(SELECT 1 FROM users WHERE realm_id=? AND id=? AND disabled_at IS NULL)"
+        }
         "service_account" => {
             "SELECT EXISTS(SELECT 1 FROM iam_service_accounts WHERE realm_id=? AND id=? AND enabled=1)"
         }
@@ -5365,6 +5435,70 @@ fn schema_version(connection: &Connection) -> Result<u32, AuthError> {
     connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(storage)
+}
+
+/// Whether the session that asked still stands.
+fn session_is_live(
+    tx: &Connection,
+    realm_id: RealmId,
+    user_id: UserId,
+    session_id: SessionId,
+    now: DateTime<Utc>,
+) -> Result<bool, AuthError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?)",
+        params![realm_id.to_string(), user_id.to_string(), session_id.to_string(), ts(now)],
+        |row| row.get(0),
+    )
+    .map_err(storage)
+}
+
+/// Closes the email change still waiting for its confirmation. Undo links stay.
+fn close_email_change(
+    tx: &Connection,
+    realm: &str,
+    user: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    tx.execute(
+        "UPDATE email_change_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND kind='confirm' AND consumed_at IS NULL",
+        params![ts(now), realm, user],
+    )
+    .map(|_| ())
+    .map_err(storage)
+}
+
+/// Ends what an account opened before anyone proved its address: the mailbox
+/// owner is signing in, and the rest may belong to whoever registered it.
+/// Password-reset links stay, because they go to the same mailbox.
+fn end_unproven_access(
+    tx: &Connection,
+    realm: &str,
+    user: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    for statement in [
+        "UPDATE users SET password_hash=NULL,password_revision=password_revision+1,updated_at=?1 WHERE realm_id=?2 AND id=?3",
+        "UPDATE sessions SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE trusted_devices SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE passkey_credentials SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+        "UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE passkey_ceremonies SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+        "UPDATE federated_link_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+    ] {
+        tx.execute(statement, params![ts(now), realm, user])
+            .map_err(storage)?;
+    }
+    // The core refuses an account with TOTP, but one may be confirmed since.
+    for statement in [
+        "DELETE FROM mfa_enrollments WHERE realm_id=?1 AND user_id=?2",
+        "DELETE FROM mfa_totp_factors WHERE realm_id=?1 AND user_id=?2",
+        "DELETE FROM mfa_recovery_codes WHERE realm_id=?1 AND user_id=?2",
+    ] {
+        tx.execute(statement, params![realm, user])
+            .map_err(storage)?;
+    }
+    close_email_change(tx, realm, user, now)
 }
 
 /// Revokes sessions and trusted devices and closes every pending challenge of

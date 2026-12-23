@@ -9,7 +9,7 @@ use sdk_auth_core::{
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_error::AuthError;
 use sdk_auth_types::EmailAddress;
-use sdk_auth_types::{AuditRecord, AuthEvent, AuthFlowId, RealmId, UserId};
+use sdk_auth_types::{AuditRecord, AuthEvent, AuthFlowId, RealmId, SessionId, UserId};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
@@ -142,6 +142,7 @@ impl IdentityStore for PostgresAuthStore {
         sqlx::query("UPDATE email_otp_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL")
             .bind(c.now).bind(c.realm_id.as_uuid()).bind(c.user_id.as_uuid())
             .execute(&mut *tx).await.map_err(mapping::storage)?;
+        close_email_change(&mut tx, c.realm_id, c.user_id, c.now).await?;
         mapping::insert_event(&mut tx, &c.event).await?;
         tx.commit().await.map_err(mapping::storage)?;
         Ok(true)
@@ -175,14 +176,27 @@ impl IdentityStore for PostgresAuthStore {
         let DisableAccount {
             realm_id,
             user_id,
+            session_id,
             at,
             delete_after,
             restore,
             event,
         } = command;
         let mut tx = self.pool.begin().await.map_err(mapping::storage)?;
+        if delete_after.is_some() {
+            // ADR 0019: the realm's advisory lock comes before the account.
+            crate::iam::lock_realm(&mut tx, realm_id).await?;
+            if crate::iam::is_last_owner(&mut tx, realm_id, user_id.as_uuid()).await? {
+                return Err(crate::iam::last_owner());
+            }
+        }
         if !lock_account(&mut tx, realm_id, user_id).await? {
             return Ok(false);
+        }
+        if let Some(session_id) = session_id
+            && !session_is_live(&mut tx, realm_id, user_id, session_id, at).await?
+        {
+            return Err(AuthError::invalid_credentials());
         }
         sqlx::query(
             "UPDATE users SET disabled_at=COALESCE(disabled_at,$1),deletion_scheduled_at=$2,updated_at=$1 WHERE realm_id=$3 AND id=$4",
@@ -373,6 +387,7 @@ impl IdentityStore for PostgresAuthStore {
     async fn replace_email_change(
         &self,
         realm_id: RealmId,
+        session_id: SessionId,
         challenge: EmailChangeChallenge,
         event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -388,15 +403,18 @@ impl IdentityStore for PostgresAuthStore {
         if active != Some(true) {
             return Err(AuthError::account_disabled());
         }
-        sqlx::query(
-            "UPDATE email_change_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND kind='confirm' AND consumed_at IS NULL",
+        if !session_is_live(
+            &mut tx,
+            realm_id,
+            challenge.user_id,
+            session_id,
+            event.created_at,
         )
-        .bind(event.created_at)
-        .bind(realm_id.as_uuid())
-        .bind(challenge.user_id.as_uuid())
-        .execute(&mut *tx)
-        .await
-        .map_err(mapping::storage)?;
+        .await?
+        {
+            return Err(AuthError::invalid_credentials());
+        }
+        close_email_change(&mut tx, realm_id, challenge.user_id, event.created_at).await?;
         sqlx::query(
             "INSERT INTO email_change_challenges(realm_id,digest,user_id,kind,old_email,new_email,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
         )
@@ -598,6 +616,17 @@ impl IdentityStore for PostgresAuthStore {
         let mut tx = self.pool.begin().await.map_err(mapping::storage)?;
         if !lock_account(&mut tx, command.realm_id, command.user_id).await? {
             return Ok(false);
+        }
+        if !session_is_live(
+            &mut tx,
+            command.realm_id,
+            command.user_id,
+            command.session_id,
+            command.at,
+        )
+        .await?
+        {
+            return Err(AuthError::invalid_credentials());
         }
         let changed = sqlx::query(
             "UPDATE users SET password_hash=$1,updated_at=$2,password_revision=password_revision+1 WHERE realm_id=$3 AND id=$4 AND password_hash IS NULL AND disabled_at IS NULL",
@@ -934,6 +963,7 @@ impl ChallengeStore for PostgresAuthStore {
         .execute(&mut *transaction)
         .await
         .map_err(mapping::storage)?;
+        close_email_change(&mut transaction, realm_id, user_id, now).await?;
         event.user_id = user_id;
         mapping::insert_event(&mut transaction, &event).await?;
         transaction.commit().await.map_err(mapping::storage)?;
@@ -960,6 +990,27 @@ impl ChallengeStore for PostgresAuthStore {
     }
 }
 
+/// Whether the session that asked still stands. Read it with the user locked:
+/// whoever ends the access of an account locks the user first.
+pub(crate) async fn session_is_live(
+    tx: &mut PgConnection,
+    realm_id: RealmId,
+    user_id: UserId,
+    session_id: SessionId,
+    now: DateTime<Utc>,
+) -> Result<bool, AuthError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE realm_id=$1 AND user_id=$2 AND id=$3 AND revoked_at IS NULL AND expires_at>$4)",
+    )
+    .bind(realm_id.as_uuid())
+    .bind(user_id.as_uuid())
+    .bind(session_id.as_uuid())
+    .bind(now)
+    .fetch_one(tx)
+    .await
+    .map_err(mapping::storage)
+}
+
 /// Takes the address lock and then the user lock, as password and email OTP
 /// transitions do. Returns false when the account does not exist.
 async fn lock_account(
@@ -982,6 +1033,68 @@ async fn lock_account(
     Ok(mfa::lock_user_if_present(&mut *tx, realm_id, user_id)
         .await?
         .is_some())
+}
+
+/// Closes the email change still waiting for its confirmation. Undo links stay.
+pub(crate) async fn close_email_change(
+    tx: &mut PgConnection,
+    realm_id: RealmId,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "UPDATE email_change_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND kind='confirm' AND consumed_at IS NULL",
+    )
+    .bind(now)
+    .bind(realm_id.as_uuid())
+    .bind(user_id.as_uuid())
+    .execute(tx)
+    .await
+    .map(|_| ())
+    .map_err(mapping::storage)
+}
+
+/// Ends what an account opened before anyone proved its address: the mailbox
+/// owner is signing in, and the rest may belong to whoever registered it.
+/// Password-reset links stay, because they go to the same mailbox. The caller
+/// holds the user row.
+pub(crate) async fn end_unproven_access(
+    tx: &mut PgConnection,
+    realm_id: RealmId,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<(), AuthError> {
+    for statement in [
+        "UPDATE users SET password_hash=NULL,password_revision=password_revision+1,updated_at=$1 WHERE realm_id=$2 AND id=$3",
+        "UPDATE sessions SET revoked_at=$1 WHERE realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
+        "UPDATE trusted_devices SET revoked_at=$1 WHERE realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
+        "UPDATE passkey_credentials SET revoked_at=$1 WHERE realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
+        "UPDATE mfa_login_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL",
+        "UPDATE passkey_ceremonies SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL",
+        "UPDATE federated_link_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL",
+    ] {
+        sqlx::query(statement)
+            .bind(now)
+            .bind(realm_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(mapping::storage)?;
+    }
+    // The core refuses an account with TOTP, but one may be confirmed since.
+    for statement in [
+        "DELETE FROM mfa_enrollments WHERE realm_id=$1 AND user_id=$2",
+        "DELETE FROM mfa_totp_factors WHERE realm_id=$1 AND user_id=$2",
+        "DELETE FROM mfa_recovery_codes WHERE realm_id=$1 AND user_id=$2",
+    ] {
+        sqlx::query(statement)
+            .bind(realm_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(mapping::storage)?;
+    }
+    close_email_change(tx, realm_id, user_id, now).await
 }
 
 /// Revokes sessions and trusted devices and closes every pending challenge.

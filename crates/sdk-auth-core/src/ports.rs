@@ -524,6 +524,9 @@ pub struct DisableAccount {
     pub realm_id: RealmId,
     /// Account to disable.
     pub user_id: UserId,
+    /// Session of the owner who asked, refused once it ended. `None` when an
+    /// administrator blocks the account.
+    pub session_id: Option<SessionId>,
     /// Trusted time of the change.
     pub at: DateTime<Utc>,
     /// Schedules the final deletion. `None` is a reversible block.
@@ -654,6 +657,9 @@ pub struct SetInitialPassword {
     pub realm_id: RealmId,
     /// Account receiving the password.
     pub user_id: UserId,
+    /// Session that asked. The store refuses it once it ended: the account may
+    /// have lost its password to a sign-in that closed this very session.
+    pub session_id: SessionId,
     /// Argon2id PHC string.
     pub password_hash: String,
     /// Trusted time.
@@ -929,6 +935,13 @@ pub trait EmailOtpStore: Send + Sync {
     ) -> Result<EmailOtpLookup, AuthError>;
 
     /// Verifies, consumes, optionally creates a user, and creates a session atomically.
+    ///
+    /// When the stored account was not verified yet, the code is the first
+    /// proof of the mailbox, and what was there may belong to someone else.
+    /// The same transaction, before the new session, removes the password
+    /// (raising its revision), revokes sessions, trusted devices and passkeys,
+    /// and closes pending second-factor sign-ins, enrollments, passkey
+    /// ceremonies, provider links and an unconfirmed email change.
     async fn complete_email_otp(
         &self,
         command: CompleteEmailOtp,
@@ -1477,8 +1490,9 @@ pub trait IdentityStore: Send + Sync {
     async fn rehash_password(&self, _command: RehashPassword) -> Result<bool, AuthError> {
         Err(AuthError::storage_unavailable())
     }
-    /// Atomically replaces an unchanged credential and revokes sessions,
-    /// trusted devices and outstanding reset challenges. Older adapters fail closed.
+    /// Atomically replaces an unchanged credential, revokes sessions, trusted
+    /// devices and outstanding reset challenges, and closes an unconfirmed
+    /// email change; undo links stay. Older adapters fail closed.
     async fn change_password(&self, _command: ChangePassword) -> Result<bool, AuthError> {
         Err(AuthError::storage_unavailable())
     }
@@ -1535,10 +1549,12 @@ pub trait IdentityStore: Send + Sync {
         Err(AuthError::storage_unavailable())
     }
     /// Stores an email change confirmation, replacing any earlier unused
-    /// confirmation of the account.
+    /// confirmation of the account. The session that asked for it must still
+    /// be active under the account's lock: a new password revokes it.
     async fn replace_email_change(
         &self,
         _realm_id: RealmId,
+        _session_id: SessionId,
         _challenge: EmailChangeChallenge,
         _event: AuthEvent,
     ) -> Result<(), AuthError> {
@@ -1643,7 +1659,8 @@ pub trait SessionStore: Send + Sync {
     /// follows the lock order of `docs/adr/0019-lock-order.md`: locks the
     /// account, and only while its password revision is still
     /// `command.revision`, revokes every active session and consumes every
-    /// pending second-factor sign-in challenge of the account. `command.audit`
+    /// pending second-factor sign-in challenge of the account. It also closes an
+    /// unconfirmed email change, which is not counted. `command.audit`
     /// is written only when a session was revoked. A changed revision or a
     /// missing account changes nothing and returns zeroes.
     ///
@@ -1687,8 +1704,9 @@ pub trait ChallengeStore: Send + Sync {
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<OneTimeOutcome, AuthError>;
-    /// Atomically resets a password, closes pending password-MFA challenges and
-    /// enrollments, revokes sessions/trusted devices, and records an event.
+    /// Atomically resets a password, closes pending password-MFA challenges,
+    /// enrollments and an unconfirmed email change (undo links stay), revokes
+    /// sessions/trusted devices, and records an event.
     /// Existing active factors and unused recovery codes must be preserved.
     async fn reset_password(
         &self,

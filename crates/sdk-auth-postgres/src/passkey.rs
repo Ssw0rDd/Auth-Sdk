@@ -11,7 +11,7 @@ use sdk_auth_types::{AuditRecord, DeviceContext, Passkey, PasskeyId, RealmId, Se
 use sqlx::{PgConnection, Row as _, postgres::PgRow};
 use uuid::Uuid;
 
-use crate::{PostgresAuthStore, mapping, session};
+use crate::{PostgresAuthStore, identity::session_is_live, mapping, mfa, session};
 
 const CEREMONY_SELECT: &str = "SELECT user_id,session_id,kind,label,login_subject,device_name,network_hash,user_agent,remember_me,provider_id,state_format,state_blob,attempts,max_attempts,expires_at,created_at,consumed_at FROM passkey_ceremonies WHERE realm_id=$1 AND digest=$2";
 
@@ -130,6 +130,18 @@ impl PasskeyStore for PostgresAuthStore {
     ) -> Result<PasskeyRegistrationOutcome, AuthError> {
         let realm_id = command.credential.passkey.realm_id;
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        // Canonical lock order: the user row first. Whoever ends the access of an
+        // account holds it, so this ceremony ends before or is refused after.
+        if mfa::lock_user_if_present(
+            &mut transaction,
+            realm_id,
+            command.credential.passkey.user_id,
+        )
+        .await?
+        .is_none()
+        {
+            return Ok(PasskeyRegistrationOutcome::Invalid);
+        }
         let row = sqlx::query(concat!(
             "SELECT user_id,session_id,kind,label,login_subject,device_name,network_hash,user_agent,remember_me,provider_id,state_format,state_blob,attempts,max_attempts,expires_at,created_at,consumed_at ",
             "FROM passkey_ceremonies WHERE realm_id=$1 AND digest=$2 FOR UPDATE"
@@ -156,6 +168,18 @@ impl PasskeyStore for PostgresAuthStore {
         if ceremony.ceremony.user_id != command.credential.passkey.user_id
             || ceremony.ceremony.provider_id != command.credential.provider_id
         {
+            return Ok(PasskeyRegistrationOutcome::Invalid);
+        }
+        // Starting a ceremony takes no user lock, so whoever ended the access of
+        // this account may have missed this one. The session tells.
+        let live = match ceremony.ceremony.session_id {
+            Some(id) => {
+                let user_id = ceremony.ceremony.user_id;
+                session_is_live(&mut transaction, realm_id, user_id, id, command.now).await?
+            }
+            None => false,
+        };
+        if !live {
             return Ok(PasskeyRegistrationOutcome::Invalid);
         }
         let inserted = sqlx::query("INSERT INTO passkey_credentials(realm_id,id,user_id,label,credential_id,provider_id,credential_format,credential_blob,signature_counter,backup_eligible,backed_up,created_at,last_used_at,revoked_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
@@ -199,6 +223,14 @@ impl PasskeyStore for PostgresAuthStore {
     ) -> Result<PasskeyAuthenticationOutcome, AuthError> {
         let realm_id = command.session.session.realm_id;
         let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        // Canonical lock order: the user row first. Whoever ends the access of an
+        // account holds it, so this ceremony ends before or is refused after.
+        if mfa::lock_user_if_present(&mut transaction, realm_id, command.session.session.user_id)
+            .await?
+            .is_none()
+        {
+            return Ok(PasskeyAuthenticationOutcome::Invalid);
+        }
         let row = sqlx::query(concat!(
             "SELECT user_id,session_id,kind,label,login_subject,device_name,network_hash,user_agent,remember_me,provider_id,state_format,state_blob,attempts,max_attempts,expires_at,created_at,consumed_at ",
             "FROM passkey_ceremonies WHERE realm_id=$1 AND digest=$2 FOR UPDATE"

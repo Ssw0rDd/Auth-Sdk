@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use chrono::{Duration, TimeZone as _, Utc};
 use sdk_auth_core::{
-    AuthConfig, AuthService, AuthStore, BeginTotpEnrollmentRequest, BeginTotpReplacementRequest,
-    ChangePasswordRequest, Clock, CompleteEmailOtpRequest, CompleteLoginRequest,
-    ConfirmTotpEnrollmentRequest, EmailOtpLookup, EmailOtpMode, EmailOtpStore,
+    AttemptDecision, AuthConfig, AuthService, AuthStore, AuthenticatorManagementProof,
+    BeginTotpEnrollmentRequest, BeginTotpReplacementRequest, ChangePasswordRequest, Clock,
+    CompleteEmailOtp, CompleteEmailOtpRequest, CompleteLoginRequest, ConfirmTotpEnrollmentRequest,
+    DisableAccount, EmailOtpCompletionOutcome, EmailOtpLookup, EmailOtpMode, EmailOtpStore,
     ImportLegacyUserRequest, LegacyUserImportOutcome, LoginOutcome, LoginRequest, ManageMfaRequest,
-    MfaManagementProof, RefreshRequest, RegisterRequest, RequestEmailOtpRequest,
-    ResetPasswordRequest, RevokeCompromisedPasswordAccess, RevokeTrustedDeviceRequest,
-    RevokedAccess, SecondFactorProof,
+    MfaManagementProof, RefreshRequest, RegisterRequest, RequestEmailChangeRequest,
+    RequestEmailOtpRequest, ResetPasswordRequest, RevokeCompromisedPasswordAccess,
+    RevokeTrustedDeviceRequest, RevokedAccess, SecondFactorProof, SetInitialPassword,
+    SetPasswordRequest, StoredEmailOtpChallenge,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Blake3EmailOtpEngine, EmailOtpCodeEngine, OsTokenGenerator, TokenDigest,
@@ -25,8 +27,8 @@ use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_sqlite::{SqliteAuthStore, SqliteMigrator};
 use sdk_auth_testing::ManualClock;
 use sdk_auth_types::{
-    AuditRecord, AuthEventKind, AuthenticationMethod, DeviceContext, RealmId, SecretBytes,
-    SecretString, UserId,
+    AuditRecord, AuthEvent, AuthEventKind, AuthenticationMethod, DeviceContext, EventId, RealmId,
+    SecretBytes, SecretString, UserId,
 };
 #[path = "support/totp.rs"]
 mod totp_support;
@@ -276,10 +278,21 @@ fn email_otp_service(
     otp_store: Arc<dyn EmailOtpStore>,
     mode: EmailOtpMode,
 ) -> Result<AuthService, AuthError> {
-    let config = AuthConfig {
-        email_otp_mode: mode,
-        ..AuthConfig::default()
-    };
+    email_otp_service_with(
+        auth_store,
+        otp_store,
+        AuthConfig {
+            email_otp_mode: mode,
+            ..AuthConfig::default()
+        },
+    )
+}
+
+fn email_otp_service_with(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+    config: AuthConfig,
+) -> Result<AuthService, AuthError> {
     AuthService::builder()
         .store(auth_store)
         .email_otp_store(otp_store)
@@ -492,6 +505,311 @@ async fn sqlite_session_revocation_race() -> Result<(), AuthError> {
     exercise_session_revocation_race(Arc::new(SqliteAuthStore::in_memory()?)).await
 }
 
+/// Completes as if the core had looked for a TOTP factor just before one was
+/// confirmed.
+struct LateTotp(Arc<dyn EmailOtpStore>);
+
+#[async_trait::async_trait]
+impl EmailOtpStore for LateTotp {
+    async fn replace_email_otp(
+        &self,
+        challenge: StoredEmailOtpChallenge,
+        event: AuthEvent,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<AttemptDecision, AuthError> {
+        self.0.replace_email_otp(challenge, event, now).await
+    }
+
+    async fn load_email_otp(
+        &self,
+        realm_id: RealmId,
+        normalized_email: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<EmailOtpLookup, AuthError> {
+        self.0.load_email_otp(realm_id, normalized_email, now).await
+    }
+
+    async fn complete_email_otp(
+        &self,
+        mut command: CompleteEmailOtp,
+    ) -> Result<EmailOtpCompletionOutcome, AuthError> {
+        command.consume_without_session = false;
+        self.0.complete_email_otp(command).await
+    }
+}
+
+/// A second factor confirmed while the mailbox owner's code was being accepted
+/// does not outlive that sign-in.
+pub async fn exercise_email_otp_ends_unproven_totp(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+) -> Result<(), AuthError> {
+    let service = email_otp_service_with(
+        Arc::clone(&auth_store),
+        Arc::new(LateTotp(otp_store)),
+        AuthConfig {
+            email_otp_mode: EmailOtpMode::ExistingUsersOnly,
+            require_verified_email: false,
+            ..AuthConfig::default()
+        },
+    )?;
+    let realm_id = RealmId::new();
+    let email = "late-totp@example.test";
+    let password = || SecretString::new("correct horse battery staple");
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: password(),
+            device: Default::default(),
+        })
+        .await?;
+    let squatter = authenticated(
+        service
+            .login(LoginRequest {
+                realm_id,
+                email: email.to_owned(),
+                password: password(),
+                remember_me: false,
+                device: DeviceContext::default(),
+                trusted_device_token: None,
+                device_token: None,
+            })
+            .await?,
+    )?;
+    let access = || SecretString::new(squatter.tokens.access_token.expose_secret());
+    let enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id,
+            access_token: access(),
+            password: password(),
+            issuer: "SDK Auth Contract".to_owned(),
+        })
+        .await?;
+    let delivery = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    service
+        .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+            realm_id,
+            access_token: access(),
+            enrollment_id: enrollment.id,
+            code: SecretString::new(test_totp(
+                enrollment.base32_secret.expose_secret(),
+                Utc::now().timestamp(),
+            )?),
+            trust_current_device: false,
+        })
+        .await?;
+    let user_id = squatter.user.id;
+    assert!(
+        auth_store
+            .find_totp_factor(realm_id, user_id)
+            .await?
+            .is_some()
+    );
+    // The core did see the factor here; only the store acts as if it had not.
+    let _ = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            code: SecretString::new(delivery.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await;
+    let user = auth_store
+        .find_user_by_id(realm_id, user_id)
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    assert!(user.user.email_verified);
+    assert!(
+        auth_store
+            .find_totp_factor(realm_id, user_id)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_email_otp_ends_unproven_totp() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    exercise_email_otp_ends_unproven_totp(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn sqlite_email_otp_ends_unproven_totp() -> Result<(), AuthError> {
+    let store = Arc::new(SqliteAuthStore::in_memory()?);
+    exercise_email_otp_ends_unproven_totp(store.clone(), store).await
+}
+
+/// Whoever registered an address without proving it keeps nothing once the
+/// owner of the mailbox signs in with a code: not the password, the sessions
+/// nor a requested email change. The owner then sets their own password.
+pub async fn exercise_email_otp_ends_unproven_access(
+    auth_store: Arc<dyn AuthStore>,
+    otp_store: Arc<dyn EmailOtpStore>,
+) -> Result<(), AuthError> {
+    let service = email_otp_service_with(
+        auth_store.clone(),
+        otp_store,
+        AuthConfig {
+            email_otp_mode: EmailOtpMode::SignInOrSignUp,
+            require_verified_email: false,
+            ..AuthConfig::default()
+        },
+    )?;
+    let realm_id = RealmId::new();
+    let email = "mailbox-owner@example.test";
+    let squatted = "correct horse battery staple";
+    let owned = "the owner picks another passphrase";
+    let password_login = |password: &str| {
+        service.login(LoginRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: SecretString::new(password),
+            remember_me: false,
+            device: DeviceContext::default(),
+            trusted_device_token: None,
+            device_token: None,
+        })
+    };
+    service
+        .register(RegisterRequest {
+            realm_id,
+            email: email.to_owned(),
+            password: SecretString::new(squatted),
+            device: Default::default(),
+        })
+        .await?;
+    let squatter = authenticated(password_login(squatted).await?)?;
+    let squatter_token = || SecretString::new(squatter.tokens.access_token.expose_secret());
+    let change = service
+        .request_email_change(RequestEmailChangeRequest {
+            realm_id,
+            access_token: squatter_token(),
+            new_email: "squatter@example.test".to_owned(),
+            proof: AuthenticatorManagementProof::Password {
+                password: SecretString::new(squatted),
+                second_factor: None,
+            },
+        })
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+
+    let delivery = service
+        .request_email_otp(RequestEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            network_hash: None,
+            device_hash: None,
+        })
+        .await?
+        .delivery
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let owner = service
+        .complete_email_otp(CompleteEmailOtpRequest {
+            realm_id,
+            email: email.to_owned(),
+            code: SecretString::new(delivery.code.expose_secret()),
+            remember_me: false,
+            device: DeviceContext::default(),
+        })
+        .await?;
+    assert_eq!(owner.user.id, squatter.user.id);
+    assert!(owner.user.email_verified);
+
+    assert_eq!(
+        error_code(password_login(squatted).await),
+        Some(ErrorCode::InvalidCredentials)
+    );
+    assert!(
+        service
+            .validate_access(realm_id, &squatter_token())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        error_code(
+            service
+                .confirm_email_change(realm_id, &SecretString::new(change.token.expose_secret()))
+                .await
+        ),
+        Some(ErrorCode::TokenInvalid)
+    );
+    // What the squatter asked for just before, reaching the store just after.
+    let at = Utc::now();
+    let late = auth_store
+        .disable_account(DisableAccount {
+            realm_id,
+            user_id: squatter.user.id,
+            session_id: Some(squatter.session.id),
+            at,
+            delete_after: Some(at + Duration::days(30)),
+            restore: None,
+            event: AuthEvent {
+                id: EventId::new(),
+                realm_id,
+                user_id: squatter.user.id,
+                kind: AuthEventKind::AccountDisabled,
+                payload: "{}".to_owned(),
+                created_at: at,
+            },
+        })
+        .await;
+    assert_eq!(error_code(late), Some(ErrorCode::InvalidCredentials));
+    let late = auth_store
+        .set_initial_password(SetInitialPassword {
+            realm_id,
+            user_id: squatter.user.id,
+            session_id: squatter.session.id,
+            password_hash: "$argon2id$late".to_owned(),
+            at,
+            event: AuthEvent {
+                id: EventId::new(),
+                realm_id,
+                user_id: squatter.user.id,
+                kind: AuthEventKind::PasswordSet,
+                payload: "{}".to_owned(),
+                created_at: at,
+            },
+        })
+        .await;
+    assert_eq!(error_code(late), Some(ErrorCode::InvalidCredentials));
+    service
+        .set_password(SetPasswordRequest {
+            realm_id,
+            access_token: SecretString::new(owner.tokens.access_token.expose_secret()),
+            new_password: SecretString::new(owned),
+            proof: AuthenticatorManagementProof::RecentSignIn {
+                second_factor: None,
+            },
+        })
+        .await?;
+    authenticated(password_login(owned).await?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_email_otp_ends_unproven_access() -> Result<(), AuthError> {
+    let store = Arc::new(MemoryAuthStore::new());
+    exercise_email_otp_ends_unproven_access(store.clone(), store).await
+}
+
+#[tokio::test]
+async fn sqlite_email_otp_ends_unproven_access() -> Result<(), AuthError> {
+    let store = Arc::new(SqliteAuthStore::in_memory()?);
+    exercise_email_otp_ends_unproven_access(store.clone(), store).await
+}
+
 pub async fn exercise_password_change_retires_email_otp(
     auth_store: Arc<dyn AuthStore>,
     otp_store: Arc<dyn EmailOtpStore>,
@@ -503,13 +821,20 @@ pub async fn exercise_password_change_retires_email_otp(
     )?;
     let realm_id = RealmId::new();
     let email = "change-otp@example.test";
-    service
+    let registration = service
         .register(RegisterRequest {
             realm_id,
             email: email.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             device: Default::default(),
         })
+        .await?;
+    // Signing in with a code ends the password of an unproven address.
+    service
+        .verify_email(
+            realm_id,
+            &SecretString::new(registration.verification.token.expose_secret()),
+        )
         .await?;
     let verification = service
         .request_email_otp(RequestEmailOtpRequest {

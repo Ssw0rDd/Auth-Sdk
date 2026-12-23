@@ -596,6 +596,15 @@ async fn reconciliation_refuses_malformed_or_conflicting_intent() -> Result<(), 
             )?,
         ),
         (
+            "blank description after a valid permission",
+            desired(
+                "report_viewer",
+                "Viewer",
+                vec![reports()?, spec("reports:edit", "   ")?],
+                vec![admin],
+            )?,
+        ),
+        (
             "control character",
             desired(
                 "report_viewer",
@@ -618,7 +627,7 @@ async fn reconciliation_refuses_malformed_or_conflicting_intent() -> Result<(), 
         "refused intents create no catalog entry"
     );
 
-    // A failure after the catalog step converges when retried.
+    // A refused name writes nothing either, and converges when retried.
     let unnamed = desired("report_viewer", " ", vec![reports()?], vec![admin])?;
     assert_eq!(
         code(
@@ -626,6 +635,12 @@ async fn reconciliation_refuses_malformed_or_conflicting_intent() -> Result<(), 
                 .await
         ),
         Some(ErrorCode::InvalidInput)
+    );
+    let listed = iam.list_permissions(fixture.proof(&fixture.admin)?).await?;
+    assert!(
+        listed
+            .iter()
+            .all(|item| item.key().as_str() != "reports:list")
     );
     let reconciled = iam
         .reconcile_application_role(

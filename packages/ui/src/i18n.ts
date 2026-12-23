@@ -91,6 +91,8 @@ const ptBRBaseMessages = {
   'error.temporarily_unavailable': 'O serviço está temporariamente indisponível. Tente de novo em instantes.',
   'error.last_access_method':
     'Esta é a única forma de entrar na conta. Cadastre uma senha ou outra conta antes de desligar.',
+  'error.last_realm_owner':
+    'Você é a única pessoa que administra este serviço. Passe a função a outra conta antes de excluir a sua.',
   'error.authentication_failed': 'Não foi possível entrar. Confira seus dados e tente novamente.',
   'error.authentication_required': 'Sua sessão terminou. Entre de novo para continuar.',
   'error.ceremony_cancelled': 'O autenticador foi cancelado. Nada foi alterado.',
