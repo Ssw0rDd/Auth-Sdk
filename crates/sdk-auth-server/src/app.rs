@@ -24,7 +24,7 @@ use axum::routing::{MethodRouter, get};
 use sdk_auth::env::EnvSource;
 use sdk_auth::{AuthError, AuthKit, AuthKitBuilder, ErrorCode};
 use sdk_auth_axum::response::{json, problem};
-use sdk_auth_axum::{AtomicBlobStore, BrowserConfig, MemoryBlobStore, browser};
+use sdk_auth_axum::{AtomicBlobStore, BrowserConfig, DeliveryKind, MemoryBlobStore, browser};
 use serde_json::json as body;
 use tokio::net::TcpListener;
 use tokio::time::Instant;
@@ -38,10 +38,13 @@ use crate::probe::{Probe, Readiness};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long in-flight requests get after a shutdown signal.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
-/// Browser records kept by the in-process store (single replica only).
+/// Browser records of each kind kept by the in-process store (single replica
+/// only).
 pub const MEMORY_RECORDS: usize = 100_000;
-/// Interval of the expired-session purge.
+/// Interval of the purge of expired sessions and deleted accounts.
 pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(900);
+/// Second factors [`reseal`] moves at a time.
+const RESEAL_BATCH: u32 = 1_000;
 
 fn not_found() -> Response {
     problem(StatusCode::NOT_FOUND, "not_found")
@@ -175,6 +178,9 @@ pub fn browser_config(config: &ServerConfig) -> Result<BrowserConfig, AuthError>
     }
     browser = browser.hsts(config.hsts_max_age_seconds, config.hsts_include_subdomains)?;
     browser = browser.clear_site_data(&config.clear_site_data);
+    if let Some(rp_id) = &config.passkey_rp_id {
+        browser = browser.passkey_rp_id(rp_id)?;
+    }
     let network = match &config.network {
         Some(network) => Some(Arc::new(NetworkFingerprint::new(
             sdk_auth::types::SecretBytes::new(network.key.expose_secret().to_vec()),
@@ -190,7 +196,9 @@ pub fn browser_config(config: &ServerConfig) -> Result<BrowserConfig, AuthError>
         } else {
             sender
         };
-        browser = browser.delivery(Arc::new(WebhookDelivery::with_sender(sender)));
+        browser = browser.delivery(Arc::new(
+            WebhookDelivery::with_sender(sender).extra_kinds(target.extra_kinds.clone()),
+        ));
     }
     Ok(browser)
 }
@@ -289,6 +297,31 @@ pub async fn serve(
     start(env, config, shutdown).await?.wait().await
 }
 
+/// Seals again, with the key that seals now, every second factor of the
+/// realm still under an older key, and returns how many and under which key.
+/// After it the older key opens nothing that lasts. Safe next to running
+/// servers, one run at a time.
+pub async fn reseal(
+    env: &dyn EnvSource,
+    config: &ServerConfig,
+) -> Result<(u64, String), AuthError> {
+    let kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone())
+        .await?
+        .build()
+        .await?;
+    let mut total = 0;
+    loop {
+        let moved = kit
+            .mfa()
+            .rewrap_mfa_secrets(config.realm_id, RESEAL_BATCH)
+            .await?;
+        if moved == 0 {
+            return Ok((total, kit.mfa().active_vault_key_id().to_owned()));
+        }
+        total += u64::from(moved);
+    }
+}
+
 /// Warnings about the Argon2 cost at startup; refuses nothing.
 fn warn_about_argon2(env: &dyn EnvSource) -> Result<(), AuthError> {
     let configured = sdk_auth::env::argon2_settings(env)?;
@@ -337,6 +370,28 @@ fn peak_hashing_memory_gib(memory_kib: u32, slots: u64) -> Option<u64> {
     (peak > WARN_ABOVE_KIB).then(|| peak.div_ceil(1_048_576))
 }
 
+/// How many wrong passwords in a row stop an account's password: `named` in
+/// the environment, or the 100 of NIST SP 800-63B (3.2.2). `supported` says
+/// that the owner has a way around the limit, a signed device cookie, and a
+/// way out of it, a reset link. Without them it would only lock people out.
+fn login_ceiling(named: Option<u32>, supported: bool) -> Result<Option<u32>, AuthError> {
+    match (named, supported) {
+        (Some(0), _) => Ok(None),
+        (Some(_), false) => Err(AuthError::new(
+            ErrorCode::Misconfigured,
+            "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES needs an active root key (SDK_AUTH_ROOT_KEY_B64) and SDK_AUTH_DELIVERY_WEBHOOK_URL",
+            false,
+        )),
+        (None, false) => {
+            tracing::warn!(
+                "wrong passwords in a row have no limit: it needs an active root key (SDK_AUTH_ROOT_KEY_B64) and SDK_AUTH_DELIVERY_WEBHOOK_URL; SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES=0 accepts that"
+            );
+            Ok(None)
+        }
+        (named, true) => Ok(Some(named.unwrap_or(100))),
+    }
+}
+
 /// Connects the store, binds both listeners and serves in the background.
 /// Fails before binding when the configuration or a dependency is wrong.
 pub async fn start(
@@ -345,7 +400,7 @@ pub async fn start(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<Running, AuthError> {
     let browser_config = browser_config(&config)?;
-    let mut kit = AuthKitBuilder::from_env_source(env).await?;
+    let mut kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone()).await?;
     warn_about_argon2(env)?;
     warn_about_sessions(env)?;
     // `require_change` answers a breached sign-in with a reset link; with
@@ -360,6 +415,49 @@ pub async fn start(
         );
         kit = kit.compromised_password(sdk_auth::CompromisedPasswordPolicy::Flag);
     }
+    #[cfg(feature = "oauth")]
+    {
+        let secret = |client: &crate::config::OAuthClient| {
+            sdk_auth::types::SecretString::new(client.secret.expose_secret())
+        };
+        if let Some(client) = &config.google {
+            let callback = browser_config.oauth_callback_url("google");
+            kit = kit.google(&client.id, secret(client), callback);
+        }
+        if let Some(client) = &config.github {
+            let callback = browser_config.oauth_callback_url("github");
+            kit = kit.github(&client.id, secret(client), callback, "sdk-auth-server");
+        }
+    }
+    #[cfg(feature = "passkey")]
+    if let Some(rp_id) = &config.passkey_rp_id {
+        let origin = config.public_origin.parse().map_err(|_| {
+            AuthError::new(ErrorCode::Misconfigured, "invalid public origin", false)
+        })?;
+        kit = kit.passkey_realm(sdk_auth::webauthn::WebAuthnRealmConfig {
+            realm_id: config.realm_id,
+            rp_id: rp_id.clone(),
+            rp_name: browser_config.totp_issuer_name().to_owned(),
+            origins: vec![origin],
+        });
+    }
+    // Accounts come from `/register`: a code signs in, it does not sign up.
+    if config
+        .delivery
+        .as_ref()
+        .is_some_and(|target| target.extra_kinds.contains(&DeliveryKind::EmailOtp))
+    {
+        kit = kit.email_otp(sdk_auth::EmailOtpMode::ExistingUsersOnly);
+    }
+    let root_active = config
+        .keyring
+        .as_ref()
+        .is_some_and(|keyring| keyring.active().is_some());
+    let ceiling = login_ceiling(
+        sdk_auth::env::login_max_consecutive_failures(env)?,
+        root_active && config.delivery.is_some(),
+    )?;
+    kit = kit.configure(|policy| policy.max_consecutive_failures = ceiling);
     // The service name a password must not be: the TOTP issuer, unless the
     // operator named the app.
     if sdk_auth::env::plain_var(env, sdk_auth::env::APP_NAME_ENV).is_none() {
@@ -367,7 +465,12 @@ pub async fn start(
     }
     let kit = Arc::new(kit.build().await?);
     let retention = chrono::Duration::days(7).max(kit.sessions().minimum_purge_retention());
-    let maintenance = kit.spawn_maintenance(MAINTENANCE_EVERY, retention)?;
+    // Runs whether or not deletion is on now: an owner who asked was told
+    // the date.
+    let maintenance = (
+        kit.spawn_maintenance(MAINTENANCE_EVERY, retention)?,
+        kit.spawn_account_purge(MAINTENANCE_EVERY)?,
+    );
     let (store, store_probe) = blob_store(&config).await?;
 
     let probed = Arc::clone(&kit);
@@ -461,7 +564,18 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
-    use super::peak_hashing_memory_gib;
+    use super::{login_ceiling, peak_hashing_memory_gib};
+
+    #[test]
+    fn the_failure_limit_is_100_only_where_the_owner_has_a_way_out() {
+        let limit = |named, supported| login_ceiling(named, supported).ok();
+        assert_eq!(limit(None, true), Some(Some(100)));
+        assert_eq!(limit(Some(20), true), Some(Some(20)));
+        assert_eq!(limit(Some(0), true), Some(None));
+        assert_eq!(limit(None, false), Some(None));
+        assert_eq!(limit(Some(0), false), Some(None));
+        assert_eq!(limit(Some(20), false), None);
+    }
 
     #[test]
     fn the_peak_memory_warning_starts_above_eight_gib() {

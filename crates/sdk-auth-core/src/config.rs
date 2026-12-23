@@ -1,8 +1,22 @@
 //! Security policy configuration.
 
+use std::ops::RangeInclusive;
+
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_validation::PasswordPolicy;
+
+/// [`AuthConfig::login_failure_floor`] values a host may configure, in
+/// milliseconds.
+pub const LOGIN_FAILURE_FLOOR_MS: RangeInclusive<i64> = 0..=5_000;
+
+/// [`AuthConfig::max_consecutive_failures`] values a host may configure.
+pub const CONSECUTIVE_FAILURES: RangeInclusive<u32> = 10..=100;
+
+/// Longest cooldown the other password keys may have while
+/// [`AuthConfig::max_consecutive_failures`] is on, so its block, of 400 days,
+/// stays apart from theirs.
+const LONGEST_LOCKOUT_UNDER_A_CEILING: Duration = Duration::days(30);
 
 /// Sliding-window attempt policy for one throttling key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +253,18 @@ pub struct AuthConfig {
     /// without locking the owner out for a fixed period. A sign-in that
     /// presents a valid trusted-device token for the account skips this key.
     pub account_attempts: LoginAttemptPolicy,
+    /// Wrong passwords in a row, within 30 days, after which the account's
+    /// password stops being checked until it is reset: 10 to 100, or `None`
+    /// (the default) for no such limit. NIST SP 800-63B (3.2.2) asks for at
+    /// most 100.
+    ///
+    /// Anyone who knows the address can reach it, so turn it on only in a host
+    /// that delivers reset links and hands out device tokens
+    /// ([`crate::AuthService::issue_device_token`]): a browser with one, or
+    /// with a trusted-device token, is not stopped. It needs the builder's
+    /// `device_token_key`. A right password, a new one and
+    /// [`crate::AuthService::enable_account`] start the count again.
+    pub max_consecutive_failures: Option<u32>,
     /// Second-factor proofs per account across login challenges.
     ///
     /// Each successful password login opens a fresh challenge, so this key
@@ -249,6 +275,12 @@ pub struct AuthConfig {
     /// New accounts created from one network, by password sign-up or by a
     /// first federated login. Skipped when the host supplies no network.
     pub signup_network_attempts: LoginAttemptPolicy,
+    /// Least time a refused password sign-in takes (default 250 ms, at most
+    /// 5 s). The core raises it by itself while refusals run slower, so an
+    /// unknown, unverified or disabled account, a wrong password and a hash of
+    /// an older cost answer alike; zero leaves only that. It needs a
+    /// [`crate::BlockingExecutor`] with a timer: without one nothing waits.
+    pub login_failure_floor: Duration,
     /// Password validation policy.
     pub password_policy: PasswordPolicy,
     /// Maximum number of Unicode characters in a device label.
@@ -343,6 +375,8 @@ impl Default for AuthConfig {
                 lockout: Duration::hours(1),
                 progressive: false,
             },
+            login_failure_floor: Duration::milliseconds(250),
+            max_consecutive_failures: None,
             password_policy: PasswordPolicy::recommended(),
             max_device_name_chars: 80,
             max_device_metadata_bytes: 512,
@@ -526,6 +560,16 @@ impl AuthConfig {
             ]
             .iter()
             .all(LoginAttemptPolicy::is_valid);
+        let ceiling_is_bounded = self.max_consecutive_failures.is_none_or(|limit| {
+            CONSECUTIVE_FAILURES.contains(&limit)
+                && [
+                    self.login_attempts,
+                    self.network_attempts,
+                    self.account_attempts,
+                ]
+                .iter()
+                .all(|policy| policy.lockout <= LONGEST_LOCKOUT_UNDER_A_CEILING)
+        });
         let grace_is_bounded = self
             .refresh_reuse_grace
             .is_none_or(|grace| grace > Duration::zero() && grace <= Duration::minutes(1));
@@ -535,12 +579,15 @@ impl AuthConfig {
         if !positive
             || !lifetimes_are_ordered
             || !grace_is_bounded
+            || !ceiling_is_bounded
             || self.account_deletion_grace < Duration::zero()
             || self.account_deletion_grace > Duration::days(365)
             || self.email_change_ttl < Duration::minutes(5)
             || self.email_change_ttl > Duration::hours(24)
             || self.email_change_revert_ttl < Duration::hours(1)
             || self.email_change_revert_ttl > Duration::days(30)
+            || self.login_failure_floor < Duration::zero()
+            || self.login_failure_floor > Duration::milliseconds(*LOGIN_FAILURE_FLOOR_MS.end())
             || self.max_device_name_chars == 0
             || self.max_device_metadata_bytes < 64
             || self.max_mfa_attempts == 0

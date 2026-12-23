@@ -10,9 +10,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
 use sdk_auth_core::{
     AccountDeletionRequest, AccountStatus, AuthConfig, AuthService, AuthStore, Authentication,
-    AuthenticatorManagementProof, BeginTotpEnrollmentRequest, CompleteEmailOtpRequest,
-    EmailOtpMode, EmailOtpStore, LoginOutcome, LoginRequest, RegisterRequest,
-    RequestEmailChangeRequest, RequestEmailOtpRequest, SetPasswordRequest,
+    AuthenticatorManagementProof, BeginTotpEnrollmentRequest, Clock as _, CompleteEmailOtpRequest,
+    CompleteLoginRequest, ConfirmTotpEnrollmentRequest, EmailOtpMode, EmailOtpStore, LoginOutcome,
+    LoginRequest, RegisterRequest, RequestEmailChangeRequest, RequestEmailOtpRequest,
+    SecondFactorProof, SetPasswordRequest,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Blake3EmailOtpEngine, OsTokenGenerator, VaultKey, XChaCha20Vault,
@@ -24,6 +25,9 @@ use sdk_auth_testing::ManualClock;
 use sdk_auth_types::{
     AuthEventKind, DeviceContext, OpaqueToken, RealmId, SecretBytes, SecretString, UserId,
 };
+#[path = "support/totp.rs"]
+mod totp_support;
+use totp_support::test_totp;
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -98,6 +102,7 @@ async fn login(
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await
         .map_err(|error| error.code())?
@@ -225,6 +230,68 @@ pub async fn exercise_account_block(store: Arc<dyn AuthStore>) -> Result<(), Aut
     assert!(login(&service, realm_id, email).await.is_ok());
     assert!(!service.disable_account(realm_id, UserId::new()).await?);
     assert_eq!(service.account_status(realm_id, UserId::new()).await?, None);
+
+    // A second-factor sign-in pending when the account is blocked ends with
+    // it: the store consumes the challenge, so its code opens nothing, and
+    // lifting the block does not bring it back. The core reads no account
+    // status, and no breach mark, for a challenge it cannot find.
+    let mfa_email = "blocked.mfa@example.com";
+    let enrolled = sign_in(&service, realm_id, mfa_email).await?;
+    let enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id,
+            access_token: access(&enrolled),
+            password: SecretString::new(PASSWORD),
+            issuer: "SDK Auth".to_owned(),
+        })
+        .await?;
+    let seed = enrollment.base32_secret.expose_secret().to_owned();
+    let next_code = || -> Result<SecretString, AuthError> {
+        clock.advance(Duration::seconds(30))?;
+        Ok(SecretString::new(test_totp(
+            &seed,
+            clock.now().timestamp(),
+        )?))
+    };
+    service
+        .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+            realm_id,
+            access_token: access(&enrolled),
+            enrollment_id: enrollment.id,
+            code: next_code()?,
+            trust_current_device: false,
+        })
+        .await?;
+    let LoginOutcome::SecondFactorRequired(challenge) = service
+        .login(LoginRequest {
+            realm_id,
+            email: mfa_email.to_owned(),
+            password: SecretString::new(PASSWORD),
+            remember_me: false,
+            trusted_device_token: None,
+            device: DeviceContext::default(),
+            device_token: None,
+        })
+        .await?
+    else {
+        return Err(AuthError::storage_unavailable());
+    };
+    let complete = |code: SecretString| CompleteLoginRequest {
+        realm_id,
+        challenge_token: SecretString::new(challenge.token.expose_secret()),
+        proof: SecondFactorProof::Totp(code),
+        trust_device: false,
+    };
+    assert!(service.disable_account(realm_id, enrolled.user.id).await?);
+    assert_eq!(
+        code(service.complete_login(complete(next_code()?)).await),
+        Some(ErrorCode::SecondFactorInvalid)
+    );
+    assert!(service.enable_account(realm_id, enrolled.user.id).await?);
+    assert_eq!(
+        code(service.complete_login(complete(next_code()?)).await),
+        Some(ErrorCode::SecondFactorInvalid)
+    );
     Ok(())
 }
 
@@ -646,6 +713,7 @@ async fn login_on(
             remember_me: true,
             trusted_device_token: None,
             device,
+            device_token: None,
         })
         .await?
     {

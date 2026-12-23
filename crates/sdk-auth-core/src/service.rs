@@ -1,11 +1,11 @@
 //! Authentication and MFA use-case orchestration.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_crypto::{
-    EmailOtpCodeEngine, KeyedFingerprint, PasswordEngine, SecretVault, TokenDigest, TokenGenerator,
-    digest_token, digest_token_text,
+    DeviceTokenKey, EmailOtpCodeEngine, KeyedFingerprint, PasswordEngine, SecretVault, TokenDigest,
+    TokenGenerator, digest_token, digest_token_text,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_mfa::{
@@ -20,7 +20,10 @@ use sdk_auth_types::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::breach::{BreachGuard, BreachMetrics, LoginBreachCheck, LoginBreachWorker, LoginStage};
+use crate::breach::{
+    BreachGuard, BreachMetrics, LoginBreachCheck, LoginBreachWorker, LoginStage, ProofStage,
+};
+use crate::failure_floor::FailureFloor;
 use crate::flow::{FlowOperation, warn_if_clock_behind};
 use crate::signals::{
     LoginFailureMethod, LoginFailureReason, NoSecuritySignals, RateLimitScope, SecondFactorKind,
@@ -98,8 +101,10 @@ pub struct AuthService {
     email_otp_engine: Option<Arc<dyn EmailOtpCodeEngine>>,
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
     secret_vault: Arc<dyn SecretVault>,
+    device_tokens: Option<Arc<DeviceTokenKey>>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
+    failure_floor: FailureFloor,
     breach: Option<Arc<BreachGuard>>,
     login_breach: Option<Arc<LoginStage>>,
     signals: Arc<dyn SecuritySignals>,
@@ -121,13 +126,15 @@ impl AuthService {
     ) -> Result<T, AuthError> {
         if let Err(error) = &result {
             let signal = match (error.code(), method) {
-                (ErrorCode::RateLimited, _) => Some(SecuritySignal::RateLimited {
-                    scope: if second_factor {
-                        RateLimitScope::SecondFactor
-                    } else {
-                        RateLimitScope::Account
-                    },
-                }),
+                (ErrorCode::RateLimited | ErrorCode::PasswordResetRequired, _) => {
+                    Some(SecuritySignal::RateLimited {
+                        scope: if second_factor {
+                            RateLimitScope::SecondFactor
+                        } else {
+                            RateLimitScope::Account
+                        },
+                    })
+                }
                 (ErrorCode::InvalidCredentials, Some(method)) => {
                     Some(SecuritySignal::LoginFailure {
                         method,
@@ -386,6 +393,12 @@ impl AuthService {
                 ),
             })
             .await?;
+        // Clearing the count tells that the address was free. Where the link
+        // must be opened first, `verify_email` does it, for its owner only.
+        if !self.config.require_verified_email {
+            self.end_password_streak(request.realm_id, &user.email)
+                .await;
+        }
         let recipient_email = user.email.as_str().to_owned();
         Ok(Registration {
             user,
@@ -1044,8 +1057,39 @@ impl AuthService {
         flow: Option<(AuthFlowId, u64)>,
         receipt: Option<PendingFlowReceipt>,
     ) -> Result<LoginOutcome, AuthError> {
+        // Only an executor can wait; without one the clock is not read either.
+        let timed = self
+            .blocking
+            .as_ref()
+            .map(|executor| (executor, Instant::now()));
         let result = self.login_attempt(request, flow, receipt).await;
-        self.note_refusal(result, Some(LoginFailureMethod::Password), false)
+        let result = self.note_refusal(result, Some(LoginFailureMethod::Password), false);
+        if let (Err(error), Some((executor, started))) = (&result, timed)
+            // A route answers these alike. An unheld one would be a quick
+            // refusal that says the password was right.
+            && matches!(
+                error.code(),
+                ErrorCode::InvalidCredentials
+                    | ErrorCode::AccountUnverified
+                    | ErrorCode::AccountDisabled
+                    | ErrorCode::Conflict
+                    | ErrorCode::TokenInvalid
+                    | ErrorCode::TokenExpired
+            )
+        {
+            let natural = started.elapsed();
+            let hold = self.failure_floor.hold(natural);
+            if natural > hold {
+                tracing::warn!(
+                    natural_ms = natural.as_millis(),
+                    floor_ms = hold.as_millis(),
+                    "a refused sign-in outlasted the floor; raise login_failure_floor"
+                );
+            }
+            // The refusal stands even when the wait is cut short.
+            let _ = executor.wait_until(started + hold).await;
+        }
+        result
     }
 
     async fn login_attempt(
@@ -1069,12 +1113,26 @@ impl AuthService {
                 now,
             )
             .await?;
-        let subjects =
-            PasswordAttemptSubjects::new(email.normalized(), device.network_hash.as_deref());
-        let keys = subjects.keys(&self.config, vouched);
+        let known_device = match self
+            .known_device(request.realm_id, &email, request.device_token.as_ref())
+            .await?
+        {
+            None if vouched => request.trusted_device_token.as_ref().map(|token| {
+                let digest = digest_token_text(token);
+                let hex = digest.as_bytes().iter().map(|byte| format!("{byte:02x}"));
+                hex.collect::<String>()
+            }),
+            known => known,
+        };
+        let subjects = PasswordAttemptSubjects::new(
+            email.normalized(),
+            device.network_hash.as_deref(),
+            known_device.as_deref(),
+        );
+        let keys = subjects.keys(&self.config);
         let decision = self.record_keys(request.realm_id, &keys, now).await?;
-        if matches!(decision, AttemptDecision::BlockedUntil(_)) {
-            return Err(rate_limited());
+        if let AttemptDecision::BlockedUntil(until) = decision {
+            return Err(self.password_block(until, now));
         }
         let stored = self
             .store
@@ -1103,16 +1161,8 @@ impl AuthService {
         {
             return Err(AuthError::invalid_credentials());
         }
-        // A correct password is not a failure. The pair key is the owner's
-        // own budget, so it resets. The network and account keys only drop
-        // this attempt and keep counting failures someone else caused.
-        self.settle_keys(
-            request.realm_id,
-            subjects.shared_keys(&keys),
-            &[subjects.pair.as_str()],
-            now,
-        )
-        .await?;
+        // Before the counters: anyone can sign an address up, and a count that
+        // starts again would tell them it had no account.
         if self.config.require_verified_email && !stored.user.email_verified {
             return Err(AuthError::new(
                 ErrorCode::AccountUnverified,
@@ -1120,6 +1170,17 @@ impl AuthService {
                 false,
             ));
         }
+        // A correct password is not a failure. The pair and device keys are
+        // the owner's own budget, so they reset, and it ends the streak. The
+        // network and account keys only drop this attempt and keep counting
+        // failures someone else caused.
+        self.settle_keys(
+            request.realm_id,
+            subjects.shared_keys(&keys),
+            &subjects.ended_by_a_right_password(&self.config),
+            now,
+        )
+        .await?;
         if let Some(stage) = &self.login_breach {
             let key = BreachMarkKey {
                 realm_id: request.realm_id,
@@ -1133,7 +1194,9 @@ impl AuthService {
             // sign-in of an active account, not of a disabled one. A store
             // that cannot say fails the sign-in: going on would open a
             // session with a password that may be breached.
-            let verdict = stage.must_change(key, &request.password, now).await;
+            let verdict = stage
+                .must_change(ProofStage::Login, key, &request.password, now)
+                .await;
             if !matches!(verdict, Ok(false)) {
                 let status = self
                     .store
@@ -1576,12 +1639,16 @@ impl AuthService {
         }
         let now = self.clock.now();
         let challenge_digest = digest_token_text(&request.challenge_token);
-        let (challenge, factor) = match self
+        let (challenge, factor, password_revision) = match self
             .store
             .load_mfa_login_challenge(request.realm_id, challenge_digest, now)
             .await?
         {
-            MfaChallengeLookup::Active { challenge, factor } => (challenge, factor),
+            MfaChallengeLookup::Active {
+                challenge,
+                factor,
+                password_revision,
+            } => (challenge, factor, password_revision),
             MfaChallengeLookup::Invalid => return Err(second_factor_invalid()),
             MfaChallengeLookup::Expired => return Err(token_expired("MFA challenge expired")),
             MfaChallengeLookup::RateLimited => return Err(rate_limited()),
@@ -1608,6 +1675,31 @@ impl AuthService {
             AttemptDecision::BlockedUntil(_)
         ) {
             return Err(rate_limited());
+        }
+        // The password behind the challenge may have been found breached
+        // since it was typed. Under `require_change` that ends the sign-in
+        // here, before the proof is checked: no code, counter or challenge
+        // is spent. The attempt was counted by `record_keys` above, which
+        // bounds retries, but it is not a second-factor failure: no
+        // `record_mfa_failure` and no failure signal. Only whoever knew the
+        // password reaches this, and a new sign-in tells them the same.
+        // Nothing is queued: there is no password here, and the sign-in
+        // queued it.
+        //
+        // The account's status is not read here, unlike the sign-in: a
+        // disabled or deleted account has no active challenge, since
+        // disabling and deleting consume them in the store (the
+        // `disable_account` and `delete_account` contracts), so the lookup
+        // above already answered `Invalid` and no mark is read for it.
+        if let Some(stage) = &self.login_breach {
+            let key = BreachMarkKey {
+                realm_id: request.realm_id,
+                user_id: challenge.user_id,
+                revision: password_revision,
+            };
+            if stage.refuses(ProofStage::SecondFactor, key, now).await? {
+                return Err(AuthError::password_change_required());
+            }
         }
         let (verified_proof, method, recovery_used) = match request.proof {
             SecondFactorProof::Totp(code) => {
@@ -1636,7 +1728,15 @@ impl AuthService {
                 )
             }
             SecondFactorProof::RecoveryCode(code) => {
-                let normalized = normalize_recovery_code(code.expose_secret())?;
+                // A mistyped code is a wrong code, as for TOTP.
+                let Ok(normalized) = normalize_recovery_code(code.expose_secret()) else {
+                    self.raise(SecuritySignal::SecondFactorFailure {
+                        method: SecondFactorKind::RecoveryCode,
+                    });
+                    self.record_mfa_failure(request.realm_id, challenge_digest, now)
+                        .await?;
+                    return Err(second_factor_invalid());
+                };
                 (
                     VerifiedMfaProof::RecoveryCode(digest_token_text(&normalized)),
                     AuthenticationMethod::PasswordRecoveryCode,
@@ -2104,7 +2204,12 @@ impl AuthService {
             .await
     }
 
-    /// Re-encrypts a bounded batch of factors with the active vault key.
+    /// Re-encrypts a bounded batch of factors with the active vault key and
+    /// returns how many moved: call it until it returns 0.
+    ///
+    /// A factor that no configured key opens stays as it is and does not stop
+    /// the others. When only such factors are left in the realm, the call
+    /// fails with `CRYPTO_FAILURE` and names the keys they are sealed under.
     #[tracing::instrument(name = "sdk_auth.rewrap_mfa_secrets", skip_all)]
     pub async fn rewrap_mfa_secrets(
         &self,
@@ -2114,26 +2219,59 @@ impl AuthService {
         if limit == 0 || limit > 1_000 {
             return Err(AuthError::invalid_input());
         }
-        let factors = self
-            .store
-            .factors_needing_rewrap(realm_id, self.secret_vault.active_key_id(), limit)
-            .await?;
         let mut updated = 0_u32;
-        for mut factor in factors {
-            let previous_key = factor.sealed_seed.key_id().to_owned();
-            let aad = factor_aad(factor.realm_id, factor.user_id, factor.id);
-            let seed = self.secret_vault.open(&factor.sealed_seed, &aad)?;
-            factor.sealed_seed = self.secret_vault.seal(seed.expose_secret(), &aad)?;
-            factor.updated_at = self.clock.now();
-            if self
+        let mut unopened = 0_u32;
+        let mut unopened_keys = BTreeSet::new();
+        let mut after = None;
+        while updated < limit {
+            let page = self
                 .store
-                .update_rewrapped_factor(factor, &previous_key)
-                .await?
-            {
-                updated = updated.saturating_add(1);
+                .factors_needing_rewrap(
+                    realm_id,
+                    self.secret_vault.active_key_id(),
+                    after,
+                    limit - updated,
+                )
+                .await?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.id);
+            for mut factor in page {
+                let previous_key = factor.sealed_seed.key_id().to_owned();
+                let aad = factor_aad(factor.realm_id, factor.user_id, factor.id);
+                let Ok(seed) = self.secret_vault.open(&factor.sealed_seed, &aad) else {
+                    unopened += 1;
+                    unopened_keys.insert(previous_key);
+                    continue;
+                };
+                factor.sealed_seed = self.secret_vault.seal(seed.expose_secret(), &aad)?;
+                factor.updated_at = self.clock.now();
+                if self
+                    .store
+                    .update_rewrapped_factor(factor, &previous_key)
+                    .await?
+                {
+                    updated += 1;
+                }
             }
         }
+        if updated == 0 && unopened > 0 {
+            let keys: Vec<_> = unopened_keys.into_iter().collect();
+            return Err(AuthError::with_message(
+                ErrorCode::CryptoFailure,
+                format!(
+                    "{unopened} second factors do not open with the configured keys; sealed under {}",
+                    keys.join(", ")
+                ),
+                false,
+            ));
+        }
         Ok(updated)
+    }
+
+    /// Identifier of the vault key that seals now.
+    #[must_use]
+    pub fn active_vault_key_id(&self) -> &str {
+        self.secret_vault.active_key_id()
     }
 
     /// Rotates a single-use refresh token and detects replay.
@@ -2285,15 +2423,25 @@ impl AuthService {
         if limit == 0 || limit > 10_000 || retention < self.minimum_purge_retention() {
             return Err(AuthError::invalid_input());
         }
+        // The count of wrong passwords in a row outlives every other counter.
+        let attempts = match self.config.max_consecutive_failures {
+            Some(_) => retention.max(STREAK_WINDOW),
+            None => retention,
+        };
+        let now = self.clock.now();
         self.store
             .purge_expired(PurgeExpired {
-                before: self.clock.now() - retention,
+                before: now - retention,
+                attempts_before: now - attempts,
                 limit,
             })
             .await
     }
 
-    /// The shortest retention that never drops a live attempt counter.
+    /// The shortest retention [`Self::purge_expired`] takes: the longest
+    /// attempt window plus its lockout. The count of
+    /// `max_consecutive_failures` is kept for its own 30 days whatever the
+    /// retention.
     #[must_use]
     pub fn minimum_purge_retention(&self) -> Duration {
         [
@@ -2489,7 +2637,8 @@ impl AuthService {
     }
 
     /// Lifts a block or cancels a scheduled deletion. Trusted administrative
-    /// code only; returns false when the account is not disabled.
+    /// code only; returns false when the account is not disabled. Either way
+    /// it starts the count of wrong passwords in a row again.
     #[tracing::instrument(name = "sdk_auth.enable_account", skip_all)]
     pub async fn enable_account(
         &self,
@@ -2497,14 +2646,17 @@ impl AuthService {
         user_id: UserId,
     ) -> Result<bool, AuthError> {
         let now = self.clock.now();
-        self.store
+        let enabled = self
+            .store
             .enable_account(EnableAccount {
                 realm_id,
                 user_id,
                 at: now,
                 event: event(realm_id, user_id, AuthEventKind::AccountEnabled, now),
             })
-            .await
+            .await?;
+        self.end_password_streak_of(realm_id, user_id).await?;
+        Ok(enabled)
     }
 
     /// Disables the account now and deletes it after
@@ -2590,6 +2742,8 @@ impl AuthService {
         let now = self.clock.now();
         let mut deleted = 0_u32;
         for (realm_id, user_id) in self.store.due_account_deletions(now, limit).await? {
+            // The count is kept under the address, so it goes with the account.
+            self.end_password_streak_of(realm_id, user_id).await?;
             let removed = self
                 .store
                 .delete_account(DeleteAccount {
@@ -2695,14 +2849,18 @@ impl AuthService {
             EmailChangeOutcome::Changed {
                 user,
                 previous_email,
-            } => Ok(crate::EmailChangeConfirmation {
-                user,
-                revert: ChallengeDispatch {
-                    recipient_email: previous_email.as_str().to_owned(),
-                    token: revert_token,
-                    expires_at: revert_expires,
-                },
-            }),
+            } => {
+                self.end_password_streak(realm_id, &user.email).await;
+                self.end_password_streak(realm_id, &previous_email).await;
+                Ok(crate::EmailChangeConfirmation {
+                    user,
+                    revert: ChallengeDispatch {
+                        recipient_email: previous_email.as_str().to_owned(),
+                        token: revert_token,
+                        expires_at: revert_expires,
+                    },
+                })
+            }
             EmailChangeOutcome::Invalid => Err(email_change_invalid()),
             EmailChangeOutcome::AddressTaken => Err(AuthError::new(
                 ErrorCode::Conflict,
@@ -2739,7 +2897,10 @@ impl AuthService {
             })
             .await?;
         match outcome {
-            EmailChangeOutcome::Changed { user, .. } => Ok(user),
+            EmailChangeOutcome::Changed { user, .. } => {
+                self.end_password_streak(realm_id, &user.email).await;
+                Ok(user)
+            }
             EmailChangeOutcome::Invalid => Err(email_change_invalid()),
             EmailChangeOutcome::AddressTaken => Err(AuthError::new(
                 ErrorCode::Conflict,
@@ -2780,6 +2941,8 @@ impl AuthService {
             })
             .await?;
         if set {
+            self.end_password_streak(request.realm_id, &validated.user.email)
+                .await;
             Ok(())
         } else {
             Err(AuthError::new(
@@ -2845,6 +3008,12 @@ impl AuthService {
                 ),
             )
             .await?;
+        // The link is spent, so a failure here must not look like a bad link.
+        if let OneTimeOutcome::Consumed(user_id) = &outcome
+            && let Err(error) = self.end_password_streak_of(realm_id, *user_id).await
+        {
+            tracing::warn!(code = ?error.code(), "the count of wrong passwords was not cleared");
+        }
         one_time_result(outcome)
     }
 
@@ -2865,17 +3034,84 @@ impl AuthService {
         else {
             return Ok(None);
         };
-        let recipient_email = stored.user.email.as_str().to_owned();
+        self.issue_password_reset(realm_id, &stored).await.map(Some)
+    }
+
+    /// A reset link for the account behind a pending second-factor sign-in
+    /// whose password was found breached after it was typed, for the host to
+    /// send instead of a session. The address is read from the account, so
+    /// the browser's sign-in state never holds it.
+    ///
+    /// `None`, issuing nothing, unless the challenge is active, the policy is
+    /// `require_change` and its password is marked compromised: this never
+    /// sends a reset link for any other reason. The link spends the same
+    /// per-address budget as any other reset request. The challenge is not
+    /// consumed; the reset closes it.
+    ///
+    /// # Errors
+    ///
+    /// `RATE_LIMITED` past the address's reset budget, and
+    /// `DEPENDENCY_UNAVAILABLE` when the marks cannot be read.
+    #[tracing::instrument(name = "sdk_auth.request_password_reset_for_challenge", skip_all)]
+    pub async fn request_password_reset_for_challenge(
+        &self,
+        realm_id: RealmId,
+        challenge_token: &SecretString,
+    ) -> Result<Option<ChallengeDispatch>, AuthError> {
+        let Some(stage) = &self.login_breach else {
+            return Ok(None);
+        };
+        if challenge_token.is_empty() {
+            return Ok(None);
+        }
+        let now = self.clock.now();
+        let MfaChallengeLookup::Active {
+            challenge,
+            password_revision,
+            ..
+        } = self
+            .store
+            .load_mfa_login_challenge(realm_id, digest_token_text(challenge_token), now)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let key = BreachMarkKey {
+            realm_id,
+            user_id: challenge.user_id,
+            revision: password_revision,
+        };
+        if !stage.refuses(ProofStage::SecondFactor, key, now).await? {
+            return Ok(None);
+        }
+        let Some(stored) = self
+            .store
+            .find_user_by_id(realm_id, challenge.user_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.throttle_delivery(realm_id, "reset", stored.user.email.normalized())
+            .await?;
+        self.issue_password_reset(realm_id, &stored).await.map(Some)
+    }
+
+    /// Issues a reset challenge to the account's stored address. The caller
+    /// spends the delivery budget first.
+    async fn issue_password_reset(
+        &self,
+        realm_id: RealmId,
+        stored: &crate::StoredUser,
+    ) -> Result<ChallengeDispatch, AuthError> {
         self.issue_challenge(
             realm_id,
             stored.user.id,
             ChallengeKind::PasswordReset,
             self.config.password_reset_ttl,
             AuthEventKind::PasswordResetRequested,
-            recipient_email,
+            stored.user.email.as_str().to_owned(),
         )
         .await
-        .map(Some)
     }
 
     /// Checks fresh owner proof and reads the account, its sessions and its
@@ -2999,6 +3235,8 @@ impl AuthService {
         if !changed {
             return Err(AuthError::invalid_credentials());
         }
+        self.end_password_streak(request.realm_id, &validated.user.email)
+            .await;
         Ok(())
     }
 
@@ -3043,12 +3281,15 @@ impl AuthService {
             .store
             .find_password_reset_owner(request.realm_id, digest, now)
             .await?;
-        if let Some(owner) = owner {
-            // A token whose account is gone has no email to check; the reset
-            // below decides on it.
-            if let Some(stored) = self.store.find_user_by_id(request.realm_id, owner).await? {
-                self.check_new_password(Some(stored.user.email.as_str()), &request.new_password)?;
-            }
+        // A token whose account is gone has no email to check; the reset
+        // below decides on it.
+        let email = match owner {
+            Some(owner) => self.store.find_user_by_id(request.realm_id, owner).await?,
+            None => None,
+        }
+        .map(|stored| stored.user.email);
+        if let Some(email) = &email {
+            self.check_new_password(Some(email.as_str()), &request.new_password)?;
         }
         // A source that could not answer, or a lookup refused as busy, checked
         // nothing, so the attempt is released, as for sign-up.
@@ -3085,7 +3326,11 @@ impl AuthService {
                 ),
             )
             .await?;
-        one_time_result(outcome)
+        one_time_result(outcome)?;
+        if let Some(email) = &email {
+            self.end_password_streak(request.realm_id, email).await;
+        }
+        Ok(())
     }
 
     /// Returns pending secret-free security and delivery events.
@@ -3147,23 +3392,36 @@ impl AuthService {
     ) -> Result<String, AuthError> {
         let realm_id = validated.user.realm_id;
         let subject = format!("reauth:{}", validated.user.id);
+        // One session's wrong passwords in a row. A stolen session runs out
+        // of guesses without stopping the owner's, and a reset ends it.
+        let streak = format!("pw:reauth-streak:{}", validated.session.id);
         let now = self.clock.now();
-        let decision = self
-            .record_attempt(realm_id, &subject, None, now, self.config.login_attempts)
-            .await?;
-        if matches!(decision, AttemptDecision::BlockedUntil(_)) {
-            return Err(rate_limited());
-        }
-        let keys = [AttemptKey {
+        let mut keys = vec![AttemptKey {
             subject: &subject,
             policy: self.config.login_attempts,
         }];
+        keys.extend(
+            self.config
+                .max_consecutive_failures
+                .map(|limit| AttemptKey {
+                    subject: &streak,
+                    policy: streak_policy(limit),
+                }),
+        );
+        let decision = self.record_keys(realm_id, &keys, now).await?;
+        if let AttemptDecision::BlockedUntil(until) = decision {
+            return Err(self.password_block(until, now));
+        }
+        // The hash and its revision come from one read, as at the sign-in:
+        // the revision names the password the breach marks are about.
         let stored = self
             .store
-            .find_user_by_id(realm_id, validated.user.id)
+            .find_password_user_by_email(realm_id, validated.user.email.normalized())
             .await?
+            .filter(|stored| stored.stored.user.id == validated.user.id)
             .ok_or_else(AuthError::invalid_credentials)?;
-        let Some(password_hash) = stored.password_hash else {
+        let revision = stored.revision;
+        let Some(password_hash) = stored.stored.password_hash else {
             let checked = self.fake_verify_password(password).await;
             self.unless_hashing_busy(realm_id, &keys, now, checked)
                 .await?;
@@ -3176,9 +3434,67 @@ impl AuthService {
         {
             return Err(AuthError::invalid_credentials());
         }
-        self.clear_attempts(validated.user.realm_id, &subject)
-            .await?;
+        for key in &keys {
+            self.clear_attempts(realm_id, key.subject).await?;
+        }
+        // A right password that is marked compromised proves nothing under
+        // `require_change`: whoever holds it and a live session could take
+        // the account by changing its password or its address. Only a reset
+        // replaces it. The refusal changes nothing: no session ends, no mail
+        // goes out, and the second factor that follows is not spent. Without
+        // a mark the password is queued for a lookup, as at the sign-in.
+        if let Some(stage) = &self.login_breach {
+            let key = BreachMarkKey {
+                realm_id,
+                user_id: validated.user.id,
+                revision,
+            };
+            if stage
+                .must_change(ProofStage::Reauth, key, password, now)
+                .await?
+            {
+                return Err(AuthError::password_change_required());
+            }
+        }
         Ok(password_hash)
+    }
+
+    /// Under `require_change`: refuses a session opened with the account's
+    /// password and a second factor once that password is marked
+    /// compromised. A session proves nothing more than the password it came
+    /// from.
+    async fn refuse_compromised_session(
+        &self,
+        validated: &AccessValidation,
+    ) -> Result<(), AuthError> {
+        let Some(stage) = &self.login_breach else {
+            return Ok(());
+        };
+        if stage.policy != crate::CompromisedPasswordPolicy::RequireChange {
+            return Ok(());
+        }
+        let realm_id = validated.user.realm_id;
+        let stored = self
+            .store
+            .find_password_user_by_email(realm_id, validated.user.email.normalized())
+            .await?
+            .filter(|stored| stored.stored.user.id == validated.user.id)
+            .ok_or_else(AuthError::invalid_credentials)?;
+        if stored.stored.password_hash.is_none() {
+            return Ok(());
+        }
+        let key = BreachMarkKey {
+            realm_id,
+            user_id: validated.user.id,
+            revision: stored.revision,
+        };
+        if stage
+            .refuses(ProofStage::Reauth, key, self.clock.now())
+            .await?
+        {
+            return Err(AuthError::password_change_required());
+        }
+        Ok(())
     }
 
     async fn verify_management_proof(
@@ -3364,7 +3680,7 @@ impl AuthService {
                         false,
                     ));
                 }
-                Ok(())
+                self.refuse_compromised_session(validated).await
             }
             crate::AuthenticatorManagementProof::RecentSignIn { second_factor } => {
                 let now = self.clock.now();
@@ -3679,6 +3995,111 @@ impl AuthService {
         Ok(())
     }
 
+    /// The refusal of a password sign-in blocked until `until`. Only the
+    /// ceiling blocks for longer than the other keys can. The day of slack
+    /// covers a block written by an instance whose clock runs ahead.
+    fn password_block(&self, until: DateTime<Utc>, now: DateTime<Utc>) -> AuthError {
+        let longest = [
+            self.config.login_attempts,
+            self.config.network_attempts,
+            self.config.account_attempts,
+            DEVICE_ATTEMPTS,
+        ]
+        .iter()
+        .map(|policy| policy.lockout)
+        .max()
+        .unwrap_or_default();
+        if self.config.max_consecutive_failures.is_some()
+            && until - now > longest + Duration::days(1)
+        {
+            AuthError::password_reset_required()
+        } else {
+            rate_limited()
+        }
+    }
+
+    /// Starts the count of wrong passwords in a row again, for a password
+    /// just replaced or an account just enabled. The change is committed: a
+    /// storage error here leaves the limit in place until the next reset.
+    async fn end_password_streak(&self, realm_id: RealmId, email: &EmailAddress) {
+        if self.config.max_consecutive_failures.is_none() {
+            return;
+        }
+        let subject = password_streak(email.normalized());
+        if let Err(error) = self.clear_attempts(realm_id, &subject).await {
+            tracing::warn!(code = ?error.code(), "the count of wrong passwords was not cleared");
+        }
+    }
+
+    /// [`Self::end_password_streak`] of an account known by its id.
+    async fn end_password_streak_of(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+    ) -> Result<(), AuthError> {
+        if self.config.max_consecutive_failures.is_some()
+            && let Some(stored) = self.store.find_user_by_id(realm_id, user_id).await?
+        {
+            self.end_password_streak(realm_id, &stored.user.email).await;
+        }
+        Ok(())
+    }
+
+    /// Device tokens exist only while there is a limit they exempt from.
+    fn device_key(&self) -> Option<&DeviceTokenKey> {
+        self.config.max_consecutive_failures?;
+        self.device_tokens.as_deref()
+    }
+
+    /// The browser that holds `token`, while the account still has the
+    /// password it had then. Only a genuine token costs a lookup.
+    async fn known_device(
+        &self,
+        realm_id: RealmId,
+        email: &EmailAddress,
+        token: Option<&SecretString>,
+    ) -> Result<Option<String>, AuthError> {
+        let Some((device, revision)) = self
+            .device_key()
+            .zip(token)
+            .and_then(|(key, token)| key.verify(realm_id, email.normalized(), token))
+        else {
+            return Ok(None);
+        };
+        let stored = self
+            .store
+            .find_password_user_by_email(realm_id, email.normalized())
+            .await?;
+        Ok(stored
+            .filter(|stored| stored.revision == revision)
+            .map(|_| device))
+    }
+
+    /// A token for the browser where `user` just signed in, to come back as
+    /// [`LoginRequest::device_token`]. `None` without a `device_token_key` or
+    /// without `max_consecutive_failures`.
+    ///
+    /// It tells the owner's browsers from the ones that guess: it opens
+    /// nothing, is never stored, and is good for this address and its current
+    /// password only: a new password ends every token. Keep it in an
+    /// `HttpOnly` cookie for about a year.
+    pub async fn issue_device_token(
+        &self,
+        realm_id: RealmId,
+        user: &User,
+    ) -> Result<Option<SecretString>, AuthError> {
+        let Some(key) = self.device_key() else {
+            return Ok(None);
+        };
+        let email = user.email.normalized();
+        self.store
+            .find_password_user_by_email(realm_id, email)
+            .await?
+            .filter(|stored| stored.stored.user.id == user.id)
+            .map(|stored| key.issue(realm_id, email, stored.revision))
+            .transpose()
+    }
+
     async fn clear_attempts(&self, realm_id: RealmId, subject: &str) -> Result<(), AuthError> {
         if let Some(store) = &self.rate_limit_store {
             store.clear_login_attempts(realm_id, subject).await
@@ -3951,6 +4372,7 @@ pub struct AuthServiceBuilder {
     token_generator: Option<Arc<dyn TokenGenerator>>,
     email_otp_engine: Option<Arc<dyn EmailOtpCodeEngine>>,
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
+    device_tokens: Option<Arc<DeviceTokenKey>>,
     secret_vault: Option<Arc<dyn SecretVault>>,
     clock: Option<Arc<dyn Clock>>,
     config: Option<AuthConfig>,
@@ -4030,6 +4452,14 @@ impl AuthServiceBuilder {
         self
     }
 
+    /// Supplies the key of [`AuthService::issue_device_token`], the same on
+    /// every instance. Required by [`AuthConfig::max_consecutive_failures`].
+    #[must_use]
+    pub fn device_token_key(mut self, key: Arc<DeviceTokenKey>) -> Self {
+        self.device_tokens = Some(key);
+        self
+    }
+
     /// Supplies keyed email-code generation and digesting.
     #[must_use]
     pub fn email_otp_engine(mut self, engine: Arc<dyn EmailOtpCodeEngine>) -> Self {
@@ -4089,6 +4519,13 @@ impl AuthServiceBuilder {
         {
             return Err(misconfigured());
         }
+        if config.max_consecutive_failures.is_some() && self.device_tokens.is_none() {
+            return Err(AuthError::new(
+                ErrorCode::Misconfigured,
+                "max_consecutive_failures needs a device token key: without device tokens a stranger could stop the owner's sign-in",
+                false,
+            ));
+        }
         Ok(AuthService {
             store: self.store.ok_or_else(misconfigured)?,
             rate_limit_store: self.rate_limit_store,
@@ -4098,7 +4535,14 @@ impl AuthServiceBuilder {
             email_otp_engine: self.email_otp_engine,
             email_otp_store: self.email_otp_store,
             secret_vault: self.secret_vault.ok_or_else(misconfigured)?,
+            device_tokens: self.device_tokens,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+            failure_floor: FailureFloor::new(
+                config
+                    .login_failure_floor
+                    .to_std()
+                    .map_err(|_| misconfigured())?,
+            ),
             config,
             breach,
             login_breach,
@@ -4335,16 +4779,47 @@ fn email_otp_subject(scope: &str, value: &str) -> String {
 /// - `network`: one network across every account (credential stuffing).
 /// - `account`: one account across every network, progressive, so a
 ///   distributed attack slows down without a fixed lockout.
+/// - `streak`: wrong passwords in a row on one account, wherever they come
+///   from (`max_consecutive_failures`). Stops the password until a reset.
+/// - `device`: one browser with a device token or, without one, a trusted
+///   device. It stands in for `account` and `streak`, which strangers drive,
+///   so a stolen token guesses little.
 ///
 /// Emails cannot contain a newline, so `pair` is unambiguous.
 struct PasswordAttemptSubjects {
     pair: String,
     network: Option<String>,
     account: String,
+    streak: String,
+    device: Option<String>,
+}
+
+/// Wrong passwords of one browser the owner has used.
+const DEVICE_ATTEMPTS: LoginAttemptPolicy = LoginAttemptPolicy {
+    max_failures: 10,
+    window: Duration::hours(1),
+    lockout: Duration::hours(1),
+    progressive: false,
+};
+
+/// How long a wrong password counts towards `max_consecutive_failures`.
+const STREAK_WINDOW: Duration = Duration::days(30);
+
+fn streak_policy(limit: u32) -> LoginAttemptPolicy {
+    LoginAttemptPolicy {
+        max_failures: limit,
+        window: STREAK_WINDOW,
+        lockout: Duration::days(400),
+        progressive: false,
+    }
+}
+
+fn password_streak(normalized_email: &str) -> String {
+    format!("pw:streak:{normalized_email}")
 }
 
 impl PasswordAttemptSubjects {
-    fn new(normalized_email: &str, network_hash: Option<&str>) -> Self {
+    fn new(normalized_email: &str, network_hash: Option<&str>, device: Option<&str>) -> Self {
         Self {
             pair: format!(
                 "pw:pair:{normalized_email}\n{}",
@@ -4352,12 +4827,14 @@ impl PasswordAttemptSubjects {
             ),
             network: network_hash.map(|network| format!("pw:net:{network}")),
             account: format!("pw:acct:{normalized_email}"),
+            streak: password_streak(normalized_email),
+            device: device.map(|device| format!("pw:device:{device}")),
         }
     }
 
     /// Keys in a fixed order: `pair` first, then the shared ones.
-    fn keys(&self, config: &AuthConfig, skip_account: bool) -> Vec<AttemptKey<'_>> {
-        let mut keys = Vec::with_capacity(3);
+    fn keys(&self, config: &AuthConfig) -> Vec<AttemptKey<'_>> {
+        let mut keys = Vec::with_capacity(4);
         keys.push(AttemptKey {
             subject: &self.pair,
             policy: config.login_attempts,
@@ -4368,13 +4845,35 @@ impl PasswordAttemptSubjects {
                 policy: config.network_attempts,
             });
         }
-        if !skip_account {
+        if let Some(device) = &self.device {
+            keys.push(AttemptKey {
+                subject: device,
+                policy: DEVICE_ATTEMPTS,
+            });
+        } else {
             keys.push(AttemptKey {
                 subject: &self.account,
                 policy: config.account_attempts,
             });
+            if let Some(limit) = config.max_consecutive_failures {
+                keys.push(AttemptKey {
+                    subject: &self.streak,
+                    policy: streak_policy(limit),
+                });
+            }
         }
         keys
+    }
+
+    /// The keys a right password starts again, `streak` also when this
+    /// browser was exempt from it.
+    fn ended_by_a_right_password(&self, config: &AuthConfig) -> Vec<&str> {
+        let mut ended = vec![self.pair.as_str()];
+        ended.extend(self.device.as_deref());
+        if config.max_consecutive_failures.is_some() {
+            ended.push(&self.streak);
+        }
+        ended
     }
 
     /// The keys other people can also drive: everything but `pair`.

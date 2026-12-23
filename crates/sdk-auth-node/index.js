@@ -421,3 +421,4 @@ module.exports.NodeAuthFlowIntent = nativeBinding.NodeAuthFlowIntent
 module.exports.NodeAuthFlowStatus = nativeBinding.NodeAuthFlowStatus
 module.exports.NodeAuthFlowStepKind = nativeBinding.NodeAuthFlowStepKind
 module.exports.NodeFlowSecondFactorMethod = nativeBinding.NodeFlowSecondFactorMethod
+module.exports.parseKeyring = nativeBinding.parseKeyring

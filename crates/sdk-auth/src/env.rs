@@ -7,7 +7,11 @@
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `SDK_AUTH_VAULT_KEY_B64` | active 32-byte vault key (required) |
+//! | `SDK_AUTH_ROOT_KEY_B64` | 32-byte root key: every other key is derived from it, and one of the variables below that is still set wins or keeps opening older data |
+//! | `SDK_AUTH_ROOT_KEY_GENERATION` | its number, 1 to 32767 (required with it) |
+//! | `SDK_AUTH_ROOT_KEY_STATE` | `active` (default), or `standby`: only opens, and the variables below stay required |
+//! | `SDK_AUTH_KEYRING` | several root generations as a JSON document, instead of the three above |
+//! | `SDK_AUTH_VAULT_KEY_B64` | active 32-byte vault key (required without an active root key) |
 //! | `SDK_AUTH_VAULT_KEY_ID` | its identifier, default `auth-v1` |
 //! | `SDK_AUTH_RETIRED_VAULT_KEY_B64`, `SDK_AUTH_RETIRED_VAULT_KEY_ID` | previous key during rotation |
 //! | `SDK_AUTH_STORE` | `postgres`, `sqlite` or `memory`; inferred from the URL or path when unset |
@@ -15,12 +19,14 @@
 //! | `SDK_AUTH_POSTGRES_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext to a loopback database |
 //! | `SDK_AUTH_POSTGRES_MAX_CONNECTIONS` | pool size, default 16 |
 //! | `SDK_AUTH_SQLITE_PATH` | SQLite file, migrated on open |
-//! | `SDK_AUTH_REDIS_URL`, `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | distributed rate limiter (both or neither) |
+//! | `SDK_AUTH_REDIS_URL`, `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | distributed rate limiter (the key is optional with an active root key) |
 //! | `SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST` | `1` allows plaintext to a loopback Redis |
 //! | `SDK_AUTH_EMAIL_OTP_KEY_B64` | email-OTP pepper (feature `email-otp`) |
 //! | `SDK_AUTH_SESSION_ISSUED_AFTER` | RFC 3339 instant; sessions created earlier are refused (after a restore or a key compromise) |
 //! | `SDK_AUTH_MAX_CONCURRENT_HASHES` | password hashes at once, 1 to 256 (feature `tokio`) |
 //! | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` | wait for a hashing slot, 100 to 30000, default 2000 (feature `tokio`) |
+//! | `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` | least time a failed password sign-in takes, 0 to 5000, default 250 (feature `tokio`) |
+//! | `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` | wrong passwords in a row before the account's password stops until a reset, 10 to 100, or 0 for no limit (the default); needs an active root key |
 //! | `SDK_AUTH_ARGON2_MEMORY_KIB`, `SDK_AUTH_ARGON2_ITERATIONS`, `SDK_AUTH_ARGON2_PARALLELISM` | Argon2id cost: all three or none, default 19456, 2, 1; must sit on the OWASP equivalence table, at most 1 GiB, 10 passes and 8 lanes |
 //! | `SDK_AUTH_PASSWORD_MIN_LENGTH` | fewest characters a new password may have, 8 to 64, default 12 |
 //! | `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | comma-separated words a new password must not be (product, company, brand): at most 100, each of 3 to 64 characters |
@@ -36,6 +42,9 @@
 //! The memory store is never chosen implicitly: it needs
 //! `SDK_AUTH_STORE=memory` and loses every account on restart.
 
+use std::sync::Arc;
+
+use sdk_auth_crypto::{Purpose, RootKeyring};
 use sdk_auth_error::{AuthError, ErrorCode};
 use zeroize::Zeroizing;
 
@@ -83,6 +92,10 @@ const MAX_SESSION_FLOOR_LEAD_MINUTES: i64 = 5;
 pub const MAX_CONCURRENT_HASHES_ENV: &str = "SDK_AUTH_MAX_CONCURRENT_HASHES";
 /// Longest wait for a hashing slot in milliseconds, 100 to 30000.
 pub const HASH_QUEUE_TIMEOUT_MS_ENV: &str = "SDK_AUTH_HASH_QUEUE_TIMEOUT_MS";
+/// Least time a failed password sign-in takes in milliseconds, 0 to 5000.
+pub const LOGIN_FAILURE_FLOOR_MS_ENV: &str = "SDK_AUTH_LOGIN_FAILURE_FLOOR_MS";
+/// Wrong passwords in a row before the account's password stops.
+pub const LOGIN_MAX_CONSECUTIVE_FAILURES_ENV: &str = "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES";
 /// Argon2id memory in KiB; set with the two variables below, or none of the three.
 pub const ARGON2_MEMORY_KIB_ENV: &str = "SDK_AUTH_ARGON2_MEMORY_KIB";
 /// Argon2id iterations.
@@ -221,13 +234,14 @@ pub fn secret_var(env: &dyn EnvSource, name: &str) -> Result<Option<Zeroizing<St
 }
 
 /// A refusal about the secret `name`, which says which variable it is:
-/// `<name>_FILE: <what>`. Never the path or the content. The text is built at
-/// run time and leaked, because the error keeps a `&'static str`; it happens
-/// when startup is refused, so a host that retries `from_env` in a loop loses a
-/// few bytes per failure.
+/// `<name>_FILE: <what>`. Never the path or the content. The error owns the
+/// text, so a host that retries `from_env` in a loop keeps nothing per failure.
 fn named(name: &str, what: &str) -> AuthError {
-    let message: &'static str = Box::leak(format!("{name}_FILE: {what}").into_boxed_str());
-    misconfigured(message)
+    AuthError::with_message(
+        ErrorCode::Misconfigured,
+        format!("{name}_FILE: {what}"),
+        false,
+    )
 }
 
 /// The UTF-8 content of the secret file at `path`, measured and read through
@@ -263,6 +277,17 @@ fn read_secret_file(name: &str, path: &str) -> Result<Zeroizing<String>, AuthErr
     if !metadata.is_file() {
         return Err(not_regular());
     }
+    // Only "others": a Kubernetes mount with `defaultMode: 0440` is readable
+    // by its group. Windows has no mode; the file inherits its folder's ACL.
+    #[cfg(unix)]
+    if [keys::ROOT_KEY_ENV, keys::KEYRING_ENV].contains(&name)
+        && std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o007 != 0
+    {
+        return Err(named(
+            name,
+            "the key file is readable by other users; use mode 0400 (or defaultMode 0440)",
+        ));
+    }
     if metadata.len() > SECRET_FILE_MAX_BYTES {
         return Err(too_large());
     }
@@ -281,6 +306,7 @@ fn read_secret_file(name: &str, path: &str) -> Result<Zeroizing<String>, AuthErr
     Ok(Zeroizing::new(text.to_owned()))
 }
 
+#[cfg(feature = "postgres")]
 fn required_secret(env: &dyn EnvSource, name: &str) -> Result<Zeroizing<String>, AuthError> {
     secret_var(env, name)?.ok_or_else(|| misconfigured("required SDK-Auth variable is missing"))
 }
@@ -336,20 +362,55 @@ impl AuthKitBuilder {
 
     /// Like [`Self::from_env`], reading from `env`.
     pub async fn from_env_source(env: &dyn EnvSource) -> Result<Self, AuthError> {
-        let vault = required_secret(env, keys::VAULT_KEY_ENV)?;
-        let vault_id = plain(env, keys::VAULT_KEY_ID_ENV)
-            .unwrap_or_else(|| keys::DEFAULT_VAULT_KEY_ID.to_owned());
-        let mut builder =
-            Self::default().vault_key(keys::vault_key_from_base64(&vault_id, &vault)?);
-        if let Some(retired) = secret_var(env, RETIRED_VAULT_KEY_ENV)? {
-            let id = plain(env, RETIRED_VAULT_KEY_ID_ENV)
-                .ok_or_else(|| misconfigured("SDK_AUTH_RETIRED_VAULT_KEY_ID is required"))?;
-            if id == vault_id {
-                return Err(misconfigured(
-                    "retired and active vault keys need different ids",
-                ));
-            }
-            builder = builder.retired_vault_key(keys::vault_key_from_base64(&id, &retired)?);
+        Self::from_env_source_with(env, keys::keyring_from_env(env)?).await
+    }
+
+    /// Like [`Self::from_env_source`], with the root keyring the host already
+    /// loaded ([`keys::keyring_from_env`]) and shares with its other parts.
+    /// The root variables are not read again: `None` means no root.
+    pub async fn from_env_source_with(
+        env: &dyn EnvSource,
+        keyring: Option<Arc<RootKeyring>>,
+    ) -> Result<Self, AuthError> {
+        let root = keyring.as_deref();
+        let vault = keys::purpose_vault_key(
+            env,
+            keys::VAULT_KEY_ENV,
+            keys::VAULT_KEY_ID_ENV,
+            Some(keys::DEFAULT_VAULT_KEY_ID),
+            root,
+        )?;
+        let retired = keys::purpose_vault_key(
+            env,
+            RETIRED_VAULT_KEY_ENV,
+            RETIRED_VAULT_KEY_ID_ENV,
+            None,
+            root,
+        )?;
+        if vault.is_none() && root.is_none_or(|root| root.active().is_none()) {
+            return Err(keys::key_required(keys::VAULT_KEY_ENV, root, ""));
+        }
+        if let (Some(vault), Some(retired)) = (&vault, &retired)
+            && vault.id() == retired.id()
+        {
+            return Err(misconfigured(
+                "retired and active vault keys need different ids",
+            ));
+        }
+        keys::log_overrides(
+            env,
+            root,
+            &[
+                (REDIS_PRIVACY_KEY_ENV, Purpose::RedisPrivacy),
+                (keys::EMAIL_OTP_KEY_ENV, Purpose::EmailOtp),
+            ],
+        );
+        let mut builder = Self::default();
+        if let Some(key) = vault {
+            builder = builder.vault_key(key);
+        }
+        if let Some(key) = retired {
+            builder = builder.retired_vault_key(key);
         }
         if let Some(floor) = session_floor(env, chrono::Utc::now())? {
             builder = builder.session_issued_after(floor);
@@ -368,11 +429,23 @@ impl AuthKitBuilder {
             builder = builder.argon2(settings);
         }
         builder = with_hashing(builder, env)?;
+        if let Some(limit) = login_max_consecutive_failures(env)?.filter(|limit| *limit > 0) {
+            if root.is_none_or(|root| root.active().is_none()) {
+                return Err(misconfigured(
+                    "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES needs an active root key (SDK_AUTH_ROOT_KEY_B64): it signs the cookies that keep strangers from stopping the owner",
+                ));
+            }
+            builder = builder.configure(|config| config.max_consecutive_failures = Some(limit));
+        }
         builder = with_password_policy(builder, env)?;
         builder = with_breach_check(builder, env)?;
         builder = with_store(builder, env).await?;
-        builder = with_redis(builder, env).await?;
-        with_email_otp(builder, env)
+        builder = with_redis(builder, env, root).await?;
+        builder = with_email_otp(builder, env, root)?;
+        Ok(match keyring {
+            Some(keyring) => builder.keyring(keyring),
+            None => builder,
+        })
     }
 }
 
@@ -503,24 +576,32 @@ fn memory_store(_builder: AuthKitBuilder) -> Result<AuthKitBuilder, AuthError> {
 }
 
 #[cfg(feature = "redis")]
+fn redis_privacy_key(
+    env: &dyn EnvSource,
+    root: Option<&RootKeyring>,
+) -> Result<Option<sdk_auth_types::SecretBytes>, AuthError> {
+    keys::purpose_key_or_derived(env, REDIS_PRIVACY_KEY_ENV, root, Purpose::RedisPrivacy)
+}
+
+#[cfg(feature = "redis")]
 async fn with_redis(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
+    root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
-    let url = secret_var(env, REDIS_URL_ENV)?;
-    let key = secret_var(env, REDIS_PRIVACY_KEY_ENV)?;
-    let (url, key) = match (url, key) {
-        (None, None) => return Ok(builder),
-        (Some(url), Some(key)) => (url, key),
-        _ => {
+    let Some(url) = secret_var(env, REDIS_URL_ENV)? else {
+        if keys::purpose_key(env, REDIS_PRIVACY_KEY_ENV, root)?.is_some() {
             return Err(misconfigured(
-                "SDK_AUTH_REDIS_URL and SDK_AUTH_REDIS_PRIVACY_KEY_B64 go together",
+                "SDK_AUTH_REDIS_PRIVACY_KEY_B64 needs SDK_AUTH_REDIS_URL",
             ));
         }
+        return Ok(builder);
     };
+    let key = redis_privacy_key(env, root)?
+        .ok_or_else(|| keys::key_required(REDIS_PRIVACY_KEY_ENV, root, " with a Redis URL"))?;
     let mut config = sdk_auth_redis::RedisRateLimitConfig::new(
         sdk_auth_types::SecretString::new(url.as_str()),
-        keys::secret_from_base64(&key)?,
+        key,
     );
     config.allow_insecure_localhost = flag(env, REDIS_INSECURE_LOCALHOST_ENV)?;
     let store = std::sync::Arc::new(sdk_auth_redis::RedisRateLimitStore::connect(config).await?);
@@ -541,6 +622,7 @@ async fn with_redis(
 async fn with_redis(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
+    _root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
     if secret_var(env, REDIS_URL_ENV)?.is_some() {
         return Err(misconfigured(
@@ -719,6 +801,22 @@ fn with_breach_check(
         builder = builder.breach_recheck_after(chrono::Duration::days(days));
     }
     Ok(builder)
+}
+
+/// The limit of `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES`: `Some(0)` turns it
+/// off, `None` leaves the choice to the host.
+pub fn login_max_consecutive_failures(env: &dyn EnvSource) -> Result<Option<u32>, AuthError> {
+    plain(env, LOGIN_MAX_CONSECUTIVE_FAILURES_ENV)
+        .map(|value| {
+            digits::<u32>(&value)
+                .filter(|limit| *limit == 0 || sdk_auth_core::CONSECUTIVE_FAILURES.contains(limit))
+                .ok_or_else(|| {
+                    misconfigured(
+                        "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES must be 10 to 100, or 0 for no limit",
+                    )
+                })
+        })
+        .transpose()
 }
 
 /// What a correct password sign-in does when the account's password is found
@@ -903,6 +1001,14 @@ fn with_hashing(
             .ok_or_else(|| misconfigured("SDK_AUTH_HASH_QUEUE_TIMEOUT_MS must be 100 to 30000"))?;
         builder = builder.hash_queue_timeout(std::time::Duration::from_millis(millis));
     }
+    if let Some(value) = plain(env, LOGIN_FAILURE_FLOOR_MS_ENV) {
+        let millis = digits::<i64>(&value)
+            .filter(|millis| sdk_auth_core::LOGIN_FAILURE_FLOOR_MS.contains(millis))
+            .ok_or_else(|| misconfigured("SDK_AUTH_LOGIN_FAILURE_FLOOR_MS must be 0 to 5000"))?;
+        builder = builder.configure(|config| {
+            config.login_failure_floor = chrono::Duration::milliseconds(millis);
+        });
+    }
     Ok(builder)
 }
 
@@ -910,9 +1016,10 @@ fn with_hashing(
 fn with_hashing(builder: AuthKitBuilder, env: &dyn EnvSource) -> Result<AuthKitBuilder, AuthError> {
     if plain(env, MAX_CONCURRENT_HASHES_ENV).is_some()
         || plain(env, HASH_QUEUE_TIMEOUT_MS_ENV).is_some()
+        || plain(env, LOGIN_FAILURE_FLOOR_MS_ENV).is_some()
     {
         return Err(misconfigured(
-            "the hashing queue is not compiled in (feature tokio)",
+            "the hashing queue and the login failure floor are not compiled in (feature tokio)",
         ));
     }
     Ok(builder)
@@ -922,17 +1029,21 @@ fn with_hashing(builder: AuthKitBuilder, env: &dyn EnvSource) -> Result<AuthKitB
 fn with_email_otp(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
+    root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
-    Ok(match secret_var(env, keys::EMAIL_OTP_KEY_ENV)? {
-        Some(key) => builder.email_otp_key(keys::secret_from_base64(&key)?),
-        None => builder,
-    })
+    Ok(
+        match keys::purpose_key(env, keys::EMAIL_OTP_KEY_ENV, root)? {
+            Some(key) => builder.email_otp_key(key),
+            None => builder,
+        },
+    )
 }
 
 #[cfg(not(feature = "email-otp"))]
 fn with_email_otp(
     builder: AuthKitBuilder,
     env: &dyn EnvSource,
+    _root: Option<&RootKeyring>,
 ) -> Result<AuthKitBuilder, AuthError> {
     if secret_var(env, keys::EMAIL_OTP_KEY_ENV)?.is_some() {
         return Err(misconfigured(
@@ -953,6 +1064,22 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect()
+    }
+
+    /// A wrong purpose would still limit logins, with every counter elsewhere.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_names_use_the_key_derived_for_them() -> Result<(), AuthError> {
+        let root = RootKeyring::published_test_keyring(sdk_auth_crypto::Generation::new(1), None)?;
+        let expected = root.active_subkey(Purpose::RedisPrivacy)?;
+        assert!(expected.is_some());
+        let key = redis_privacy_key(&env(&[]), Some(&root))?;
+        assert_eq!(
+            key.as_ref().map(|key| key.expose_secret()),
+            expected.as_ref().map(|key| key.expose_secret())
+        );
+        assert!(redis_privacy_key(&env(&[]), None)?.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1284,10 +1411,10 @@ mod tests {
     }
 
     /// The `MISCONFIGURED` message for `path`, or `None` when it is accepted.
-    fn vault_key_file_refusal(path: &str) -> Option<&'static str> {
+    fn vault_key_file_refusal(path: &str) -> Option<String> {
         vault_key_file(path).err().map(|error| {
             assert_eq!(error.code(), ErrorCode::Misconfigured);
-            error.message()
+            error.message().to_owned()
         })
     }
 
@@ -1309,33 +1436,33 @@ mod tests {
         content.push(b' ');
         write(&content)?;
         assert_eq!(
-            vault_key_file_refusal(&name),
+            vault_key_file_refusal(&name).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is larger than 64 KiB")
         );
         write(&vec![b'A'; 1024 * 1024])?;
         assert_eq!(
-            vault_key_file_refusal(&name),
+            vault_key_file_refusal(&name).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is larger than 64 KiB")
         );
         write(b" \n\t")?;
         assert_eq!(
-            vault_key_file_refusal(&name),
+            vault_key_file_refusal(&name).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is empty")
         );
         write(&[0xff, 0xfe, b'A'])?;
         assert_eq!(
-            vault_key_file_refusal(&name),
+            vault_key_file_refusal(&name).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file cannot be read")
         );
         let _removed = std::fs::remove_file(&path);
 
         let directory = std::env::temp_dir();
         assert_eq!(
-            vault_key_file_refusal(&directory.to_string_lossy()),
+            vault_key_file_refusal(&directory.to_string_lossy()).as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
         assert_eq!(
-            vault_key_file_refusal("does/not/exist"),
+            vault_key_file_refusal("does/not/exist").as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file cannot be read")
         );
         Ok(())
@@ -1347,7 +1474,7 @@ mod tests {
         let harness = |_| misconfigured("test harness failed");
         // `/dev/zero` never ends: refused without a read.
         assert_eq!(
-            vault_key_file_refusal("/dev/zero"),
+            vault_key_file_refusal("/dev/zero").as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
 
@@ -1366,7 +1493,7 @@ mod tests {
         let outcome = receiver.recv_timeout(std::time::Duration::from_secs(5));
         let _removed = std::fs::remove_file(&fifo);
         assert_eq!(
-            outcome.ok().flatten(),
+            outcome.ok().flatten().as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
 
@@ -1413,7 +1540,7 @@ mod tests {
         .map_err(|_| misconfigured("test harness failed"))?;
         serve.abort();
         assert_eq!(
-            outcome.ok().flatten(),
+            outcome.ok().flatten().as_deref(),
             Some("SDK_AUTH_VAULT_KEY_B64_FILE: an SDK-Auth secret file is not a regular file")
         );
         Ok(())
@@ -1454,7 +1581,7 @@ mod tests {
                 error.as_ref().map(AuthError::code),
                 Some(ErrorCode::Misconfigured)
             );
-            let message = error.map(|error| error.message()).unwrap_or_default();
+            let message = error.as_ref().map(AuthError::message).unwrap_or_default();
             assert!(message.contains(SESSION_ISSUED_AFTER_ENV), "{message}");
             assert!(!message.contains(value), "{message}");
         }
@@ -1467,7 +1594,7 @@ mod tests {
         let message = |pairs: &[(&str, &str)]| {
             with_hashing(AuthKitBuilder::default(), &env(pairs))
                 .err()
-                .map(|error| (error.code(), error.message()))
+                .map(|error| (error.code(), error.message().to_owned()))
         };
         for (name, value) in [
             (MAX_CONCURRENT_HASHES_ENV, "0"),
@@ -1477,8 +1604,11 @@ mod tests {
             (HASH_QUEUE_TIMEOUT_MS_ENV, "99"),
             (HASH_QUEUE_TIMEOUT_MS_ENV, "30001"),
             (HASH_QUEUE_TIMEOUT_MS_ENV, "2s"),
+            (LOGIN_FAILURE_FLOOR_MS_ENV, "5001"),
+            (LOGIN_FAILURE_FLOOR_MS_ENV, "-1"),
         ] {
-            let (code, text) = message(&[(name, value)]).unwrap_or((ErrorCode::Internal, ""));
+            let (code, text) =
+                message(&[(name, value)]).unwrap_or((ErrorCode::Internal, String::new()));
             assert_eq!(code, ErrorCode::Misconfigured, "{name}={value}");
             assert!(text.contains(name), "{text}");
             assert!(!text.contains(value), "{text}");
@@ -1488,10 +1618,12 @@ mod tests {
             &[
                 (MAX_CONCURRENT_HASHES_ENV, "1"),
                 (HASH_QUEUE_TIMEOUT_MS_ENV, "100"),
+                (LOGIN_FAILURE_FLOOR_MS_ENV, "0"),
             ][..],
             &[
                 (MAX_CONCURRENT_HASHES_ENV, "256"),
                 (HASH_QUEUE_TIMEOUT_MS_ENV, "30000"),
+                (LOGIN_FAILURE_FLOOR_MS_ENV, "5000"),
             ][..],
             &[(MAX_CONCURRENT_HASHES_ENV, " 4 ")][..],
         ] {
@@ -1502,11 +1634,54 @@ mod tests {
     #[cfg(not(feature = "tokio"))]
     #[test]
     fn hashing_limits_need_the_tokio_feature() {
-        let result = with_hashing(
-            AuthKitBuilder::default(),
-            &env(&[(MAX_CONCURRENT_HASHES_ENV, "4")]),
+        for name in [MAX_CONCURRENT_HASHES_ENV, LOGIN_FAILURE_FLOOR_MS_ENV] {
+            assert!(with_hashing(AuthKitBuilder::default(), &env(&[(name, "4")])).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_failure_limit_is_10_to_100_and_needs_an_active_root() {
+        let read = |value| {
+            login_max_consecutive_failures(&env(&[(LOGIN_MAX_CONSECUTIVE_FAILURES_ENV, value)]))
+        };
+        for (value, limit) in [("0", 0), ("10", 10), ("100", 100)] {
+            assert!(read(value).is_ok_and(|read| read == Some(limit)), "{value}");
+        }
+        for value in ["1", "9", "101", "-1", "ten"] {
+            assert!(read(value).is_err(), "{value}");
+        }
+        assert!(login_max_consecutive_failures(&env(&[])).is_ok_and(|limit| limit.is_none()));
+
+        let vault = sdk_auth_types::SecretBytes::new(vec![5; 32]);
+        let vault = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            vault.expose_secret(),
         );
-        assert!(result.is_err());
+        let root = |active| {
+            RootKeyring::published_test_keyring(active, None)
+                .ok()
+                .map(Arc::new)
+        };
+        for (limit, keyring, built) in [
+            ("100", root(sdk_auth_crypto::Generation::new(1)), true),
+            ("100", root(None), false),
+            ("100", None, false),
+            ("0", None, true),
+        ] {
+            let source = env(&[
+                ("SDK_AUTH_STORE", "memory"),
+                ("SDK_AUTH_BREACH_CHECK", "off"),
+                (keys::VAULT_KEY_ENV, &vault),
+                (LOGIN_MAX_CONSECUTIVE_FAILURES_ENV, limit),
+            ]);
+            let kit = async {
+                AuthKitBuilder::from_env_source_with(&source, keyring)
+                    .await?
+                    .build()
+                    .await
+            };
+            assert_eq!(kit.await.is_ok(), built, "{limit}");
+        }
     }
 
     #[test]
@@ -1604,7 +1779,7 @@ mod tests {
                 Some(ErrorCode::Misconfigured),
                 "{name}={value}"
             );
-            let message = error.map(|error| error.message()).unwrap_or_default();
+            let message = error.as_ref().map(AuthError::message).unwrap_or_default();
             assert!(message.contains(name), "{message}");
             assert!(!message.contains(value), "{message}");
         }
@@ -1731,7 +1906,7 @@ mod tests {
                 Some(ErrorCode::Misconfigured),
                 "{name}={value}"
             );
-            let message = error.map(|error| error.message()).unwrap_or_default();
+            let message = error.as_ref().map(AuthError::message).unwrap_or_default();
             assert!(message.contains(name), "{message}");
             assert!(
                 !message.contains("hunter2") && !message.contains("internal"),

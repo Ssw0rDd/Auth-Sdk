@@ -123,6 +123,7 @@ async fn a_lagging_node_logs_one_line_with_time_figures_only() -> Result<(), Aut
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             },
             password_flow.id(),
             0,

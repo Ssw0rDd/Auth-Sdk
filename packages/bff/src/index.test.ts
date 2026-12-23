@@ -18,6 +18,7 @@ import {
   AuthenticationRejectedError,
   InvalidInputError,
   PasswordChangeRequiredError,
+  PasswordResetRequiredError,
   RateLimitedError,
   ServiceBusyError,
   type AccountManagementBackend,
@@ -568,6 +569,16 @@ describe('authenticated account management', () => {
     expect(await rejected.json()).toEqual({ error: 'authentication_failed' })
     expect(await sessions.get(id)).not.toBeNull()
     expect(await pendingFlows.get(pendingId)).not.toBeNull()
+    // Right but breached: 403 as the Rust server answers, and the session stays.
+    vi.mocked(management.changePassword!).mockRejectedValueOnce(new PasswordChangeRequiredError())
+    const breached = await handle(post('/auth/password/change', input, issued.token, withPending))
+    expect([breached.status, await breached.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(breached.headers.get('set-cookie')).toBeNull()
+    expect(await sessions.get(id)).not.toBeNull()
+    // Too many wrong ones from this session: the reset is the way out, not another try.
+    vi.mocked(management.changePassword!).mockRejectedValueOnce(new PasswordResetRequiredError())
+    const stopped = await handle(post('/auth/password/change', input, issued.token, withPending))
+    expect([stopped.status, await stopped.json()]).toEqual([403, { error: 'password_reset_required' }])
     // A new password outside the policy is the request's fault, not a refused proof.
     vi.mocked(management.changePassword!).mockRejectedValueOnce(new InvalidInputError())
     const weak = await handle(post('/auth/password/change', input, issued.token, withPending))
@@ -1128,6 +1139,31 @@ describe('createAuthBff', () => {
     expect(await sessions.get(sessionId)).toBeNull()
     expect(backend.revoke).toHaveBeenCalled()
     expect((await handle(post('/auth/flow/password', credentials, owner.token, cookies))).status).toBe(409)
+  })
+
+  it('ends a session whose answer was lost when the finished Flow is cancelled, never the one in use', async () => {
+    const credentials = { email: 'owner@example.com', password: 'correct password' }
+    for (const arrived of [true, false]) {
+      const flows = new FakeIdempotentFlows()
+      const backend = new FakeBackend()
+      const sessions = new MemoryBrowserSessionStore()
+      const handle = createAuthBff({
+        publicOrigin: origin, providers: {}, backend, flows,
+        transactions: new MemoryOAuthTransactionStore(), sessions,
+        pendingFlows: new MemoryPendingFlowStore(),
+      })
+      const owner = await csrf(handle)
+      const started = await handle(post('/auth/flow', { intent: 'sign_in' }, owner.token, owner.cookie))
+      const cookies = `${owner.cookie}; __Host-ska-auth-flow=${cookieValue(started, '__Host-ska-auth-flow')}`
+      const login = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+      const sessionId = cookieValue(login, '__Host-ska-session')
+      const cancelled = await handle(post(
+        '/auth/flow/cancel', {}, owner.token, arrived ? `${cookies}; __Host-ska-session=${sessionId}` : cookies,
+      ))
+      expect(cancelled.status).toBe(204)
+      expect(await sessions.get(sessionId) !== null).toBe(arrived)
+      expect(backend.revoke).toHaveBeenCalledTimes(arrived ? 0 : 1)
+    }
   })
 
   it('requires an opaque browser binding to read or cancel a public Flow ID', async () => {
@@ -1962,6 +1998,19 @@ describe('createAuthBff', () => {
     }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-pending=${mfaPending}`))
     expect(mfa.status).toBe(204)
     const browserSession = cookieValue(mfa, '__Host-ska-session')
+    // Too many wrong ones from this session.
+    backend.completeFederatedLink.mockRejectedValueOnce(new PasswordResetRequiredError())
+    const stopped = await handle(post('/auth/link/complete', {
+      kind: 'password', password: 'secret',
+    }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
+    expect([stopped.status, await stopped.json()]).toEqual([403, { error: 'password_reset_required' }])
+    // Right but breached: the link stays pending and the session stays.
+    backend.completeFederatedLink.mockRejectedValueOnce(new PasswordChangeRequiredError())
+    const breached = await handle(post('/auth/link/complete', {
+      kind: 'password', password: 'secret',
+    }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
+    expect([breached.status, await breached.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(breached.headers.get('set-cookie')).toBeNull()
     const linked = await handle(post('/auth/link/complete', {
       kind: 'password', password: 'secret',
     }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
@@ -1976,7 +2025,7 @@ describe('createAuthBff', () => {
       kind: 'password', password: 'secret',
     }, issued.token, `${issued.cookie}; __Host-ska-link=${link}; __Host-ska-session=${browserSession}`))
     expect(replay.status).toBe(409)
-    expect(backend.completeFederatedLink).toHaveBeenCalledTimes(1)
+    expect(backend.completeFederatedLink).toHaveBeenCalledTimes(3)
   })
 
   it('cancels both federated-link cookies before a later account login', async () => {
@@ -2218,6 +2267,21 @@ describe('createAuthBff', () => {
     })
   })
 
+  it('gives a made-up passkey ceremony the deadline of a real one, however long the lookup took', async () => {
+    const { handle, passkeys } = createFixture()
+    const issued = await csrf(handle)
+    passkeys.beginLogin.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      throw new AuthenticationRejectedError()
+    })
+    const before = Date.now()
+    const started = await handle(
+      post('/auth/passkey/login/start', { email: 'missing@example.com' }, issued.token, issued.cookie),
+    )
+    const { expiresAt } = await started.json() as { expiresAt: string }
+    expect(Date.parse(expiresAt) - before).toBeLessThan(300_000 + 300)
+  })
+
   it('does not reveal whether an email has a passkey during ceremony discovery', async () => {
     const { handle, passkeys } = createFixture()
     const issued = await csrf(handle)
@@ -2254,6 +2318,31 @@ describe('createAuthBff', () => {
     )
     expect(completed.status).toBe(401)
     expect(passkeys.finishLogin).not.toHaveBeenCalled()
+  })
+
+  it('refuses a passkey sign-in the same way with and without a passkey behind the address', async () => {
+    const answers = []
+    for (const known of [true, false]) {
+      const { handle, passkeys } = createFixture()
+      const issued = await csrf(handle)
+      if (!known) passkeys.beginLogin.mockRejectedValueOnce(new AuthenticationRejectedError())
+      passkeys.finishLogin.mockRejectedValue(new AuthenticationRejectedError())
+      const started = await handle(
+        post('/auth/passkey/login/start', { email: 'a@example.com' }, issued.token, issued.cookie),
+      )
+      const cookie = `${issued.cookie}; __Host-ska-pending=${cookieValue(started, '__Host-ska-pending')}`
+      const tries = []
+      // One try, then the ceremony is over, also when the cookie is replayed.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const reply = await handle(post('/auth/passkey/login/complete',
+          { credential: { id: 'attacker-credential', type: 'public-key' } }, issued.token, cookie))
+        tries.push({ status: reply.status, body: await reply.json(), cookies: reply.headers.getSetCookie() })
+      }
+      answers.push(tries)
+    }
+    expect(answers[0]).toEqual(answers[1])
+    expect(answers[0]?.map(({ status }) => status)).toEqual([401, 409])
+    expect(answers[0]?.[0]?.cookies.join()).toContain('__Host-ska-pending=;')
   })
 
   it('serializes concurrent session inspection to protect refresh rotation from false replay', async () => {
@@ -4744,8 +4833,90 @@ describe('Clear-Site-Data', () => {
   })
 })
 
+describe('the device cookie', () => {
+  const deviceToken = 'd'.repeat(64)
+  const attributes = '; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict; Priority=High'
+  const credentials = { email: 'owner@example.com', password: 'secret' }
+
+  it('goes out at sign-in, comes back with the next password, and is never stored', async () => {
+    const backend = new FakeBackend()
+    const sessions = new MemoryBrowserSessionStore()
+    backend.password.mockResolvedValueOnce({ kind: 'authenticated', session: { ...backendSession(), deviceToken } })
+    const handle = minimalBff({ backend, sessions })
+    const issued = await csrf(handle)
+    const first = await handle(post('/auth/password', credentials, issued.token, issued.cookie))
+    expect(first.headers.getSetCookie()).toContain(`__Host-ska-device=${deviceToken}${attributes}`)
+    const stored = await sessions.get(cookieValue(first, '__Host-ska-session'))
+    expect(JSON.stringify(stored)).not.toContain(deviceToken)
+
+    await handle(post('/auth/password', credentials, issued.token, `${issued.cookie}; __Host-ska-device=${deviceToken}`))
+    expect(backend.password).toHaveBeenLastCalledWith(expect.objectContaining({ deviceToken }))
+    await handle(post('/auth/password', credentials, issued.token, `${issued.cookie}; __Host-ska-device=short`))
+    expect(backend.password.mock.lastCall).not.toEqual([expect.objectContaining({ deviceToken: expect.anything() })])
+  })
+
+  it('works the same on the Flow steps', async () => {
+    const flows = new FakeIdempotentFlows()
+    const sessions = new MemoryBrowserSessionStore()
+    const original = flows.passwordIdempotent.getMockImplementation()!
+    flows.passwordIdempotent.mockImplementation(async (...args) => {
+      const outcome = await original(...args)
+      return outcome.kind === 'authenticated' ? { ...outcome, session: { ...outcome.session, deviceToken } } : outcome
+    })
+    const handle = minimalBff({ flows, sessions })
+    const owner = await csrf(handle)
+    const started = await handle(post('/auth/flow', { intent: 'sign_in' }, owner.token, owner.cookie))
+    const cookies = `${owner.cookie}; __Host-ska-auth-flow=${cookieValue(started, '__Host-ska-auth-flow')}; __Host-ska-device=${deviceToken}`
+    flows.passwordIdempotent.mockRejectedValueOnce(new PasswordResetRequiredError())
+    const stopped = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+    expect([stopped.status, await stopped.json()]).toEqual([403, { error: 'password_reset_required' }])
+    const done = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+    expect(done.status).toBe(204)
+    expect(flows.passwordIdempotent.mock.lastCall?.[3]).toMatchObject({ deviceToken })
+    expect(done.headers.getSetCookie()).toContain(`__Host-ska-device=${deviceToken}${attributes}`)
+    const stored = await sessions.get(cookieValue(done, '__Host-ska-session'))
+    expect(JSON.stringify(stored)).not.toContain(deviceToken)
+  })
+
+  it('answers 403 password_reset_required at the limit, with no link sent', async () => {
+    const backend = new FakeBackend()
+    backend.password.mockRejectedValueOnce(new PasswordResetRequiredError())
+    const passwordReset = { request: vi.fn(async () => {}), complete: vi.fn(async () => {}) }
+    const handle = minimalBff({ backend, passwordReset })
+    const issued = await csrf(handle)
+    const stopped = await handle(post('/auth/password', credentials, issued.token, issued.cookie))
+    expect([stopped.status, await stopped.json()]).toEqual([403, { error: 'password_reset_required' }])
+    expect(stopped.headers.getSetCookie()).toEqual([])
+    expect(passwordReset.request).not.toHaveBeenCalled()
+  })
+})
+
 describe('a breached password at sign-in', () => {
   const change = () => vi.fn(async () => { throw new PasswordChangeRequiredError() })
+
+  it('answers the same 403 on the Flow steps, and the second factor ends the Flow', async () => {
+    const flows = new FakeIdempotentFlows(true)
+    const passwordReset = {
+      request: vi.fn(async () => {}), complete: vi.fn(async () => {}), requestForChallenge: vi.fn(async () => {}),
+    }
+    const handle = minimalBff({ flows, passwordReset })
+    const owner = await csrf(handle)
+    const started = await handle(post('/auth/flow', { intent: 'sign_in' }, owner.token, owner.cookie))
+    const cookies = `${owner.cookie}; __Host-ska-auth-flow=${cookieValue(started, '__Host-ska-auth-flow')}`
+    const credentials = { email: 'owner@example.com', password: 'correct password' }
+    flows.passwordIdempotent.mockImplementationOnce(change())
+    const first = await handle(post('/auth/flow/password', credentials, owner.token, cookies))
+    expect([first.status, await first.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(passwordReset.request).toHaveBeenCalledExactlyOnceWith({ email: 'owner@example.com' })
+
+    expect((await handle(post('/auth/flow/password', credentials, owner.token, cookies))).status).toBe(200)
+    flows.completeSecondFactorIdempotent.mockImplementationOnce(change())
+    const second = await handle(post('/auth/flow/mfa', { method: 'totp', proof: '123456' }, owner.token, cookies))
+    expect([second.status, await second.json()]).toEqual([403, { error: 'password_change_required' }])
+    expect(passwordReset.requestForChallenge).toHaveBeenCalledExactlyOnceWith({ challengeToken: 'c'.repeat(43) })
+    expect(second.headers.getSetCookie().some((value) => value.startsWith('__Host-ska-auth-flow=;'))).toBe(true)
+    expect(flows.createdSessions).toBe(0)
+  })
 
   it('answers 403 password_change_required with no session, and sends the reset link through the reset path', async () => {
     const backend = new FakeBackend()
@@ -4772,6 +4943,39 @@ describe('a breached password at sign-in', () => {
       const issued = await csrf(handle)
       const refused = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
       expect([refused.status, await refused.json()]).toEqual([403, { error: 'password_change_required' }])
+    }
+  })
+
+  it('ends a pending second factor, with the link sent for its challenge', async () => {
+    const challengeToken = 'challenge_'.padEnd(43, 'x')
+    const down = async () => { throw new Error('mail down') }
+    for (const requestForChallenge of [vi.fn(async () => {}), vi.fn(down), undefined]) {
+      const backend = new FakeBackend()
+      backend.password.mockResolvedValueOnce({
+        kind: 'second_factor_required', challengeToken, methods: ['totp'], expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      })
+      backend.completeSecondFactor.mockImplementationOnce(change())
+      const pendingFlows = new MemoryPendingFlowStore()
+      const passwordReset = {
+        request: vi.fn(async () => {}), complete: vi.fn(async () => {}),
+        ...(requestForChallenge === undefined ? {} : { requestForChallenge }),
+      }
+      const handle = minimalBff({ backend, pendingFlows, passwordReset })
+      const issued = await csrf(handle)
+      const login = await handle(post('/auth/password', { email: 'owner@example.com', password: 'secret' }, issued.token, issued.cookie))
+      const pending = cookieValue(login, '__Host-ska-pending')
+      const cookies = `${issued.cookie}; __Host-ska-pending=${pending}`
+      const refused = await handle(post('/auth/mfa/complete', { method: 'totp', proof: '123456' }, issued.token, cookies))
+      expect([refused.status, await refused.json()]).toEqual([403, { error: 'password_change_required' }])
+      const set = refused.headers.getSetCookie()
+      expect(set.some((value) => value.startsWith('__Host-ska-pending=;'))).toBe(true)
+      expect(set.join()).not.toContain('__Host-ska-session')
+      expect(await pendingFlows.get(pending)).toBeNull()
+      if (requestForChallenge !== undefined) expect(requestForChallenge).toHaveBeenCalledExactlyOnceWith({ challengeToken })
+      // The BFF does not know the address here, so it never guesses one.
+      expect(passwordReset.request).not.toHaveBeenCalled()
+      const again = await handle(post('/auth/mfa/complete', { method: 'totp', proof: '123456' }, issued.token, cookies))
+      expect(again.status).toBe(409)
     }
   })
 

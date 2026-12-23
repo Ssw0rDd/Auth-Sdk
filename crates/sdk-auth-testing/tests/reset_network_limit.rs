@@ -208,6 +208,7 @@ async fn a_wrong_current_password_asks_the_source_nothing() -> Result<(), AuthEr
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?
     else {

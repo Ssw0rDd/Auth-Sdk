@@ -36,7 +36,8 @@ fn failure() -> AuthError {
 }
 
 /// A one-request-per-connection HTTP receiver answering `status_line`.
-async fn receiver(status_line: &'static str) -> Result<(u16, Inbox), AuthError> {
+async fn receiver(status_line: impl Into<Arc<str>>) -> Result<(u16, Inbox), AuthError> {
+    let status_line: Arc<str> = status_line.into();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|_| failure())?;
@@ -46,6 +47,7 @@ async fn receiver(status_line: &'static str) -> Result<(u16, Inbox), AuthError> 
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let sink = Arc::clone(&sink);
+            let status_line = Arc::clone(&status_line);
             tokio::spawn(async move {
                 let mut buffer = Vec::new();
                 let mut chunk = [0_u8; 4096];
@@ -138,6 +140,7 @@ async fn kit_with_events_from(builder: AuthKitBuilder) -> Result<AuthKit, AuthEr
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     Ok(auth)
@@ -248,11 +251,10 @@ async fn failures_stay_leased_and_end_in_the_dead_letter_hook() -> Result<(), Au
 async fn redirects_are_not_followed() -> Result<(), AuthError> {
     let auth = kit_with_events().await?;
     let (target, target_inbox) = receiver("HTTP/1.1 204 No Content").await?;
-    let redirect: &'static str = Box::leak(
-        format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{target}/stolen")
-            .into_boxed_str(),
-    );
-    let (port, inbox) = receiver(redirect).await?;
+    let (port, inbox) = receiver(format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{target}/stolen"
+    ))
+    .await?;
     let dispatcher = WebhookDispatcher::new(
         auth.outbox().clone(),
         WebhookConfig::new(vec![WebhookEndpoint::danger_http_for_tests(

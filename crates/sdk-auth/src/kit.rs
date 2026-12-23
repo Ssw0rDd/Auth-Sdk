@@ -7,11 +7,11 @@ use std::sync::Arc;
 use sdk_auth_core::{
     AuthConfig, AuthorizationConfig, BreachCheckMode, Clock, EmailOtpMode, EmailOtpStore,
     FederationConfig, PasskeyStore, PasswordBreachChecker, RateLimitStore, SdkAuth, SdkAuthBuilder,
-    SdkStore, SecondFactorMethod,
+    SdkStore, SecondFactorMethod, WebAuthnEngine,
 };
 use sdk_auth_crypto::{
-    Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, SoftwareCryptoProvider,
-    VaultKey, XChaCha20Vault,
+    Argon2PasswordEngine, Argon2Settings, DeviceTokenKey, OsTokenGenerator, PasswordEngine,
+    Purpose, RootKeyring, SoftwareCryptoProvider, VaultKey, XChaCha20Vault,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 #[cfg(feature = "email-otp")]
@@ -229,8 +229,8 @@ impl AuthKit {
     }
 }
 
-/// Background purge started by [`AuthKit::spawn_maintenance`]. Dropping it
-/// stops the task.
+/// Background task started by [`AuthKit::spawn_maintenance`] or
+/// [`AuthKit::spawn_account_purge`]. Dropping it stops the task.
 #[cfg(feature = "tokio")]
 #[derive(Debug)]
 pub struct MaintenanceHandle {
@@ -282,6 +282,43 @@ impl AuthKit {
                     match sessions.purge_expired(retention, 1_000).await {
                         Ok(report) if report.total() > 0 => tokio::task::yield_now().await,
                         _ => break,
+                    }
+                }
+            }
+        });
+        Ok(MaintenanceHandle { task })
+    }
+
+    /// Deletes for good, every `every`, the accounts whose grace period
+    /// ended ([`IdentityService::purge_deleted`](sdk_auth_core::IdentityService::purge_deleted)).
+    /// A host that lets people delete their account needs this or a schedule
+    /// of its own: nothing else removes the data. Errors wait for the next
+    /// pass.
+    ///
+    /// Fails with `InvalidInput` outside a Tokio runtime or for a zero interval.
+    pub fn spawn_account_purge(
+        &self,
+        every: std::time::Duration,
+    ) -> Result<MaintenanceHandle, AuthError> {
+        if every.is_zero() {
+            return Err(AuthError::invalid_input());
+        }
+        let identity = self.sdk.identity().clone();
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| AuthError::invalid_input())?;
+        let task = runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                for _ in 0..100 {
+                    match identity.purge_deleted(100).await {
+                        Ok(deleted) if deleted > 0 => tokio::task::yield_now().await,
+                        Ok(_) => break,
+                        Err(error) => {
+                            tracing::warn!(code = ?error.code(), "account purge failed");
+                            break;
+                        }
                     }
                 }
             }
@@ -420,14 +457,16 @@ impl BreachSetting {
 
 /// Builder for [`AuthKit`].
 ///
-/// Required: one vault key ([`Self::vault_key`] or [`Self::ephemeral_dev_keys`])
-/// and one store ([`Self::store`]). Everything else has a secure default.
+/// Required: one vault key ([`Self::vault_key`], [`Self::keyring`] or
+/// [`Self::ephemeral_dev_keys`]) and one store ([`Self::store`]). Everything
+/// else has a secure default.
 #[must_use]
 #[derive(Default)]
 pub struct AuthKitBuilder {
     store: Option<StoreParts>,
     active_vault_key: Option<VaultKey>,
     retired_vault_keys: Vec<VaultKey>,
+    keyring: Option<Arc<RootKeyring>>,
     dev_keys: bool,
     argon2: Option<Argon2Settings>,
     password_engine: Option<Arc<dyn PasswordEngine>>,
@@ -457,6 +496,7 @@ pub struct AuthKitBuilder {
     email_otp_mode: Option<EmailOtpMode>,
     #[cfg(feature = "email-otp")]
     email_otp_key: Option<SecretBytes>,
+    passkey_engine: Option<Arc<dyn WebAuthnEngine>>,
     #[cfg(feature = "passkey")]
     passkey_realms: Vec<sdk_auth_webauthn::WebAuthnRealmConfig>,
     #[cfg(feature = "oauth")]
@@ -484,6 +524,20 @@ impl AuthKitBuilder {
     /// ciphertext to the active key.
     pub fn retired_vault_key(mut self, key: VaultKey) -> Self {
         self.retired_vault_keys.push(key);
+        self
+    }
+
+    /// Derives the vault key, and the email-code pepper when
+    /// `email_otp_key` was not called, from a root keyring.
+    ///
+    /// With an active generation, its key seals; the other generations, the
+    /// key of [`Self::vault_key`] and the retired ones only open, so data
+    /// sealed before the root existed stays readable. With every root on
+    /// standby, [`Self::vault_key`] is still required and still seals.
+    ///
+    /// For any other purpose take [`RootKeyring::active_subkey`].
+    pub fn keyring(mut self, keyring: Arc<RootKeyring>) -> Self {
+        self.keyring = Some(keyring);
         self
     }
 
@@ -759,6 +813,14 @@ impl AuthKitBuilder {
         self
     }
 
+    /// Enables passkeys with a verifier of your own, instead of the built-in
+    /// one of [`Self::passkey_realm`] (feature `passkey`, native OpenSSL).
+    /// Give one or the other.
+    pub fn passkey_engine(mut self, engine: Arc<dyn WebAuthnEngine>) -> Self {
+        self.passkey_engine = Some(engine);
+        self
+    }
+
     /// Adds one WebAuthn relying party (one per realm).
     #[cfg(feature = "passkey")]
     pub fn passkey_realm(mut self, config: sdk_auth_webauthn::WebAuthnRealmConfig) -> Self {
@@ -917,14 +979,43 @@ impl AuthKitBuilder {
         let store = self
             .store
             .ok_or_else(|| misconfigured("a store is required"))?;
-        let active_key = match (self.active_vault_key, self.dev_keys) {
-            (Some(key), _) => key,
-            (None, true) => crate::keys::ephemeral_vault_key()?,
-            (None, false) => return Err(misconfigured("a vault key is required")),
+        let (root_key_id, mut keys) = match &self.keyring {
+            Some(keyring) => {
+                if keyring.is_published_test() {
+                    tracing::warn!(
+                        "the root keyring holds the published test keys: anyone can derive every key of this deployment"
+                    );
+                }
+                keyring.vault_keys(Purpose::Vault)?
+            }
+            None => (None, Vec::new()),
         };
-        let active_key_id = active_key.id().to_owned();
-        let mut keys = Vec::with_capacity(1 + self.retired_vault_keys.len());
-        keys.push(active_key);
+        if let Some(keyring) = &self.keyring {
+            let vault_keys = self.active_vault_key.iter().chain(&self.retired_vault_keys);
+            let same = vault_keys
+                .into_iter()
+                .any(|key| keyring.matches_vault_key(key));
+            #[cfg(feature = "email-otp")]
+            let same = same
+                || self
+                    .email_otp_key
+                    .as_ref()
+                    .is_some_and(|key| keyring.matches(key.expose_secret()));
+            if same {
+                return Err(misconfigured("every key must differ from the root keys"));
+            }
+        }
+        let configured = match (self.active_vault_key, &root_key_id, self.dev_keys) {
+            (Some(key), _, _) => Some(key),
+            (None, Some(_), _) => None,
+            (None, None, true) => Some(crate::keys::ephemeral_vault_key()?),
+            (None, None, false) => return Err(misconfigured("a vault key is required")),
+        };
+        // An active root seals; the configured key then only opens.
+        let active_key_id = root_key_id
+            .or_else(|| configured.as_ref().map(|key| key.id().to_owned()))
+            .ok_or_else(|| misconfigured("a vault key is required"))?;
+        keys.extend(configured);
         keys.extend(self.retired_vault_keys);
         let vault = XChaCha20Vault::new(active_key_id, keys)?;
 
@@ -941,6 +1032,10 @@ impl AuthKitBuilder {
             Arc::new(vault),
         );
 
+        let device_key = match &self.keyring {
+            Some(keyring) => keyring.active_subkey(Purpose::DeviceCookie)?,
+            None => None,
+        };
         let mut auth_config = self.auth_config;
         if let Some(chars) = self.password_min_length {
             auth_config.password_policy = auth_config
@@ -983,6 +1078,9 @@ impl AuthKitBuilder {
         let mut builder = (store.apply)(SdkAuth::builder())
             .crypto_provider(Arc::new(crypto))
             .auth_config(auth_config);
+        if let Some(key) = device_key {
+            builder = builder.device_token_key(Arc::new(DeviceTokenKey::new(&key)?));
+        }
         if let Some(rate_limit_store) = self.rate_limit_store {
             builder = builder.rate_limit_store(rate_limit_store);
         }
@@ -1087,7 +1185,11 @@ impl AuthKitBuilder {
         if email_otp_mode != EmailOtpMode::Disabled {
             #[cfg(feature = "email-otp")]
             {
-                let key = match (self.email_otp_key, self.dev_keys) {
+                let derived = match (&self.email_otp_key, &self.keyring) {
+                    (None, Some(keyring)) => keyring.active_subkey(Purpose::EmailOtp)?,
+                    _ => None,
+                };
+                let key = match (self.email_otp_key.or(derived), self.dev_keys) {
                     (Some(key), _) => key,
                     (None, true) => crate::keys::random_secret(),
                     (None, false) => return Err(misconfigured("email OTP requires a 32-byte key")),
@@ -1108,22 +1210,25 @@ impl AuthKitBuilder {
         }
 
         #[cfg(feature = "passkey")]
-        let passkeys_enabled = if self.passkey_realms.is_empty() {
-            false
-        } else {
-            let store =
-                passkey_store.ok_or_else(|| misconfigured("the store cannot persist passkeys"))?;
-            let engine = sdk_auth_webauthn::WebAuthnRegistry::new(self.passkey_realms)?;
-            builder = builder
-                .passkey_store(store)
-                .webauthn_engine(Arc::new(engine));
-            true
+        let passkey_engine = match (self.passkey_engine, self.passkey_realms.is_empty()) {
+            (engine, true) => engine,
+            (None, false) => Some(Arc::new(sdk_auth_webauthn::WebAuthnRegistry::new(
+                self.passkey_realms,
+            )?) as Arc<dyn WebAuthnEngine>),
+            (Some(_), false) => {
+                return Err(misconfigured(
+                    "give passkey_engine or passkey_realm, not both",
+                ));
+            }
         };
         #[cfg(not(feature = "passkey"))]
-        let passkeys_enabled = {
-            let _ = passkey_store;
-            false
-        };
+        let passkey_engine = self.passkey_engine;
+        let passkeys_enabled = passkey_engine.is_some();
+        if let Some(engine) = passkey_engine {
+            let store =
+                passkey_store.ok_or_else(|| misconfigured("the store cannot persist passkeys"))?;
+            builder = builder.passkey_store(store).webauthn_engine(engine);
+        }
 
         #[cfg(feature = "oauth")]
         let providers = register_providers(self.providers).await?;

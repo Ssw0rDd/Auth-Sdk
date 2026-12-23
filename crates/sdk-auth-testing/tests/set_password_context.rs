@@ -163,6 +163,7 @@ async fn exercise_change_password(
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?
     else {

@@ -159,6 +159,7 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?
     else {
@@ -227,15 +228,10 @@ async fn a_breached_password_never_reaches_the_hashing_queue() -> Result<(), Aut
         ))
         .await?;
 
-    assert_eq!(
-        service.breach_check_counts(),
-        Some(BreachCheckCounts {
-            clean: 2,
-            breached: 5,
-            unavailable: 0,
-            busy: 0,
-        })
-    );
+    let mut expected = BreachCheckCounts::default();
+    expected.clean = 2;
+    expected.breached = 5;
+    assert_eq!(service.breach_check_counts(), Some(expected));
     Ok(())
 }
 
@@ -292,15 +288,9 @@ async fn an_outage_follows_the_mode_with_one_warning_per_outage() -> Result<(), 
         let email = format!("person{attempt}@example.com");
         api.register(register(realm, &email, STRONG)).await?;
     }
-    assert_eq!(
-        api.breach_check_counts(),
-        Some(BreachCheckCounts {
-            clean: 0,
-            breached: 0,
-            unavailable: 100,
-            busy: 0,
-        })
-    );
+    let mut expected = BreachCheckCounts::default();
+    expected.unavailable = 100;
+    assert_eq!(api.breach_check_counts(), Some(expected));
     assert_eq!(sink.outages(), 1);
     // A good answer ends the outage; the next one warns again.
     source.down.store(false, Ordering::SeqCst);
@@ -519,7 +509,11 @@ async fn a_full_set_of_lookups_follows_the_mode() -> Result<(), AuthError> {
         let counts = service
             .breach_check_counts()
             .ok_or_else(AuthError::invalid_input)?;
-        assert_eq!((counts.busy, counts.unavailable), (busy, 0), "{mode:?}");
+        assert_eq!(
+            (counts.busy, counts.unavailable, counts.limited),
+            (busy, 0, 0),
+            "{mode:?}"
+        );
         // The places are free again: the next lookup reaches the source.
         gate.open.add_permits(1);
         service
@@ -587,6 +581,66 @@ async fn one_network_runs_four_lookups_at_most() -> Result<(), AuthError> {
             .breach_check_counts()
             .ok_or_else(AuthError::invalid_input)?;
         assert_eq!(counts.busy, 0, "a network's own excess is not busy");
+        assert_eq!(counts.limited, 1, "{mode:?}");
+    }
+    Ok(())
+}
+
+/// A burst from one network past its own lookups is counted as `limited`,
+/// once per request and apart from `busy`, and nothing names the network or
+/// the addresses: the counts have no label and the refusals log nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_from_one_network_is_counted_and_names_no_one() -> Result<(), AuthError> {
+    const BURST: u64 = 6;
+    let sink = Sink::default();
+    let writer = sink.clone();
+    // Every level, on this thread: the refusals below run on it.
+    let _logging = tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .without_time()
+        .finish()
+        .set_default();
+    let gate = Gate::closed();
+    let service = gated(&gate, BreachCheckMode::Strict)?;
+    let realm = RealmId::new();
+    let mut held = Vec::new();
+    for index in 0..BREACH_LOOKUPS_PER_HOLDER {
+        let service = Arc::clone(&service);
+        held.push(tokio::spawn(async move {
+            let mut request = register(realm, &format!("held{index}@example.com"), STRONG);
+            request.device = from("burst");
+            service.register(request).await.map(|_| ())
+        }));
+    }
+    gate.until_entered(BREACH_LOOKUPS_PER_HOLDER).await;
+
+    for index in 0..BURST {
+        let mut request = register(realm, &format!("burst{index}@example.com"), STRONG);
+        request.device = from("burst");
+        assert_eq!(
+            service
+                .register(request)
+                .await
+                .err()
+                .map(|error| error.code()),
+            Some(ErrorCode::RateLimited)
+        );
+    }
+    assert_eq!(gate.entered(), BREACH_LOOKUPS_PER_HOLDER);
+    let metrics = service
+        .breach_metrics()
+        .ok_or_else(AuthError::invalid_input)?;
+    assert_eq!((metrics.set.limited, metrics.set.busy), (BURST, 0));
+    assert_eq!(metrics.login.limited, 0);
+
+    gate.open.add_permits(BREACH_LOOKUPS_IN_FLIGHT);
+    for task in held {
+        task.await.map_err(|_| AuthError::invalid_input())??;
+    }
+    for named in ["network-burst", "burst0@", "@example.com"] {
+        assert_eq!(sink.count(named), 0, "{named} was logged");
     }
     Ok(())
 }

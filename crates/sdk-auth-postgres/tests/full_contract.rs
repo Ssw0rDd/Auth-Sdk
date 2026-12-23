@@ -79,6 +79,12 @@ contract_tests! {
     session_revocation_race => |store, database| {
         auth_contract::exercise_session_revocation_race(shared(store))
     };
+    revoking_a_compromised_password_ends_sessions_and_pending_challenges => |store, database| {
+        auth_contract::exercise_revoke_compromised_password_access(shared(store))
+    };
+    a_stale_revision_revokes_nothing => |store, database| {
+        auth_contract::exercise_compromised_access_with_a_stale_revision(shared(store))
+    };
     session_idle_timeout => |store, database| {
         session_contract::exercise_session_idle_timeout(shared(store))
     };
@@ -305,6 +311,7 @@ async fn commit_boundary_failure(
         remember_me: false,
         trusted_device_token: None,
         device: sdk_auth_types::DeviceContext::default(),
+        device_token: None,
     };
     let failed = auth
         .login_in_flow_idempotent(login, flow.id(), 0, &retry_key)
@@ -354,6 +361,7 @@ async fn commit_boundary_failure(
                 remember_me: false,
                 trusted_device_token: None,
                 device: sdk_auth_types::DeviceContext::default(),
+                device_token: None,
             },
             flow.id(),
             0,
@@ -414,6 +422,7 @@ async fn mfa_commit_boundary_failure(
         remember_me: false,
         trusted_device_token: None,
         device: sdk_auth_types::DeviceContext::default(),
+        device_token: None,
     };
     let enrolled = auth.login(login_request()).await?;
     let LoginOutcome::Authenticated(enrolled) = enrolled else {
@@ -923,6 +932,7 @@ async fn passkey_commit_boundary_failure(
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     let LoginOutcome::Authenticated(logged_in) = logged_in else {

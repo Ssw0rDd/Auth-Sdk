@@ -88,7 +88,12 @@ pub(super) async fn register(Extract(state): Extract<Shared>, request: Request) 
             Failure::InvalidInput => return invalid_input(&error),
             Failure::Busy => return state.floored(started, busy()).await,
             Failure::SourceDown => return state.floored(started, breach_unavailable()).await,
-            Failure::Unavailable => return state.floored(started, unavailable()).await,
+            // No proof of a password here: kept as the outage it was.
+            Failure::Unavailable
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => {
+                return state.floored(started, unavailable()).await;
+            }
             // An address already registered answers like a new account.
             Failure::Rejected => {}
         },
@@ -129,7 +134,11 @@ pub(super) async fn request_verification(
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
             Failure::Busy => return state.floored(started, busy()).await,
-            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => {
+            Failure::InvalidInput
+            | Failure::Unavailable
+            | Failure::SourceDown
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -164,7 +173,11 @@ pub(super) async fn verify_email(Extract(state): Extract<Shared>, request: Reque
             Failure::RateLimited => rate_limited(1),
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "verification_failed"),
             Failure::Busy => busy(),
-            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
+            Failure::InvalidInput
+            | Failure::Unavailable
+            | Failure::SourceDown
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => unavailable(),
         },
     }
 }
@@ -198,7 +211,11 @@ pub(super) async fn request_reset(Extract(state): Extract<Shared>, request: Requ
             Failure::RateLimited => return state.floored(started, rate_limited(1)).await,
             Failure::Rejected => {}
             Failure::Busy => return state.floored(started, busy()).await,
-            Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => {
+            Failure::InvalidInput
+            | Failure::Unavailable
+            | Failure::SourceDown
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => {
                 return state.floored(started, unavailable()).await;
             }
         },
@@ -242,25 +259,49 @@ pub(super) async fn complete_reset(Extract(state): Extract<Shared>, request: Req
             Failure::Rejected => problem(StatusCode::BAD_REQUEST, "reset_failed"),
             Failure::Busy => busy(),
             Failure::SourceDown => breach_unavailable(),
-            Failure::Unavailable => unavailable(),
+            // The reset is the way out; it never answers this.
+            Failure::Unavailable
+            | Failure::PasswordChangeRequired
+            | Failure::PasswordResetRequired => unavailable(),
         };
     }
     let mut response = empty(StatusCode::NO_CONTENT);
-    if let Some(id) = state.cookie(&parts.headers, &state.cookies.session) {
-        if retire(&state, &id).await.is_err() {
-            tracing::debug!("browser session record left to expire after reset");
-        }
-        state.end_browser_session(&mut response);
-    }
-    drop_ceremonies(&state, &parts.headers, &mut response).await;
+    drop_local_access(&state, &parts.headers, &mut response).await;
     response
 }
 
-/// Drops the sign-in steps this browser has under way (a pending second
-/// factor, an auth flow) once its credentials changed or every session
-/// ended. The change is already stored, so cleanup failures only leave
-/// records to expire; the cookies go regardless.
+/// The core ended every session of the account; this browser may hold one of
+/// them, so its cookies go at once.
+pub(super) async fn drop_local_access(
+    state: &State,
+    headers: &axum::http::HeaderMap,
+    response: &mut Response,
+) {
+    if let Some(id) = state.cookie(headers, &state.cookies.session) {
+        if retire(state, &id).await.is_err() {
+            tracing::debug!("browser session record left to expire");
+        }
+        state.end_browser_session(response);
+    }
+    drop_ceremonies(state, headers, response).await;
+}
+
+/// Drops every sign-in this browser has under way, an auth flow included,
+/// once its credentials changed or every session ended. The change is
+/// already stored, so cleanup failures only leave records to expire; the
+/// cookies go regardless.
 pub(super) async fn drop_ceremonies(
+    state: &State,
+    headers: &axum::http::HeaderMap,
+    response: &mut Response,
+) {
+    super::flow::drop_flow(state, headers, response).await;
+    drop_steps(state, headers, response).await;
+}
+
+/// Drops a pending second factor, a passkey ceremony and an identity waiting
+/// to be linked.
+pub(super) async fn drop_steps(
     state: &State,
     headers: &axum::http::HeaderMap,
     response: &mut Response,
@@ -268,7 +309,8 @@ pub(super) async fn drop_ceremonies(
     if let Some(id) = state.cookie(headers, &state.cookies.pending) {
         let removed = async {
             let _lease = state.pending.lease(&id, LEASE).await?;
-            state.pending.delete(&id).await
+            state.pending.delete(&id).await?;
+            state.ceremonies.delete(&id).await
         }
         .await;
         if removed.is_err() {
@@ -276,12 +318,6 @@ pub(super) async fn drop_ceremonies(
         }
         state.clear_pending_cookie(response);
     }
-    if state.cookie(headers, &state.cookies.auth_flow).is_some() {
-        state.clear_cookie(
-            response,
-            &state.cookies.auth_flow,
-            true,
-            super::http::SameSite::Strict,
-        );
-    }
+    #[cfg(feature = "oauth")]
+    super::oauth::drop_link(state, headers, response).await;
 }

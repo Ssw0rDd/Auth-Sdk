@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: SDK-Auth browser BFF
-  version: 0.9.0
+  version: 0.11.0
   license:
     name: MIT OR Apache-2.0
     identifier: MIT OR Apache-2.0
@@ -144,7 +144,7 @@ paths:
         '204': { description: Accepted. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -234,7 +234,7 @@ paths:
                   deleteAt: { type: string, format: date-time }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -310,7 +310,7 @@ paths:
                   audit_truncated: { type: boolean }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -335,7 +335,7 @@ paths:
         '204': { description: Password set. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Capability absent. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -371,7 +371,7 @@ paths:
             pending TOTP enrollment discarded. Browser cookie cleared.
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Optional password-change capability unavailable. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -427,9 +427,12 @@ paths:
             reset link is sent through the password reset path, under its limits, when the host
             delivers mail. A wrong password stays 401. With the Rust server and its default policy
             (require_change), the check runs after the sign-in that finds the password: that
-            sign-in opens a session, the lookup then ends the sessions the account has open, and
-            the next correct sign-in answers this 403. Where the policy only flags, the sign-in
-            goes on and /session says passwordChangeRequired.
+            sign-in opens a session, the lookup then ends the sessions the account has open and its
+            pending second-factor challenges, and the next correct sign-in answers this 403. Where the policy only flags, the sign-in
+            goes on and /session says passwordChangeRequired. Or the address has too many wrong
+            passwords in a row, 100 by default (password_reset_required): the password is not
+            checked until a reset, an address without an account gets the same answer, and no link
+            is sent. A browser that signed in before is not stopped.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -634,7 +637,21 @@ paths:
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
         '409': { $ref: '#/components/responses/NoPendingChallenge' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403':
+          description: >-
+            Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check
+            is needed (human_verification_required, with the action to render). Or, with the Rust
+            server under require_change, the password this challenge followed was found breached
+            after it was typed (password_change_required): no session cookie is set, the pending
+            sign-in of this browser ends and its cookie is cleared, and a reset link is sent to the
+            account's address through the password reset path, under its limits, when the host
+            delivers mail. The second factor is not spent. When the finding comes while the prompt
+            is open,
+            it usually ends the challenge first: this route then answers 401, and the next correct
+            sign-in answers 403 with the link.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /mfa/totp/enrollment/start:
@@ -662,7 +679,7 @@ paths:
               schema: { $ref: '#/components/schemas/TotpEnrollment' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /mfa/totp/replacement/start:
@@ -685,7 +702,7 @@ paths:
               schema: { $ref: '#/components/schemas/TotpEnrollment' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /mfa/totp/confirm:
@@ -738,7 +755,7 @@ paths:
               schema: { $ref: '#/components/schemas/RecoveryCodes' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /mfa/disable:
@@ -758,7 +775,7 @@ paths:
             Clear-Site-Data: { $ref: '#/components/headers/ClearSiteData' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /mfa/trusted-devices:
@@ -843,6 +860,9 @@ paths:
     post:
       operationId: completePasskeyLogin
       summary: Complete a passkey sign-in
+      description: >-
+        One try per ceremony: a refused credential ends it and clears the pending cookie, the same way
+        and in the same minimum time for an address without a passkey.
       security: [{ csrfCookie: [], csrfHeader: [] }]
       requestBody:
         required: true
@@ -893,7 +913,7 @@ paths:
                   expiresAt: { type: string, format: date-time }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Account management or passkey backend not configured. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -996,7 +1016,7 @@ paths:
         '204': { description: Passkey revoked after fresh management proof. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: Passkey is absent or not owned by the session user. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -1103,7 +1123,7 @@ paths:
         '204': { description: External identity revoked after fresh management proof. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationRequired' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '404': { description: This installation does not expose identity unlink. }
         '409': { description: The identity is the account's last access method. }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -1206,7 +1226,7 @@ paths:
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
         '409': { description: No pending link. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403': { $ref: '#/components/responses/RequestRejectedOrPasswordChangeRequired' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /flow:
@@ -1293,7 +1313,16 @@ paths:
         '204': { description: Same Flow-bound browser session installed or reinstalled as an HttpOnly cookie. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403':
+          description: >-
+            Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check
+            is needed (human_verification_required). Or the password was right but is known to be
+            breached (password_change_required): no cookie is set, and a
+            reset link is sent through the password reset path. Or the address has too many wrong
+            passwords in a row (password_reset_required), as in POST /password.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '404': { description: Complete idempotent Flow capability unavailable. }
         '409': { description: No owned Flow or wrong current step. }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -1322,7 +1351,15 @@ paths:
         '204': { description: Same Flow-bound browser session installed or reinstalled as an HttpOnly cookie. }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/AuthenticationFailed' }
-        '403': { $ref: '#/components/responses/RequestRejected' }
+        '403':
+          description: >-
+            Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check
+            is needed (human_verification_required). Or the password was right but is known to be
+            breached (password_change_required): the Flow ends with no
+            session, and a reset link is sent for its challenge when the host delivers mail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '404': { description: Complete idempotent Flow capability unavailable. }
         '409': { description: No owned active challenge or wrong current step. }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -1722,7 +1759,7 @@ components:
         error:
           type: string
           description: Clients branch on this code; unknown future codes must be treated as a generic failure.
-          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_change_required, password_compromised, password_rejected, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
+          enum: [account_pair_unavailable, authentication_failed, authentication_required, email_change_failed, flow_in_progress, flow_not_available, flow_step_conflict, human_verification_required, invalid_oauth_response, invalid_request, last_access_method, method_not_allowed, no_pending_challenge, no_pending_flow, no_pending_link, not_found, password_change_required, password_compromised, password_rejected, password_reset_required, provider_unavailable, rate_limited, request_rejected, reset_failed, restore_failed, temporarily_unavailable, verification_failed]
         reason:
           description: >-
             Only with password_rejected, and with password_compromised (always compromised) for one
@@ -1776,6 +1813,21 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }
+    RequestRejectedOrPasswordChangeRequired:
+      description: >-
+        Origin, Fetch Metadata, or CSRF proof was rejected (request_rejected), or a human check is
+        needed (human_verification_required, with the action to render). Or, with the Rust server
+        under require_change or a backend of your own that reports it, the password given is right
+        but known to be breached
+        (password_change_required): it proves nothing, and only a reset replaces it. The answer
+        comes before the second factor is checked, so the code is not spent. The session stays,
+        no link is sent, and nothing is recorded; the client starts the reset
+        (/password/reset/request). A wrong password is still 401, until this session gives as many
+        wrong ones in a row as the sign-in allows (password_reset_required): then the password is
+        not checked for it any more.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
     RateLimited:
       description: A bounded authentication or identity rate limit was reached.
       headers:
@@ -1787,9 +1839,11 @@ components:
     Unavailable:
       description: >-
         A required datastore, provider, delivery service, or SDK dependency is unavailable. The
-        Rust server also answers it (temporarily_unavailable, retry) to a sign-in under
-        require_change when the marks of the breached-password check cannot be read: with the
-        marks out of reach, a breached password cannot be told from a clean one.
+        Rust server also answers it (temporarily_unavailable, retry) under require_change when
+        the marks of the breached-password check cannot be read, to a sign-in, to a second factor
+        (the pending challenge and its cookie stay, so the same prompt can be tried again), and to
+        a route that takes the current password: with the marks out of reach, a breached password
+        cannot be told from a clean one.
       headers:
         Retry-After:
           description: Sent only when the SDK core is busy (POOL_EXHAUSTED, a full password-hashing queue or connection pool), with the value 1. Other 503 answers omit it.

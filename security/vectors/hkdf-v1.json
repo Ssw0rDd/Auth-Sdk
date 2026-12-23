@@ -1,0 +1,286 @@
+{
+  "format": 1,
+  "description": "HKDF-SHA256 vectors of the root keyring: RFC 5869 cases, the subkey of every frozen purpose for the two published test roots, and which generation each kind of purpose uses. Regenerate with generate.py; a published vector never changes.",
+  "hkdf": {
+    "hash": "SHA-256",
+    "salt": "sdk-auth/root/v1",
+    "info_prefix": "sdk-auth/v1/",
+    "length": 32
+  },
+  "rfc5869": [
+    {
+      "case": "A.1",
+      "ikm": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+      "salt": "000102030405060708090a0b0c",
+      "info": "f0f1f2f3f4f5f6f7f8f9",
+      "length": 42,
+      "prk": "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+      "okm": "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    },
+    {
+      "case": "A.2",
+      "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+      "salt": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "info": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "length": 82,
+      "prk": "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+      "okm": "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+    },
+    {
+      "case": "A.3",
+      "ikm": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+      "salt": "",
+      "info": "",
+      "length": 42,
+      "prk": "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+      "okm": "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+    }
+  ],
+  "roots": {
+    "r1": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "r2": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  },
+  "prk": {
+    "r1": "cb60fe02a07754db7fb2fbc73f86194f399a6462bc6704a3a7fe340fa0fa294d",
+    "r2": "8e58782ac50ac21aeef11c0afb193d855d1954f17af8270a4c953b5d34dc3fee"
+  },
+  "purposes": [
+    {
+      "label": "vault",
+      "follows_lookup": false,
+      "r1": "70a7ce0dbea916b00c90fd1c4410f7bcd1c64e7aa832ab5f1aee2b97e2498fe3",
+      "r2": "59da44a7df055438de3313dc4a364049f0aee672be9a9abc3689b054bcce56e9"
+    },
+    {
+      "label": "bff-record/xchacha",
+      "follows_lookup": false,
+      "r1": "31cbac1991a6578863f733736131c0735ba0fbf24d442a7d67aa2aa25e048c93",
+      "r2": "559c3956d16432f88affd2c154e20ac709703cf6167d56f8d195401563130381"
+    },
+    {
+      "label": "bff-record/aes-gcm",
+      "follows_lookup": false,
+      "r1": "90030bd02f3c8ded1329428ee4a86b9dc72b9cc6373be07a4de054b51fda7bcf",
+      "r2": "0f016fcfc735a4571b07ec290937505e88d41578dcd2dcce70d92ec369bc14fb"
+    },
+    {
+      "label": "bff-index",
+      "follows_lookup": true,
+      "r1": "b97abb10b8b3e1bc70c981231451af1aef23ed015008a40406f82115bfb058b1",
+      "r2": "7551747f387a977a359bf10758c5d9b63341decb98d8d7826c19b34d162e411d"
+    },
+    {
+      "label": "network-hash",
+      "follows_lookup": true,
+      "r1": "ef5bdcd1908fdabf4defd3ed97ba8ec13ac4e2fdcbaf74dd4b08f45bc7496ce9",
+      "r2": "f0b675bfa04bfa2df74dc2e05b1848a566de39c56ccd4a5f49712761b1dfeb77"
+    },
+    {
+      "label": "redis-privacy",
+      "follows_lookup": true,
+      "r1": "020a94891d17b69604870f41b47883a067a84d3a2707e8c6f938892010578295",
+      "r2": "4fe31b832803570f4a9855ab1d994584cd8af50ecfa7e1d6da893ea9a3d94691"
+    },
+    {
+      "label": "email-otp",
+      "follows_lookup": true,
+      "r1": "f51656dfc185be512e49ccb5c8e2bfc1d98cb605b620e9d28cf2e2e8ab0db5c7",
+      "r2": "5b20c71f403f3cf3757818f570fcff3941456e25d503bfdfbfc292ecab8b3060"
+    },
+    {
+      "label": "password-seal",
+      "follows_lookup": false,
+      "r1": "5def2e339010dd45a4a564c1722f63b5797adec98ad8d88a85257d76514a89bd",
+      "r2": "18df2f77da4dd934afaffa2685ef4de639c868b76db9589dfa6623a286b8ba3f"
+    },
+    {
+      "label": "row-tag",
+      "follows_lookup": false,
+      "r1": "e4a6cc272713095b85f20730e5a4e75ec769f3b751bb6f42713d5e4069f9b69e",
+      "r2": "0be3616bf290e0fa5c5aa3f6f8c6130739495e1a2b219c725a1ad4dfa7fafd5e"
+    },
+    {
+      "label": "recovery-code",
+      "follows_lookup": false,
+      "r1": "3871fb836a05d2e5b6002114c37ce4a9797689d6a060ba947d788f688890ac2c",
+      "r2": "76180e468bc05eb9ee19b2790add04934bca46f937a0c16b223bff484d3679fd"
+    },
+    {
+      "label": "key-check",
+      "follows_lookup": false,
+      "r1": "5c5ddbf40d80ff13364d267df349ceba377e987df7c41c39ee49d2c39015995c",
+      "r2": "51e820791772501512bb1124d6651fc8bc8365434dc2784e59f641eb279eb881"
+    },
+    {
+      "label": "device-cookie",
+      "follows_lookup": true,
+      "r1": "954d81445b2528a6094fb2451455ccaeb7157863e89557165e06f3245522101a",
+      "r2": "c1582d79b5f250d3d7380bc715d3044d40b2e006d6c30cf68923dfbb24251792"
+    },
+    {
+      "label": "email-index",
+      "follows_lookup": true,
+      "r1": "90a20a5609559c502a04951147eff962b951d312ab2c6f1968a2f49e5e54f6c8",
+      "r2": "7bfc63ed1739c1c77f735b1dad38fbaa83f8891f8c2a390f27330e64e103e80e"
+    },
+    {
+      "label": "ratelimit-subject",
+      "follows_lookup": true,
+      "r1": "e0d1498795b8b528788de960bfd8196ea878474c41f91c1fbaf0f3ef1317935b",
+      "r2": "b356bb0c20257f294c6ebfc3459185617599ff22d2108791ee3af2f9b8e91270"
+    },
+    {
+      "label": "bff-reset-code",
+      "follows_lookup": true,
+      "r1": "96c941fda95d7f2ca578571808409840bf980197ed706d10773215934b091909",
+      "r2": "a8c6de05f2f45dab5430b8eabda5a38f2955371ec32a84f96d37711b3a4a6c08"
+    }
+  ],
+  "selection": [
+    {
+      "generations": [
+        1
+      ],
+      "active": 1,
+      "lookup": null,
+      "states": [
+        {
+          "generation": 1,
+          "state": "active"
+        }
+      ],
+      "sealing_generation": 1,
+      "lookup_generation": 1
+    },
+    {
+      "generations": [
+        1
+      ],
+      "active": 0,
+      "lookup": null,
+      "states": [
+        {
+          "generation": 1,
+          "state": "standby"
+        }
+      ],
+      "sealing_generation": null,
+      "lookup_generation": null
+    },
+    {
+      "generations": [
+        1,
+        2
+      ],
+      "active": 0,
+      "lookup": null,
+      "states": [
+        {
+          "generation": 1,
+          "state": "standby"
+        },
+        {
+          "generation": 2,
+          "state": "standby"
+        }
+      ],
+      "sealing_generation": null,
+      "lookup_generation": null
+    },
+    {
+      "generations": [
+        1,
+        2,
+        3
+      ],
+      "active": 2,
+      "lookup": null,
+      "states": [
+        {
+          "generation": 1,
+          "state": "retired"
+        },
+        {
+          "generation": 2,
+          "state": "active"
+        },
+        {
+          "generation": 3,
+          "state": "standby"
+        }
+      ],
+      "sealing_generation": 2,
+      "lookup_generation": 2
+    },
+    {
+      "generations": [
+        1,
+        2,
+        3
+      ],
+      "active": 2,
+      "lookup": 1,
+      "states": [
+        {
+          "generation": 1,
+          "state": "retired"
+        },
+        {
+          "generation": 2,
+          "state": "active"
+        },
+        {
+          "generation": 3,
+          "state": "standby"
+        }
+      ],
+      "sealing_generation": 2,
+      "lookup_generation": 1
+    },
+    {
+      "generations": [
+        1,
+        2
+      ],
+      "active": 2,
+      "lookup": 2,
+      "states": [
+        {
+          "generation": 1,
+          "state": "retired"
+        },
+        {
+          "generation": 2,
+          "state": "active"
+        }
+      ],
+      "sealing_generation": 2,
+      "lookup_generation": 2
+    },
+    {
+      "generations": [
+        3,
+        1,
+        2
+      ],
+      "active": 3,
+      "lookup": 1,
+      "states": [
+        {
+          "generation": 1,
+          "state": "retired"
+        },
+        {
+          "generation": 2,
+          "state": "retired"
+        },
+        {
+          "generation": 3,
+          "state": "active"
+        }
+      ],
+      "sealing_generation": 3,
+      "lookup_generation": 1
+    }
+  ]
+}

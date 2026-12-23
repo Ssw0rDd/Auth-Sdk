@@ -4,12 +4,20 @@
 //! tokens stay in the [`AtomicBlobStore`], sealed by [`BffKeys`]. Every
 //! mutation requires the exact public `Origin` and a double-submit CSRF token.
 //!
-//! Routes arrive in groups; `GET /capabilities` advertises only what this
-//! version serves, and anything else answers `404 not_found`.
+//! `GET /capabilities` advertises only what this installation serves;
+//! anything else answers `404 not_found`. `/password/reset/code/*` and
+//! `/account-pair` belong to the TypeScript BFF alone.
 
 mod account;
+mod email_code;
+mod flow;
 mod http;
+mod identities;
+mod lifecycle;
 mod manage;
+#[cfg(feature = "oauth")]
+mod oauth;
+mod passkeys;
 mod password;
 mod registration;
 mod session;
@@ -25,7 +33,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 use sdk_auth::types::{DeviceContext, RealmId};
-use sdk_auth::{AuthError, AuthKit, ErrorCode};
+use sdk_auth::{AuthError, AuthFlowIntent, AuthFlowStep, AuthKit, ErrorCode};
 use url::Url;
 
 use crate::delivery::Delivery;
@@ -37,6 +45,38 @@ use crate::store::AtomicBlobStore;
 /// request. Take the client address from your trusted proxy setup, never
 /// from a header the client controls, and hash it with a key.
 pub type DeviceHook = Arc<dyn Fn(&Parts) -> DeviceContext + Send + Sync>;
+
+/// Pages of this origin the provider callback sends the browser to.
+#[cfg(feature = "oauth")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthPaths {
+    /// Signed in (default `/`).
+    pub post_login: String,
+    /// The provider or the SDK refused (default `/login?error=oauth`).
+    pub error: String,
+    /// An account already uses the address: sign in to it, then link
+    /// (default `/login?flow=link`).
+    pub link_required: String,
+    /// No account, and sign-up with a provider is off (default
+    /// `/register?flow=federated`).
+    pub registration_required: String,
+}
+
+#[cfg(feature = "oauth")]
+impl Default for OAuthPaths {
+    fn default() -> Self {
+        Self {
+            post_login: "/".to_owned(),
+            error: "/login?error=oauth".to_owned(),
+            link_required: "/login?flow=link".to_owned(),
+            registration_required: "/register?flow=federated".to_owned(),
+        }
+    }
+}
+
+/// Steps of an auth flow for the intent the browser asked for; none when the
+/// site does not offer it.
+pub type FlowPlan = Arc<dyn Fn(AuthFlowIntent) -> Vec<AuthFlowStep> + Send + Sync>;
 
 /// Settings of the browser routes.
 pub struct BrowserConfig {
@@ -52,6 +92,10 @@ pub struct BrowserConfig {
     device: Option<DeviceHook>,
     delivery: Option<Arc<dyn Delivery>>,
     totp_issuer: String,
+    passkey_rp_id: String,
+    auth_flow: Option<FlowPlan>,
+    #[cfg(feature = "oauth")]
+    oauth_paths: OAuthPaths,
     hsts: Option<HeaderValue>,
     clear_site_data: Option<HeaderValue>,
 }
@@ -108,6 +152,10 @@ impl BrowserConfig {
             refresh_skew: Duration::from_secs(30),
             device: None,
             delivery: None,
+            passkey_rp_id: host.clone(),
+            auth_flow: None,
+            #[cfg(feature = "oauth")]
+            oauth_paths: OAuthPaths::default(),
             // A host has no control characters; the longest are cut to fit.
             totp_issuer: host.chars().take(80).collect(),
             hsts: hsts_allowed
@@ -166,7 +214,9 @@ impl BrowserConfig {
     }
 
     /// Supplies request metadata. Without it the SDK cannot tell networks
-    /// apart, so the password lock covers the whole account.
+    /// apart, so the password lock covers the whole account. Cut long values
+    /// (`AuthConfig::max_device_name_chars`, `max_device_metadata_bytes`): a
+    /// sign-in with an oversized one is refused like a wrong password.
     #[must_use]
     pub fn device(mut self, hook: DeviceHook) -> Self {
         self.device = Some(hook);
@@ -189,6 +239,76 @@ impl BrowserConfig {
             return Err(misconfigured("invalid TOTP issuer"));
         }
         issuer.clone_into(&mut self.totp_issuer);
+        Ok(self)
+    }
+
+    /// Pages the provider callback redirects to. Each is a path of the public
+    /// origin; anything that would leave it is refused.
+    #[cfg(feature = "oauth")]
+    pub fn oauth_paths(mut self, paths: OAuthPaths) -> Result<Self, AuthError> {
+        let origin =
+            Url::parse(&self.origin).map_err(|_| misconfigured("invalid public origin"))?;
+        let local = |path: &String| {
+            path.starts_with('/')
+                && origin
+                    .join(path)
+                    .is_ok_and(|url| url.origin() == origin.origin())
+        };
+        if ![
+            &paths.post_login,
+            &paths.error,
+            &paths.link_required,
+            &paths.registration_required,
+        ]
+        .into_iter()
+        .all(local)
+        {
+            return Err(misconfigured(
+                "provider callback pages must be paths of the public origin",
+            ));
+        }
+        self.oauth_paths = paths;
+        Ok(self)
+    }
+
+    /// Where `provider` sends the browser back: the redirect URI to register
+    /// with it and to give the `AuthKit`. Set [`Self::base_path`] first.
+    #[cfg(feature = "oauth")]
+    #[must_use]
+    pub fn oauth_callback_url(&self, provider: &str) -> String {
+        format!(
+            "{}{}/oauth/{provider}/callback",
+            self.origin, self.base_path
+        )
+    }
+
+    /// Turns the auth flow routes on (`/flow`, `/flow/password`,
+    /// `/flow/mfa`) with this plan of steps. A second factor the account has
+    /// joins the plan by itself.
+    #[must_use]
+    pub fn auth_flow(
+        mut self,
+        plan: impl Fn(AuthFlowIntent) -> Vec<AuthFlowStep> + Send + Sync + 'static,
+    ) -> Self {
+        self.auth_flow = Some(Arc::new(plan));
+        self
+    }
+
+    /// Domain the passkeys belong to (default the host of the public origin):
+    /// that host or a parent domain of it. Must be the `rp_id` of the kit's
+    /// WebAuthn realm. Changing it later orphans every passkey.
+    pub fn passkey_rp_id(mut self, rp_id: &str) -> Result<Self, AuthError> {
+        let url = Url::parse(&self.origin).map_err(|_| misconfigured("invalid public origin"))?;
+        let host = url.host_str().unwrap_or_default();
+        let parent = host
+            .strip_suffix(rp_id)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        if rp_id.is_empty() || rp_id.starts_with('.') || !parent {
+            return Err(misconfigured(
+                "the passkey domain must be the public-origin host or a parent domain",
+            ));
+        }
+        rp_id.clone_into(&mut self.passkey_rp_id);
         Ok(self)
     }
 
@@ -294,7 +414,12 @@ struct CookieNames {
     pending: String,
     session: String,
     trusted_device: String,
+    device: String,
     auth_flow: String,
+    #[cfg(feature = "oauth")]
+    flow: String,
+    #[cfg(feature = "oauth")]
+    link: String,
 }
 
 impl CookieNames {
@@ -305,7 +430,12 @@ impl CookieNames {
             pending: format!("{prefix}pending"),
             session: format!("{prefix}session"),
             trusted_device: format!("{prefix}trusted"),
+            device: format!("{prefix}device"),
             auth_flow: format!("{prefix}auth-flow"),
+            #[cfg(feature = "oauth")]
+            flow: format!("{prefix}flow"),
+            #[cfg(feature = "oauth")]
+            link: format!("{prefix}link"),
         }
     }
 }
@@ -316,6 +446,12 @@ struct State {
     cookies: CookieNames,
     sessions: Records<session::StoredSession>,
     pending: Records<password::PendingSecondFactor>,
+    ceremonies: Records<passkeys::PendingCeremony>,
+    flows: Records<flow::FlowBinding>,
+    #[cfg(feature = "oauth")]
+    transactions: Records<oauth::Transaction>,
+    #[cfg(feature = "oauth")]
+    links: Records<oauth::PendingLink>,
     trusted: Records<password::StoredTrustedDevice>,
 }
 
@@ -344,6 +480,12 @@ pub fn router(
         cookies: CookieNames::new(config.secure),
         sessions: Records::new(Arc::clone(&store), Arc::clone(&keys), "session"),
         pending: Records::new(Arc::clone(&store), Arc::clone(&keys), "pending"),
+        ceremonies: Records::new(Arc::clone(&store), Arc::clone(&keys), "ceremony"),
+        flows: Records::new(Arc::clone(&store), Arc::clone(&keys), "auth-flow"),
+        #[cfg(feature = "oauth")]
+        transactions: Records::new(Arc::clone(&store), Arc::clone(&keys), "oauth"),
+        #[cfg(feature = "oauth")]
+        links: Records::new(Arc::clone(&store), Arc::clone(&keys), "link"),
         trusted: Records::new(store, keys, "trusted"),
         config,
     });
@@ -415,6 +557,69 @@ pub fn router(
             "/password/reset/complete",
             only(post(registration::complete_reset), "POST"),
         )
+        .route(
+            "/account/email/change",
+            only(post(lifecycle::request_email_change), "POST"),
+        )
+        .route(
+            "/account/email/confirm",
+            only(post(lifecycle::confirm_email_change), "POST"),
+        )
+        .route(
+            "/account/email/revert",
+            only(post(lifecycle::revert_email_change), "POST"),
+        )
+        .route(
+            "/account/delete",
+            only(post(lifecycle::request_deletion), "POST"),
+        )
+        .route("/account/restore", only(post(lifecycle::restore), "POST"))
+        .route("/account/export", only(post(lifecycle::export), "POST"))
+        .route(
+            "/passkey/login/start",
+            only(post(passkeys::login_start), "POST"),
+        )
+        .route(
+            "/passkey/login/complete",
+            only(post(passkeys::login_complete), "POST"),
+        )
+        .route(
+            "/passkey/register/start",
+            only(post(passkeys::registration_start), "POST"),
+        )
+        .route(
+            "/passkey/register/complete",
+            only(post(passkeys::registration_complete), "POST"),
+        )
+        .route(
+            "/flow",
+            only(get(flow::current).post(flow::start), "GET, POST"),
+        )
+        .route("/flow/password", only(post(flow::password), "POST"))
+        .route("/flow/mfa", only(post(flow::second_factor), "POST"))
+        .route("/flow/cancel", only(post(flow::cancel), "POST"))
+        .route("/identities", only(get(identities::list), "GET"))
+        .route("/identities/unlink", only(post(identities::unlink), "POST"))
+        .route("/passkeys", only(get(passkeys::list), "GET"))
+        .route("/passkeys/rename", only(post(passkeys::rename), "POST"))
+        .route("/passkeys/revoke", only(post(passkeys::revoke), "POST"))
+        .route(
+            "/email-otp/request",
+            only(post(email_code::request), "POST"),
+        )
+        .route(
+            "/email-otp/complete",
+            only(post(email_code::complete), "POST"),
+        );
+    #[cfg(feature = "oauth")]
+    let routes = routes
+        .route("/oauth/{provider}/start", only(post(oauth::start), "POST"))
+        .route(
+            "/oauth/{provider}/callback",
+            only(get(oauth::callback).post(oauth::callback_form), "GET, POST"),
+        )
+        .route("/link/complete", only(post(oauth::complete_link), "POST"));
+    let routes = routes
         .fallback(|| async { not_found_response() })
         .with_state(state);
     let routes = match hsts {
@@ -474,6 +679,12 @@ enum Failure {
     InvalidInput,
     /// Credentials, token or state rejected.
     Rejected,
+    /// The right password, known to be breached under `require_change`: it
+    /// proves nothing until a reset replaces it. `403`, never a `503`.
+    PasswordChangeRequired,
+    /// Too many wrong passwords in a row: `403`, also for an address without
+    /// an account. Only a reset opens the password again.
+    PasswordResetRequired,
     /// A bounded pool stayed full: `503` with `Retry-After`.
     Busy,
     /// The decision could not be made: `503`.
@@ -488,6 +699,8 @@ fn failure(error: &AuthError) -> Failure {
         ErrorCode::RateLimited => Failure::RateLimited,
         ErrorCode::InvalidInput => Failure::InvalidInput,
         ErrorCode::PoolExhausted => Failure::Busy,
+        ErrorCode::PasswordChangeRequired => Failure::PasswordChangeRequired,
+        ErrorCode::PasswordResetRequired => Failure::PasswordResetRequired,
         _ if error.is_breach_check_unavailable() => Failure::SourceDown,
         _ if rejected(error) => Failure::Rejected,
         _ => Failure::Unavailable,
@@ -500,6 +713,17 @@ fn unavailable() -> Response {
 
 fn request_rejected() -> Response {
     problem(StatusCode::FORBIDDEN, "request_rejected")
+}
+
+/// `403 password_change_required`: only a reset replaces the password.
+fn password_change_required() -> Response {
+    problem(StatusCode::FORBIDDEN, "password_change_required")
+}
+
+/// `403 password_reset_required`: the password is not checked any more. No
+/// link is sent, since whoever guesses would choose when.
+fn password_reset_required() -> Response {
+    problem(StatusCode::FORBIDDEN, "password_reset_required")
 }
 
 fn invalid_request() -> Response {
@@ -645,5 +869,36 @@ mod failure_tests {
             )),
             Failure::InvalidInput
         ));
+    }
+
+    /// A right password known to be breached is a policy answer, not an
+    /// outage: the account routes and the second factor say
+    /// `password_change_required`, never `temporarily_unavailable`.
+    #[tokio::test]
+    async fn password_change_required_is_a_403_not_a_503() -> Result<(), axum::Error> {
+        use http_body_util::BodyExt as _;
+
+        let required = AuthError::password_change_required();
+        assert!(matches!(
+            failure(&required),
+            Failure::PasswordChangeRequired
+        ));
+        assert!(!rejected(&required));
+        for response in [
+            account::answer(&required),
+            password::login_failure(&required),
+        ] {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = response.into_body().collect().await?.to_bytes();
+            assert_eq!(body.as_ref(), br#"{"error":"password_change_required"}"#);
+        }
+        // Marks that cannot be read stay a retryable outage.
+        for response in [
+            account::answer(&AuthError::dependency_unavailable()),
+            password::login_failure(&AuthError::dependency_unavailable()),
+        ] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(())
     }
 }

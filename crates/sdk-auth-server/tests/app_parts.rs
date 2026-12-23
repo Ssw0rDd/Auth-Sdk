@@ -118,7 +118,7 @@ fn browser_settings_refuse_what_the_routes_cannot_serve() -> TestResult {
             Some(ErrorCode::Misconfigured),
             "{extra:?}"
         );
-        let message = error.map(|error| error.message()).unwrap_or_default();
+        let message = error.as_ref().map(AuthError::message).unwrap_or_default();
         assert!(message.starts_with(expected), "{message}");
     }
     // The development switch opens an http loopback origin, and only that.
@@ -221,6 +221,7 @@ async fn the_client_network_comes_from_the_trusted_proxy_hop_only() -> TestResul
             remember_me: false,
             device: Default::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     let sdk_auth::LoginOutcome::Authenticated(authentication) = outcome else {
@@ -328,7 +329,8 @@ async fn a_taken_admin_port_fails_the_start() -> TestResult {
     );
     assert!(
         error
-            .map(|error| error.message())
+            .as_ref()
+            .map(AuthError::message)
             .is_some_and(|message| message.contains("cannot be bound"))
     );
     drop(taken);
@@ -349,9 +351,11 @@ fn every_log_level_is_accepted_and_admin_addresses_are_checked() -> TestResult {
     }
     let error = ServerConfig::from_env(&env(&[("SDK_AUTH_ADMIN_ADDR", "localhost")]))
         .err()
-        .map(|error| error.message());
+        .map(|error| error.message().to_owned());
     assert!(
-        error.is_some_and(|message| message.starts_with("SDK_AUTH_ADMIN_ADDR must be")),
+        error
+            .as_deref()
+            .is_some_and(|message| message.starts_with("SDK_AUTH_ADMIN_ADDR must be")),
         "{error:?}"
     );
     let config = ServerConfig::from_env(&env(&[
@@ -430,9 +434,11 @@ fn a_retired_record_key_needs_its_own_id() -> TestResult {
         ("SDK_AUTH_RETIRED_BFF_KEY_ID", "bff-v1"),
     ]))
     .err()
-    .map(|error| error.message());
+    .map(|error| error.message().to_owned());
     assert!(
-        error.is_some_and(|message| message.starts_with("SDK_AUTH_RETIRED_BFF_KEY_ID must differ")),
+        error
+            .as_deref()
+            .is_some_and(|message| message.starts_with("SDK_AUTH_RETIRED_BFF_KEY_ID must differ")),
         "{error:?}"
     );
     let config = ServerConfig::from_env(&env(&[

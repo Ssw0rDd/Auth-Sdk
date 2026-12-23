@@ -15,8 +15,12 @@ usage: sdk-auth-server <command>
 commands:
   serve               run the server (configuration from the environment)
   migrate             apply the store's schema migrations and exit
-  keygen --out <dir>  write fresh keys to <dir>, one file per variable;
-                      prints the *_FILE lines, never a key
+  reseal              seal again, with the key in use, what older keys sealed;
+                      run it before removing an older key
+  keygen --out <dir> [--legacy]
+                      write a fresh root key to <dir>, and the webhook
+                      secret; prints the *_FILE lines, never a key.
+                      --legacy writes one key per purpose instead
   health              exit 0 when the local server answers GET /readyz with 200
   --version           print the version
 
@@ -25,7 +29,8 @@ Variables: docs/config/env.schema.json";
 enum Command {
     Serve,
     Migrate,
-    Keygen(PathBuf),
+    Reseal,
+    Keygen { dir: PathBuf, legacy: bool },
     Health,
     Version,
     Help,
@@ -35,13 +40,24 @@ fn parse(args: &[String]) -> Option<Command> {
     match args {
         [command] if command == "serve" => Some(Command::Serve),
         [command] if command == "migrate" => Some(Command::Migrate),
+        [command] if command == "reseal" => Some(Command::Reseal),
         [command] if command == "health" => Some(Command::Health),
         [command] if command == "--version" || command == "-V" => Some(Command::Version),
         [command] if command == "--help" || command == "-h" || command == "help" => {
             Some(Command::Help)
         }
-        [command, flag, dir] if command == "keygen" && flag == "--out" && !dir.is_empty() => {
-            Some(Command::Keygen(PathBuf::from(dir)))
+        [command, flag, dir, rest @ ..]
+            if command == "keygen" && flag == "--out" && !dir.is_empty() =>
+        {
+            let legacy = match rest {
+                [] => false,
+                [flag] if flag == "--legacy" => true,
+                _ => return None,
+            };
+            Some(Command::Keygen {
+                dir: PathBuf::from(dir),
+                legacy,
+            })
         }
         _ => None,
     }
@@ -81,6 +97,12 @@ async fn run(command: Command) -> Result<(), AuthError> {
             println!("migrations applied");
             Ok(())
         }
+        Command::Reseal => {
+            let config = ServerConfig::from_env(&ProcessEnv)?;
+            let (moved, key) = app::reseal(&ProcessEnv, &config).await?;
+            println!("resealed {moved} second factors under {key}");
+            Ok(())
+        }
         Command::Health => {
             let listen = ServerConfig::listen_address(&ProcessEnv)?;
             match probe::http_status(
@@ -94,10 +116,20 @@ async fn run(command: Command) -> Result<(), AuthError> {
                 _ => Err(AuthError::dependency_unavailable()),
             }
         }
-        Command::Keygen(dir) => {
+        Command::Keygen { dir, legacy } => {
             println!("# sdk-auth-server keygen: key files, never the keys themselves.");
-            for line in keygen::generate(&dir)? {
+            let keys = if legacy {
+                keygen::GENERATED_LEGACY
+            } else {
+                keygen::GENERATED
+            };
+            for line in keygen::generate(&dir, keys)? {
                 println!("{line}");
+            }
+            if !legacy {
+                println!(
+                    "SDK_AUTH_ROOT_KEY_GENERATION=1\n# A deployment that already has keys: keep them, and first give every instance\n# this root with SDK_AUTH_ROOT_KEY_STATE=standby."
+                );
             }
             println!(
                 "# A new realm id (not a secret); keep it for the life of the deployment:\nSDK_AUTH_REALM_ID={}",
@@ -155,9 +187,14 @@ mod tests {
         assert!(matches!(parse(&args("serve")), Some(Command::Serve)));
         assert!(matches!(parse(&args("migrate")), Some(Command::Migrate)));
         assert!(matches!(parse(&args("health")), Some(Command::Health)));
+        assert!(matches!(parse(&args("reseal")), Some(Command::Reseal)));
         assert!(matches!(
             parse(&args("keygen --out keys")),
-            Some(Command::Keygen(dir)) if dir.as_os_str() == "keys"
+            Some(Command::Keygen { dir, legacy: false }) if dir.as_os_str() == "keys"
+        ));
+        assert!(matches!(
+            parse(&args("keygen --out keys --legacy")),
+            Some(Command::Keygen { dir, legacy: true }) if dir.as_os_str() == "keys"
         ));
         for bad in [
             "",
@@ -165,6 +202,9 @@ mod tests {
             "keygen",
             "keygen keys",
             "keygen --out",
+            "keygen --out keys --root",
+            "keygen --out keys --legacy now",
+            "keygen --legacy --out keys",
             "Serve",
         ] {
             assert!(parse(&args(bad)).is_none(), "{bad:?}");

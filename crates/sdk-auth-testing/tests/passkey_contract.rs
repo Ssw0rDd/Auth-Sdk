@@ -171,6 +171,7 @@ async fn verified_password_session(
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await?;
     match outcome {

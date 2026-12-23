@@ -1,9 +1,10 @@
-//! `keygen` writes exactly the keys the catalog says to generate, plus the
-//! delivery webhook secret, so a new random-32 variable cannot be forgotten.
+//! `keygen`, with and without `--legacy`, writes exactly the keys the catalog
+//! says to generate, plus the delivery webhook secret, so a new random-32
+//! variable cannot be forgotten.
 
 use std::collections::BTreeSet;
 
-use sdk_auth_server::keygen::{GENERATED, KeyKind};
+use sdk_auth_server::keygen::{GENERATED, GENERATED_LEGACY, KeyKind};
 use serde_json::Value;
 
 const SCHEMA: &str = include_str!("../../../docs/config/env.schema.json");
@@ -25,9 +26,10 @@ fn keygen_covers_every_generated_variable() -> Result<(), String> {
         .filter_map(|variable| variable["name"].as_str())
         .collect();
     expected.extend(webhook_secrets.iter().copied());
-    let written: BTreeSet<&str> = GENERATED.iter().map(|(name, _, _)| *name).collect();
+    let tables = || GENERATED.iter().chain(GENERATED_LEGACY);
+    let written: BTreeSet<&str> = tables().map(|(name, _, _)| *name).collect();
     assert_eq!(written, expected);
-    for (name, kind, _) in GENERATED {
+    for (name, kind, _) in tables() {
         let is_webhook = webhook_secrets.contains(name);
         assert_eq!(*kind == KeyKind::WebhookSecret, is_webhook, "{name}");
     }

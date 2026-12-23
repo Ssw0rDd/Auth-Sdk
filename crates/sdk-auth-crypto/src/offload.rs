@@ -1,6 +1,11 @@
 //! Keeps memory-hard password hashing from stalling async worker threads.
 
-use std::{num::NonZeroUsize, ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    ops::RangeInclusive,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::{BlockingExecutor, BlockingFuture, BlockingJob, PasswordEngine};
 use sdk_auth_error::AuthError;
@@ -25,8 +30,8 @@ pub const DEFAULT_HASH_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 /// [`AuthError::hashing_busy`], a retryable error, so a burst of logins is
 /// shed instead of queuing without limit. The slot is released when the job
 /// ends, even if the caller stopped waiting. Works on current-thread and
-/// multi-thread runtimes; a full queue needs the runtime's timer
-/// (`enable_all`, as `#[tokio::main]` does).
+/// multi-thread runtimes; a full queue and a failed sign-in need the runtime's
+/// timer (`enable_all`, as `#[tokio::main]` does).
 pub struct TokioBlockingExecutor {
     slots: Arc<Semaphore>,
     queue_timeout: Duration,
@@ -82,6 +87,14 @@ impl BlockingExecutor for TokioBlockingExecutor {
                 })
                 .await
                 .map_err(|_| AuthError::crypto_failure())
+        })
+    }
+
+    fn wait_until(&self, deadline: Instant) -> BlockingFuture {
+        Box::pin(async move {
+            Handle::try_current().map_err(|_| AuthError::dependency_unavailable())?;
+            tokio::time::sleep_until(deadline.into()).await;
+            Ok(())
         })
     }
 }
@@ -149,6 +162,17 @@ impl PasswordEngine for OffloadedPasswordEngine {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_wait_ends_at_its_deadline_and_holds_no_slot() -> Result<(), AuthError> {
+        let executor = TokioBlockingExecutor::new(NonZeroUsize::MIN);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let wait = executor.wait_until(deadline);
+        executor.execute(Box::new(|| {})).await?;
+        wait.await?;
+        assert!(Instant::now() >= deadline);
+        executor.wait_until(deadline).await
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn executor_runs_jobs_off_a_current_thread_runtime() -> Result<(), AuthError> {

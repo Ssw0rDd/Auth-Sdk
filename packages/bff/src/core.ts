@@ -1,5 +1,5 @@
 import { AUTH_FLOW_ID_PATTERN, TOKEN_PATTERN, assertAuthFlowBindingUpdate, cloneAuthFlowBinding, parseSecondFactorMethod, validateAuthFlowBinding } from './flow-binding.js'
-import { AccountConstraintError, AuthenticationRejectedError, InvalidInputError, PasswordChangeRequiredError, RateLimitedError, SealedRecordUnreadableError, ServiceBusyError, boundedRetryAfter, type PasswordRejectedReason } from './errors.js'
+import { AccountConstraintError, AuthenticationRejectedError, InvalidInputError, PasswordChangeRequiredError, PasswordResetRequiredError, RateLimitedError, SealedRecordUnreadableError, ServiceBusyError, boundedRetryAfter, type PasswordRejectedReason } from './errors.js'
 import { HUMAN_VERIFICATION_HEADER, humanGate, passwordBreachCheck, rememberRateLimited, resolveGuards, type HumanVerificationAction, type HumanVerificationOptions, type PasswordBreachOptions, type ResolvedGuards } from './guards.js'
 
 const loadAccount = () => import('./routes-account.js')
@@ -60,6 +60,13 @@ export interface BackendSession {
    * `Max-Age`, whatever the request asked. Absent counts as true.
    */
   persistent?: boolean
+  /**
+   * Marks this browser as one the account uses. The BFF keeps it in an
+   * HttpOnly cookie, never in the session store, and gives it back in
+   * {@link AuthBackend.password}, so the wrong passwords of strangers do not
+   * stop the owner.
+   */
+  deviceToken?: string
   /** One-time/rotated grant that must be moved into a dedicated encrypted store. */
   trustedDevice?: {
     id: string
@@ -152,6 +159,8 @@ export interface AuthBackend {
     password: string
     rememberMe: boolean
     trustedDeviceToken?: string
+    /** The `deviceToken` of an earlier sign-in in this browser, unverified. */
+    deviceToken?: string
     device?: DeviceMetadata
   }): Promise<PasswordBackendOutcome>
   completeSecondFactor(request: {
@@ -184,6 +193,11 @@ export interface AuthBackend {
 }
 
 export interface PasskeyBackend {
+  /**
+   * Let `expiresAt` be at least five minutes ahead: an address without a
+   * passkey gets a made-up ceremony that lasts that long, or
+   * `transactionTtlSeconds` if shorter, and a real one must not differ.
+   */
   beginLogin(request: {
     email: string
     rememberMe: boolean
@@ -368,6 +382,13 @@ export interface RegistrationBackend {
 export interface PasswordResetBackend {
   /** Always generic; delivery occurs only through the trusted host. */
   request(request: { email: string }): Promise<void>
+  /**
+   * Sends the link to the account of a pending second-factor challenge. Called
+   * when `completeSecondFactor` throws `PasswordChangeRequiredError`: the BFF
+   * does not keep the address there. Without it the answer is the same and the
+   * user asks for the link.
+   */
+  requestForChallenge?(request: { challengeToken: string }): Promise<void>
   /** `device` feeds the backend's per-network reset limit; pass it through. */
   complete(request: { token: string; newPassword: string; device?: DeviceMetadata }): Promise<void>
   /**
@@ -410,6 +431,7 @@ export type BffErrorCode =
   | 'last_access_method'
   | 'method_not_allowed'
   | 'password_change_required'
+  | 'password_reset_required'
   | 'no_pending_challenge'
   | 'no_pending_flow'
   | 'no_pending_link'
@@ -520,6 +542,8 @@ export interface AuthFlowBackend {
     email: string
     password: string
     rememberMe: boolean
+    /** As in {@link AuthBackend.password}. */
+    deviceToken?: string
   }): Promise<PasswordBackendOutcome>
   /** Server-only final MFA retry; trusted-device creation is unsupported. */
   completeSecondFactorIdempotent?(flowId: string, expectedRevision: number, retryKey: string, request: {
@@ -1190,6 +1214,7 @@ export interface ResolvedConfig {
     link: string
     session: string
     trustedDevice: string
+    device: string
   }
   secureCookies: boolean
   /** `Strict-Transport-Security` value; empty when not sent. */
@@ -1680,11 +1705,13 @@ async function passwordLogin(config: ResolvedConfig, request: Request): Promise<
   try {
     presentedTrustedDevice = await readTrustedDeviceToken(config, request)
     const device = await requestDevice(config, request)
+    const deviceToken = readDeviceToken(config, request)
     outcome = await config.backend.password({
       email,
       password,
       rememberMe,
       ...(presentedTrustedDevice === null ? {} : { trustedDeviceToken: presentedTrustedDevice }),
+      ...deviceToken,
       ...(device === undefined ? {} : { device }),
     })
     validatePasswordOutcome(outcome)
@@ -1695,6 +1722,8 @@ async function passwordLogin(config: ResolvedConfig, request: Request): Promise<
       await Promise.resolve().then(() => config.passwordReset?.request({ email })).catch(() => {})
       return problem(403, 'password_change_required')
     }
+    // No link by itself: whoever guesses would choose when it goes out.
+    if (error instanceof PasswordResetRequiredError) return problem(403, 'password_reset_required')
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
       : unavailable(error)
@@ -1916,6 +1945,14 @@ async function completeSecondFactor(config: ResolvedConfig, request: Request): P
       validateBackendSession(session)
     } catch (error) {
       if (error instanceof RateLimitedError) return rateLimited(error)
+      if (error instanceof PasswordChangeRequiredError) {
+        // Found breached after it was typed: the sign-in ends with no session.
+        // The link goes first, since the record holds the challenge it needs.
+        const { challengeToken } = pending
+        await Promise.resolve().then(() => config.passwordReset?.requestForChallenge?.({ challengeToken })).catch(() => {})
+        await Promise.resolve().then(() => config.pendingFlows.delete(pendingId)).catch(() => {})
+        return clearPending(config, problem(403, 'password_change_required'))
+      }
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
         : unavailable(error)
@@ -1952,6 +1989,11 @@ export async function withManagementSession(
       // id) is the request's fault, not a refused proof. It only concerns the
       // signed-in account, so naming it leaks nothing about others.
       if (error instanceof InvalidInputError) return problem(400, 'invalid_request')
+      // The password given is right but breached: it proves nothing, and the
+      // session stays. No link goes out here; the client starts the reset.
+      if (error instanceof PasswordChangeRequiredError) return problem(403, 'password_change_required')
+      // This session gave too many wrong passwords in a row.
+      if (error instanceof PasswordResetRequiredError) return problem(403, 'password_reset_required')
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
         : unavailable(error)
@@ -2120,6 +2162,25 @@ function publicSessionView(session: PublicSession): PublicSession {
   }
 }
 
+/** Ends the session a flow opened, unless it is `current`, the one this browser holds. */
+export async function endIssuedSession(
+  config: ResolvedConfig,
+  binding: StoredAuthFlowBinding,
+  current: string | null,
+): Promise<void> {
+  const issuedId = binding.secondFactorAttempt?.browserSessionId ??
+    binding.passwordAttempt?.browserSessionId
+  if (issuedId === undefined || issuedId === current) return
+  await config.sessions.runExclusive(issuedId, async () => {
+    const issued = await config.sessions.get(issuedId)
+    if (issued !== null && issued.sourceFlowId !== binding.flowId) {
+      throw new Error('browser session ID collision')
+    }
+    await config.sessions.delete(issuedId)
+    if (issued !== null) await config.backend.revoke(issued.backend).catch(() => {})
+  })
+}
+
 async function logout(config: ResolvedConfig, request: Request): Promise<Response> {
   if (!validMutation(config, request)) return problem(403, 'request_rejected')
   const selector = readCookie(request, config.cookieNames.authFlow)
@@ -2129,18 +2190,7 @@ async function logout(config: ResolvedConfig, request: Request): Promise<Respons
         const binding = await tx.get()
         if (binding === null) return
         validateAuthFlowBinding(binding)
-        const issuedId = binding.secondFactorAttempt?.browserSessionId ??
-          binding.passwordAttempt?.browserSessionId
-        if (issuedId !== undefined) {
-          await config.sessions.runExclusive(issuedId, async () => {
-            const issued = await config.sessions.get(issuedId)
-            if (issued !== null && issued.sourceFlowId !== binding.flowId) {
-              throw new Error('browser session ID collision')
-            }
-            await config.sessions.delete(issuedId)
-            if (issued !== null) await config.backend.revoke(issued.backend).catch(() => {})
-          })
-        }
+        await endIssuedSession(config, binding, null)
         await tx.delete()
       })
     } else {
@@ -2174,7 +2224,7 @@ export async function installBrowserSession(
 ): Promise<Response> {
   const previousId = readCookie(request, config.cookieNames.session)
   const id = randomToken()
-  const { trustedDevice, persistent, ...storedBackend } = backend
+  const { trustedDevice, deviceToken, persistent, ...storedBackend } = backend
   const expiresAt = Math.min(
     Date.now() + config.browserSessionTtlSeconds * 1_000,
     Date.parse(backend.sessionExpiresAt),
@@ -2253,7 +2303,23 @@ export async function installBrowserSession(
       sameSite: 'Lax',
     }),
   )
+  return withDeviceCookie(config, response, deviceToken)
+}
+
+/** Keeps the token of {@link BackendSession.deviceToken} for a year, past the session and its sign-out. */
+export function withDeviceCookie(config: ResolvedConfig, response: Response, token: string | undefined): Response {
+  if (token !== undefined) {
+    response.headers.append(
+      'set-cookie',
+      cookie(config, config.cookieNames.device, token, { httpOnly: true, maxAge: 31_536_000, sameSite: 'Strict' }),
+    )
+  }
   return response
+}
+
+export function readDeviceToken(config: ResolvedConfig, request: Request): { deviceToken?: string } {
+  const deviceToken = readCookie(request, config.cookieNames.device)
+  return deviceToken === null || !TOKEN_PATTERN.test(deviceToken) ? {} : { deviceToken }
 }
 
 export async function retireTrustedDevice(
@@ -2528,6 +2594,7 @@ export function validateBackendSession(session: BackendSession): void {
     throw new Error('invalid backend session')
   }
   if (session.persistent !== undefined && typeof session.persistent !== 'boolean') throw new Error('invalid backend session')
+  if (session.deviceToken !== undefined && !TOKEN_PATTERN.test(session.deviceToken)) throw new Error('invalid backend session')
   if (session.trustedDevice !== undefined) {
     if (
       session.trustedDevice.id.length < 1 ||
@@ -2803,6 +2870,7 @@ function resolveConfig(config: AuthBffConfig): ResolvedConfig {
       link: `${securePrefix}link`,
       session: `${securePrefix}session`,
       trustedDevice: `${securePrefix}trusted`,
+      device: `${securePrefix}device`,
     },
     secureCookies: isSecure,
     // A browser keeps HSTS for the whole host: never pin it on loopback, nor

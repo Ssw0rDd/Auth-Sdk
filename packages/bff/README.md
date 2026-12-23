@@ -72,8 +72,13 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
   `sdk-auth-server`).
   `SDK_AUTH_CLEAR_SITE_DATA` is `storage` (the default), `cookies` and `cache`
   separated by commas, or `off`; `*` and anything else stops the start.
-- `SDK_AUTH_EMAIL_OTP_KEY_B64` turns on sign-in by email code and needs the
-  `deliverEmailOtp` option (and the other way round).
+- `SDK_AUTH_ROOT_KEY_B64` with `SDK_AUTH_ROOT_KEY_GENERATION` is the only key a
+  new site needs; `SDK_AUTH_KEYRING` rotates it
+  ([Root key](../../docs/CONFIGURATION.md#root-key)). To compose by hand,
+  `deriveBffKeys(root, generation)` of `@sdk-auth/bff/keyring` gives the same
+  keys for `createEncryptedBffStores` and `networkHash`.
+- `deliverEmailOtp` turns on sign-in by email code. Without a root key it needs
+  `SDK_AUTH_EMAIL_OTP_KEY_B64` (and the other way round).
 - `SDK_AUTH_BREACH_CHECK` (`api` by default, `strict`, `off`),
   `_BREACH_CHECK_TIMEOUT_MS` and `_BREACH_CHECK_MIN_COUNT` look new passwords up
   in Pwned Passwords through the BFF; `strict` refuses the request while the
@@ -91,7 +96,8 @@ createServer((req, res) => (req.url?.startsWith('/auth/') ? void handle(req, res
   migrated; if something fails once the service is open it is closed again.
 - The browser state is held in memory, which the BFF refuses in production.
   Pass `blobs` (for example `createRedisAtomicBlobStore(client)`) to seal it
-  with `SDK_AUTH_BFF_KEY_B64` and `SDK_AUTH_BFF_INDEX_KEY_B64`.
+  with keys derived from the root key, or with `SDK_AUTH_BFF_KEY_B64` and
+  `SDK_AUTH_BFF_INDEX_KEY_B64`.
 - The Node binding has no memory store: `SDK_AUTH_STORE=memory` is refused;
   use a SQLite file in a temporary folder for development.
 

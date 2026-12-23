@@ -23,7 +23,8 @@ use zeroize::Zeroizing;
 use crate::ports::BREACH_LOOKUPS_PER_HOLDER;
 use crate::ports::{
     AuditStore, AuthStore, BREACH_LOOKUPS_IN_FLIGHT, BreachCheckCounts, BreachCheckMode,
-    BreachMark, BreachMarkKey, BreachMarks, Clock, PasswordBreachChecker, append_audit_unsupported,
+    BreachMark, BreachMarkKey, BreachMarks, Clock, PasswordBreachChecker,
+    RevokeCompromisedPasswordAccess, RevokedAccess, append_audit_unsupported,
     is_append_audit_unsupported,
 };
 use crate::service::rate_limited;
@@ -79,7 +80,11 @@ impl CompromisedPasswordPolicy {
 }
 
 /// The breach check's counters since the service was built.
+///
+/// Built only by the service: a field may be added in a minor release. Start
+/// from [`Default`] to make one in a test.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BreachMetrics {
     /// Lookups of new passwords (sign-up, set, change, reset). `breached` is
     /// also the number of new passwords refused as compromised.
@@ -118,6 +123,7 @@ struct Counters {
     breached: AtomicU64,
     unavailable: AtomicU64,
     busy: AtomicU64,
+    limited: AtomicU64,
 }
 
 impl Counters {
@@ -127,6 +133,7 @@ impl Counters {
             breached: self.breached.load(Ordering::Relaxed),
             unavailable: self.unavailable.load(Ordering::Relaxed),
             busy: self.busy.load(Ordering::Relaxed),
+            limited: self.limited.load(Ordering::Relaxed),
         }
     }
 }
@@ -256,9 +263,10 @@ impl BreachGuard {
     }
 
     /// Asks the source, counts the answer and logs an outage once. A holder
-    /// past its own limit gets no lookup and no count. With every place
-    /// taken it asks nothing either, counts the lookup as busy and logs one
-    /// warning per saturation.
+    /// past its own limit gets no lookup and is counted as limited, without
+    /// a log line or anything that names the holder. With every place taken
+    /// it asks nothing either, counts the lookup as busy and logs one warning
+    /// per saturation.
     async fn lookup(
         &self,
         digest: &Zeroizing<[u8; 20]>,
@@ -271,7 +279,10 @@ impl BreachGuard {
         };
         let _running = match self.enter(holder) {
             Ok(running) => running,
-            Err(Refused::Holder) => return Err(NoAnswer::Limited),
+            Err(Refused::Holder) => {
+                counters.limited.fetch_add(1, Ordering::Relaxed);
+                return Err(NoAnswer::Limited);
+            }
             Err(Refused::Full) => {
                 counters.busy.fetch_add(1, Ordering::Relaxed);
                 if !self.saturated.swap(true, Ordering::Relaxed) {
@@ -494,6 +505,38 @@ impl fmt::Debug for LoginBreachJob {
     }
 }
 
+/// Where a password, or a proof that rests on one, is being accepted: the
+/// `stage` of the log line when the marks cannot be read. A closed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProofStage {
+    /// A password sign-in.
+    Login,
+    /// The current password given again, or a fresh MFA session standing in
+    /// for it, to manage the account.
+    Reauth,
+    /// A second factor after a password sign-in, or its reset link.
+    SecondFactor,
+}
+
+impl ProofStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Reauth => "reauth",
+            Self::SecondFactor => "second_factor",
+        }
+    }
+}
+
+/// What one read of the marks gave.
+enum MarkRead {
+    Marked(BreachMark),
+    Unmarked,
+    /// The marks could not be read under `flag`: the password is accepted
+    /// and nothing is queued.
+    Unreadable,
+}
+
 #[derive(Default)]
 struct LoginQueue {
     jobs: VecDeque<LoginBreachJob>,
@@ -537,40 +580,82 @@ impl LoginStage {
         }
     }
 
-    /// After a correct password: whether the sign-in must stop because the
-    /// password is marked compromised under `require_change`. No mark queues
-    /// a lookup.
+    /// After a correct password, at a sign-in or when the password proves
+    /// its owner again: whether it must not be accepted because it is marked
+    /// compromised under `require_change`. No mark queues a lookup, through
+    /// the same queue and limits for both.
     ///
     /// # Errors
     ///
     /// `DEPENDENCY_UNAVAILABLE` when the marks cannot be read under
-    /// `require_change`: a mark may be there, and a session must not open
-    /// with a password that may be breached. Under `flag` the sign-in goes on.
+    /// `require_change`: a mark may be there, and a password that may be
+    /// breached must not open a session or prove anything. Under `flag` the
+    /// password is accepted.
     pub(crate) async fn must_change(
         &self,
+        stage: ProofStage,
         key: BreachMarkKey,
         password: &SecretString,
         now: DateTime<Utc>,
     ) -> Result<bool, AuthError> {
-        match self.marks.get(key, now).await {
-            Ok(Some(BreachMark::Compromised)) => {
-                Ok(self.policy == CompromisedPasswordPolicy::RequireChange)
-            }
-            Ok(Some(BreachMark::Clean)) => Ok(false),
-            Ok(None) => {
+        match self.read(stage, key, now).await? {
+            MarkRead::Marked(mark) => Ok(self.refused(mark)),
+            MarkRead::Unmarked => {
                 self.enqueue(key, password_sha1(password));
                 Ok(false)
             }
+            MarkRead::Unreadable => Ok(false),
+        }
+    }
+
+    /// Whether the password at `key` is refused, without the password: the
+    /// mark is `Compromised` under `require_change`. Nothing is read or
+    /// queued under any other policy. For proofs that rest on a password
+    /// typed earlier, such as a second factor or a session opened with one.
+    ///
+    /// # Errors
+    ///
+    /// `DEPENDENCY_UNAVAILABLE` when the marks cannot be read under
+    /// `require_change`.
+    pub(crate) async fn refuses(
+        &self,
+        stage: ProofStage,
+        key: BreachMarkKey,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AuthError> {
+        if self.policy != CompromisedPasswordPolicy::RequireChange {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.read(stage, key, now).await?,
+            MarkRead::Marked(mark) if self.refused(mark)
+        ))
+    }
+
+    fn refused(&self, mark: BreachMark) -> bool {
+        mark == BreachMark::Compromised && self.policy == CompromisedPasswordPolicy::RequireChange
+    }
+
+    /// The mark at `key`, read once for `stage`.
+    async fn read(
+        &self,
+        stage: ProofStage,
+        key: BreachMarkKey,
+        now: DateTime<Utc>,
+    ) -> Result<MarkRead, AuthError> {
+        match self.marks.get(key, now).await {
+            Ok(Some(mark)) => Ok(MarkRead::Marked(mark)),
+            Ok(None) => Ok(MarkRead::Unmarked),
             Err(_) if self.policy == CompromisedPasswordPolicy::RequireChange => {
                 tracing::warn!(
-                    stage = "login",
-                    "the breach marks could not be read; the sign-in is refused"
+                    stage = stage.as_str(),
+                    "the breach marks could not be read; the password is refused"
                 );
                 Err(AuthError::dependency_unavailable())
             }
             Err(_) => {
-                tracing::debug!("the breach marks could not be read; the sign-in goes on");
-                Ok(false)
+                tracing::debug!("the breach marks could not be read; the password is accepted");
+                Ok(MarkRead::Unreadable)
             }
         }
     }
@@ -700,10 +785,12 @@ impl LoginBreachWorker {
         }
     }
 
-    /// Ends every session the account has open: the password that opened
-    /// them is marked breached, and no session is to outlive that finding.
-    /// Skipped when the account's password has changed since the sign-in that
-    /// queued the lookup: the sessions then belong to the new password.
+    /// Ends every session the account has open, and every second-factor
+    /// sign-in still pending: the password that opened them is marked
+    /// breached, and no session is to outlive that finding. Skipped when the
+    /// account's password has changed since the sign-in that queued the
+    /// lookup: the access then belongs to the new password. The store checks
+    /// that and writes in one transaction.
     ///
     /// The mark is already kept, so no later lookup comes back to this, and
     /// the refused sign-in must never end sessions (whoever knows the password
@@ -716,12 +803,16 @@ impl LoginBreachWorker {
         };
         for attempt in 0..REVOKE_ATTEMPTS {
             match Self::revoke_current(accounts.as_ref(), key, self.clock.now()).await {
-                Ok(0) => return,
+                Ok(RevokedAccess {
+                    sessions: 0,
+                    challenges: 0,
+                }) => return,
                 Ok(revoked) => {
                     tracing::info!(
                         stage = "login",
-                        sessions = revoked,
-                        "the sessions of an account whose password is breached were revoked"
+                        sessions = revoked.sessions,
+                        challenges = revoked.challenges,
+                        "ended the access of an account whose password is breached"
                     );
                     return;
                 }
@@ -749,18 +840,7 @@ impl LoginBreachWorker {
         accounts: &dyn AuthStore,
         key: BreachMarkKey,
         now: DateTime<Utc>,
-    ) -> Result<u64, AuthError> {
-        let Some(stored) = accounts.find_user_by_id(key.realm_id, key.user_id).await? else {
-            return Ok(0);
-        };
-        let current = accounts
-            .find_password_user_by_email(key.realm_id, stored.user.email.normalized())
-            .await?;
-        if current.is_none_or(|current| {
-            current.stored.user.id != key.user_id || current.revision != key.revision
-        }) {
-            return Ok(0);
-        }
+    ) -> Result<RevokedAccess, AuthError> {
         let mut audit = AuditRecord::succeeded_system_action(
             key.realm_id,
             key.user_id,
@@ -770,7 +850,13 @@ impl LoginBreachWorker {
         .published();
         r#"{"stage":"login","reason":"password_compromised"}"#.clone_into(&mut audit.metadata_json);
         accounts
-            .revoke_all_sessions(key.realm_id, key.user_id, None, now, audit)
+            .revoke_compromised_password_access(RevokeCompromisedPasswordAccess {
+                realm_id: key.realm_id,
+                user_id: key.user_id,
+                revision: key.revision,
+                now,
+                audit,
+            })
             .await
     }
 
@@ -1073,6 +1159,39 @@ mod tests {
                 BREACH_LOOKUPS_IN_FLIGHT - 1
             );
         }
+        Ok(())
+    }
+
+    /// A request past its holder's own limit is counted as limited, once per
+    /// request and apart from busy, also with every place taken; a request
+    /// that finds every place taken is busy, not limited. Lookups after a
+    /// sign-in have no holder and count nothing here.
+    #[test]
+    fn a_holder_past_its_limit_is_counted_as_limited_not_busy() -> Result<(), AuthError> {
+        let guard = BreachGuard::new(Arc::new(Never), BreachCheckMode::Strict);
+        let password = SecretString::new("unused password");
+        let refusal = |holder: &'static str| {
+            now_or_never(async { Ok::<_, AuthError>(guard.check(&password, Some(holder)).await) })
+                .map(|checked| checked.err().map(|error| error.code()))
+        };
+        let mine: Vec<_> = (0..BREACH_LOOKUPS_PER_HOLDER)
+            .map(|_| guard.enter(Some("net:a")))
+            .collect();
+        assert!(mine.iter().all(Result::is_ok));
+        for _ in 0..3 {
+            assert_eq!(refusal("net:a")?, Some(ErrorCode::RateLimited));
+        }
+        let metrics = guard.metrics();
+        assert_eq!((metrics.set.limited, metrics.set.busy), (3, 0));
+
+        guard
+            .in_flight
+            .store(BREACH_LOOKUPS_IN_FLIGHT, Ordering::SeqCst);
+        assert_eq!(refusal("net:b")?, Some(ErrorCode::PoolExhausted));
+        assert_eq!(refusal("net:a")?, Some(ErrorCode::RateLimited));
+        let metrics = guard.metrics();
+        assert_eq!((metrics.set.limited, metrics.set.busy), (4, 1));
+        assert_eq!(metrics.login, BreachCheckCounts::default());
         Ok(())
     }
 

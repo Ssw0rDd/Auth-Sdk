@@ -9,6 +9,7 @@ export default defineConfig({
         stores: 'src/stores.ts',
         adapters: 'src/adapters.ts',
         env: 'src/env.ts',
+        keyring: 'src/keyring.ts',
       },
       formats: ['es'],
     },

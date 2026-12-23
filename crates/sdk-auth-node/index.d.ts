@@ -54,10 +54,14 @@ export declare class NodeAuthService {
   requestEmailOtpDelivery(realmId: string, email: string, networkHash?: string | undefined | null, deviceHash?: string | undefined | null): Promise<NodeEmailOtpAccountDelivery | null>
   /** Consumes a passwordless email code and returns opaque SDK session credentials. */
   completeEmailOtp(realmId: string, email: string, code: string, rememberMe: boolean, device?: NodeDeviceContext | undefined | null): Promise<NodeAuthentication>
-  /** Verifies password and either authenticates or requests a second factor. */
-  login(realmId: string, email: string, password: string, rememberMe: boolean, device?: NodeDeviceContext | undefined | null, trustedDeviceToken?: string | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
+  /**
+   * Verifies password and either authenticates or requests a second factor.
+   *
+   * `deviceToken` is the one an earlier sign-in gave this browser.
+   */
+  login(realmId: string, email: string, password: string, rememberMe: boolean, device?: NodeDeviceContext | undefined | null, trustedDeviceToken?: string | undefined | null, deviceToken?: string | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
   /** Verifies a password and commits the grant or MFA challenge with one Flow revision. */
-  loginInFlow(realmId: string, email: string, password: string, rememberMe: boolean, flowId: string, expectedRevision: number, device?: NodeDeviceContext | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
+  loginInFlow(realmId: string, email: string, password: string, rememberMe: boolean, flowId: string, expectedRevision: number, device?: NodeDeviceContext | undefined | null, deviceToken?: string | undefined | null): Promise<{ kind: 'authenticated'; authentication: NodeAuthentication; challengeToken?: never; methods: []; challengeExpiresAt?: never } | { kind: 'second_factor_required'; authentication?: never; challengeToken: string; methods: Array<'totp' | 'recovery_code'>; challengeExpiresAt: string }>
   /**
    * Commits a Flow-bound password attempt once and replays the same result for
    * a trusted server's retry key. Never accept the retry key from the browser.
@@ -239,12 +243,6 @@ export declare class NodeAuthService {
    */
   checkPassword(realmId: string, email: string | undefined | null, password: string): Promise<void>
   /**
-   * Whether a login can ask to be remembered: `false` for the `aal2` and
-   * `aal3` session presets, which take the request and ignore it. A host
-   * that sets a persistent cookie must leave it a session cookie then.
-   */
-  rememberMeAvailable(): boolean
-  /**
    * The attack-signal counters of this service: reused refresh tokens and
    * trusted-device tokens, failed sign-ins, wrong second factors, refusals
    * by a limit, and the breach check's. A read of atomic counters: no
@@ -252,6 +250,12 @@ export declare class NodeAuthService {
    * none carries an address, an email or a session.
    */
   securityCounters(): Array<NodeSecurityCounter>
+  /**
+   * Whether a login can ask to be remembered: `false` for the `aal2` and
+   * `aal3` session presets, which take the request and ignore it. A host
+   * that sets a persistent cookie must leave it a session cookie then.
+   */
+  rememberMeAvailable(): boolean
   /**
    * Replaces a password and revokes sessions and trusted-device grants.
    *
@@ -451,6 +455,12 @@ export interface NodeAuthentication {
   /** Absolute trusted-device expiration. */
   trustedDeviceExpiresAt?: string
   /**
+   * Marks this browser as one the account uses, for the next `login`. Keep
+   * it in an HttpOnly cookie for about a year. Only on a sign-in, with an
+   * active root key. It opens nothing by itself.
+   */
+  deviceToken?: string
+  /**
    * `false` when the session preset (`aal2`, `aal3`) ignores remember-me:
    * the host must then set a session cookie, with no `Max-Age`. Absent
    * counts as `true`.
@@ -565,10 +575,31 @@ export declare const enum NodeAuthFlowStepKind {
 export interface NodeAuthOptions {
   /** Path to a database already migrated with [`migrate_sqlite`]. */
   sqlitePath: string
-  /** Key used for newly sealed MFA secrets. */
-  activeKeyId: string
-  /** Active and retained decryption keys. */
-  vaultKeys: Array<NodeVaultKey>
+  /**
+   * Key used for newly sealed MFA secrets. Required without an active root
+   * key, refused with one.
+   */
+  activeKeyId?: string
+  /**
+   * Active and retained decryption keys. Required without an active root
+   * key; with one they only open what they sealed.
+   */
+  vaultKeys?: Array<NodeVaultKey>
+  /**
+   * 1 to 32 generations of the root key. The vault key, and the pepper and
+   * privacy key left out below, are derived from it.
+   */
+  rootKeys?: Array<NodeRootKey>
+  /**
+   * Required with `rootKeys`: the generation that seals, or 0 while the
+   * vault keys stay active and the roots only open.
+   */
+  activeGeneration?: number
+  /**
+   * The generation that derives the pepper and the privacy key while a root
+   * is being rotated. Default: `activeGeneration`.
+   */
+  lookupGeneration?: number
   /** Optional exact-origin WebAuthn relying parties, one per SDK realm. */
   webauthnRealms?: Array<NodeWebAuthnRealmOptions>
   /** Optional passwordless email-code policy and private pepper. */
@@ -582,6 +613,19 @@ export interface NodeAuthOptions {
    * Past it the call fails with the retryable `POOL_EXHAUSTED`.
    */
   hashQueueTimeoutMs?: number
+  /**
+   * Least milliseconds a failed password sign-in takes, 0 to 5000 (default
+   * 250), so its duration does not tell whether the account exists.
+   */
+  loginFailureFloorMs?: number
+  /**
+   * Wrong passwords in a row, from anywhere, before the account's password
+   * stops being checked until a reset (`PASSWORD_RESET_REQUIRED`): 10 to
+   * 100, or 0 for no limit (the default). Needs an active root key. Turn it
+   * on only if you deliver reset links and hand each `deviceToken` back at
+   * sign-in, or strangers can stop the owner.
+   */
+  loginMaxConsecutiveFailures?: number
   /** Fewest characters a new password may have, 8 to 64 (default 12). */
   passwordMinLength?: number
   /**
@@ -723,8 +767,11 @@ export interface NodeEmailOtpDelivery {
 export interface NodeEmailOtpOptions {
   /** `existing_users_only` or `sign_in_or_sign_up`. */
   mode: string
-  /** Dedicated 32-byte secret used only to digest email codes. */
-  pepper: Uint8Array
+  /**
+   * Dedicated 32-byte secret used only to digest email codes. Derived when
+   * left out with an active root key.
+   */
+  pepper?: Uint8Array
 }
 
 /** One active external identity owned by the authenticated account. */
@@ -813,6 +860,8 @@ export interface NodeIdempotentPasswordFlowRequest {
   retryKey: string
   /** Optional trusted-host device summary. */
   device?: NodeDeviceContext
+  /** The `deviceToken` an earlier sign-in gave this browser. */
+  deviceToken?: string
 }
 
 /** Server-only second-factor operation bound to a Flow revision and retry key. */
@@ -831,6 +880,29 @@ export interface NodeIdempotentSecondFactorFlowRequest {
   expectedRevision: number
   /** Generate and retain on the trusted host; never take this from the browser. */
   retryKey: string
+}
+
+/** A parsed keyring document. */
+export interface NodeKeyring {
+  /** Generation that seals; 0 when the per-purpose keys stay active. */
+  active: number
+  /**
+   * Generation that derives the keys which find data by value; 0 when
+   * the per-purpose keys stay active.
+   */
+  lookup: number
+  /** In ascending order of generation. */
+  keys: Array<NodeKeyringKey>
+}
+
+/** One root key of a parsed keyring document. */
+export interface NodeKeyringKey {
+  /** 1 to 32767. */
+  generation: number
+  /** `active`, `standby` or `retired`. */
+  state: string
+  /** The 32 bytes of the root key. Fill it with zeros after use. */
+  material: Uint8Array
 }
 
 /** UUID-preserving legacy identity accepted only by an offline trusted host. */
@@ -925,10 +997,31 @@ export interface NodePostgresAuthOptions {
   databaseUrl: string
   /** Permits plaintext PostgreSQL only when the URL targets loopback. */
   allowInsecureLocalhost?: boolean
-  /** Key used for newly sealed MFA secrets. */
-  activeKeyId: string
-  /** Active and retained decryption keys. */
-  vaultKeys: Array<NodeVaultKey>
+  /**
+   * Key used for newly sealed MFA secrets. Required without an active root
+   * key, refused with one.
+   */
+  activeKeyId?: string
+  /**
+   * Active and retained decryption keys. Required without an active root
+   * key; with one they only open what they sealed.
+   */
+  vaultKeys?: Array<NodeVaultKey>
+  /**
+   * 1 to 32 generations of the root key. The vault key, and the pepper and
+   * privacy key left out below, are derived from it.
+   */
+  rootKeys?: Array<NodeRootKey>
+  /**
+   * Required with `rootKeys`: the generation that seals, or 0 while the
+   * vault keys stay active and the roots only open.
+   */
+  activeGeneration?: number
+  /**
+   * The generation that derives the pepper and the privacy key while a root
+   * is being rotated. Default: `activeGeneration`.
+   */
+  lookupGeneration?: number
   /** Optional exact-origin WebAuthn relying parties, one per SDK realm. */
   webauthnRealms?: Array<NodeWebAuthnRealmOptions>
   /** Optional dedicated Redis rate limiter. PostgreSQL is used when absent. */
@@ -944,6 +1037,19 @@ export interface NodePostgresAuthOptions {
    * Past it the call fails with the retryable `POOL_EXHAUSTED`.
    */
   hashQueueTimeoutMs?: number
+  /**
+   * Least milliseconds a failed password sign-in takes, 0 to 5000 (default
+   * 250), so its duration does not tell whether the account exists.
+   */
+  loginFailureFloorMs?: number
+  /**
+   * Wrong passwords in a row, from anywhere, before the account's password
+   * stops being checked until a reset (`PASSWORD_RESET_REQUIRED`): 10 to
+   * 100, or 0 for no limit (the default). Needs an active root key. Turn it
+   * on only if you deliver reset links and hand each `deviceToken` back at
+   * sign-in, or strangers can stop the owner.
+   */
+  loginMaxConsecutiveFailures?: number
   /** Fewest characters a new password may have, 8 to 64 (default 12). */
   passwordMinLength?: number
   /**
@@ -1041,8 +1147,11 @@ export interface NodeReconciledApplicationRole {
 export interface NodeRedisRateLimitOptions {
   /** Redis URL. Production endpoints require TLS through `rediss://`. */
   redisUrl: string
-  /** Exactly 32 secret bytes used to hide email/network bucket subjects. */
-  privacyKey: Uint8Array
+  /**
+   * Exactly 32 secret bytes used to hide email/network bucket subjects.
+   * Derived when left out with an active root key.
+   */
+  privacyKey?: Uint8Array
   /** Optional deployment namespace. Defaults to `sdk-auth`. */
   namespace?: string
   /** Permits plaintext Redis only when the URL targets loopback. */
@@ -1075,6 +1184,14 @@ export interface NodeRole {
   reserved: boolean
   /** Whether assignments through this role are active. */
   enabled: boolean
+}
+
+/** One generation of the root key, from which every other key is derived. */
+export interface NodeRootKey {
+  /** 1 to 32767, unique. */
+  generation: number
+  /** Exactly 32 random bytes. */
+  material: Uint8Array
 }
 
 /** A scheduled self-service deletion. */
@@ -1229,3 +1346,9 @@ export interface NodeWebAuthnRealmOptions {
   /** Exact HTTPS or Android signing-certificate origins accepted for ceremonies. */
   origins: Array<string>
 }
+
+/**
+ * Reads a keyring document in format 1 (`SDK_AUTH_KEYRING`). A refusal
+ * carries a fixed message that quotes nothing from the document.
+ */
+export declare function parseKeyring(document: string): NodeKeyring

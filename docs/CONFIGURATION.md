@@ -89,13 +89,81 @@ Rules:
 
 Example wiring: [integrations/node-typescript.md](integrations/node-typescript.md).
 
-### Cryptographic keys
+### Root key
 
-Generate 32-byte material:
+One key is enough. The vault, browser-record, index, network, Redis and
+email-code keys are derived from it when the process starts, in Rust and in
+`createSdkAuthFromEnv` ([ADR 0021](adr/0021-root-key-and-derived-keys.md)).
 
 ```bash
-openssl rand -base64 32
+echo "SDK_AUTH_ROOT_KEY_B64=$(openssl rand -base64 32)"
+echo "SDK_AUTH_ROOT_KEY_GENERATION=1"
 ```
+
+`sdk-auth-server keygen --out <dir>` writes the same into a file.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_ROOT_KEY_B64` | The root key, base64 of 32 random bytes. |
+| `SDK_AUTH_ROOT_KEY_GENERATION` | Its number, 1 to 32767, required with it. What it seals carries the id `root:N`, so another key needs another number. |
+| `SDK_AUTH_ROOT_KEY_STATE` | `active` (default) or `standby`: it only opens, and the per-purpose keys below stay required. For adopting a root in a deployment that already has keys. |
+| `SDK_AUTH_KEYRING` | Several generations in one JSON document, in place of the three variables above. For rotating. |
+
+- The two keys also have a `_FILE` form. On Unix the file must not be readable
+  by other users: mode `0400` or `0600`, or `defaultMode: 0440` in Kubernetes.
+- **Back it up apart from the database.** Without it no second factor opens and
+  every browser signs in again. Whoever has it and the database has everything
+  the other keys protected.
+- The server logs the generations at start with a short check value (`kcv`) of
+  each: it is the same on every instance that holds the same key.
+- A root key equal to a per-purpose key, all zeros, or one of the published
+  test keys stops the start.
+
+**Adopting it** in a deployment that already has keys: follow
+[MIGRATION-0.11](MIGRATION-0.11.md#uma-chave-raiz). Keep the old keys and go
+through `standby` first.
+
+**Rotating it.** Never replace the value of `SDK_AUTH_ROOT_KEY_B64`: what the
+previous one sealed would stop opening. Move to the document, with both keys:
+
+```json
+{
+  "format": 1,
+  "active": 1,
+  "keys": [
+    { "generation": 1, "material": "<base64 of the key in use>" },
+    { "generation": 2, "material": "<base64 of a new key>" }
+  ]
+}
+```
+
+1. Deploy it to every instance. Generation 2 is above `active`, so it only
+   opens.
+2. Set `"active": 2` and `"lookup": 1`, and deploy again. The new key seals.
+   `lookup` keeps the keys that find data by value (browser sessions, network
+   and Redis counters) on generation 1, so nobody is signed out.
+3. When every instance runs with `"active": 2`, run `sdk-auth-server reseal`
+   with the same variables, next to the running servers, one run at a time and
+   once per realm. It fails, and names the key, when factors sealed under a key
+   you no longer have are all that is left: bring that key back, or have those
+   people sign in with a recovery code and enroll again. It prints the key it sealed with (`root:2`), and its log has
+   the `keyring` line: the `kcv` must be the servers' own. In a host of your
+   own, call `rewrap_mfa_secrets` (`rewrapMfaSecrets` in Node) for every realm
+   until it returns 0.
+4. After 30 days, or the longest remember-me and trusted-device time you set,
+   run `reseal` again, see it move 0, and drop `lookup` and generation 1.
+   Dropping `lookup` signs every browser out once, forgets trusted devices,
+   voids pending email codes, restarts the counters and voids the device
+   cookies of [Too many wrong passwords](#too-many-wrong-passwords).
+
+### Per-purpose keys
+
+Needed only without a root key, while one is on standby, or for what they
+sealed before it. Generate each with `openssl rand -base64 32`, or all with
+`sdk-auth-server keygen --out <dir> --legacy`.
+
+With an active root key, the vault and BFF record keys only open what they
+sealed, and the others win over the derived key while they are set.
 
 | Variable | Purpose |
 |----------|---------|
@@ -107,7 +175,7 @@ openssl rand -base64 32
 | `SDK_AUTH_NETWORK_HASH_KEY_B64` | Key for `networkHash(address, key)` in the BFF `device` hook, so raw client addresses are never stored. Required by `sdk-auth-server` unless the public origin is `http` on loopback (development). |
 | `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | Keys BLAKE3 fingerprints so rate-limit keys are not plain PII. |
 | `SDK_AUTH_EMAIL_OTP_KEY_B64` | Dedicated keyed-digest pepper for eight-digit email OTP values. (Older docs called it `SDK_AUTH_EMAIL_OTP_PEPPER_B64`; the SDK always read `SDK_AUTH_EMAIL_OTP_KEY_B64`.) |
-| `SDK_AUTH_RETIRED_VAULT_KEY_B64` / `SDK_AUTH_RETIRED_VAULT_KEY_ID` | Previous vault key, kept until `rewrap_mfa_secrets` finishes. |
+| `SDK_AUTH_RETIRED_VAULT_KEY_B64` / `SDK_AUTH_RETIRED_VAULT_KEY_ID` | Previous vault key, kept until `sdk-auth-server reseal` (or `rewrap_mfa_secrets`) finishes. |
 
 Critical constraints:
 
@@ -192,13 +260,17 @@ hashing queue is full. Saturation is counted as `busy`, apart from
 taken`, with the mode, until a lookup finds a place again. So that one client
 cannot cause it, a holder runs at most 4 of the 32: the request's network on
 sign-up and reset by link, the account on change and set. Its fifth at once
-is `429 rate_limited` in either mode, without a lookup and not counted as
-`busy`; in `api` its password is never accepted unchecked. A sign-up or reset
-without a network fingerprint has only the 32.
+is `429 rate_limited` in either mode, without a lookup, and is counted as
+`limited`, not `busy`; in `api` its password is never accepted unchecked. A
+sign-up or reset without a network fingerprint has only the 32.
 `RecoveryService::breach_check_counts()` returns the lookups by outcome
-(clean, breached, unavailable, busy) since startup. Nothing is kept between
-lookups, so the time one takes says nothing about earlier ones; no password,
-full hash or verdict is stored.
+(clean, breached, unavailable, busy, limited) since startup, and
+`breach_metrics()` adds the same for the lookups after a sign-in, where
+`limited` stays 0: those have no holder. `limited` is one number per stage;
+nothing records which network or account was refused, in the counts or in the
+log. `busy` and `limited` are not Prometheus series yet. Nothing is kept
+between lookups, so the time one takes says nothing about earlier ones; no
+password, full hash or verdict is stored.
 
 The Node host (`createSdkAuthFromEnv`, `@sdk-auth/bff/env`) reads
 `SDK_AUTH_BREACH_CHECK` (case-sensitive, so `API` stops startup), `_TIMEOUT_MS`
@@ -249,16 +321,49 @@ mark is kept 400 days and only a new password (set, change, reset) ends it.
 
 Because the lookup is not on the sign-in path, the sign-in that queues it still
 opens a session. Under `require_change`, the finding then revokes every session
-the account has open, and the next correct sign-in is refused. A session the
-finding races with is not revoked: one that a second factor completes after the
-lookup answered (the common case for an account with TOTP), or one whose commit
-lands after it. The next sign-in is refused all the same, and `/session` of
-such a session carries `user.passwordChangeRequired: true`. Under `flag`
-sessions are never revoked.
+the account has open and ends its pending second-factor sign-ins, in one
+transaction that first checks the password is still the one looked up, and the
+next correct sign-in is refused. A second-factor prompt that was open when the
+password was found breached therefore fails (`401 authentication_failed` from
+the browser routes, `SECOND_FACTOR_INVALID` in the core), and the next sign-in
+gets the `403` with the reset link. A second factor completed once the password
+is marked, before the finding ended its challenge, answers
+`403 password_change_required` with no session; the browser routes then send the
+reset link to the account's address when a delivery is configured. The one
+session the finding still races with is that of a sign-in without a second
+factor whose commit lands after it: the next sign-in is refused all the same,
+and `/session` of such a session carries `user.passwordChangeRequired: true`.
+Under `flag` no session is revoked and no second factor is refused.
+
+**A breached password proves nothing.** Under `require_change`, a password
+marked breached is refused wherever the account's current password is asked
+for again: changing the password, starting or replacing TOTP, regenerating
+recovery codes, turning MFA off, deleting the account, changing its address,
+exporting its data, adding or removing a passkey, linking or unlinking a
+provider, and the step-up of every IAM operation. In the browser routes that is
+`/password/change`, `/mfa/totp/enrollment/start`, `/mfa/totp/replacement/start`,
+`/mfa/recovery-codes/regenerate` and `/mfa/disable`, plus `/password/set` on an
+account that already has a password, with a `password` or
+`current_mfa_session` proof (the proof is checked before the
+"already has a password" conflict). They answer
+`403 {"error":"password_change_required"}` (`PASSWORD_CHANGE_REQUIRED` in the
+core) before the second factor is checked, so a TOTP code or a recovery code is
+not spent. Where a recent sign-in with that password and a second factor stands
+in for the password, it is refused the same way. Only the reset replaces the
+password: a stolen password and a live session would otherwise be enough to
+take the account by changing its password or its address. The refusal ends no
+session, sends no email, writes no audit record and is not a failed attempt;
+the client starts the reset (`/password/reset/request`). A wrong password is
+still `401` and reads no mark. Marks that cannot be read refuse these
+operations with the retryable `503 temporarily_unavailable` under
+`require_change`. Under `flag` a breached password still proves, so the user can
+change it from the session. Under both, a correct password given again queues
+its lookup when it has no mark, through the sign-in's queue and under the same
+limits.
 
 | Variable | Purpose |
 |----------|---------|
-| `SDK_AUTH_COMPROMISED_PASSWORD` | `require_change` (default), `flag` or `off`, case-sensitive. `require_change`: once the password is found breached, the next correct sign-in answers `403 {"error":"password_change_required"}` with no session, and a reset link goes out through the reset path, under its limits. `flag`: the sign-in goes on and `/session` carries `user.passwordChangeRequired: true`. `off`: no lookup after a sign-in; new passwords are still looked up. |
+| `SDK_AUTH_COMPROMISED_PASSWORD` | `require_change` (default), `flag` or `off`, case-sensitive. `require_change`: once the password is found breached, the next correct sign-in answers `403 {"error":"password_change_required"}` with no session, and a reset link goes out through the reset path, under its limits; the password no longer proves the account where it is asked for again (password change, MFA and account management, IAM step-up), which answers the same `403` without a link. `flag`: the sign-in goes on, the password still proves, and `/session` carries `user.passwordChangeRequired: true`. Under both, giving the password again also queues its lookup. `off`: no lookup after a sign-in; new passwords are still looked up. |
 | `SDK_AUTH_BREACH_RECHECK_DAYS` | Days a clean mark is trusted before the password is looked up again: 1 to 90, default 30. A breached mark does not expire with it. |
 
 A policy other than `off` with `SDK_AUTH_BREACH_CHECK=off`, or without the
@@ -322,8 +427,11 @@ session with that password.
 (a lookup by address and one mark read, in Redis one round trip), for every
 session, whether or not anyone is marked. A page that polls it adds that to
 the load of the store and of Redis, so count it on a busy deployment; the sign-in path
-itself pays one mark read. Setting `SDK_AUTH_COMPROMISED_PASSWORD=off` removes
-both. In code: `AuthKitBuilder::compromised_password`, `breach_recheck_after` and
+itself pays one mark read. Giving the current password again pays one mark read
+too, under `flag` as well; under `require_change` only, completing a second
+factor pays one, and a recent sign-in with a second factor used as proof pays an
+account lookup and one mark read. Setting `SDK_AUTH_COMPROMISED_PASSWORD=off`
+removes all of them. In code: `AuthKitBuilder::compromised_password`, `breach_recheck_after` and
 `breach_marks`; `sdk_auth::env::compromised_password(env)` reads the policy
 the way `from_env` does. The Node binding has no breach source: its
 `compromisedPassword` accepts only `off`, and `require_change` or `flag`
@@ -333,8 +441,8 @@ server.
 ### Standalone server (`sdk-auth-server`)
 
 `sdk-auth-server` reads the store, vault and Redis variables above plus these.
-`sdk-auth-server keygen --out <dir>` writes every key to its own file and
-prints the `*_FILE` lines, an alternative to `openssl rand`. The
+`sdk-auth-server keygen --out <dir>` writes the root key and the webhook secret
+to files and prints the `*_FILE` lines, an alternative to `openssl rand`. The
 [crate README](../crates/sdk-auth-server/README.md) covers the commands.
 
 | Variable | Purpose |
@@ -344,6 +452,9 @@ prints the `*_FILE` lines, an alternative to `openssl rand`. The
 | `SDK_AUTH_ADMIN_ADDR` | Administration listener, loopback only, default `127.0.0.1:8081`, or `off`. |
 | `SDK_AUTH_BASE_PATH` | Mount point of the browser routes, default `/auth`. |
 | `SDK_AUTH_TOTP_ISSUER` | Name authenticator apps show next to the TOTP codes, 1 to 80 characters. Default: the host of `SDK_AUTH_PUBLIC_ORIGIN`. |
+| `SDK_AUTH_GOOGLE_CLIENT_ID`, `SDK_AUTH_GOOGLE_CLIENT_SECRET` | Turn "Sign in with Google" on. Register `<SDK_AUTH_PUBLIC_ORIGIN><SDK_AUTH_BASE_PATH>/oauth/google/callback` as the redirect URI. The server reads Google's OpenID settings when it starts, so it does not start while Google is unreachable. The secret accepts `_FILE`. |
+| `SDK_AUTH_GITHUB_CLIENT_ID`, `SDK_AUTH_GITHUB_CLIENT_SECRET` | Turn "Sign in with GitHub" on. The redirect URI ends in `/oauth/github/callback`. The secret accepts `_FILE`. |
+| `SDK_AUTH_PASSKEY_RP_ID` | Turns passkeys on and names the domain they belong to: the host of `SDK_AUTH_PUBLIC_ORIGIN` or a parent domain of it. Needs an `https` origin and a server built with the feature `passkey`. Choose it once: passkeys made for one domain do not work on another. |
 | `SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://localhost` origin (development). |
 | `SDK_AUTH_HSTS_MAX_AGE_SECONDS` | 0 to 63072000 (two years), default one year. `max-age` of `Strict-Transport-Security`, sent only for an `https` public origin that is not loopback or `*.localhost`, and never with `preload`; `0` turns it off. |
 | `SDK_AUTH_HSTS_INCLUDE_SUBDOMAINS` | `1` adds `includeSubDomains`. Set it only when every subdomain serves HTTPS. |
@@ -351,11 +462,12 @@ prints the `*_FILE` lines, an alternative to `openssl rand`. The
 | `SDK_AUTH_TRUSTED_PROXY_HOPS` | `0`–`8`: proxies in front that append to `X-Forwarded-For`. The client address is that many entries from the right; `0` uses the TCP peer. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_URL` / `SDK_AUTH_DELIVERY_WEBHOOK_SECRET` | Signed (Standard Webhooks) receiver of verification and reset links. Without it, sign-up, verification and reset answer `404`. |
 | `SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST` | `1` accepts an `http://127.0.0.1` or `http://[::1]` receiver (local mail catcher). Development only. |
+| `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS` | Messages the receiver handles beyond those two, separated by commas: `email_change,email_change_revert` turns on `/account/email/*`, `account_restore` turns on `/account/delete` and `/account/restore`, `email_otp` turns on `/email-otp/*` for existing accounts (it needs a root key or `SDK_AUTH_EMAIL_OTP_KEY_B64`). Without it those routes answer `404`. |
 | `SDK_AUTH_RETIRED_BFF_KEY_B64` / `SDK_AUTH_RETIRED_BFF_KEY_ID` | Previous record key while rotating `SDK_AUTH_BFF_KEY_B64`. |
 | `SDK_AUTH_LOG` / `SDK_AUTH_LOG_JSON` | Log level (`error`, `warn`, `info`, `debug`, `off`) and JSON lines. |
 
 In the server, `SDK_AUTH_BFF_KEY_B64` and `SDK_AUTH_BFF_INDEX_KEY_B64` are
-required, `SDK_AUTH_BFF_KEY_ID` defaults to `bff-v1`, and records are sealed
+required unless a root key is active, `SDK_AUTH_BFF_KEY_ID` defaults to `bff-v1`, and records are sealed
 with XChaCha20-Poly1305. The server and the TypeScript BFF do not share
 stored browser state.
 
@@ -403,6 +515,62 @@ logins wait without holding a thread, up to `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS`
 (100 to 30000, default 2000 ms), then fail with the retryable `POOL_EXHAUSTED`
 (`503` with `Retry-After: 1`). `SDK_AUTH_MAX_CONCURRENT_HASHES` (1 to 256)
 sets the cap from the environment.
+
+### Failed sign-ins
+
+A refused password sign-in takes at least 250 ms, or a quarter more than the
+slowest of the last 32 refusals, up to 5 s. An unknown, unverified or disabled
+account, a wrong password and a hash of an older Argon2 cost then answer in the
+same time, as they already answer with the same `401`. `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` (0 to
+5000), `AuthConfig::login_failure_floor` or `loginFailureFloorMs` in Node sets
+the minimum; 0 leaves only the part that follows recent refusals, which is no
+protection: 32 quick refusals bring it down again. If accounts keep hashes
+heavier than the configured cost, set the minimum to at least 1.25 times the
+time the heaviest one takes. A refusal slower than the floor logs a warning. A
+full hashing queue raises the floor for everyone, up to 5 s. The wait
+holds no hashing slot, thread or database connection. Successes,
+`password_change_required`, rate limits and a full hashing queue are not held.
+
+The wait uses the `BlockingExecutor` of the core, which the kit and the Node
+binding set. A host that builds `AuthService` without one, or whose own
+executor does not implement `wait_until`, has no floor.
+
+### Too many wrong passwords
+
+After 100 wrong passwords in a row for one address, wherever they come from,
+the password stops being checked and the sign-in answers
+`403 password_reset_required` (`PASSWORD_RESET_REQUIRED`), as NIST SP 800-63B
+(3.2.2) asks. An address without an account gets the same answer. It ends with
+a password reset, a new password, a right one from a known browser, or
+`identity().enable(realm, user)` in Rust. Only failures of the last 30 days
+count, and a stopped password stays stopped for 400 days.
+
+Anyone who knows the address can reach the limit, so a browser that signed in
+before does not share it. Each sign-in leaves a signed `__Host-ska-device`
+cookie (HttpOnly, one year) that names no one and opens nothing: with it, a
+browser has 10 tries an hour of its own. A new password ends every such cookie,
+and the next sign-in leaves another. A trusted device is not stopped either and
+has the same 10 tries. The other ways in, such as passkeys and email codes, go
+on working and do not end the streak.
+
+A signed-in session has the same limit for the password it is asked again, for
+example to change the address: after 100 wrong ones in a row, that session gets
+`password_reset_required` there, and the owner's other sessions do not.
+
+`SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` sets the limit, 10 to 100, or 0 for
+none. The default depends on whether the owner has a way out:
+
+| Host | Without the variable |
+|------|----------------------|
+| `sdk-auth-server` | 100 with an active root key (it signs the cookie) and `SDK_AUTH_DELIVERY_WEBHOOK_URL` (it sends the reset link) |
+| `createSdkAuthFromEnv` | 100 with an active root key and the `deliverReset` option |
+| the kit, the core, `NodeAuthService` | none |
+
+Without those conditions the first two warn at start and have no limit, and a
+limit set by hand stops the start. In your own host, set
+`AuthConfig::max_consecutive_failures` (`loginMaxConsecutiveFailures` in Node)
+only after you keep the token of `issue_device_token` (`deviceToken`) in a
+cookie and pass it back in `LoginRequest::device_token`.
 
 ### Argon2id cost
 
@@ -526,6 +694,7 @@ Cada limite é um `LoginAttemptPolicy` (`max_failures`, `window`, `lockout`,
 | `login_attempts` | conta + rede | 5 / 15 min | Bloqueio duro de 15 min |
 | `network_attempts` | rede | 20 / 15 min | Bloqueio duro de 15 min |
 | `account_attempts` | conta | 50 / 15 min, progressivo | Atraso de 1 s, 2 s, 4 s… até 15 min; dispositivo confiável ignora |
+| `max_consecutive_failures` | conta | `None`; 100 nos servidores prontos | Senhas erradas seguidas até a senha parar de ser conferida; só uma redefinição reabre ([detalhes](#too-many-wrong-passwords)) |
 | `second_factor_attempts` | conta, entre desafios | 10 / 1 h | TOTP e recovery code bloqueados por 15 min |
 | `delivery_attempts` | endereço de e-mail | 5 / 1 h | Cadastro, reenvio de verificação, reset e e-mail de vínculo federado |
 | `signup_network_attempts` | rede | 30 / 1 h | Contas novas por rede, no cadastro por senha e no primeiro login federado |
@@ -572,6 +741,8 @@ A exclusão definitiva roda em `AuthService::purge_deleted_accounts(limit)` (ou
 `identity().purge_deleted(limit)`), num processo de manutenção. Ela apaga a
 conta e tudo que depende dela e limpa os metadados de auditoria e o payload do
 outbox da conta. As linhas de auditoria ficam, sem dados pessoais.
+O `sdk-auth-server` já roda isso sozinho, ao iniciar e a cada 15 minutos, em
+todos os realms do banco. Não rode outro processo para isso.
 
 ### Limpeza
 
@@ -580,7 +751,9 @@ de `retention`, com seus tokens, além de tokens e desafios vencidos e
 contadores de tentativa ociosos. Remove até `limit` linhas por tabela por
 chamada; chame de novo enquanto o relatório não vier vazio.
 `minimum_purge_retention()` dá a retenção mínima aceita: a maior janela de
-tentativa mais o bloqueio, nunca menos de 1 hora. Rode a limpeza num processo
+tentativa mais o bloqueio, nunca menos de 1 hora. Com
+`max_consecutive_failures`, todos os contadores ficam pelo menos 30 dias, seja
+qual for `retention`: é a janela das senhas erradas seguidas. Rode a limpeza num processo
 de manutenção, com relógio confiável.
 
 Com a feature `tokio`, `AuthKit::spawn_maintenance(every, retention)` roda a
@@ -633,4 +806,5 @@ Configured on the native service (not typically file-based env):
 - [GETTING_STARTED.md](GETTING_STARTED.md)
 - [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md)
 - [SECURITY.md](../SECURITY.md)
+- [ADR 0021 — one root key](adr/0021-root-key-and-derived-keys.md)
 - [ADR 0010 — public code vs confidential state](adr/0010-public-code-and-confidential-state.md)

@@ -2,6 +2,185 @@
 
 Todas as mudanças relevantes são registradas neste arquivo.
 
+## [0.11.0] - Unreleased
+
+A password known to be breached no longer proves anything, and a second factor
+no longer opens a session for one. Breaking changes are accepted in the 0.x
+line when they close a gap; each one below has upgrade steps in
+[docs/MIGRATION-0.11.md](docs/MIGRATION-0.11.md), and the decision is
+[ADR 0023](docs/adr/0023-a-leaked-password-proves-nothing.md).
+
+### Breaking
+
+- Rust, under `SDK_AUTH_COMPROMISED_PASSWORD=require_change` (the default): a
+  password marked breached is refused wherever the current password is asked
+  for again (changing the password, setting one on an account that already has
+  one, starting or replacing TOTP, regenerating
+  recovery codes, turning MFA off, deleting the account, changing its address,
+  exporting its data, adding or removing a passkey, linking or unlinking a
+  provider, and the step-up of every IAM operation) with
+  `403 password_change_required` (`PASSWORD_CHANGE_REQUIRED`), before the
+  second factor is checked. A recent sign-in with that password and a second
+  factor is refused the same way where it stands in for the password. Only the
+  reset replaces the password: a client that sent a user with
+  `passwordChangeRequired: true` to `/password/change` must send them to
+  `/password/reset/request`. The refusal ends no session and sends no link.
+  Marks that cannot be read answer these operations with the retryable
+  `503 temporarily_unavailable`. Under `flag` and `off` a breached password
+  still proves, as in 0.10.
+- `/mfa/complete` can answer `403 password_change_required` when the password
+  the challenge followed was found breached after it was typed: no session, the
+  browser's pending sign-in ends, and a reset link goes to the account's
+  address when the host delivers mail. The second factor and the challenge in
+  the core are not spent. Marks that cannot be read answer `503` and keep the
+  pending challenge, so the same prompt can be tried again.
+- Custom stores: `MfaChallengeLookup::Active` has a new field,
+  `password_revision`, and `SessionStore` a new required method,
+  `revoke_compromised_password_access`, with no default. The memory, SQLite and
+  PostgreSQL stores implement both.
+- `PurgeExpired`, the command of a custom store, has a new field,
+  `attempts_before`: the cutoff of the attempt counters, now older than the one
+  of the other rows.
+- `AuthError::message()` returns `&str` borrowed from the error instead of
+  `&'static str`: the error now owns its message. Borrow the error
+  (`result.as_ref().err().map(AuthError::message)`) or copy the text
+  (`.to_owned()`) where the message outlived it. `AuthError::new` is unchanged,
+  and so are the text and the JSON shape of every error.
+- `sdk-auth-server keygen` writes one root key and the webhook secret instead
+  of one key per purpose; `--legacy` writes the old set. Keys already in use
+  keep working, and nothing requires the root key.
+- `AuthConfig` has a new field, `login_failure_floor`. A runtime built by hand
+  needs Tokio's timer (`enable_all`) for the wait below.
+- `BreachCheckCounts` and `BreachMetrics` are `#[non_exhaustive]`, so a new
+  counter no longer breaks code that builds them. Outside the SDK, start from
+  `Default::default()` and set the fields, and add `..` to patterns.
+
+### Added
+
+- One root key for the server, the Rust kit and the Node binding:
+  `SDK_AUTH_ROOT_KEY_B64` with `SDK_AUTH_ROOT_KEY_GENERATION`, or a JSON
+  document with several generations for rotation. The vault, BFF record, index,
+  network, Redis and email-code keys are derived from it
+  ([ADR 0021](docs/adr/0021-root-key-and-derived-keys.md)). A key of its own
+  still wins or keeps opening what it sealed, so adoption is gradual.
+- `sdk-auth-server reseal`: seals every second factor again with the key in
+  use, before an older key is removed, and prints that key.
+- `createSdkAuthFromEnv` logs the state and check value of each root key at
+  start (`console.info`), as the Rust server does, to compare instances.
+- `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` (`loginFailureFloorMs` in Node, 0 to 5000,
+  default 250) and `BlockingExecutor::wait_until`.
+- A limit of 100 wrong passwords in a row per address (NIST SP 800-63B, 3.2.2),
+  then `403 password_reset_required` until a reset. A browser that signed in
+  with the current password keeps its own budget through a signed
+  `__Host-ska-device` cookie, so strangers do not use up its tries. The same
+  limit applies to the password checks of one signed-in session. On in `sdk-auth-server` and
+  `createSdkAuthFromEnv` with an active root key and reset delivery;
+  `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` sets it (10 to 100, 0 for none).
+  In the core: `AuthConfig::max_consecutive_failures`,
+  `LoginRequest::device_token`, `issue_device_token` and `DeviceTokenKey`.
+- More of the browser contract in `sdk-auth-axum` and `sdk-auth-server`:
+  - `/account/email/change`, `/account/email/confirm` and
+    `/account/email/revert`, `/account/delete` and `/account/restore`: on when
+    the delivery says it sends their links (`Delivery::supports`,
+    `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS` in the server), `404` otherwise.
+  - `/account/export`: always on.
+  - `/email-otp/request` and `/email-otp/complete`: on when the kit has email
+    codes enabled and the delivery sends them (`email_otp`). In the server they
+    sign existing accounts in; a code creates none.
+  - `/passkey/login/*`, `/passkey/register/*` and `/passkeys*`: on when the
+    kit has a passkey relying party. In the server, `SDK_AUTH_PASSKEY_RP_ID`
+    names it, in a build with the feature `passkey` (native OpenSSL; not in the
+    default build or image).
+  - `/oauth/{provider}/*`, `/link/complete` (feature `oauth`) and
+    `/identities*`: sign-in with the providers of the kit, linked to an account
+    that already uses the address only after its owner proves control. The
+    server takes `SDK_AUTH_GOOGLE_CLIENT_ID`/`_SECRET` and
+    `SDK_AUTH_GITHUB_CLIENT_ID`/`_SECRET`.
+  - `/flow`, `/flow/password` and `/flow/mfa`, with the plan of steps given to
+    `BrowserConfig::auth_flow`; a browser that lost the answer repeats the
+    request and gets the same session. `/flow/cancel` is always served. The
+    server has no plan, so there only cancel answers.
+- `BrowserConfig::oauth_paths` and `oauth_callback_url`.
+- `AuthenticationService::login_in_flow_idempotent` and
+  `complete_login_in_flow_idempotent`, until now only on `AuthService`.
+- `AuthKitBuilder::passkey_engine` (a WebAuthn verifier of your own) and
+  `BrowserConfig::passkey_rp_id`.
+- `AuthKit::spawn_account_purge`: deletes for good the accounts whose grace
+  period ended. `sdk-auth-server` runs it every 15 minutes.
+- `PasskeyService::ceremony_ttl`.
+- `RecoveryService::request_password_reset_for_challenge` (and the same method
+  on `AuthService`): the reset link for a pending second-factor sign-in whose
+  password was found breached, under the reset limits. It answers `None` unless
+  the policy is `require_change` and the challenge's password is marked
+  breached, so it never starts a reset on its own.
+- `RevokeCompromisedPasswordAccess` and `RevokedAccess`, the command and the
+  result of `SessionStore::revoke_compromised_password_access`.
+- `AuthError::with_message`, for a sanitized message built at run time; the
+  error owns it.
+- `BreachCheckCounts::limited`: requests refused with `429` because their
+  holder (a network, or an account) already ran its lookups at once, so a
+  burst from one holder is visible. One number per stage, always 0 for the
+  lookups after a sign-in; nothing records which holder, and the refusal logs
+  nothing. Not a Prometheus series, like `busy`.
+
+### Changed
+
+- Giving the current password again (the operations above) queues the breach
+  lookup when the password has no mark, through the sign-in's queue and under
+  its limits, under `flag` and `require_change`. That is one more mark read per
+  re-authentication; under `require_change`, completing a second factor reads
+  one mark, and a recent sign-in with a second factor used as proof reads the
+  account and one mark.
+- `MemoryBlobStore::new(max_entries)` bounds each kind of record, not all of
+  them together: sign-in steps started by strangers no longer take the room of
+  the sessions.
+
+### Security
+
+- `/passkey/login/start` answered with a deadline read after the lookup, or, for
+  an address without a passkey, a made-up one. It is now read before the lookup
+  in both cases, in the Rust router and in the TypeScript BFF.
+- `/flow/cancel` of a sign-in that finished, when its answer never reached the
+  browser, ends the session it opened (TypeScript BFF). It stayed alive with no
+  browser holding it.
+
+- A refused password sign-in takes at least 250 ms, or a quarter more than the
+  slowest of the last 32 refusals. After a change of Argon2 cost, the time of
+  the answer told whether an account existed.
+- Moving a second factor to another key no longer writes back the TOTP counter
+  it had read. A sign-in in between had its counter undone, and the same code
+  worked a second time.
+- A second factor completed after the password was found breached opens no
+  session: the core reads the mark of the challenge's password before checking
+  the proof, so a TOTP code or a recovery code is not spent. In 0.10 the
+  session of an account with TOTP survived the finding, and only the next
+  sign-in was refused.
+- The finding ends the account's pending second-factor sign-ins along with its
+  sessions, in one store transaction that first checks the password is still
+  the one looked up. Before, the revision was read and the sessions revoked in
+  separate steps. A prompt open at that moment fails, and the next sign-in gets
+  the `403` with the link.
+- A recovery code typed with the wrong length or a character no code has is a
+  wrong code (`SECOND_FACTOR_INVALID`, a `401`), counted like a wrong TOTP code.
+  It was `INVALID_INPUT`, which the browser routes answered with a `503`.
+- TypeScript BFF: a refused `/passkey/login/complete` no longer tells whether
+  the address has a passkey. Without one the pending cookie was cleared and the
+  answer came at once; with one the cookie stayed and more tries were allowed.
+  Now a refusal always ends the ceremony, after at least 75 ms.
+- `sdk-auth-axum`: `PASSWORD_CHANGE_REQUIRED` from an account or MFA route or
+  from `/mfa/complete` is a `403`, never a `503`.
+
+### Fixed
+
+- TypeScript BFF: a trusted-device record that no longer opens, because its key
+  was removed, counts as no trusted device. It made every password sign-in from
+  that browser answer `503` until the cookie expired.
+- `rewrap_mfa_secrets` moves the factors that open even when another one is
+  sealed under a key that is gone; before, the first of those stopped the rest.
+- `sdk-auth`: a refused secret file (`<NAME>_FILE`) no longer leaks its error
+  message. A host that retried `from_env` in a loop kept a few bytes per
+  failure.
+
 ## [0.10.0] - Unreleased (not published)
 
 The password policy answer in the Rust core and the TypeScript packages,

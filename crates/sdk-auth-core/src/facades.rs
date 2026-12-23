@@ -8,8 +8,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use sdk_auth_error::AuthError;
 use sdk_auth_types::{
-    AuditRecord, AuthEvent, EventId, OutboxClaimId, RealmId, SecretString, Session, SessionId,
-    TrustedDevice, UserId,
+    AuditRecord, AuthEvent, AuthFlowId, EventId, OutboxClaimId, RealmId, SecretString, Session,
+    SessionId, TrustedDevice, User, UserId,
 };
 
 use crate::{
@@ -170,6 +170,16 @@ impl AuthenticationService {
         self.service.complete_email_otp(request).await
     }
 
+    /// A token for the browser where `user` just signed in; see
+    /// [`AuthService::issue_device_token`].
+    pub async fn issue_device_token(
+        &self,
+        realm_id: RealmId,
+        user: &User,
+    ) -> Result<Option<SecretString>, AuthError> {
+        self.service.issue_device_token(realm_id, user).await
+    }
+
     /// Verifies a primary credential and returns authentication or an MFA challenge.
     pub async fn login(&self, request: LoginRequest) -> Result<LoginOutcome, AuthError> {
         self.service.login(request).await
@@ -181,6 +191,34 @@ impl AuthenticationService {
         request: CompleteLoginRequest,
     ) -> Result<Authentication, AuthError> {
         self.service.complete_login(request).await
+    }
+
+    /// The password step of an auth flow, repeatable with the same
+    /// `retry_key`; see [`AuthService::login_in_flow_idempotent`].
+    pub async fn login_in_flow_idempotent(
+        &self,
+        request: LoginRequest,
+        flow_id: AuthFlowId,
+        expected_revision: u64,
+        retry_key: &SecretString,
+    ) -> Result<LoginOutcome, AuthError> {
+        self.service
+            .login_in_flow_idempotent(request, flow_id, expected_revision, retry_key)
+            .await
+    }
+
+    /// The second-factor step of an auth flow, repeatable with the same
+    /// `retry_key`; see [`AuthService::complete_login_in_flow_idempotent`].
+    pub async fn complete_login_in_flow_idempotent(
+        &self,
+        request: CompleteLoginRequest,
+        flow_id: AuthFlowId,
+        expected_revision: u64,
+        retry_key: &SecretString,
+    ) -> Result<Authentication, AuthError> {
+        self.service
+            .complete_login_in_flow_idempotent(request, flow_id, expected_revision, retry_key)
+            .await
     }
 
     /// Rotates a refresh token and returns a renewed authentication.
@@ -255,13 +293,21 @@ impl AuthenticatorService {
         self.service.revoke_trusted_device(request).await
     }
 
-    /// Re-encrypts a bounded batch with the active vault key.
+    /// Re-encrypts a bounded batch with the active vault key and returns how
+    /// many factors moved: call it until it returns 0. It fails when only
+    /// factors that no configured key opens are left in the realm.
     pub async fn rewrap_mfa_secrets(
         &self,
         realm_id: RealmId,
         limit: u32,
     ) -> Result<u32, AuthError> {
         self.service.rewrap_mfa_secrets(realm_id, limit).await
+    }
+
+    /// Identifier of the vault key that seals now, such as `root:1`.
+    #[must_use]
+    pub fn active_vault_key_id(&self) -> &str {
+        self.service.active_vault_key_id()
     }
 }
 
@@ -399,7 +445,8 @@ impl IdentityService {
         self.service.disable_account(realm_id, user_id).await
     }
 
-    /// Lifts a block or cancels a deletion. Trusted administrative code only.
+    /// Lifts a block or cancels a deletion, and starts the count of wrong
+    /// passwords in a row again. Trusted administrative code only.
     pub async fn enable(&self, realm_id: RealmId, user_id: UserId) -> Result<bool, AuthError> {
         self.service.enable_account(realm_id, user_id).await
     }
@@ -474,6 +521,19 @@ impl RecoveryService {
         email: String,
     ) -> Result<Option<ChallengeDispatch>, AuthError> {
         self.service.request_password_reset(realm_id, email).await
+    }
+
+    /// A reset link for a pending second-factor sign-in refused because its
+    /// password was found breached after it was typed. See
+    /// [`AuthService::request_password_reset_for_challenge`](crate::AuthService::request_password_reset_for_challenge).
+    pub async fn request_password_reset_for_challenge(
+        &self,
+        realm_id: RealmId,
+        challenge_token: &SecretString,
+    ) -> Result<Option<ChallengeDispatch>, AuthError> {
+        self.service
+            .request_password_reset_for_challenge(realm_id, challenge_token)
+            .await
     }
 
     /// Consumes a password-reset token and revokes authentication state.

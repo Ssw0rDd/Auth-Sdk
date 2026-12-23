@@ -32,12 +32,12 @@ use sdk_auth_core::{
     OneTimeOutcome, PasskeyAuthenticationOutcome, PasskeyCeremonyKind, PasskeyCeremonyLookup,
     PasskeyRegistrationOutcome, PasskeyStore, PendingFederatedLink, PendingPasskeyCeremony,
     PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
-    RegisterFederatedUser, RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck,
-    SessionStore, SetInitialPassword, StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt,
-    StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
-    UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
-    UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
-    refreshed_last_seen_at, within_refresh_reuse_grace,
+    RegisterFederatedUser, RevokeCompromisedPasswordAccess, RevokedAccess, RotateApiKey,
+    RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword,
+    StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge,
+    StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome, UnitOfWorkCapabilities,
+    UnitOfWorkStore, UnlinkFederatedIdentity, UnlinkFederatedIdentityResolution,
+    VerifiedManagementProof, VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 use sdk_auth_crypto::{AeadAlgorithm, KeyedFingerprint, SealedSecret, TokenDigest};
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -2153,6 +2153,38 @@ impl SessionStore for SqliteAuthStore {
         }).await
     }
 
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError> {
+        self.run(move |connection| {
+            let RevokeCompromisedPasswordAccess { realm_id, user_id, revision, now, audit } = command;
+            let transaction = immediate(connection)?;
+            if read_password_revision(&transaction, realm_id, user_id)? != Some(revision) {
+                return Ok(RevokedAccess::default());
+            }
+            let realm = realm_id.to_string();
+            let user = user_id.to_string();
+            let sessions = transaction.execute(
+                "UPDATE sessions SET revoked_at=?1 WHERE realm_id=?2 AND user_id=?3 AND revoked_at IS NULL",
+                params![ts(now), realm, user],
+            ).map_err(storage)?;
+            let challenges = transaction.execute(
+                "UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
+                params![ts(now), realm, user],
+            ).map_err(storage)?;
+            if sessions > 0 {
+                insert_audit(&transaction, &audit)?;
+            }
+            transaction.commit().map_err(storage)?;
+            Ok(RevokedAccess {
+                sessions: u64::try_from(sessions).map_err(|_| AuthError::storage_unavailable())?,
+                challenges: u64::try_from(challenges)
+                    .map_err(|_| AuthError::storage_unavailable())?,
+            })
+        }).await
+    }
+
     async fn list_sessions(
         &self,
         realm_id: RealmId,
@@ -2176,21 +2208,21 @@ impl SessionStore for SqliteAuthStore {
             let transaction = immediate(connection)?;
             let before = ts(command.before);
             let limit = i64::from(command.limit);
-            let purge = |statement: &str| -> Result<u64, AuthError> {
+            let purge = |statement: &str, before: &str| -> Result<u64, AuthError> {
                 let removed = transaction
                     .execute(statement, params![before, limit])
                     .map_err(storage)?;
                 u64::try_from(removed).map_err(|_| AuthError::storage_unavailable())
             };
             let mut report = PurgeReport {
-                sessions: purge("DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE expires_at<?1 OR revoked_at<?1 LIMIT ?2)")?,
+                sessions: purge("DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE expires_at<?1 OR revoked_at<?1 LIMIT ?2)", &before)?,
                 ..PurgeReport::default()
             };
             for statement in [
                 "DELETE FROM access_tokens WHERE rowid IN (SELECT rowid FROM access_tokens WHERE expires_at<?1 LIMIT ?2)",
                 "DELETE FROM refresh_tokens WHERE rowid IN (SELECT rowid FROM refresh_tokens WHERE expires_at<?1 LIMIT ?2)",
             ] {
-                report.tokens += purge(statement)?;
+                report.tokens += purge(statement, &before)?;
             }
             for statement in [
                 "DELETE FROM challenges WHERE rowid IN (SELECT rowid FROM challenges WHERE expires_at<?1 LIMIT ?2)",
@@ -2199,11 +2231,11 @@ impl SessionStore for SqliteAuthStore {
                 "DELETE FROM passkey_ceremonies WHERE rowid IN (SELECT rowid FROM passkey_ceremonies WHERE expires_at<?1 LIMIT ?2)",
                 "DELETE FROM email_change_challenges WHERE rowid IN (SELECT rowid FROM email_change_challenges WHERE expires_at<?1 LIMIT ?2)",
             ] {
-                report.challenges += purge(statement)?;
+                report.challenges += purge(statement, &before)?;
             }
             // Attempt timestamps are serde JSON with a variable fraction, so
             // compare them as instants, not as text.
-            report.attempts = purge("DELETE FROM login_attempts WHERE rowid IN (SELECT rowid FROM login_attempts WHERE (blocked_until IS NULL OR julianday(blocked_until)<julianday(?1)) AND NOT EXISTS (SELECT 1 FROM json_each(attempts_json) WHERE julianday(value)>=julianday(?1)) LIMIT ?2)")?;
+            report.attempts = purge("DELETE FROM login_attempts WHERE rowid IN (SELECT rowid FROM login_attempts WHERE (blocked_until IS NULL OR julianday(blocked_until)<julianday(?1)) AND NOT EXISTS (SELECT 1 FROM json_each(attempts_json) WHERE julianday(value)>=julianday(?1)) LIMIT ?2)", &ts(command.attempts_before))?;
             transaction.commit().map_err(storage)?;
             Ok(report)
         }).await
@@ -3053,13 +3085,17 @@ impl MfaStore for SqliteAuthStore {
         self.run(move |connection| {
             let nested = connection
                 .query_row(
-                    "SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision FROM mfa_login_challenges c WHERE realm_id=? AND digest=? AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)",
+                    "SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision,password_revision FROM mfa_login_challenges c WHERE realm_id=? AND digest=? AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)",
                     params![realm_id.to_string(), digest.as_bytes().as_slice()],
-                    |row| stored_mfa_challenge(row, realm_id, digest),
+                    |row| {
+                        let password_revision = row.get::<_, u64>(12)?;
+                        Ok(stored_mfa_challenge(row, realm_id, digest)?
+                            .map(|stored| (stored, password_revision)))
+                    },
                 )
                 .optional()
                 .map_err(storage)?;
-            let Some(stored) = nested.transpose()? else {
+            let Some((stored, password_revision)) = nested.transpose()? else {
                 return Ok(MfaChallengeLookup::Invalid);
             };
             if stored.consumed_at.is_some() {
@@ -3086,6 +3122,7 @@ impl MfaStore for SqliteAuthStore {
             Ok(MfaChallengeLookup::Active {
                 challenge: Box::new(challenge),
                 factor: Box::new(factor),
+                password_revision,
             })
         })
         .await
@@ -3616,18 +3653,21 @@ impl MfaStore for SqliteAuthStore {
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError> {
         let active_key_id = active_key_id.to_owned();
+        // Every identifier sorts after the empty text.
+        let after = after.map_or_else(String::new, |id| id.to_string());
         self.run(move |connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT id,user_id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=? AND key_id<>? ORDER BY updated_at LIMIT ?",
+                    "SELECT id,user_id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=? AND key_id<>? AND id>? ORDER BY id LIMIT ?",
                 )
                 .map_err(storage)?;
             let rows = statement
                 .query_map(
-                    params![realm_id.to_string(), active_key_id, i64::from(limit)],
+                    params![realm_id.to_string(), active_key_id, after, i64::from(limit)],
                     |row| stored_factor_with_user(row, realm_id),
                 )
                 .map_err(storage)?;
@@ -3649,8 +3689,8 @@ impl MfaStore for SqliteAuthStore {
         self.run(move |connection| {
             connection
                 .execute(
-                    "UPDATE mfa_totp_factors SET format_version=?,algorithm=?,key_id=?,nonce=?,ciphertext=?,last_accepted_counter=?,updated_at=? WHERE realm_id=? AND user_id=? AND id=? AND key_id=?",
-                    params![factor.sealed_seed.format_version(), factor.sealed_seed.algorithm().as_str(), factor.sealed_seed.key_id(), factor.sealed_seed.nonce().as_slice(), factor.sealed_seed.ciphertext(), factor.last_accepted_counter.map(counter_to_sql).transpose()?, ts(factor.updated_at), factor.realm_id.to_string(), factor.user_id.to_string(), factor.id.to_string(), expected_key_id],
+                    "UPDATE mfa_totp_factors SET format_version=?,algorithm=?,key_id=?,nonce=?,ciphertext=?,updated_at=? WHERE realm_id=? AND user_id=? AND id=? AND key_id=?",
+                    params![factor.sealed_seed.format_version(), factor.sealed_seed.algorithm().as_str(), factor.sealed_seed.key_id(), factor.sealed_seed.nonce().as_slice(), factor.sealed_seed.ciphertext(), ts(factor.updated_at), factor.realm_id.to_string(), factor.user_id.to_string(), factor.id.to_string(), expected_key_id],
                 )
                 .map(|changed| changed == 1)
                 .map_err(storage)

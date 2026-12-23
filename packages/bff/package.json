@@ -1,6 +1,6 @@
 {
   "name": "@sdk-auth/bff",
-  "version": "0.9.0",
+  "version": "0.11.0",
   "description": "Framework-neutral backend-for-frontend primitives for SDK-Auth",
   "keywords": [
     "auth",
@@ -50,6 +50,10 @@
     "./adapters": {
       "types": "./dist/adapters.d.ts",
       "import": "./dist/adapters.js"
+    },
+    "./keyring": {
+      "types": "./dist/keyring.d.ts",
+      "import": "./dist/keyring.js"
     },
     "./env": {
       "types": "./dist/env.d.ts",

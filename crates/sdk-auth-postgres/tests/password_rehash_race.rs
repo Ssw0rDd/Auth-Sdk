@@ -193,6 +193,7 @@ async fn postgres_factor_guard_reads_after_actual_user_lock_wait() -> Result<(),
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             })
             .await
     });

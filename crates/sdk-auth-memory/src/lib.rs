@@ -28,12 +28,13 @@ use sdk_auth_core::{
     MutateAuthFlow, OneTimeChallenge, OneTimeOutcome, PasskeyAuthenticationOutcome,
     PasskeyCeremonyKind, PasskeyCeremonyLookup, PasskeyRegistrationOutcome, PasskeyStore,
     PendingFederatedLink, PendingPasskeyCeremony, PendingTotpEnrollment, PurgeExpired, PurgeReport,
-    RateLimitStore, RefreshRotation, RegisterFederatedUser, RotateApiKey, RotateRefresh,
-    RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword, StoredApiKey,
-    StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasskey,
-    StoredTotpFactor, StoredUser, TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore,
-    UnlinkFederatedIdentity, UnlinkFederatedIdentityResolution, VerifiedManagementProof,
-    VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
+    RateLimitStore, RefreshRotation, RegisterFederatedUser, RevokeCompromisedPasswordAccess,
+    RevokedAccess, RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
+    SetInitialPassword, StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt,
+    StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
+    UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
+    UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
+    refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_error::{AuthError, ErrorCode};
@@ -1583,6 +1584,48 @@ impl SessionStore for MemoryAuthStore {
         Ok(count)
     }
 
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError> {
+        let RevokeCompromisedPasswordAccess {
+            realm_id,
+            user_id,
+            revision,
+            now,
+            audit,
+        } = command;
+        let mut state = self.state.lock().await;
+        if !state.user_emails.contains_key(&(realm_id, user_id))
+            || password_revision(&state, realm_id, user_id) != revision
+        {
+            return Ok(RevokedAccess::default());
+        }
+        let mut revoked = RevokedAccess::default();
+        for ((session_realm, _), record) in &mut state.sessions {
+            if *session_realm == realm_id
+                && record.session.user_id == user_id
+                && record.session.revoked_at.is_none()
+            {
+                record.session.revoked_at = Some(now);
+                revoked.sessions += 1;
+            }
+        }
+        for ((challenge_realm, _), record) in &mut state.mfa_login_challenges {
+            if *challenge_realm == realm_id
+                && record.challenge.user_id == user_id
+                && record.consumed_at.is_none()
+            {
+                record.consumed_at = Some(now);
+                revoked.challenges += 1;
+            }
+        }
+        if revoked.sessions > 0 {
+            state.record_audit(audit);
+        }
+        Ok(revoked)
+    }
+
     async fn list_sessions(
         &self,
         realm_id: RealmId,
@@ -1602,7 +1645,11 @@ impl SessionStore for MemoryAuthStore {
     }
 
     async fn purge_expired(&self, command: PurgeExpired) -> Result<PurgeReport, AuthError> {
-        let PurgeExpired { before, limit } = command;
+        let PurgeExpired {
+            before,
+            attempts_before,
+            limit,
+        } = command;
         let limit = usize::try_from(limit).map_err(|_| AuthError::invalid_input())?;
         let mut state = self.state.lock().await;
         let ended: Vec<_> = state
@@ -1654,8 +1701,10 @@ impl SessionStore for MemoryAuthStore {
             record.ceremony.expires_at < before
         })?;
         report.attempts = purge_where(&mut state.attempts, limit, |record| {
-            record.blocked_until.is_none_or(|until| until < before)
-                && record.timestamps.iter().all(|at| *at < before)
+            record
+                .blocked_until
+                .is_none_or(|until| until < attempts_before)
+                && record.timestamps.iter().all(|at| *at < attempts_before)
         })?;
         Ok(report)
     }
@@ -2471,6 +2520,7 @@ impl MfaStore for MemoryAuthStore {
         Ok(MfaChallengeLookup::Active {
             challenge: Box::new(record.challenge.clone()),
             factor: Box::new(factor),
+            password_revision: record.password_revision,
         })
     }
 
@@ -2920,18 +2970,23 @@ impl MfaStore for MemoryAuthStore {
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError> {
         let state = self.state.lock().await;
-        Ok(state
+        let mut factors: Vec<_> = state
             .totp_factors
             .values()
             .filter(|factor| {
-                factor.realm_id == realm_id && factor.sealed_seed.key_id() != active_key_id
+                factor.realm_id == realm_id
+                    && factor.sealed_seed.key_id() != active_key_id
+                    && after.is_none_or(|after| factor.id.as_uuid() > after.as_uuid())
             })
-            .take(limit as usize)
             .cloned()
-            .collect())
+            .collect();
+        factors.sort_by_key(|factor| factor.id.as_uuid());
+        factors.truncate(limit as usize);
+        Ok(factors)
     }
 
     async fn update_rewrapped_factor(
@@ -2949,7 +3004,8 @@ impl MfaStore for MemoryAuthStore {
         if current.id != factor.id || current.sealed_seed.key_id() != expected_key_id {
             return Ok(false);
         }
-        *current = factor;
+        current.sealed_seed = factor.sealed_seed;
+        current.updated_at = factor.updated_at;
         Ok(true)
     }
 }

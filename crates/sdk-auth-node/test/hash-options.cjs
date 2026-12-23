@@ -20,6 +20,12 @@ async function exercise(database) {
   for (const extra of [{ maxConcurrentHashes: 0 }, { maxConcurrentHashes: 257 }]) {
     assert.throws(() => new NodeAuthService({ ...options, ...extra }), /maxConcurrentHashes/);
   }
+  assert.throws(() => new NodeAuthService({ ...options, loginFailureFloorMs: 5001 }), /loginFailureFloorMs/);
+  for (const limit of [9, 101]) {
+    assert.throws(() => new NodeAuthService({ ...options, loginMaxConsecutiveFailures: limit }), /loginMaxConsecutiveFailures/);
+  }
+  // Only a root key signs the device tokens that let the owner past the limit.
+  assert.throws(() => new NodeAuthService({ ...options, loginMaxConsecutiveFailures: 100 }), /device token key/);
   for (const extra of [{ hashQueueTimeoutMs: 99 }, { hashQueueTimeoutMs: 30001 }]) {
     assert.throws(() => new NodeAuthService({ ...options, ...extra }), /hashQueueTimeoutMs/);
   }
@@ -38,8 +44,33 @@ async function exercise(database) {
     assert.equal(login.kind, 'authenticated');
     token = login.authentication.accessToken;
     assert.equal(typeof await limited.validateAccess(realm, token), 'string');
+    assert.equal(login.authentication.deviceToken, undefined);
   } finally {
     await limited.close();
+  }
+  // Strangers on ten networks reach the limit; the browser that signed in does not.
+  const rooted = new NodeAuthService({
+    sqlitePath: database,
+    vaultKeys: options.vaultKeys,
+    rootKeys: [{ generation: 1, material: randomBytes(32) }],
+    activeGeneration: 1,
+    loginMaxConsecutiveFailures: 10,
+    loginFailureFloorMs: 0,
+  });
+  try {
+    const login = (secret, network, deviceToken) =>
+      rooted.login(realm, 'floor@example.test', secret, false, { networkHash: network }, undefined, deviceToken);
+    const { authentication } = await login(password, 'home');
+    assert.match(authentication.deviceToken, /^[A-Za-z0-9_-]{75}$/);
+    const refreshed = await rooted.refresh(realm, authentication.refreshToken);
+    assert.equal(refreshed.deviceToken, undefined);
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await assert.rejects(login('wrong password', `botnet-${attempt}`), /INVALID_CREDENTIALS/);
+    }
+    await assert.rejects(login(password, 'home'), /PASSWORD_RESET_REQUIRED/);
+    assert.equal((await login(password, 'home', authentication.deviceToken)).kind, 'authenticated');
+  } finally {
+    await rooted.close();
   }
   // A floor a few minutes ahead is accepted and rejects every earlier session.
   const floored = new NodeAuthService({ ...options, sessionIssuedAfter: new Date(Date.now() + 120_000).toISOString() });

@@ -55,9 +55,9 @@ test.beforeAll(async ({ baseURL }) => {
   const env = {
     ...process.env,
     SDK_AUTH_SQLITE_PATH: join(directory, 'auth.db'),
-    SDK_AUTH_VAULT_KEY_B64: randomBytes(32).toString('base64'),
+    SDK_AUTH_ROOT_KEY_B64: randomBytes(32).toString('base64'),
+    SDK_AUTH_ROOT_KEY_GENERATION: '1',
     SDK_AUTH_REALM_ID: randomUUID(),
-    SDK_AUTH_NETWORK_HASH_KEY_B64: randomBytes(32).toString('base64'),
     SDK_AUTH_PUBLIC_ORIGIN: origin.replace('127.0.0.1', 'localhost'),
     SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST: '1',
     SDK_AUTH_BREACH_CHECK: 'off',

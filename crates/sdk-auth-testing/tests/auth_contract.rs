@@ -13,7 +13,8 @@ use sdk_auth_core::{
     ConfirmTotpEnrollmentRequest, EmailOtpLookup, EmailOtpMode, EmailOtpStore,
     ImportLegacyUserRequest, LegacyUserImportOutcome, LoginOutcome, LoginRequest, ManageMfaRequest,
     MfaManagementProof, RefreshRequest, RegisterRequest, RequestEmailOtpRequest,
-    ResetPasswordRequest, RevokeTrustedDeviceRequest, SecondFactorProof,
+    ResetPasswordRequest, RevokeCompromisedPasswordAccess, RevokeTrustedDeviceRequest,
+    RevokedAccess, SecondFactorProof,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Blake3EmailOtpEngine, EmailOtpCodeEngine, OsTokenGenerator, TokenDigest,
@@ -24,7 +25,8 @@ use sdk_auth_memory::MemoryAuthStore;
 use sdk_auth_sqlite::{SqliteAuthStore, SqliteMigrator};
 use sdk_auth_testing::ManualClock;
 use sdk_auth_types::{
-    AuthenticationMethod, DeviceContext, RealmId, SecretBytes, SecretString, UserId,
+    AuditRecord, AuthEventKind, AuthenticationMethod, DeviceContext, RealmId, SecretBytes,
+    SecretString, UserId,
 };
 #[path = "support/totp.rs"]
 mod totp_support;
@@ -118,10 +120,19 @@ pub async fn register_verify_login(
     service: &AuthService,
     realm_id: RealmId,
 ) -> Result<sdk_auth_core::Authentication, AuthError> {
+    register_verify_login_as(service, realm_id, "User@example.com", "user@EXAMPLE.com").await
+}
+
+async fn register_verify_login_as(
+    service: &AuthService,
+    realm_id: RealmId,
+    registered: &str,
+    typed: &str,
+) -> Result<sdk_auth_core::Authentication, AuthError> {
     let registration = service
         .register(RegisterRequest {
             realm_id,
-            email: "User@example.com".to_owned(),
+            email: registered.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             device: Default::default(),
         })
@@ -135,7 +146,7 @@ pub async fn register_verify_login(
     let outcome = service
         .login(LoginRequest {
             realm_id,
-            email: "user@EXAMPLE.com".to_owned(),
+            email: typed.to_owned(),
             password: SecretString::new("correct horse battery staple"),
             remember_me: false,
             trusted_device_token: None,
@@ -144,6 +155,7 @@ pub async fn register_verify_login(
                 network_hash: Some("network:test".to_owned()),
                 user_agent: Some("contract-test".to_owned()),
             },
+            device_token: None,
         })
         .await?;
     authenticated(outcome)
@@ -405,6 +417,7 @@ pub async fn exercise_session_revocation_race(store: Arc<dyn AuthStore>) -> Resu
                     remember_me: false,
                     trusted_device_token: None,
                     device: DeviceContext::default(),
+                    device_token: None,
                 })
                 .await?,
         )?;
@@ -526,6 +539,7 @@ pub async fn exercise_password_change_retires_email_otp(
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -569,6 +583,7 @@ pub async fn exercise_password_change_retires_email_otp(
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await;
     assert_eq!(
@@ -674,6 +689,7 @@ pub async fn exercise_password_reset_races_email_otp(
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await;
     assert_eq!(
@@ -948,6 +964,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                     user_agent: Some("mfa-contract".to_owned()),
                 },
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -996,6 +1013,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: true,
                 device: DeviceContext::default(),
                 trusted_device_token: Some(SecretString::new(first_trusted_token.clone())),
+                device_token: None,
             })
             .await?,
     )?;
@@ -1031,6 +1049,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: Some(SecretString::new(first_trusted_token)),
+                device_token: None,
             })
             .await?,
     )?;
@@ -1056,6 +1075,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1080,6 +1100,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1117,6 +1138,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1163,6 +1185,7 @@ pub async fn exercise_mfa_contract(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1210,6 +1233,29 @@ pub async fn exercise_vault_rewrap(store: Arc<dyn AuthStore>) -> Result<(), Auth
         .await?;
     drop(old_service);
 
+    // A sign-in may accept a code between the read and the write of a rewrap.
+    // The counter it stored stays, or that code would work a second time.
+    let mut stale = store
+        .factors_needing_rewrap(realm_id, "new-v2", None, 10)
+        .await?
+        .pop()
+        .ok_or_else(AuthError::storage_unavailable)?;
+    let rest = store
+        .factors_needing_rewrap(realm_id, "new-v2", Some(stale.id), 10)
+        .await?;
+    assert!(rest.is_empty());
+    let user_id = stale.user_id;
+    let accepted = stale.last_accepted_counter.take();
+    assert!(accepted.is_some());
+    assert!(store.update_rewrapped_factor(stale, "old-v1").await?);
+    assert_eq!(
+        store
+            .find_totp_factor(realm_id, user_id)
+            .await?
+            .and_then(|factor| factor.last_accepted_counter),
+        accepted
+    );
+
     let rotated_service = service_with_vault(
         store,
         Arc::clone(&clock),
@@ -1227,6 +1273,7 @@ pub async fn exercise_vault_rewrap(store: Arc<dyn AuthStore>) -> Result<(), Auth
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1367,6 +1414,7 @@ pub async fn exercise_mfa_management(store: Arc<dyn AuthStore>) -> Result<(), Au
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1392,6 +1440,7 @@ pub async fn exercise_mfa_management(store: Arc<dyn AuthStore>) -> Result<(), Au
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -1490,6 +1539,7 @@ pub async fn exercise_reset_closes_pending_mfa(
         remember_me: false,
         trusted_device_token,
         device: DeviceContext::default(),
+        device_token: None,
     };
     let pending = second_factor(service.login(login(old, None)).await?)?;
     let pending_digest = sdk_auth_crypto::digest_token(&pending.token);
@@ -1750,6 +1800,7 @@ pub async fn exercise_password_rejected_order(store: Arc<dyn AuthStore>) -> Resu
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             })
             .await?,
     )?;
@@ -1866,6 +1917,280 @@ async fn sqlite_reset_erases_pending_mfa_enrollment() -> Result<(), AuthError> {
     exercise_reset_closes_pending_mfa(Arc::new(SqliteAuthStore::in_memory()?), true).await
 }
 
+const BREACHED_LOGIN: &str = r#"{"stage":"login","reason":"password_compromised"}"#;
+
+/// `user@example.com` signed in with its password and enrolled in TOTP: the
+/// session and the factor's seed.
+async fn totp_account(
+    service: &AuthService,
+    clock: &ManualClock,
+    realm: RealmId,
+) -> Result<(sdk_auth_core::Authentication, String), AuthError> {
+    let session = register_verify_login(service, realm).await?;
+    let enrollment = service
+        .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+            realm_id: realm,
+            access_token: SecretString::new(session.tokens.access_token.expose_secret()),
+            password: SecretString::new("correct horse battery staple"),
+            issuer: "Example".to_owned(),
+        })
+        .await?;
+    let seed = enrollment.base32_secret.expose_secret().to_owned();
+    service
+        .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+            realm_id: realm,
+            access_token: SecretString::new(session.tokens.access_token.expose_secret()),
+            enrollment_id: enrollment.id,
+            code: next_totp(clock, &seed)?,
+            trust_current_device: false,
+        })
+        .await?;
+    Ok((session, seed))
+}
+
+/// A code for the next TOTP time step.
+fn next_totp(clock: &ManualClock, seed: &str) -> Result<SecretString, AuthError> {
+    clock.advance(Duration::seconds(30))?;
+    Ok(SecretString::new(test_totp(seed, clock.now().timestamp())?))
+}
+
+fn user_login(realm: RealmId, password: &str) -> LoginRequest {
+    LoginRequest {
+        realm_id: realm,
+        email: "user@example.com".to_owned(),
+        password: SecretString::new(password),
+        remember_me: false,
+        trusted_device_token: None,
+        device: DeviceContext::default(),
+        device_token: None,
+    }
+}
+
+fn totp_completion(
+    realm: RealmId,
+    challenge: &sdk_auth_core::MfaLoginChallenge,
+    code: SecretString,
+) -> CompleteLoginRequest {
+    CompleteLoginRequest {
+        realm_id: realm,
+        challenge_token: SecretString::new(challenge.token.expose_secret()),
+        proof: SecondFactorProof::Totp(code),
+        trust_device: false,
+    }
+}
+
+/// What the login stage asks for when it finds `user`'s password at
+/// `revision` breached under `require_change`.
+fn compromised_access(
+    realm: RealmId,
+    user: UserId,
+    revision: u64,
+    now: chrono::DateTime<Utc>,
+) -> RevokeCompromisedPasswordAccess {
+    let mut audit =
+        AuditRecord::succeeded_system_action(realm, user, AuthEventKind::SessionsRevoked, now)
+            .published();
+    BREACHED_LOGIN.clone_into(&mut audit.metadata_json);
+    RevokeCompromisedPasswordAccess {
+        realm_id: realm,
+        user_id: user,
+        revision,
+        now,
+        audit,
+    }
+}
+
+async fn breached_login_events(store: &dyn AuthStore, user: UserId) -> Result<usize, AuthError> {
+    // Compared as JSON: a `jsonb` column does not keep the order of the keys.
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
+    Ok(store
+        .pending_events(1_000)
+        .await?
+        .iter()
+        .filter(|event| {
+            event.kind == AuthEventKind::SessionsRevoked
+                && event.user_id == user
+                && json(&event.payload) == json(BREACHED_LOGIN)
+        })
+        .count())
+}
+
+/// A finding at the account's current revision ends every session of the
+/// account and consumes its pending second-factor challenges, in one step,
+/// with one audit record; the same call again finds nothing left. Other
+/// accounts are untouched.
+pub async fn exercise_revoke_compromised_password_access(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let service = service_with_clock(Arc::clone(&store), Arc::clone(&clock))?;
+    let realm = RealmId::new();
+    let password = "correct horse battery staple";
+    let (session, seed) = totp_account(&service, &clock, realm).await?;
+    // A new sign-in replaces the account's pending challenge: complete one
+    // first, then leave the next pending.
+    let first = second_factor(service.login(user_login(realm, password)).await?)?;
+    let second = service
+        .complete_login(totp_completion(realm, &first, next_totp(&clock, &seed)?))
+        .await?;
+    let pending = second_factor(service.login(user_login(realm, password)).await?)?;
+    let other_realm = RealmId::new();
+    let other = register_verify_login(&service, other_realm).await?;
+    let revision = store
+        .find_password_user_by_email(realm, "user@example.com")
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?
+        .revision;
+    let user = session.user.id;
+
+    let revoked = store
+        .revoke_compromised_password_access(compromised_access(realm, user, revision, clock.now()))
+        .await?;
+    assert_eq!(
+        revoked,
+        RevokedAccess {
+            sessions: 2,
+            challenges: 1,
+        }
+    );
+    for ended in [&session, &second] {
+        assert!(
+            service
+                .validate_access(
+                    realm,
+                    &SecretString::new(ended.tokens.access_token.expose_secret())
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        error_code(
+            service
+                .complete_login(totp_completion(realm, &pending, next_totp(&clock, &seed)?))
+                .await
+        ),
+        Some(ErrorCode::SecondFactorInvalid)
+    );
+    assert!(
+        service
+            .validate_access(
+                other_realm,
+                &SecretString::new(other.tokens.access_token.expose_secret())
+            )
+            .await
+            .is_ok()
+    );
+    assert_eq!(breached_login_events(store.as_ref(), user).await?, 1);
+
+    // Nothing left: no record either.
+    assert_eq!(
+        store
+            .revoke_compromised_password_access(compromised_access(
+                realm,
+                user,
+                revision,
+                clock.now()
+            ))
+            .await?,
+        RevokedAccess::default()
+    );
+    assert_eq!(breached_login_events(store.as_ref(), user).await?, 1);
+    Ok(())
+}
+
+/// A finding about a revision that is no longer current, or an account that
+/// does not exist, revokes nothing: the new password's sessions and pending
+/// challenges stay, and nothing is recorded.
+pub async fn exercise_compromised_access_with_a_stale_revision(
+    store: Arc<dyn AuthStore>,
+) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let service = service_with_clock(Arc::clone(&store), Arc::clone(&clock))?;
+    let realm = RealmId::new();
+    let new = "a different strong password after account recovery";
+    let (session, seed) = totp_account(&service, &clock, realm).await?;
+    let user = session.user.id;
+    let stale = store
+        .find_password_user_by_email(realm, "user@example.com")
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?
+        .revision;
+    let reset = service
+        .request_password_reset(realm, "user@example.com".to_owned())
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?;
+    service
+        .reset_password(ResetPasswordRequest {
+            realm_id: realm,
+            reset_token: SecretString::new(reset.token.expose_secret()),
+            new_password: SecretString::new(new),
+            device: Default::default(),
+        })
+        .await?;
+    let first = second_factor(service.login(user_login(realm, new)).await?)?;
+    let current = service
+        .complete_login(totp_completion(realm, &first, next_totp(&clock, &seed)?))
+        .await?;
+    let pending = second_factor(service.login(user_login(realm, new)).await?)?;
+    let revision = store
+        .find_password_user_by_email(realm, "user@example.com")
+        .await?
+        .ok_or_else(AuthError::storage_unavailable)?
+        .revision;
+    assert_ne!(revision, stale);
+
+    for (user_id, revision) in [(user, stale), (UserId::new(), revision)] {
+        assert_eq!(
+            store
+                .revoke_compromised_password_access(compromised_access(
+                    realm,
+                    user_id,
+                    revision,
+                    clock.now()
+                ))
+                .await?,
+            RevokedAccess::default()
+        );
+    }
+    assert!(
+        service
+            .validate_access(
+                realm,
+                &SecretString::new(current.tokens.access_token.expose_secret())
+            )
+            .await
+            .is_ok()
+    );
+    service
+        .complete_login(totp_completion(realm, &pending, next_totp(&clock, &seed)?))
+        .await?;
+    assert_eq!(breached_login_events(store.as_ref(), user).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_revoking_a_compromised_password_ends_sessions_and_pending_challenges()
+-> Result<(), AuthError> {
+    exercise_revoke_compromised_password_access(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_revoking_a_compromised_password_ends_sessions_and_pending_challenges()
+-> Result<(), AuthError> {
+    exercise_revoke_compromised_password_access(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+#[tokio::test]
+async fn memory_a_stale_revision_revokes_nothing() -> Result<(), AuthError> {
+    exercise_compromised_access_with_a_stale_revision(Arc::new(MemoryAuthStore::new())).await
+}
+
+#[tokio::test]
+async fn sqlite_a_stale_revision_revokes_nothing() -> Result<(), AuthError> {
+    exercise_compromised_access_with_a_stale_revision(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
 async fn exercise_password_change(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
     let service = service(store)?;
     let realm = RealmId::new();
@@ -1936,6 +2261,7 @@ async fn exercise_password_change(store: Arc<dyn AuthStore>) -> Result<(), AuthE
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     };
     assert!(service.login(login(old)).await.is_err());
     let changed = authenticated(service.login(login(new)).await?)?;
@@ -1998,6 +2324,7 @@ async fn exercise_password_change_with_mfa(store: Arc<dyn AuthStore>) -> Result<
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             })
             .await?,
     )?;
@@ -2046,6 +2373,7 @@ async fn exercise_password_change_with_mfa(store: Arc<dyn AuthStore>) -> Result<
                 .trusted_device_grant
                 .map(|d| SecretString::new(d.token.expose_secret())),
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     let challenge = second_factor(outcome)?;
@@ -2454,6 +2782,7 @@ where
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             })
             .await?,
     )?;
@@ -2484,6 +2813,7 @@ fn password_login(realm_id: RealmId, trusted_device_token: Option<&str>) -> Logi
         remember_me: false,
         trusted_device_token: trusted_device_token.map(SecretString::new),
         device: DeviceContext::default(),
+        device_token: None,
     }
 }
 
@@ -2620,6 +2950,73 @@ async fn sqlite_adapter_rewraps_mfa_vault_keys() -> Result<(), AuthError> {
 }
 
 #[tokio::test]
+async fn factors_under_a_lost_key_do_not_stop_the_others() -> Result<(), AuthError> {
+    lost_key(Arc::new(MemoryAuthStore::new())).await?;
+    lost_key(Arc::new(SqliteAuthStore::in_memory()?)).await
+}
+
+/// The batch is smaller than the number of factors that do not open, whatever
+/// the order in which the store returns them.
+async fn lost_key(store: Arc<dyn AuthStore>) -> Result<(), AuthError> {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let realm_id = RealmId::new();
+    for (key_id, fill, email) in [
+        ("lost-v0", 0x10, "first@example.com"),
+        ("lost-v0", 0x10, "second@example.com"),
+        ("old-v1", 0x11, "third@example.com"),
+        ("lost-v0", 0x10, "fourth@example.com"),
+    ] {
+        let service = service_with_vault(
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            rotating_vault(key_id, &[(key_id, fill)])?,
+        )?;
+        let session = register_verify_login_as(&service, realm_id, email, email).await?;
+        let access = || SecretString::new(session.tokens.access_token.expose_secret());
+        let enrollment = service
+            .begin_totp_enrollment(BeginTotpEnrollmentRequest {
+                realm_id,
+                access_token: access(),
+                password: SecretString::new("correct horse battery staple"),
+                issuer: "SDK Auth Rewrap".to_owned(),
+            })
+            .await?;
+        let code = test_totp(
+            enrollment.base32_secret.expose_secret(),
+            clock.now().timestamp(),
+        )?;
+        service
+            .confirm_totp_enrollment(ConfirmTotpEnrollmentRequest {
+                realm_id,
+                access_token: access(),
+                enrollment_id: enrollment.id,
+                code: SecretString::new(code),
+                trust_current_device: false,
+            })
+            .await?;
+        clock.advance(Duration::seconds(1))?;
+    }
+    let rotated = service_with_vault(
+        store,
+        clock,
+        rotating_vault("new-v2", &[("old-v1", 0x11), ("new-v2", 0x22)])?,
+    )?;
+    assert_eq!(rotated.active_vault_key_id(), "new-v2");
+    assert_eq!(rotated.rewrap_mfa_secrets(realm_id, 1).await?, 1);
+    let error = rotated
+        .rewrap_mfa_secrets(realm_id, 1)
+        .await
+        .err()
+        .ok_or_else(AuthError::crypto_failure)?;
+    assert_eq!(error.code(), ErrorCode::CryptoFailure);
+    assert_eq!(
+        error.message(),
+        "3 second factors do not open with the configured keys; sealed under lost-v0"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn memory_adapter_satisfies_mfa_management_contract() -> Result<(), AuthError> {
     exercise_mfa_management(Arc::new(MemoryAuthStore::new())).await
 }
@@ -2724,6 +3121,7 @@ async fn password_reset_revokes_sessions_and_is_single_use() -> Result<(), AuthE
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     let login = authenticated(login)?;
@@ -2767,6 +3165,7 @@ async fn legacy_import_preserves_uuid_but_requires_verification_and_password_res
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await;
     assert_eq!(
@@ -2798,6 +3197,7 @@ async fn legacy_import_preserves_uuid_but_requires_verification_and_password_res
                 remember_me: false,
                 device: DeviceContext::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?,
     )?;
@@ -2907,6 +3307,7 @@ async fn login_rate_limit_blocks_repeated_unknown_credentials() -> Result<(), Au
                         network_hash: Some("network:limited".to_owned()),
                         user_agent: None,
                     },
+                    device_token: None,
                 })
                 .await,
         );
@@ -2962,6 +3363,7 @@ async fn exercise_successful_logins_keep_network_budget(
                     network_hash: Some("network:success".to_owned()),
                     user_agent: None,
                 },
+                device_token: None,
             })
             .await?;
         assert!(matches!(outcome, LoginOutcome::Authenticated(_)));
@@ -2989,6 +3391,7 @@ async fn email_verification_lifecycle_is_single_use_and_non_enumerating() -> Res
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await;
     assert_eq!(
@@ -3049,6 +3452,7 @@ async fn session_management_revokes_only_owned_sessions() -> Result<(), AuthErro
             remember_me: true,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     let second = authenticated(second)?;
@@ -3251,6 +3655,7 @@ async fn wrong_and_unknown_accounts_share_public_error() -> Result<(), AuthError
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await;
     let unknown = service
@@ -3261,6 +3666,7 @@ async fn wrong_and_unknown_accounts_share_public_error() -> Result<(), AuthError
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await;
     assert_eq!(

@@ -84,7 +84,8 @@ openssl rand -base64 32
 
 Put it in a secret manager or local `.env` (see `SDK_AUTH_VAULT_KEY_B64` in
 [CONFIGURATION.md](CONFIGURATION.md)). Do **not** store the vault key in SQLite,
-PostgreSQL, or Redis.
+PostgreSQL, or Redis. A site configured from the environment needs only the
+[root key](CONFIGURATION.md#root-key).
 
 ## SQLite path (single process)
 

@@ -14,6 +14,7 @@ import type {
   StoredTrustedDevice,
   TrustedDeviceStore,
 } from './index.js'
+import { isRootKeyId } from './subkeys.js'
 
 /**
  * Minimal distributed-store port. `putIfAbsent` and `getAndDelete` must be
@@ -33,7 +34,10 @@ export interface EncryptedBffStoresOptions {
   /** Deployment-specific namespace; changing it cryptographically separates records. */
   prefix: string
   activeKeyId: string
-  /** Active and retained 32-byte AES-256 keys, normally loaded from KMS/secret storage. */
+  /**
+   * Active and retained 32-byte AES-256 keys, normally loaded from KMS/secret
+   * storage or derived from the root key (`deriveBffKeys`, identifier `root:N`).
+   */
   keys: Readonly<Record<string, Uint8Array>>
   /**
    * 32-byte HMAC key that turns record IDs (cookie values, OAuth state) into
@@ -55,6 +59,11 @@ export interface RedisCommandClient {
   sendCommand(command: string[]): Promise<unknown>
 }
 
+/**
+ * A request waits `acquireAttempts` times `acquireDelayMs`, 1.5 s by default,
+ * for another one of the same browser. A refused `/flow/password` holds its
+ * lease for the failure floor: raise these with a floor above 1 s.
+ */
 export interface RedisLeaseOptions {
   leaseTtlMs?: number
   acquireAttempts?: number
@@ -95,13 +104,13 @@ export function createRedisAtomicBlobStore(
   assertRedisTransport(client)
   const leaseTtlMs = boundedInteger(leaseOptions.leaseTtlMs ?? 30_000, 15, 120_000, 'lease TTL')
   const acquireAttempts = boundedInteger(
-    leaseOptions.acquireAttempts ?? 20,
+    leaseOptions.acquireAttempts ?? 60,
     1,
     1_000,
     'lease attempts',
   )
   const acquireDelayMs = boundedInteger(
-    leaseOptions.acquireDelayMs ?? 10,
+    leaseOptions.acquireDelayMs ?? 25,
     1,
     1_000,
     'lease retry delay',
@@ -302,18 +311,19 @@ interface Envelope {
 }
 
 const IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/u
+const isKeyId = (id: string): boolean => IDENTIFIER.test(id) || isRootKeyId(id)
 
 /**
  * Creates AEAD-sealed stores. AES-GCM authenticates the deployment prefix,
  * record type, record key and envelope version as associated data.
  */
 export function createEncryptedBffStores(options: EncryptedBffStoresOptions): EncryptedBffStores {
-  if (!IDENTIFIER.test(options.prefix) || !IDENTIFIER.test(options.activeKeyId)) {
+  if (!IDENTIFIER.test(options.prefix) || !isKeyId(options.activeKeyId)) {
     throw new Error('invalid encrypted store identifier')
   }
   const rawKeys = new Map<string, Uint8Array>()
   for (const [keyId, material] of Object.entries(options.keys)) {
-    if (!IDENTIFIER.test(keyId) || material.byteLength !== 32) {
+    if (!isKeyId(keyId) || material.byteLength !== 32) {
       throw new Error('invalid encrypted store key')
     }
     rawKeys.set(keyId, Uint8Array.from(material))
@@ -415,7 +425,13 @@ export function createEncryptedBffStores(options: EncryptedBffStoresOptions): En
     },
     trustedDevices: {
       put: (id, value) => trustedDevices.set(id, value),
-      get: (id) => trustedDevices.get(id),
+      // A device whose record no longer opens (its key was removed) is a device not
+      // remembered: the person gives the second factor again. An error here would
+      // refuse every sign-in from that browser for as long as the cookie lasts.
+      get: (id) => trustedDevices.get(id).catch((error: unknown) => {
+        if (error instanceof SealedRecordUnreadableError) return null
+        throw error
+      }),
       delete: (id) => trustedDevices.delete(id),
       runExclusive: (id, operation) => trustedDevices.runExclusive(id, operation),
     },
@@ -621,7 +637,7 @@ function isEnvelope(value: unknown): value is Envelope {
   return (
     envelope.version === 1 &&
     typeof envelope.keyId === 'string' &&
-    IDENTIFIER.test(envelope.keyId) &&
+    isKeyId(envelope.keyId) &&
     typeof envelope.iv === 'string' &&
     typeof envelope.ciphertext === 'string'
   )

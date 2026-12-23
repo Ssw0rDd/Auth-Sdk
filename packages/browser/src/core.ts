@@ -83,6 +83,7 @@ export type BrowserAuthErrorCode =
   | 'password_change_required'
   | 'password_compromised'
   | 'password_rejected'
+  | 'password_reset_required'
   | 'provider_unavailable'
   | 'rate_limited'
   | 'request_rejected'
@@ -116,7 +117,7 @@ const PASSWORD_REASONS: ReadonlySet<string> = new Set('too_short too_long patter
 // Only what the BFF sends. The client's own codes (`aborted`, `network_error`,
 // `ceremony_cancelled`, ...) are never read from a response: a proxy, WAF or CDN
 // that answers `{"error":"aborted"}` must not pass for a cancel.
-const SERVER_ERROR_CODES: ReadonlySet<string> = new Set('account_pair_unavailable authentication_failed authentication_required email_change_failed flow_in_progress flow_not_available flow_step_conflict human_verification_required invalid_oauth_response invalid_request last_access_method method_not_allowed no_pending_challenge no_pending_flow no_pending_link not_found password_change_required password_compromised password_rejected provider_unavailable rate_limited request_rejected reset_failed restore_failed temporarily_unavailable verification_failed'.split(' '))
+const SERVER_ERROR_CODES: ReadonlySet<string> = new Set('account_pair_unavailable authentication_failed authentication_required email_change_failed flow_in_progress flow_not_available flow_step_conflict human_verification_required invalid_oauth_response invalid_request last_access_method method_not_allowed no_pending_challenge no_pending_flow no_pending_link not_found password_change_required password_compromised password_rejected password_reset_required provider_unavailable rate_limited request_rejected reset_failed restore_failed temporarily_unavailable verification_failed'.split(' '))
 
 /** Narrows an unknown failure to a {@link BrowserAuthError}, optionally of one code. */
 export function isBrowserAuthError(error: unknown, code?: BrowserAuthErrorCode): error is BrowserAuthError {

@@ -240,12 +240,17 @@ impl MfaStore for PostgresAuthStore {
         digest: TokenDigest,
         now: DateTime<Utc>,
     ) -> Result<MfaChallengeLookup, AuthError> {
-        let row = sqlx::query("SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision FROM mfa_login_challenges c WHERE realm_id=$1 AND digest=$2 AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)")
+        let row = sqlx::query("SELECT user_id,device_name,network_hash,user_agent,remember_me,attempts,max_attempts,expires_at,created_at,consumed_at,flow_id,flow_revision,password_revision FROM mfa_login_challenges c WHERE realm_id=$1 AND digest=$2 AND password_revision=(SELECT password_revision FROM users u WHERE u.realm_id=c.realm_id AND u.id=c.user_id)")
             .bind(realm_id.as_uuid()).bind(digest.as_bytes().as_slice())
             .fetch_optional(&self.pool).await.map_err(mapping::storage)?;
         let Some(row) = row else {
             return Ok(MfaChallengeLookup::Invalid);
         };
+        let password_revision = u64::try_from(
+            row.try_get::<i64, _>("password_revision")
+                .map_err(mapping::storage)?,
+        )
+        .map_err(|_| AuthError::storage_unavailable())?;
         let stored = stored_mfa_challenge(&row, realm_id, digest)?;
         if stored.consumed_at.is_some() {
             return Ok(MfaChallengeLookup::Invalid);
@@ -264,6 +269,7 @@ impl MfaStore for PostgresAuthStore {
         Ok(MfaChallengeLookup::Active {
             challenge: Box::new(challenge),
             factor: Box::new(factor),
+            password_revision,
         })
     }
 
@@ -823,10 +829,11 @@ impl MfaStore for PostgresAuthStore {
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError> {
-        let rows = sqlx::query("SELECT id,user_id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=$1 AND key_id<>$2 ORDER BY updated_at LIMIT $3")
-            .bind(realm_id.as_uuid()).bind(active_key_id).bind(i64::from(limit)).fetch_all(&self.pool).await.map_err(mapping::storage)?;
+        let rows = sqlx::query("SELECT id,user_id,format_version,algorithm,key_id,nonce,ciphertext,last_accepted_counter,created_at,updated_at FROM mfa_totp_factors WHERE realm_id=$1 AND key_id<>$2 AND ($3::uuid IS NULL OR id>$3) ORDER BY id LIMIT $4")
+            .bind(realm_id.as_uuid()).bind(active_key_id).bind(after.map(|id| id.as_uuid())).bind(i64::from(limit)).fetch_all(&self.pool).await.map_err(mapping::storage)?;
         rows.iter()
             .map(|row| stored_factor_with_user(row, realm_id))
             .collect()
@@ -839,10 +846,10 @@ impl MfaStore for PostgresAuthStore {
     ) -> Result<bool, AuthError> {
         let format_version = i16::try_from(factor.sealed_seed.format_version())
             .map_err(|_| AuthError::storage_unavailable())?;
-        let changed = sqlx::query("UPDATE mfa_totp_factors SET format_version=$1,algorithm=$2,key_id=$3,nonce=$4,ciphertext=$5,last_accepted_counter=$6,updated_at=$7 WHERE realm_id=$8 AND user_id=$9 AND id=$10 AND key_id=$11")
+        let changed = sqlx::query("UPDATE mfa_totp_factors SET format_version=$1,algorithm=$2,key_id=$3,nonce=$4,ciphertext=$5,updated_at=$6 WHERE realm_id=$7 AND user_id=$8 AND id=$9 AND key_id=$10")
             .bind(format_version).bind(factor.sealed_seed.algorithm().as_str()).bind(factor.sealed_seed.key_id())
             .bind(factor.sealed_seed.nonce().as_slice()).bind(factor.sealed_seed.ciphertext())
-            .bind(factor.last_accepted_counter.map(counter_to_sql).transpose()?).bind(factor.updated_at)
+            .bind(factor.updated_at)
             .bind(factor.realm_id.as_uuid()).bind(factor.user_id.as_uuid()).bind(factor.id.as_uuid()).bind(expected_key_id)
             .execute(&self.pool).await.map_err(mapping::storage)?.rows_affected();
         Ok(changed == 1)

@@ -12,12 +12,12 @@
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="Licença" /></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-MSRV%201.94+-orange?logo=rust" alt="Rust MSRV" /></a>
   <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D22-brightgreen?logo=node.js" alt="Node.js" /></a>
-  <img src="https://img.shields.io/badge/status-0.9.0--alpha-red" alt="Status alpha" />
+  <img src="https://img.shields.io/badge/status-0.11.0--alpha-red" alt="Status alpha" />
 </p>
 
 SDK de autenticação modular e **headless**: um **Core em Rust** com adapters para Memory, SQLite, PostgreSQL, Redis, OAuth/OIDC, WebAuthn, Node.js (N-API) e WebAssembly, servido ao browser por um **backend token-blind** (o servidor Rust ou um BFF em TypeScript). Você monta a sua própria página de login, com o pequeno cliente `@sdk-auth/browser` ou com `fetch` puro; as telas prontas (`@sdk-auth/ui`) são um extra opcional.
 
-Linha atual: `0.9.0`, a mesma versão para todo crate e pacote npm (ainda não publicados). Os crates seguem com `publish = false` até revisão independente da API e da segurança. Os pacotes TypeScript são alphas de workspace e **ainda não** estão aprovados para uso crítico em produção.
+Linha atual: `0.11.0`, a mesma versão para todo crate e pacote npm (ainda não publicados). Os crates seguem com `publish = false` até revisão independente da API e da segurança. Os pacotes TypeScript são alphas de workspace e **ainda não** estão aprovados para uso crítico em produção.
 
 ## Escolha seu caminho
 

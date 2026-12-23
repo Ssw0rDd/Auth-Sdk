@@ -1,5 +1,5 @@
 import { clearCookie, clearLink, clearPending, clearSession, cookie, hasOnlyKeys, inspectStoredSessionLocked, installBrowserSession, json, methodNotAllowed, ownProvider, parseFederatedLinkProof, problem, randomToken, rateLimited, readCookie, readJson, securityHeaders, setPendingCookie, unavailable, validMutation, validateBackendSession, validateBearerExpiry, validateHttpsIssuer, withManagementSession } from './core.js'
-import { AuthenticationRejectedError, RateLimitedError } from './errors.js'
+import { AuthenticationRejectedError, PasswordChangeRequiredError, PasswordResetRequiredError, RateLimitedError } from './errors.js'
 import { TOKEN_PATTERN } from './flow-binding.js'
 import type { FederatedBackendOutcome, FederatedIdentity, OAuthProviderAdapter, OAuthResponseMode, OAuthTransaction, PublicSession, ResolvedConfig, ResolvedServerSession, StoredOAuthTransaction } from './core.js'
 
@@ -312,6 +312,8 @@ export async function completeFederatedLink(config: ResolvedConfig, request: Req
       })
     } catch (error) {
       if (error instanceof RateLimitedError) return rateLimited(error)
+      if (error instanceof PasswordChangeRequiredError) return problem(403, 'password_change_required')
+      if (error instanceof PasswordResetRequiredError) return problem(403, 'password_reset_required')
       return error instanceof AuthenticationRejectedError
         ? problem(401, 'authentication_failed')
         : unavailable(error)

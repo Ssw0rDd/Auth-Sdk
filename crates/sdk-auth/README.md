@@ -105,6 +105,11 @@ cargo run -p sdk-auth --example quickstart
 
 ## Keys
 
+`AuthKit::from_env()` needs one key, the
+[root key](../../docs/CONFIGURATION.md#root-key): `SDK_AUTH_ROOT_KEY_B64` with
+`SDK_AUTH_ROOT_KEY_GENERATION`. In the builder, `keys::keyring_from_env(env)`
+reads it for `.keyring(..)`. Without a root key:
+
 | Variable | Purpose |
 |---|---|
 | `SDK_AUTH_VAULT_KEY_B64` | 32-byte key that seals MFA seeds and receipts |

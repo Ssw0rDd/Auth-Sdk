@@ -18,8 +18,8 @@ use sdk_auth::chrono::{DateTime, Utc};
 use sdk_auth::crypto::VaultKey;
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::{
-    AuthConfig, AuthError, AuthKit, BreachCheckMode, CompromisedPasswordPolicy, LoginOutcome,
-    LoginRequest, PasswordBreachChecker, RegisterRequest,
+    AuthConfig, AuthError, AuthKit, BreachCheckMode, BreachMarks, CompromisedPasswordPolicy,
+    LoginOutcome, LoginRequest, PasswordBreachChecker, RegisterRequest, WebAuthnEngine,
 };
 use sdk_auth_axum::{
     AtomicBlobStore, BffKeys, BrowserConfig, Delivery, DeliveryKind, Lease, MemoryBlobStore,
@@ -50,11 +50,16 @@ const SECURITY_HEADERS: [(&str, &str); 7] = [
 
 pub type Sent = (DeliveryKind, String, String);
 
-/// Delivers every link to a channel the test reads.
-pub struct Outbox(pub mpsc::UnboundedSender<Sent>);
+/// Delivers every link to a channel the test reads; the flag says whether
+/// the optional kinds are among them.
+pub struct Outbox(pub mpsc::UnboundedSender<Sent>, pub bool);
 
 #[async_trait]
 impl Delivery for Outbox {
+    fn supports(&self, kind: DeliveryKind) -> bool {
+        self.1 || !DeliveryKind::OPTIONAL.contains(&kind)
+    }
+
     async fn deliver(&self, message: OutboundMessage) -> Result<(), AuthError> {
         self.0
             .send((
@@ -158,12 +163,25 @@ pub struct Setup {
     pub loopback: bool,
     pub base: &'static str,
     pub delivery: Option<Arc<dyn Delivery>>,
+    /// The outbox also takes the kinds a delivery opts into.
+    pub optional_kinds: bool,
+    /// Turns passkeys on, with this verifier.
+    pub passkeys: Option<Arc<dyn WebAuthnEngine>>,
+    /// External sign-in providers.
+    #[cfg(feature = "oauth")]
+    pub providers: Vec<(
+        sdk_auth::oauth::ProviderDescriptor,
+        Arc<dyn sdk_auth::oauth::ProviderAdapter>,
+    )>,
     pub store: Option<Arc<dyn AtomicBlobStore>>,
     pub auth: fn(&mut AuthConfig),
     pub browser: fn(BrowserConfig) -> Result<BrowserConfig, AuthError>,
     /// A breach source, in `api` mode, and the sign-in policy; none by
     /// default.
     pub breach: Option<(Arc<dyn PasswordBreachChecker>, CompromisedPasswordPolicy)>,
+    /// Where the sign-in breach marks are kept, with a `breach`; the kit's
+    /// own store in memory by default.
+    pub marks: Option<Arc<dyn BreachMarks>>,
 }
 
 impl Default for Setup {
@@ -173,10 +191,15 @@ impl Default for Setup {
             loopback: false,
             base: "/auth",
             delivery: None,
+            optional_kinds: false,
+            passkeys: None,
+            #[cfg(feature = "oauth")]
+            providers: Vec::new(),
             store: None,
             auth: |_| {},
             browser: |config| Ok(config.generic_response_floor(Duration::ZERO)),
             breach: None,
+            marks: None,
         }
     }
 }
@@ -207,6 +230,26 @@ pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
             .compromised_password(policy),
         None => builder.breach_check_off(),
     };
+    let builder = match setup.marks {
+        Some(marks) => builder.breach_marks(marks),
+        None => builder,
+    };
+    let builder = if setup.optional_kinds {
+        builder.email_otp(sdk_auth::EmailOtpMode::ExistingUsersOnly)
+    } else {
+        builder
+    };
+    let builder = match setup.passkeys {
+        Some(engine) => builder.passkey_engine(engine),
+        None => builder,
+    };
+    #[cfg(feature = "oauth")]
+    let builder = setup
+        .providers
+        .into_iter()
+        .fold(builder, |builder, (descriptor, adapter)| {
+            builder.provider(descriptor, adapter)
+        });
     let kit = Arc::new(builder.build().await?);
     let realm = RealmId::new();
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -217,7 +260,7 @@ pub async fn harness_with(setup: Setup) -> TestResult<Harness> {
     };
     let delivery = setup
         .delivery
-        .unwrap_or_else(|| Arc::new(Outbox(sender)) as Arc<dyn Delivery>);
+        .unwrap_or_else(|| Arc::new(Outbox(sender, setup.optional_kinds)) as Arc<dyn Delivery>);
     let config = (setup.browser)(config.delivery(delivery).base_path(setup.base)?)?;
     let keys = BffKeys::new(
         VaultKey::new("bff-1", SecretBytes::new(vec![7; 32]))?,
@@ -347,6 +390,13 @@ impl Browser {
             .join("; ")
     }
 
+    /// Puts back the cookies of an earlier [`Self::cookie_header`].
+    pub fn restore(&mut self, header: &str) {
+        for (name, value) in header.split("; ").filter_map(|pair| pair.split_once('=')) {
+            self.cookies.insert(name.to_owned(), value.to_owned());
+        }
+    }
+
     fn absorb(&mut self, headers: &HeaderMap) {
         for value in headers.get_all(header::SET_COOKIE) {
             let Ok(value) = value.to_str() else { continue };
@@ -392,6 +442,21 @@ impl Browser {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, self.cookie_header())
             .body(Body::from(serde_json::to_vec(body)?))?;
+        let reply = call(app, request).await?;
+        self.absorb(&reply.headers);
+        Ok(reply)
+    }
+
+    /// A form a provider's page posts here.
+    pub async fn post_form(&mut self, app: &Router, path: &str, form: &str) -> TestResult<Reply> {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}{path}", self.base))
+            .header(header::ORIGIN, "https://provider.example")
+            .header("sec-fetch-site", "cross-site")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, self.cookie_header())
+            .body(Body::from(form.to_owned()))?;
         let reply = call(app, request).await?;
         self.absorb(&reply.headers);
         Ok(reply)
@@ -474,6 +539,7 @@ impl Harness {
                 remember_me: false,
                 device: Default::default(),
                 trusted_device_token: None,
+                device_token: None,
             })
             .await?
         {

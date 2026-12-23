@@ -80,6 +80,7 @@ fn login(realm_id: RealmId) -> LoginRequest {
         remember_me: false,
         trusted_device_token: None,
         device: DeviceContext::default(),
+        device_token: None,
     }
 }
 
@@ -97,7 +98,7 @@ fn password_step() -> AuthFlowStep {
     }
 }
 
-fn refusal<T>(result: &Result<T, AuthError>) -> Option<(ErrorCode, &'static str, bool)> {
+fn refusal<T>(result: &Result<T, AuthError>) -> Option<(ErrorCode, &str, bool)> {
     result
         .as_ref()
         .err()

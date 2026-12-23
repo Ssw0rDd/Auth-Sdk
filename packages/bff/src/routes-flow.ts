@@ -1,5 +1,5 @@
-import { PROVIDER_PATTERN, clearAuthFlow, clearLink, clearPending, cookie, hasOnlyKeys, isRecord, json, problem, randomToken, rateLimited, readCookie, readJson, unavailable, validMutation, validateBackendSession, validatePasswordOutcome } from './core.js'
-import { AuthenticationRejectedError, RateLimitedError } from './errors.js'
+import { PROVIDER_PATTERN, clearAuthFlow, clearLink, clearPending, cookie, endIssuedSession, hasOnlyKeys, isRecord, json, problem, randomToken, rateLimited, readCookie, readDeviceToken, readJson, unavailable, validMutation, validateBackendSession, validatePasswordOutcome, withDeviceCookie } from './core.js'
+import { AuthenticationRejectedError, PasswordChangeRequiredError, PasswordResetRequiredError, RateLimitedError } from './errors.js'
 import { AUTH_FLOW_ID_PATTERN, TOKEN_PATTERN, parseSecondFactorMethod, validateAuthFlowBinding } from './flow-binding.js'
 import type { AuthFlowIntent, AuthFlowStep, BackendSession, PrimaryAuthMethod, PublicAuthFlow, ResolvedConfig, SecondFactorMethod, StoredPendingFlow } from './core.js'
 
@@ -37,7 +37,10 @@ export async function cancelPendingFlow(config: ResolvedConfig, request: Request
         }
         preserveCancelledBinding = safe.status === 'pending' || safe.status === 'cancelled'
       }
-      if (!preserveCancelledBinding) await tx.delete()
+      if (!preserveCancelledBinding) {
+        await endIssuedSession(config, binding, readCookie(request, config.cookieNames.session))
+        await tx.delete()
+      }
     })
   } else {
     const binding = await readAuthFlowBinding(config, request)
@@ -250,7 +253,7 @@ export async function submitAuthFlowPassword(config: ResolvedConfig, request: Re
         binding.flowId,
         attempt.expectedRevision,
         attempt.retryKey,
-        { email, password, rememberMe: attempt.rememberMe },
+        { email, password, rememberMe: attempt.rememberMe, ...readDeviceToken(config, request) },
       )
       validatePasswordOutcome(outcome)
       const nextValue = await config.flows!.get(binding.flowId)
@@ -289,6 +292,12 @@ export async function submitAuthFlowPassword(config: ResolvedConfig, request: Re
     })
   } catch (error) {
     if (error instanceof RateLimitedError) return rateLimited(error)
+    if (error instanceof PasswordChangeRequiredError) {
+      // As in POST /password: the link goes out through the reset path, under its limits.
+      await Promise.resolve().then(() => config.passwordReset?.request({ email })).catch(() => {})
+      return problem(403, 'password_change_required')
+    }
+    if (error instanceof PasswordResetRequiredError) return problem(403, 'password_reset_required')
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
       : unavailable(error)
@@ -308,6 +317,7 @@ export async function submitAuthFlowSecondFactor(config: ResolvedConfig, request
   const selector = readCookie(request, config.cookieNames.authFlow)
   if (selector === null || !TOKEN_PATTERN.test(selector)) return problem(409, 'no_pending_flow')
 
+  let challengeToken: string | undefined
   try {
     return await config.pendingFlows.runAuthFlowExclusive(selector, async (tx) => {
       let binding = await tx.get()
@@ -339,6 +349,7 @@ export async function submitAuthFlowSecondFactor(config: ResolvedConfig, request
       }
       const attempt = binding.secondFactorAttempt
       if (attempt === undefined) throw new Error('missing second-factor attempt')
+      challengeToken = challenge.token
       const session = await config.flows!.completeSecondFactorIdempotent!(
         binding.flowId,
         attempt.expectedRevision,
@@ -358,6 +369,14 @@ export async function submitAuthFlowSecondFactor(config: ResolvedConfig, request
     })
   } catch (error) {
     if (error instanceof RateLimitedError) return rateLimited(error)
+    if (error instanceof PasswordChangeRequiredError) {
+      // As in POST /mfa/complete: the sign-in ends, with the link sent for its challenge.
+      if (challengeToken !== undefined) {
+        const token = challengeToken
+        await Promise.resolve().then(() => config.passwordReset?.requestForChallenge?.({ challengeToken: token })).catch(() => {})
+      }
+      return clearAuthFlow(config, problem(403, 'password_change_required'))
+    }
     return error instanceof AuthenticationRejectedError
       ? problem(401, 'authentication_failed')
       : unavailable(error)
@@ -395,6 +414,7 @@ async function installFlowBrowserSession(
   rememberMe: boolean,
 ): Promise<Response> {
   if (backend.trustedDevice !== undefined) throw new Error('trusted devices are not supported by idempotent Flow')
+  const { deviceToken, ...storedBackend } = backend
   const expiresAt = Math.min(
     Date.now() + config.browserSessionTtlSeconds * 1_000,
     Date.parse(backend.sessionExpiresAt),
@@ -410,7 +430,7 @@ async function installFlowBrowserSession(
       return existing.expiresAt
     }
     await config.sessions.put(id, {
-      backend: { ...backend },
+      backend: storedBackend,
       expiresAt,
       sourceFlowId: flowId,
     })
@@ -438,7 +458,7 @@ async function installFlowBrowserSession(
       sameSite: 'Lax',
     }),
   )
-  return response
+  return withDeviceCookie(config, response, deviceToken)
 }
 
 function setAuthFlowCookie(

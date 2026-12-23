@@ -72,6 +72,10 @@ pub struct LoginRequest {
     pub device: DeviceContext,
     /// Optional rotating token that can satisfy MFA after password verification.
     pub trusted_device_token: Option<SecretString>,
+    /// The token [`crate::AuthService::issue_device_token`] gave this browser
+    /// after an earlier sign-in. A valid one keeps the wrong passwords of
+    /// strangers from stopping its owner; any other is ignored.
+    pub device_token: Option<SecretString>,
 }
 
 /// Requests delivery of an optional email one-time code.

@@ -231,6 +231,7 @@ async fn exercise_mfa_interleaving(completion_first: bool) -> Result<(), AuthErr
             remember_me: false,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?;
     let LoginOutcome::SecondFactorRequired(challenge) = outcome else {

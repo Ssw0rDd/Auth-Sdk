@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sdk_auth_core::{
-    AccessValidation, CreateSession, PurgeExpired, PurgeReport, RefreshRotation, RotateRefresh,
-    SessionCheck, SessionStore, refreshed_last_seen_at, within_refresh_reuse_grace,
+    AccessValidation, CreateSession, PurgeExpired, PurgeReport, RefreshRotation,
+    RevokeCompromisedPasswordAccess, RevokedAccess, RotateRefresh, SessionCheck, SessionStore,
+    refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 use sdk_auth_crypto::TokenDigest;
 use sdk_auth_error::AuthError;
@@ -290,6 +291,54 @@ impl SessionStore for PostgresAuthStore {
         Ok(changed)
     }
 
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError> {
+        let RevokeCompromisedPasswordAccess {
+            realm_id,
+            user_id,
+            revision,
+            now,
+            audit,
+        } = command;
+        let mut transaction = self.pool.begin().await.map_err(mapping::storage)?;
+        // ADR 0019: the user row first, then sessions, then challenges.
+        if crate::mfa::lock_user_if_present(&mut transaction, realm_id, user_id).await?
+            != Some(revision)
+        {
+            return Ok(RevokedAccess::default());
+        }
+        let sessions = sqlx::query(
+            "UPDATE sessions SET revoked_at=$1 WHERE realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(realm_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .execute(&mut *transaction)
+        .await
+        .map_err(mapping::storage)?
+        .rows_affected();
+        let challenges = sqlx::query(
+            "UPDATE mfa_login_challenges SET consumed_at=$1 WHERE realm_id=$2 AND user_id=$3 AND consumed_at IS NULL",
+        )
+        .bind(now)
+        .bind(realm_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .execute(&mut *transaction)
+        .await
+        .map_err(mapping::storage)?
+        .rows_affected();
+        if sessions > 0 {
+            mapping::insert_audit(&mut transaction, &audit).await?;
+        }
+        transaction.commit().await.map_err(mapping::storage)?;
+        Ok(RevokedAccess {
+            sessions,
+            challenges,
+        })
+    }
+
     async fn list_sessions(
         &self,
         realm_id: RealmId,
@@ -309,17 +358,22 @@ impl SessionStore for PostgresAuthStore {
     }
 
     async fn purge_expired(&self, command: PurgeExpired) -> Result<PurgeReport, AuthError> {
+        let PurgeExpired {
+            before,
+            attempts_before,
+            limit,
+        } = command;
         let mut report = PurgeReport {
-            sessions: purge(&self.pool, PURGE_SESSIONS, command).await?,
+            sessions: purge(&self.pool, PURGE_SESSIONS, before, limit).await?,
             ..PurgeReport::default()
         };
         for statement in [PURGE_ACCESS_TOKENS, PURGE_REFRESH_TOKENS] {
-            report.tokens += purge(&self.pool, statement, command).await?;
+            report.tokens += purge(&self.pool, statement, before, limit).await?;
         }
         for statement in PURGE_CHALLENGES {
-            report.challenges += purge(&self.pool, statement, command).await?;
+            report.challenges += purge(&self.pool, statement, before, limit).await?;
         }
-        report.attempts = purge(&self.pool, PURGE_ATTEMPTS, command).await?;
+        report.attempts = purge(&self.pool, PURGE_ATTEMPTS, attempts_before, limit).await?;
         Ok(report)
     }
 }
@@ -342,11 +396,12 @@ const PURGE_ATTEMPTS: &str = "DELETE FROM login_attempts WHERE ctid IN (SELECT c
 async fn purge(
     pool: &sqlx::PgPool,
     statement: &'static str,
-    command: PurgeExpired,
+    before: DateTime<Utc>,
+    limit: u32,
 ) -> Result<u64, AuthError> {
     sqlx::query(statement)
-        .bind(command.before)
-        .bind(i64::from(command.limit))
+        .bind(before)
+        .bind(i64::from(limit))
         .execute(pool)
         .await
         .map(|result| result.rows_affected())

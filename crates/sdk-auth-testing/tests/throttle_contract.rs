@@ -106,6 +106,7 @@ impl Harness {
                     user_agent: None,
                 },
                 trusted_device_token: trusted_device_token.map(SecretString::new),
+                device_token: None,
             })
             .await
     }

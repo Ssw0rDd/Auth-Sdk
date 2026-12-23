@@ -76,6 +76,7 @@ async fn login(
             remember_me,
             trusted_device_token: None,
             device: DeviceContext::default(),
+            device_token: None,
         })
         .await?
     {

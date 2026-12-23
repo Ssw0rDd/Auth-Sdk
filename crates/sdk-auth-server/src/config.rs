@@ -5,16 +5,20 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use sdk_auth::env::{
     EnvSource, REDIS_INSECURE_LOCALHOST_ENV, REDIS_URL_ENV, digits, flag_var, plain_var, secret_var,
 };
-use sdk_auth::keys::{secret_from_base64, vault_key_from_base64};
+use sdk_auth::keys::{
+    Purpose, RootKeyring, key_required, keyring_from_env, log_overrides, purpose_key_or_derived,
+    purpose_vault_key,
+};
 use sdk_auth::types::{RealmId, SecretBytes, SecretString};
 use sdk_auth::webhook::{WebhookEndpoint, WebhookSecret};
 use sdk_auth::{AuthError, ErrorCode};
 use sdk_auth_axum::browser::{DEFAULT_HSTS_MAX_AGE_SECONDS, MAX_HSTS_MAX_AGE_SECONDS};
-use sdk_auth_axum::{BffKeys, BrowserConfig, ClearSiteData};
+use sdk_auth_axum::{BffKeys, BrowserConfig, ClearSiteData, DeliveryKind};
 
 /// Public listener address.
 pub const LISTEN_ADDR_ENV: &str = "SDK_AUTH_LISTEN_ADDR";
@@ -50,6 +54,18 @@ pub const DELIVERY_URL_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_URL";
 pub const DELIVERY_SECRET_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_SECRET";
 /// `1` accepts an `http://127.0.0.1` or `http://[::1]` receiver (development).
 pub const DELIVERY_INSECURE_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST";
+/// Messages the receiver handles beyond verification and password reset.
+pub const DELIVERY_EXTRA_KINDS_ENV: &str = "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS";
+/// Domain the passkeys belong to; naming it turns them on.
+pub const PASSKEY_RP_ID_ENV: &str = "SDK_AUTH_PASSKEY_RP_ID";
+/// OAuth client of "Sign in with Google"; naming it turns it on.
+pub const GOOGLE_CLIENT_ID_ENV: &str = "SDK_AUTH_GOOGLE_CLIENT_ID";
+/// Its secret.
+pub const GOOGLE_CLIENT_SECRET_ENV: &str = "SDK_AUTH_GOOGLE_CLIENT_SECRET";
+/// OAuth app of "Sign in with GitHub"; naming it turns it on.
+pub const GITHUB_CLIENT_ID_ENV: &str = "SDK_AUTH_GITHUB_CLIENT_ID";
+/// Its secret.
+pub const GITHUB_CLIENT_SECRET_ENV: &str = "SDK_AUTH_GITHUB_CLIENT_SECRET";
 /// Log level.
 pub const LOG_ENV: &str = "SDK_AUTH_LOG";
 /// `1` writes one JSON object per log line.
@@ -90,6 +106,8 @@ pub struct DeliveryTarget {
     pub endpoint: WebhookEndpoint,
     /// The receiver is a plain-`http` loopback address (development only).
     pub loopback: bool,
+    /// Kinds sent beyond verification and password reset.
+    pub extra_kinds: Vec<DeliveryKind>,
 }
 
 /// Where Redis-backed browser state lives.
@@ -132,6 +150,14 @@ impl LogSettings {
     }
 }
 
+/// This site's client at an external sign-in provider.
+pub struct OAuthClient {
+    /// Client id.
+    pub id: String,
+    /// Client secret.
+    pub secret: SecretString,
+}
+
 /// Everything `serve` needs besides the `AuthKit`.
 pub struct ServerConfig {
     /// Public listener.
@@ -154,8 +180,17 @@ pub struct ServerConfig {
     pub base_path: Option<String>,
     /// TOTP issuer (the public origin's host when `None`).
     pub totp_issuer: Option<String>,
+    /// Domain the passkeys belong to, when they are on.
+    pub passkey_rp_id: Option<String>,
+    /// "Sign in with Google", when it is on.
+    pub google: Option<OAuthClient>,
+    /// "Sign in with GitHub", when it is on.
+    pub github: Option<OAuthClient>,
     /// Realm of every account the routes create or sign in.
     pub realm_id: RealmId,
+    /// Root keyring, read once and shared with the `AuthKit`; `None` when
+    /// the per-purpose variables hold every key.
+    pub keyring: Option<Arc<RootKeyring>>,
     /// Record and index keys.
     pub keys: BffKeys,
     /// Client-network fingerprint. Required unless the origin is the
@@ -180,7 +215,10 @@ impl fmt::Debug for ServerConfig {
             .field("clear_site_data", &self.clear_site_data)
             .field("base_path", &self.base_path)
             .field("totp_issuer", &self.totp_issuer)
+            .field("google", &self.google.is_some())
+            .field("github", &self.github.is_some())
             .field("realm_id", &self.realm_id)
+            .field("keyring", &self.keyring)
             .field("network", &self.network.is_some())
             .field("delivery", &self.delivery.is_some())
             .field("redis", &self.redis.is_some())
@@ -236,17 +274,30 @@ impl ServerConfig {
                     })
             })?;
         let allow_insecure_origin = flag_var(env, PUBLIC_ORIGIN_INSECURE_ENV)?;
-        let network = network(env)?;
+        let keyring = keyring_from_env(env)?;
+        let network = network(env, keyring.as_deref())?;
         // Without the fingerprint the password lock covers the whole account
         // and sign-up has no per-network limit: fine on a laptop, not online.
         // The flag alone proves nothing: an https origin is a real site.
         if network.is_none()
             && !(allow_insecure_origin && development_origin(&public_origin, realm_id))
         {
-            return Err(misconfigured(
-                "SDK_AUTH_NETWORK_HASH_KEY_B64 is required: without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+            return Err(key_required(
+                NETWORK_HASH_KEY_ENV,
+                keyring.as_deref(),
+                ": without it lockouts cannot tell networks apart",
             ));
         }
+        let keys = bff_keys(env, keyring.as_deref())?;
+        log_overrides(
+            env,
+            keyring.as_deref(),
+            &[
+                (BFF_INDEX_KEY_ENV, Purpose::BffIndex),
+                (NETWORK_HASH_KEY_ENV, Purpose::NetworkHash),
+            ],
+        );
+        let passkey_rp_id = passkey_rp_id(env, &public_origin)?;
         Ok(Self {
             listen,
             admin,
@@ -257,8 +308,22 @@ impl ServerConfig {
             clear_site_data: sdk_auth::env::clear_site_data(env)?,
             base_path: plain_var(env, BASE_PATH_ENV),
             totp_issuer: totp_issuer(env)?,
+            passkey_rp_id,
+            google: oauth_client(
+                env,
+                GOOGLE_CLIENT_ID_ENV,
+                GOOGLE_CLIENT_SECRET_ENV,
+                "SDK_AUTH_GOOGLE_CLIENT_ID and SDK_AUTH_GOOGLE_CLIENT_SECRET go together",
+            )?,
+            github: oauth_client(
+                env,
+                GITHUB_CLIENT_ID_ENV,
+                GITHUB_CLIENT_SECRET_ENV,
+                "SDK_AUTH_GITHUB_CLIENT_ID and SDK_AUTH_GITHUB_CLIENT_SECRET go together",
+            )?,
             realm_id,
-            keys: bff_keys(env)?,
+            keyring,
+            keys,
             network,
             delivery: delivery(env)?,
             redis: redis(env)?,
@@ -298,44 +363,61 @@ fn totp_issuer(env: &dyn EnvSource) -> Result<Option<String>, AuthError> {
     Ok(Some(issuer))
 }
 
-fn bff_keys(env: &dyn EnvSource) -> Result<BffKeys, AuthError> {
-    let active_id = plain_var(env, BFF_KEY_ID_ENV).unwrap_or_else(|| DEFAULT_BFF_KEY_ID.to_owned());
-    let active = secret_var(env, BFF_KEY_ENV)?
-        .ok_or_else(|| misconfigured("SDK_AUTH_BFF_KEY_B64 is required"))?;
-    let active = vault_key_from_base64(&active_id, &active)
-        .map_err(|_| misconfigured("SDK_AUTH_BFF_KEY_B64 must be base64 of 32 random bytes"))?;
-    let mut retired = Vec::new();
-    if let Some(previous) = secret_var(env, RETIRED_BFF_KEY_ENV)? {
-        let id = plain_var(env, RETIRED_BFF_KEY_ID_ENV).ok_or_else(|| {
-            misconfigured(
-                "SDK_AUTH_RETIRED_BFF_KEY_ID is required with SDK_AUTH_RETIRED_BFF_KEY_B64",
-            )
-        })?;
-        if id == active_id {
-            return Err(misconfigured(
-                "SDK_AUTH_RETIRED_BFF_KEY_ID must differ from SDK_AUTH_BFF_KEY_ID",
-            ));
-        }
-        retired.push(vault_key_from_base64(&id, &previous).map_err(|_| {
-            misconfigured("SDK_AUTH_RETIRED_BFF_KEY_B64 must be base64 of 32 random bytes")
-        })?);
+fn bff_keys(env: &dyn EnvSource, keyring: Option<&RootKeyring>) -> Result<BffKeys, AuthError> {
+    let mut configured = purpose_vault_key(
+        env,
+        BFF_KEY_ENV,
+        BFF_KEY_ID_ENV,
+        Some(DEFAULT_BFF_KEY_ID),
+        keyring,
+    )?;
+    let previous = purpose_vault_key(
+        env,
+        RETIRED_BFF_KEY_ENV,
+        RETIRED_BFF_KEY_ID_ENV,
+        None,
+        keyring,
+    )?;
+    if let (Some(active), Some(previous)) = (&configured, &previous)
+        && active.id() == previous.id()
+    {
+        return Err(misconfigured(
+            "SDK_AUTH_RETIRED_BFF_KEY_ID must differ from SDK_AUTH_BFF_KEY_ID",
+        ));
     }
-    let index = secret_var(env, BFF_INDEX_KEY_ENV)?
-        .ok_or_else(|| misconfigured("SDK_AUTH_BFF_INDEX_KEY_B64 is required"))?;
-    let index = secret_from_base64(&index).map_err(|_| {
-        misconfigured("SDK_AUTH_BFF_INDEX_KEY_B64 must be base64 of 32 random bytes")
-    })?;
+    let (root_id, mut retired) = match keyring {
+        Some(keyring) => keyring.vault_keys(Purpose::BffRecordXChaCha)?,
+        None => (None, Vec::new()),
+    };
+    // An active root seals new records; the configured key then only opens
+    // the ones it sealed.
+    let from_root = root_id.and_then(|id| retired.iter().position(|key| key.id() == id));
+    let active = match from_root {
+        Some(at) => retired.swap_remove(at),
+        None => configured
+            .take()
+            .ok_or_else(|| key_required(BFF_KEY_ENV, keyring, ""))?,
+    };
+    retired.extend(configured);
+    retired.extend(previous);
+    let index = purpose_key_or_derived(env, BFF_INDEX_KEY_ENV, keyring, Purpose::BffIndex)?
+        .ok_or_else(|| key_required(BFF_INDEX_KEY_ENV, keyring, ""))?;
     BffKeys::new(active, retired, index)
 }
 
-fn network(env: &dyn EnvSource) -> Result<Option<NetworkConfig>, AuthError> {
+fn network(
+    env: &dyn EnvSource,
+    keyring: Option<&RootKeyring>,
+) -> Result<Option<NetworkConfig>, AuthError> {
     let proxy_hops = match plain_var(env, TRUSTED_PROXY_HOPS_ENV) {
         None => 0,
         Some(value) => digits::<u8>(&value)
             .filter(|hops| *hops <= MAX_PROXY_HOPS)
             .ok_or_else(|| misconfigured("SDK_AUTH_TRUSTED_PROXY_HOPS must be 0 to 8"))?,
     };
-    let Some(encoded) = secret_var(env, NETWORK_HASH_KEY_ENV)? else {
+    let Some(key) =
+        purpose_key_or_derived(env, NETWORK_HASH_KEY_ENV, keyring, Purpose::NetworkHash)?
+    else {
         if proxy_hops > 0 {
             return Err(misconfigured(
                 "SDK_AUTH_TRUSTED_PROXY_HOPS needs SDK_AUTH_NETWORK_HASH_KEY_B64",
@@ -343,18 +425,84 @@ fn network(env: &dyn EnvSource) -> Result<Option<NetworkConfig>, AuthError> {
         }
         return Ok(None);
     };
-    let key = secret_from_base64(&encoded).map_err(|_| {
-        misconfigured("SDK_AUTH_NETWORK_HASH_KEY_B64 must be base64 of 32 random bytes")
-    })?;
     Ok(Some(NetworkConfig { key, proxy_hops }))
+}
+
+fn oauth_client(
+    env: &dyn EnvSource,
+    id: &'static str,
+    secret: &'static str,
+    incomplete: &'static str,
+) -> Result<Option<OAuthClient>, AuthError> {
+    match (plain_var(env, id), secret_var(env, secret)?) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) if !cfg!(feature = "oauth") => Err(misconfigured(
+            "sign-in with a provider is not compiled in (feature oauth)",
+        )),
+        (Some(id), Some(secret)) => Ok(Some(OAuthClient {
+            id,
+            secret: SecretString::new(secret.as_str()),
+        })),
+        _ => Err(misconfigured(incomplete)),
+    }
+}
+
+fn passkey_rp_id(env: &dyn EnvSource, origin: &str) -> Result<Option<String>, AuthError> {
+    let Some(rp_id) = plain_var(env, PASSKEY_RP_ID_ENV) else {
+        return Ok(None);
+    };
+    if !cfg!(feature = "passkey") {
+        return Err(misconfigured(
+            "SDK_AUTH_PASSKEY_RP_ID needs a build with the feature passkey",
+        ));
+    }
+    if !origin.starts_with("https://") {
+        return Err(misconfigured(
+            "SDK_AUTH_PASSKEY_RP_ID needs an https SDK_AUTH_PUBLIC_ORIGIN",
+        ));
+    }
+    Ok(Some(rp_id))
+}
+
+fn delivery_extra_kinds(env: &dyn EnvSource) -> Result<Vec<DeliveryKind>, AuthError> {
+    let mut kinds = Vec::new();
+    let Some(value) = plain_var(env, DELIVERY_EXTRA_KINDS_ENV) else {
+        return Ok(kinds);
+    };
+    for name in value.split(',').map(str::trim) {
+        let kind = DeliveryKind::OPTIONAL
+            .iter()
+            .copied()
+            .find(|kind| kind.as_str() == name)
+            .ok_or_else(|| {
+                misconfigured(
+                    "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS accepts email_change, email_change_revert, account_restore and email_otp, separated by commas",
+                )
+            })?;
+        kinds.push(kind);
+    }
+    // Without the undo link the previous owner has no way back, so the
+    // routes would stay off without saying why.
+    if kinds.contains(&DeliveryKind::EmailChange)
+        != kinds.contains(&DeliveryKind::EmailChangeRevert)
+    {
+        return Err(misconfigured(
+            "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS needs email_change and email_change_revert together",
+        ));
+    }
+    Ok(kinds)
 }
 
 fn delivery(env: &dyn EnvSource) -> Result<Option<DeliveryTarget>, AuthError> {
     let url = secret_var(env, DELIVERY_URL_ENV)?;
     let secret = secret_var(env, DELIVERY_SECRET_ENV)?;
     let loopback = flag_var(env, DELIVERY_INSECURE_ENV)?;
+    let extra_kinds = delivery_extra_kinds(env)?;
     match (url, secret) {
-        (None, None) => Ok(None),
+        (None, None) if extra_kinds.is_empty() => Ok(None),
+        (None, None) => Err(misconfigured(
+            "SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS needs SDK_AUTH_DELIVERY_WEBHOOK_URL",
+        )),
         (Some(url), Some(secret)) => {
             let secret = WebhookSecret::parse(&secret).map_err(|_| {
                 misconfigured(
@@ -376,7 +524,11 @@ fn delivery(env: &dyn EnvSource) -> Result<Option<DeliveryTarget>, AuthError> {
                     )
                 })?
             };
-            Ok(Some(DeliveryTarget { endpoint, loopback }))
+            Ok(Some(DeliveryTarget {
+                endpoint,
+                loopback,
+                extra_kinds,
+            }))
         }
         _ => Err(misconfigured(
             "SDK_AUTH_DELIVERY_WEBHOOK_URL and SDK_AUTH_DELIVERY_WEBHOOK_SECRET go together",
@@ -397,6 +549,8 @@ fn redis(env: &dyn EnvSource) -> Result<Option<RedisTarget>, AuthError> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use sdk_auth::keys::ROOT_KEY_ENV;
 
     use super::*;
 
@@ -422,8 +576,10 @@ mod tests {
         map
     }
 
-    fn message(result: Result<ServerConfig, AuthError>) -> &'static str {
-        result.err().map_or("ok", |error| error.message())
+    fn message(result: Result<ServerConfig, AuthError>) -> String {
+        result
+            .err()
+            .map_or_else(|| "ok".to_owned(), |error| error.message().to_owned())
     }
 
     #[test]
@@ -452,14 +608,21 @@ mod tests {
 
     #[test]
     fn required_variables_are_named_when_missing() {
+        // Spelled with the constant: this file names only server variables.
+        let required = |name: &str, why: &str| {
+            format!("{name} is required unless a root key is active ({ROOT_KEY_ENV}){why}")
+        };
         for (missing, expected) in [
             (PUBLIC_ORIGIN_ENV, "SDK_AUTH_PUBLIC_ORIGIN is required"),
             (REALM_ID_ENV, "SDK_AUTH_REALM_ID is required"),
-            (BFF_KEY_ENV, "SDK_AUTH_BFF_KEY_B64 is required"),
-            (BFF_INDEX_KEY_ENV, "SDK_AUTH_BFF_INDEX_KEY_B64 is required"),
+            (BFF_KEY_ENV, &*required(BFF_KEY_ENV, "")),
+            (BFF_INDEX_KEY_ENV, &*required(BFF_INDEX_KEY_ENV, "")),
             (
                 NETWORK_HASH_KEY_ENV,
-                "SDK_AUTH_NETWORK_HASH_KEY_B64 is required: without it lockouts cannot tell networks apart (`sdk-auth-server keygen` writes one)",
+                &*required(
+                    NETWORK_HASH_KEY_ENV,
+                    ": without it lockouts cannot tell networks apart",
+                ),
             ),
         ] {
             let mut map = env(&[]);
@@ -656,6 +819,74 @@ mod tests {
             ]))
             .is_ok_and(|config| config.delivery.is_some_and(|target| target.loopback))
         );
+    }
+
+    #[test]
+    fn a_provider_needs_its_id_and_its_secret() {
+        for (id, secret) in [
+            (GOOGLE_CLIENT_ID_ENV, GOOGLE_CLIENT_SECRET_ENV),
+            (GITHUB_CLIENT_ID_ENV, GITHUB_CLIENT_SECRET_ENV),
+        ] {
+            assert!(ServerConfig::from_env(&env(&[(id, "client")])).is_err());
+            assert!(ServerConfig::from_env(&env(&[(secret, "hush")])).is_err());
+            let both = ServerConfig::from_env(&env(&[(id, "client"), (secret, "hush")]));
+            assert_eq!(both.is_ok(), cfg!(feature = "oauth"));
+            if let Ok(config) = both {
+                assert_eq!(config.google.is_some(), id == GOOGLE_CLIENT_ID_ENV);
+                assert_eq!(config.github.is_some(), id == GITHUB_CLIENT_ID_ENV);
+                assert!(!format!("{config:?}").contains("hush"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_passkey_domain_needs_https_and_the_feature() {
+        let with = |origin: &'static str| {
+            ServerConfig::from_env(&env(&[
+                (PUBLIC_ORIGIN_ENV, origin),
+                (PUBLIC_ORIGIN_INSECURE_ENV, "1"),
+                (PASSKEY_RP_ID_ENV, "localhost"),
+            ]))
+        };
+        assert!(with("http://localhost:3000").is_err());
+        let https = with("https://localhost");
+        assert_eq!(https.is_ok(), cfg!(feature = "passkey"));
+        assert!(
+            https.is_ok_and(|config| config.passkey_rp_id.is_some()) == cfg!(feature = "passkey")
+        );
+    }
+
+    #[test]
+    fn extra_delivery_kinds_are_named_exactly() -> Result<(), AuthError> {
+        let secret = "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let with = |kinds: &'static str| {
+            ServerConfig::from_env(&env(&[
+                (DELIVERY_URL_ENV, "https://mailer.example/"),
+                (DELIVERY_SECRET_ENV, secret),
+                (DELIVERY_EXTRA_KINDS_ENV, kinds),
+            ]))
+            .map(|config| config.delivery.map(|target| target.extra_kinds))
+        };
+        assert_eq!(
+            with("account_restore, email_change,email_change_revert")?,
+            Some(vec![
+                DeliveryKind::AccountRestore,
+                DeliveryKind::EmailChange,
+                DeliveryKind::EmailChangeRevert,
+            ])
+        );
+        for refused in [
+            "email_change",
+            "email_change_revert",
+            "password_reset",
+            "*",
+            "a,",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
+        let alone = env(&[(DELIVERY_EXTRA_KINDS_ENV, "account_restore")]);
+        assert!(ServerConfig::from_env(&alone).is_err());
+        Ok(())
     }
 
     #[test]

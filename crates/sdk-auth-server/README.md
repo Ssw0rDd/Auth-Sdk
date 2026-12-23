@@ -32,9 +32,8 @@ sdk-auth-server serve
 ```
 
 `keygen` also prints a fresh `SDK_AUTH_REALM_ID`. Keep it for the life of the
-deployment: every account belongs to that realm. Keys that need another
-setting (the Redis privacy key, the delivery webhook secret) are written too,
-but their lines come commented out with what they need.
+deployment: every account belongs to that realm. The delivery webhook secret is
+written too, but its line comes commented out: it needs the webhook URL.
 
 ## Docker
 
@@ -138,7 +137,9 @@ and Redis under Docker Compose.
 |---|---|
 | `serve` | Validates the configuration, connects the store and Redis, then listens. Stops on `SIGTERM` or Ctrl-C, giving requests in flight 20 s. |
 | `migrate` | Applies the store's schema migrations and exits. Run it before deploying a new version. Idempotent. |
-| `keygen --out <dir>` | Writes fresh keys to `<dir>` (directory `0700`, files `0600` on Unix). Refuses to overwrite: one existing file stops it before anything is written. |
+| `reseal` | Seals again, with the key in use, every second factor still under an older key. Run it before removing a vault key or an older root key. It covers the realm of the environment and prints the key it sealed with. Same variables as `serve`, safe next to running servers, one run at a time. |
+| `keygen --out <dir>` | Writes a fresh [root key](../../docs/CONFIGURATION.md#root-key) and the webhook secret to `<dir>` (directory `0700`, files `0600` on Unix). Refuses to overwrite: one existing key file, of either format, stops it before anything is written. |
+| `keygen --out <dir> --legacy` | One key per purpose instead of the root key. |
 | `health` | Exits `0` when the local server answers `GET /readyz` with `200`. For container health checks, no curl needed. |
 
 Exit codes: `0` success, `1` failure (the message names the variable at fault,
@@ -247,7 +248,17 @@ its libraries and the `whsec_` secret before trusting the body.
 }
 ```
 
-- **`type`:** `email_verification` or `password_reset`.
+- **`type`:** `email_verification` or `password_reset`, plus the ones you list in
+  `SDK_AUTH_DELIVERY_WEBHOOK_EXTRA_KINDS` once your mailer has their templates:
+  - `email_change` and `email_change_revert`, always together: the first goes to
+    the new address, the second gives the previous one a way back. They turn on
+    `/auth/account/email/*`.
+  - `account_restore`: undoes a scheduled deletion. It turns on
+    `/auth/account/delete` and `/auth/account/restore`. The server deletes for
+    good the accounts whose 14 days ended, at start and every 15 minutes, in
+    every realm of the database, also when this kind is off.
+  - `email_otp`: here `token` is an eight-digit code the person types. It turns
+    on `/auth/email-otp/*`, for accounts that exist and have no second factor.
 - **`token`:** a single-use bearer secret. Put it in the link and never log it.
 - **Delivery:** the URL must be `https` at a public address. Redirects and
   proxies are never followed.
@@ -261,6 +272,46 @@ reports them off. For a mail catcher on your machine,
 `SDK_AUTH_DELIVERY_WEBHOOK_ALLOW_INSECURE_LOCALHOST=1` accepts an
 `http://127.0.0.1` or `http://[::1]` URL. It never opens any other host:
 development only.
+
+## Sign in with Google and GitHub
+
+Create an OAuth client at the provider with the redirect URI
+`https://app.example/auth/oauth/google/callback` (or `github`), then set
+`SDK_AUTH_GOOGLE_CLIENT_ID` and `SDK_AUTH_GOOGLE_CLIENT_SECRET` (or
+`SDK_AUTH_GITHUB_*`). `GET /auth/capabilities` lists what is on.
+
+**This opens sign-up:** anyone with an account at the provider and an address it
+vouches for gets an account here on the first visit. There is no variable to
+turn that off; a server for existing accounts only needs its own `AuthKit` with
+`FederationConfig::allow_registration` set to `false`.
+
+The callback sends the browser to one of these pages of the site:
+
+| Page | When |
+|---|---|
+| `/` | signed in |
+| `/login?error=oauth` | the provider or the server refused |
+| `/login?flow=link` | an account already uses the address: sign in to it, then `POST /auth/link/complete` |
+| `/register?flow=federated` | the provider vouches for no address, so there is no account to open |
+
+A server that needs other pages, or Microsoft, Apple or LinkedIn, composes
+`sdk-auth-axum` with its own `AuthKit` (`BrowserConfig::oauth_paths`).
+
+## Passkeys
+
+Passkeys need a server built with OpenSSL, which the default build and the
+container image leave out:
+
+```sh
+# with the system OpenSSL
+cargo install --locked --git https://github.com/Ssw0rDd/Auth-Sdk sdk-auth-server --features passkey
+# building OpenSSL from source: needs a C compiler and Perl
+cargo install --locked --git https://github.com/Ssw0rDd/Auth-Sdk sdk-auth-server --features passkey-vendored-openssl
+```
+
+Then set `SDK_AUTH_PASSKEY_RP_ID` to the host of `SDK_AUTH_PUBLIC_ORIGIN`, or to
+a parent domain that every site using these accounts shares. Choose it once:
+passkeys made for one domain do not work on another. The origin must be `https`.
 
 ## Logs
 

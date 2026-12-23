@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
@@ -93,6 +93,9 @@ pub(super) fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 pub(super) enum SameSite {
     Lax,
     Strict,
+    /// Only for the callback of a provider that posts a form from its site.
+    #[cfg(feature = "oauth")]
+    None,
 }
 
 impl SameSite {
@@ -100,6 +103,8 @@ impl SameSite {
         match self {
             Self::Lax => "Lax",
             Self::Strict => "Strict",
+            #[cfg(feature = "oauth")]
+            Self::None => "None",
         }
     }
 }
@@ -260,12 +265,23 @@ impl<'a> Fields<'a> {
     pub(super) fn has(self, key: &str) -> bool {
         self.0.contains_key(key)
     }
+
+    /// The object as JSON text.
+    pub(super) fn to_json(self) -> String {
+        serde_json::to_string(self.0).unwrap_or_default()
+    }
 }
 
 impl JsonObject {
     /// Whether `key` is present, whatever its value.
     pub(super) fn has(&self, key: &str) -> bool {
         self.0.contains_key(key)
+    }
+
+    /// The whole body, read like a nested object.
+    #[cfg(feature = "oauth")]
+    pub(super) const fn fields(&self) -> Fields<'_> {
+        Fields(&self.0)
     }
 
     /// The object under `key`, if it is one.
@@ -298,14 +314,15 @@ impl JsonObject {
     }
 }
 
-/// Reads an `application/json` object of at most `limit` bytes.
-pub(super) async fn read_json(headers: &HeaderMap, body: Body, limit: usize) -> Option<JsonObject> {
-    let media_type = single(headers, &CONTENT_TYPE)?
-        .split(';')
-        .next()?
-        .trim()
-        .to_ascii_lowercase();
-    if media_type != "application/json" {
+/// A body of `media_type` and at most `limit` bytes.
+async fn read_body(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+    media_type: &str,
+) -> Option<Bytes> {
+    let sent = single(headers, &CONTENT_TYPE)?.split(';').next()?.trim();
+    if !sent.eq_ignore_ascii_case(media_type) {
         return None;
     }
     if let Some(declared) =
@@ -314,11 +331,22 @@ pub(super) async fn read_json(headers: &HeaderMap, body: Body, limit: usize) -> 
     {
         return None;
     }
-    let bytes = to_bytes(body, limit).await.ok()?;
+    to_bytes(body, limit).await.ok()
+}
+
+/// Reads an `application/json` object of at most `limit` bytes.
+pub(super) async fn read_json(headers: &HeaderMap, body: Body, limit: usize) -> Option<JsonObject> {
+    let bytes = read_body(headers, body, limit, "application/json").await?;
     match serde_json::from_slice::<Value>(&bytes).ok()? {
         Value::Object(map) => Some(JsonObject(map)),
         _ => None,
     }
+}
+
+/// Reads a URL-encoded form of at most `limit` bytes.
+#[cfg(feature = "oauth")]
+pub(super) async fn read_form(headers: &HeaderMap, body: Body, limit: usize) -> Option<Bytes> {
+    read_body(headers, body, limit, "application/x-www-form-urlencoded").await
 }
 
 /// Longest response floor accepted, the same cap as the TypeScript BFF.

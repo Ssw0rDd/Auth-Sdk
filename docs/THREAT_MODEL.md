@@ -1,5 +1,119 @@
 # Modelo de ameaças
 
+## Atualização 2026-12-21 — 0.11 (uma chave raiz)
+
+Vale para o Rust, o `sdk-auth-server`, o `@sdk-auth/node` e o
+`createSdkAuthFromEnv`. Decisão na ADR 0021
+(`adr/0021-root-key-and-derived-keys.md`), configuração em `CONFIGURATION.md`
+("Root key") e adoção em `MIGRATION-0.11.md`.
+
+- **Ameaça.** Uma chave usada para duas finalidades, colada no lugar errado ou
+  trocada sem caminho de volta. E a troca de chave em que uma instância velha,
+  ainda no ar, apaga ou deixa de abrir o que a nova selou.
+- **Controles.**
+  - A raiz só alimenta o HKDF. Cada finalidade tem a sua subchave, e saber uma
+    não ajuda a achar a raiz nem as outras.
+  - O id `root:N` acompanha o que foi selado. Um id desse formato em
+    `SDK_AUTH_*_KEY_ID`, em `vaultKeys` ou em `activeKeyId` é recusado: uma raiz
+    em standby nunca sela, nem pelo nome.
+  - Raiz igual a uma chave de finalidade, raiz de zeros e raiz de teste
+    publicada impedem o início. A comparação é em tempo constante no Rust.
+  - No Unix, o arquivo da raiz legível por outros usuários é recusado.
+  - Um binding antigo, que ignoraria a raiz sem avisar, é recusado pelo BFF.
+  - As cópias em memória são zeradas depois do uso, também quando o início é
+    recusado. A variável de ambiente é do sistema: prefira a forma `_FILE`.
+- **O que não cobre.**
+  - Quem lê a memória do processo ou o arquivo da raiz tem todas as chaves. A
+    raiz concentra o que antes eram seis segredos, que quase sempre moravam no
+    mesmo lugar.
+  - Trocar o valor da raiz sem trocar a geração não é detectado no início. O
+    `kcv` do log serve para comparar instâncias.
+  - No Windows, o arquivo herda a ACL do diretório, e o modo não é conferido.
+
+## Atualização 2026-12-15 — 0.11 (senha vazada não serve de prova)
+
+Vale para o kit Rust (core, `sdk-auth-axum`, `sdk-auth-server`) com
+`SDK_AUTH_COMPROMISED_PASSWORD=require_change`, o padrão. Configuração em
+`CONFIGURATION.md` ("Breached password after a sign-in"), passos de
+atualização em `MIGRATION-0.11.md` e a decisão na ADR 0023
+(`adr/0023-a-leaked-password-proves-nothing.md`).
+
+- **Ameaça.** Quem tem a senha vazada e uma sessão viva da vítima toma a conta
+  sem passar pelo reset: troca a senha ou o e-mail, desliga o MFA, registra uma
+  passkey ou vincula um provedor. A sessão pode ser a que o login abriu antes
+  da consulta, ou a que um segundo fator concluiu depois dela. Essas operações
+  pedem a senha atual de novo, e a senha vazada era justamente essa prova.
+- **Controles.**
+  - Senha marcada como vazada não serve de prova. Toda operação que pede a
+    senha atual de novo responde `403 password_change_required` quando a senha
+    está certa e marcada:
+    - troca de senha, e definição de senha numa conta que já tem uma;
+    - início e troca do TOTP, códigos de recuperação, desligar o MFA;
+    - exclusão da conta, troca de e-mail, exportação dos dados;
+    - passkeys, vínculo e desvínculo de provedor;
+    - o step-up de todas as operações do IAM.
+
+    Só o reset troca a senha, e o link dele vai para o endereço da conta, que
+    quem só tem a senha não controla.
+  - Uma sessão recente de senha mais segundo fator, aceita no lugar da senha,
+    é recusada do mesmo jeito quando a senha dela está marcada.
+  - Ordem: senha certa, depois a marca, depois o segundo fator. Senha errada
+    segue `401` sem ler a marca, então o `403` não vira oráculo para quem não
+    sabe a senha. O `403` sai antes do segundo fator, então o código TOTP ou de
+    recuperação não é gasto.
+  - A recusa não tem efeito colateral: não revoga sessão, não manda e-mail, não
+    grava auditoria e não conta como falha. Se revogasse, quem sabe a senha
+    derrubaria as sessões da vítima a cada tentativa. Se mandasse link, cada
+    tentativa gastaria o orçamento de reset da vítima, sem que o link servisse
+    a quem tentou.
+  - O segundo fator relê a marca da senha do desafio antes de verificar a
+    prova. Concluído depois da descoberta, ele não cria sessão e responde
+    `403`. O desafio no core não é consumido e fica até o reset ou a expiração.
+    As rotas do navegador apagam o registro pendente e o cookie dele, e mandam
+    o link de redefinição para o endereço da conta. Quem busca o endereço é o
+    core: o registro do navegador não o guarda.
+  - A descoberta revoga as sessões e consome os desafios de segundo fator
+    pendentes da conta numa transação só. Ela trava a conta e confere a revisão
+    da senha antes de escrever, na ordem de locks da ADR 0019. Uma troca de
+    senha entre a consulta e a revogação preserva as sessões e os desafios
+    novos.
+  - A reautenticação com uma senha sem marca enfileira a consulta, na mesma
+    fila e com os mesmos tetos do login.
+- **Janela que sobra.**
+  - O commit de um login sem segundo fator que chega depois da revogação: essa
+    sessão sobrevive, o login seguinte é recusado e o `/session` dela traz
+    `passwordChangeRequired`.
+  - A marca perdida, como na 0.10.
+  - Um prompt de segundo fator aberto quando a senha é achada falha com `401`,
+    porque a revogação já consumiu o desafio, e não manda link. O link sai no
+    login seguinte, junto com o `403`.
+- **Limites aceitos.**
+  - Em `require_change`, marcas ilegíveis (Redis das marcas fora do ar, ou um
+    `BreachMarks` próprio que devolve erro) recusam com `503` a gestão da conta,
+    o MFA, o segundo fator do login e o step-up do IAM, além do login. A
+    alternativa seria aceitar uma senha que pode estar marcada.
+  - Em `flag`, a senha vazada continua servindo de prova, de propósito: é o
+    modo em que a aplicação pede a troca dentro da sessão.
+  - O `403` do segundo fator gasta o orçamento de reset da vítima, como o
+    `403` do login. No navegador, sai no máximo um link por registro pendente,
+    porque a recusa apaga o registro. Um host que chama
+    `request_password_reset_for_challenge` direto com o mesmo token fica só
+    sob o orçamento de reset (5 por hora por endereço).
+  - Um `browser::router` sem `delivery` em `require_change` não manda link em
+    nenhum caminho. Nesse caso, use `flag`.
+- **Prova.**
+  - `sdk-auth-testing/tests/reauth_breach.rs`: cada família de prova, senha
+    errada sem leitura de marca, recusa sem efeito colateral, `flag`, marcas
+    ilegíveis, fila e tetos, segundo fator depois da descoberta, desafio
+    consumido, revisão velha.
+  - `sdk-auth-testing/tests/auth_contract.rs`: revogação e consumo numa
+    transação e revisão velha, na memória e no SQLite. Os mesmos contratos
+    estão em `sdk-auth-postgres/tests/full_contract.rs`, que roda no job
+    `distributed` do CI, contra o PostgreSQL 16, 17 e 18.
+  - `sdk-auth-axum/tests/browser_breach.rs`: `403` nas rotas de conta e de MFA,
+    `503` com marcas ilegíveis, link no `/mfa/complete`, desafio mantido no
+    `503`, e o `401` sem link do prompt aberto na hora da descoberta.
+
 ## Atualização 2026-12-13 — 0.10 (senha vazada descoberta depois do login)
 
 Com a checagem de vazamento ligada, o login com a senha certa também consulta a
@@ -42,10 +156,11 @@ Configuração em `CONFIGURATION.md` ("Breached password after a sign-in").
     que omite o digest. O digest fica em memória (`Zeroizing`) até a tarefa
     pegar.
 - **Janela que sobra.** O login que enfileira a consulta abre sessão. A
-  revogação alcança as sessões abertas quando a marca chega, não a que um
-  segundo fator conclui depois (contas com TOTP) nem a de um commit que chega
-  depois. O login seguinte é recusado, e o `/session` dessas sessões traz
-  `passwordChangeRequired`. Uma marca perdida (reinício com marcas em memória,
+  revogação alcança as sessões abertas quando a marca chega, não a de um
+  commit que chega depois. O login seguinte é recusado, e o `/session` dessas
+  sessões traz `passwordChangeRequired`. Na 0.10, a revogação também não
+  alcançava a sessão que um segundo fator concluía depois (contas com TOTP); a
+  0.11 fechou essa janela (veja acima). Uma marca perdida (reinício com marcas em memória,
   `FLUSHDB`, despejo no Redis, réplicas sem Redis) devolve um login livre por
   conta até a próxima consulta; o Redis das marcas precisa de `noeviction`.
 - **Limites aceitos.**
@@ -61,9 +176,6 @@ Configuração em `CONFIGURATION.md` ("Breached password after a sign-in").
     expirar (o login seguinte já é recusado). O contador
     `revocations_failed` é o aviso.
 - **Para a 0.11.**
-  - Em conta com segundo fator, a sessão do primeiro login sobrevive à
-    revogação: reconsultar a marca ao concluir o segundo fator (uma leitura
-    fora do caminho do login) e responder o mesmo `403`.
   - No BFF TypeScript com backend próprio, o `403` espera o envio do link de
     redefinição, sem piso de tempo e sem log (a rota `/password/reset/request`
     usa o piso). Só ocorre depois da senha certa, então não é oráculo, mas um
@@ -100,6 +212,56 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `busy_hashing_never_counts_as_a_failed_attempt`) e
   `sdk-auth-axum/tests/browser_routes.rs`
   (`a_full_hashing_queue_answers_503_with_retry_after`).
+- **Adivinhação lenta e distribuída da senha.** As janelas deslizantes deixam
+  tentar para sempre, devagar e de muitas redes. Depois de 100 senhas erradas
+  seguidas em 30 dias, a senha deixa de ser conferida até uma redefinição
+  (`403 password_reset_required`), igual para um endereço sem conta.
+  - **O bloqueio vira arma contra o dono?** Não no navegador que ele já usou: o
+    cookie `__Host-ska-device` (HMAC-SHA256 da raiz sobre realm, 128 bits
+    aleatórios, revisão da senha e e-mail) e o dispositivo confiável ficam fora
+    do limite. Num navegador novo, o dono precisa redefinir a senha ou usar
+    outro método.
+  - **Cookie roubado:** não abre nada. Vale 10 tentativas por hora naquela conta,
+    fora do limite de 100, até a senha mudar ou a geração de `lookup` sair. O
+    dispositivo confiável roubado vale o mesmo.
+  - **Quem sabia a senha antiga:** cada login gera outro cookie, então dava para
+    juntar vários. Uma senha nova invalida todos.
+  - **Sessão roubada:** as confirmações de senha daquela sessão têm a própria
+    contagem de 100, que não para as outras sessões do dono.
+  - **Limites:**
+    - O limite é por período: um acerto do dono ou 30 dias sem erros zeram a
+      contagem.
+    - Quem entra várias vezes sem senha (Google, passkey) junta cookies que
+      valem até a próxima troca de senha; já está dentro da conta.
+    - Quem leva um endereço ao `403` e volta depois pode ver o `401` de novo, o
+      que só acontece se alguém entrou, redefiniu a senha ou abriu a conta. Isso
+      revela que a conta existe.
+    - O contador guarda o e-mail normalizado: até 30 dias sem uso, ou 400 dias
+      se o limite foi atingido. A exclusão definitiva da conta o apaga.
+    - Sem o resumo da rede (`network_hash`), o bloqueio de 15 minutos por conta
+      e rede vale para todos, inclusive o navegador do dono.
+    - O cookie guarda uma conta só, a última que entrou. O dono não é avisado
+      quando o limite é atingido. Sem raiz ativa ou sem entrega de redefinição,
+      o limite fica desligado e o log avisa.
+  - Prova: `sdk-auth-testing/tests/login_ceiling.rs`,
+    `sdk-auth-axum/tests/browser_routes.rs`
+    (`too_many_wrong_passwords_ask_for_a_reset_except_in_the_owners_browser`) e
+    `packages/bff/src/index.test.ts` (`the device cookie`).
+- **Tempo da falha de login como oráculo.** Depois de trocar o custo do Argon2,
+  a senha errada de uma conta antiga demora mais ou menos que a de uma conta
+  inexistente. Toda recusa do login por senha que as rotas respondem com o mesmo
+  `401` (senha errada, conta inexistente, não verificada ou desativada, fluxo
+  expirado) espera até um prazo comum: 250 ms, ou 1,25 vez a mais lenta das
+  últimas 32, no máximo 5 s. Limites:
+  - uma falha mais lenta que o prazo aparece, e quem manda 32 recusas rápidas
+    devolve o prazo ao mínimo. Só um mínimo de 1,25 vez o hash mais pesado da
+    base esconde sempre; o log avisa quando uma recusa passa do prazo;
+  - fila de hash cheia sobe o prazo de todos, até 5 s. O login certo não espera;
+  - um host sem `BlockingExecutor` com timer fica sem o piso.
+
+  Prova:
+  `sdk-auth-testing/tests/login_failure_floor.rs` e os testes de
+  `sdk-auth-core/src/failure_floor.rs`.
 - **Chave de assinatura OIDC rotacionada ou provedor fora do ar.** O cache do
   JWKS:
   - vive pelo `max-age`, entre 5 min e 24 h (padrão 1 h);
@@ -477,7 +639,8 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   - nunca imprime chave;
   - cria cada arquivo com `create_new`, então arquivo ou link existente
     falha;
-  - recusa tudo se um arquivo já existe;
+  - recusa tudo se um arquivo já existe, também do outro formato (raiz ou uma
+    chave por finalidade);
   - apaga o que escreveu se falhar no meio;
   - no Unix, usa os modos `0700`/`0600`.
 - **Dependência fora do ar.** Com Redis configurado e inacessível, o servidor
@@ -516,7 +679,9 @@ Cada controle cita o teste que o prova. A lista completa, por camada, está em
   `X-CSRF-Token`, `Authorization`) enviado duas vezes conta como ausente.
 - **Riscos residuais.**
   - `MemoryBlobStore` vale para um processo só; várias réplicas precisam do
-    Redis.
+    Redis. O limite é por tipo de registro: estranhos ainda podem encher os
+    passos anteriores ao login (OAuth, passkey e fluxo), que respondem `503` até
+    vencerem, mas não tomam o lugar das sessões.
   - Os guards de verificação humana e de senha vazada ainda não existem no
     Rust.
   - Desde a 0.9, um logout com o access token já expirado também revoga a

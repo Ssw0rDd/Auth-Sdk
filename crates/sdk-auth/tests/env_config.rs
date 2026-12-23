@@ -416,6 +416,7 @@ mod redis {
                 remember_me: false,
                 trusted_device_token: None,
                 device: DeviceContext::default(),
+                device_token: None,
             })
             .await?;
         assert!(matches!(outcome, LoginOutcome::Authenticated(_)));

@@ -21,9 +21,10 @@ use sdk_auth_core::{
     LoginRequest, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore,
     OneTimeChallenge, OneTimeOutcome, PasswordBreachChecker, PasswordLoginCommit,
     PasswordLoginGrant, PasswordLoginGuard, PendingTotpEnrollment, RateLimitStore, RefreshRotation,
-    RegisterRequest, RequestEmailChangeRequest, RotateRefresh, RotateTrustedLogin, SessionCheck,
-    SessionStore, SetPasswordRequest, StoredMfaLoginChallenge, StoredPasswordUser,
-    StoredTotpFactor, StoredUser, TrustedLoginOutcome, VerifiedManagementProof,
+    RegisterRequest, RequestEmailChangeRequest, RevokeCompromisedPasswordAccess, RevokedAccess,
+    RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore, SetPasswordRequest,
+    StoredMfaLoginChallenge, StoredPasswordUser, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
+    VerifiedManagementProof,
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Argon2Settings, OsTokenGenerator, PasswordEngine, TokenDigest, VaultKey,
@@ -42,7 +43,7 @@ const EMAIL: &str = "partial-adapter@example.com";
 
 /// What a test makes of the ports the adapter forwards: whether `account_status`
 /// (optional, failing closed by default) is forwarded, how many of the next
-/// revocations of an account's sessions fail, and how many were asked for.
+/// revocations a breach finding asks for fail, and how many were asked for.
 #[derive(Default)]
 struct Switches {
     account_status: AtomicBool,
@@ -194,6 +195,15 @@ impl<const LOGIN: bool> SessionStore for Partial<LOGIN> {
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<u64, AuthError> {
+        SessionStore::revoke_all_sessions(&*self.0, realm_id, user_id, keep, now, audit).await
+    }
+
+    /// What a finding of the login stage asks for: counted, and refused as
+    /// many times as the test plans.
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError> {
         self.1.revocations.fetch_add(1, Ordering::SeqCst);
         // Takes one planned failure when any is left (no `fetch_update`:
         // nightly deprecates it for `try_update`, which the MSRV lacks).
@@ -211,7 +221,7 @@ impl<const LOGIN: bool> SessionStore for Partial<LOGIN> {
         if refused {
             return Err(AuthError::storage_unavailable());
         }
-        SessionStore::revoke_all_sessions(&*self.0, realm_id, user_id, keep, now, audit).await
+        SessionStore::revoke_compromised_password_access(&*self.0, command).await
     }
 
     async fn list_sessions(
@@ -475,9 +485,10 @@ impl<const LOGIN: bool> MfaStore for Partial<LOGIN> {
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError> {
-        MfaStore::factors_needing_rewrap(&*self.0, realm_id, active_key_id, limit).await
+        MfaStore::factors_needing_rewrap(&*self.0, realm_id, active_key_id, after, limit).await
     }
 
     async fn update_rewrapped_factor(
@@ -579,6 +590,7 @@ where
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         }
     }
 
@@ -719,6 +731,7 @@ async fn an_outdated_hash_is_not_upgraded_without_the_rehash_port() -> Result<()
             remember_me: false,
             device: DeviceContext::default(),
             trusted_device_token: None,
+            device_token: None,
         })
         .await;
 
@@ -950,6 +963,7 @@ async fn a_breached_password_needs_the_account_status_port() -> Result<(), AuthE
         remember_me: false,
         device: DeviceContext::default(),
         trusted_device_token: None,
+        device_token: None,
     };
     assert!(matches!(
         partial.login(login()).await?,
@@ -1030,6 +1044,7 @@ async fn a_failed_revocation_is_tried_again_in_the_worker_and_never_by_a_refused
         remember_me: false,
         device: DeviceContext::default(),
         trusted_device_token: None,
+        device_token: None,
     };
     let sign_in = |realm_id: RealmId| {
         let partial = &partial;

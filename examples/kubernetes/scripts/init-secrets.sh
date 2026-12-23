@@ -12,7 +12,7 @@ export MSYS_NO_PATHCONV=1   # Git Bash on Windows
 
 cd "$(dirname "$0")/.."
 image="${1:-sdk-auth-server:production}"
-[ ! -e secrets/SDK_AUTH_VAULT_KEY_B64 ] || { echo "secrets/ already holds keys: refusing to overwrite them" >&2; exit 1; }
+[ ! -e secrets/SDK_AUTH_ROOT_KEY_B64 ] && [ ! -e secrets/SDK_AUTH_VAULT_KEY_B64 ] || { echo "secrets/ already holds keys: refusing to overwrite them" >&2; exit 1; }
 
 box="sdk-auth-k8s-keygen-$$"
 out=$(mktemp)

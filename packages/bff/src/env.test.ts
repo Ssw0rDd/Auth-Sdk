@@ -42,6 +42,7 @@ function fakeNative(overrides: { fail?: unknown } = {}) {
 
 const base = {
   SDK_AUTH_SQLITE_PATH: './auth.db',
+  SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES: '0',
   SDK_AUTH_VAULT_KEY_B64: KEYS.vault,
   SDK_AUTH_PUBLIC_ORIGIN: 'http://localhost:3100',
   SDK_AUTH_PUBLIC_ORIGIN_ALLOW_INSECURE_LOCALHOST: '1',
@@ -296,6 +297,7 @@ describe('createSdkAuthFromEnv', () => {
       SDK_AUTH_APP_NAME: 'Acme Auth',
       SDK_AUTH_MAX_CONCURRENT_HASHES: '4',
       SDK_AUTH_HASH_QUEUE_TIMEOUT_MS: '500',
+      SDK_AUTH_LOGIN_FAILURE_FLOOR_MS: '0',
       SDK_AUTH_SESSION_ISSUED_AFTER: '2026-12-08T07:00:00-03:00',
     }
     await createSdkAuthFromEnv(env, { native })
@@ -309,6 +311,7 @@ describe('createSdkAuthFromEnv', () => {
       appName: 'Acme Auth',
       maxConcurrentHashes: 4,
       hashQueueTimeoutMs: 500,
+      loginFailureFloorMs: 0,
       sessionIssuedAfter: '2026-12-08T07:00:00-03:00',
     })
     const wiped = (call?.options.vaultKeys as Array<{ material: Uint8Array }>).map((entry) => entry.material)
@@ -401,6 +404,7 @@ describe('createSdkAuthFromEnv', () => {
     ['SDK_AUTH_MAX_CONCURRENT_HASHES', '257'],
     ['SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', '99'],
     ['SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', '30001'],
+    ['SDK_AUTH_LOGIN_FAILURE_FLOOR_MS', '5001'],
     ['SDK_AUTH_SESSION_ISSUED_AFTER', '2026-12-08T10:00:00'],
     ['SDK_AUTH_SESSION_ISSUED_AFTER', 'yesterday'],
     ['SDK_AUTH_SESSION_ISSUED_AFTER', '2999-01-01T00:00:00Z'],
@@ -471,7 +475,9 @@ describe('createSdkAuthFromEnv', () => {
 
   it('needs both Redis variables, and postgres for them', async () => {
     const lonely = await reason({ ...postgres, SDK_AUTH_REDIS_URL: 'rediss://cache.example.com' })
-    expect(lonely.variable).toBe('SDK_AUTH_REDIS_URL')
+    expect(lonely.variable).toBe('SDK_AUTH_REDIS_PRIVACY_KEY_B64')
+    expect((await reason({ ...postgres, SDK_AUTH_REDIS_PRIVACY_KEY_B64: KEYS.redis })).message)
+      .toBe('SDK_AUTH_REDIS_PRIVACY_KEY_B64: needs SDK_AUTH_REDIS_URL')
     const sqlite = await reason({
       ...production,
       SDK_AUTH_REDIS_URL: 'rediss://cache.example.com',
@@ -610,7 +616,12 @@ describe('the variables env.ts reads match docs/config/env.schema.json', () => {
     expect(left).toEqual([...SERVER_ONLY_VARIABLES].sort())
     // `_FILE` is accepted for exactly the server-only secrets the schema marks as files.
     const files = schema.variables.filter((variable) => left.includes(variable.name) && variable.file).map((variable) => variable.name)
-    expect(files.sort()).toEqual(['SDK_AUTH_DELIVERY_WEBHOOK_SECRET', 'SDK_AUTH_DELIVERY_WEBHOOK_URL'])
+    expect(files.sort()).toEqual([
+      'SDK_AUTH_DELIVERY_WEBHOOK_SECRET',
+      'SDK_AUTH_DELIVERY_WEBHOOK_URL',
+      'SDK_AUTH_GITHUB_CLIENT_SECRET',
+      'SDK_AUTH_GOOGLE_CLIENT_SECRET',
+    ])
   })
 })
 

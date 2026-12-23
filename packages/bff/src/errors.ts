@@ -16,14 +16,28 @@ export class AuthenticationRejectedError extends Error {
 
 /**
  * The password was right but is known to be breached (`PASSWORD_CHANGE_REQUIRED`).
- * The BFF answers `403 password_change_required` with no session and sends a
- * reset link through the reset path. Still an AuthenticationRejectedError, so a
- * route that does not know it answers `401` as before.
+ * The BFF answers `403 password_change_required`. At sign-in there is no session
+ * and a reset link goes out through the reset path; as the proof of an account
+ * change the session stays and no link is sent. Still an
+ * AuthenticationRejectedError, so a route that does not know it answers `401`.
  */
 export class PasswordChangeRequiredError extends AuthenticationRejectedError {
   constructor() {
     super()
     this.name = 'PasswordChangeRequiredError'
+  }
+}
+
+/**
+ * Too many wrong passwords in a row for the address (`PASSWORD_RESET_REQUIRED`):
+ * the password is not checked until a reset. The BFF answers
+ * `403 password_reset_required`, the same for an address without an account,
+ * and sends no link. Still an AuthenticationRejectedError, as above.
+ */
+export class PasswordResetRequiredError extends AuthenticationRejectedError {
+  constructor() {
+    super()
+    this.name = 'PasswordResetRequiredError'
   }
 }
 

@@ -665,10 +665,12 @@ pub struct SetInitialPassword {
 /// Bounds of one [`SessionStore::purge_expired`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PurgeExpired {
-    /// Rows that expired or ended before this instant are deleted. Login
-    /// attempt counters with no attempt since then and no active block go
-    /// too, so it must be older than the longest attempt window.
+    /// Rows that expired or ended before this instant are deleted.
     pub before: DateTime<Utc>,
+    /// Attempt counters with no attempt since this instant and no block still
+    /// active at it are deleted. It is older than the longest attempt window,
+    /// which may be much longer than the retention of the other rows.
+    pub attempts_before: DateTime<Utc>,
     /// Maximum rows deleted per table in one call.
     pub limit: u32,
 }
@@ -1018,6 +1020,9 @@ pub enum MfaChallengeLookup {
         challenge: Box<StoredMfaLoginChallenge>,
         /// Current encrypted factor.
         factor: Box<StoredTotpFactor>,
+        /// Password revision the challenge was issued for. A challenge is
+        /// active only while it is the account's current one.
+        password_revision: u64,
     },
     /// Challenge is unknown or no factor remains active.
     Invalid,
@@ -1025,6 +1030,32 @@ pub enum MfaChallengeLookup {
     Expired,
     /// Challenge exceeded its attempt limit.
     RateLimited,
+}
+
+/// The login stage's finding under `require_change`: the access a breached
+/// password opened ends. See [`SessionStore::revoke_compromised_password_access`].
+#[derive(Debug, Clone)]
+pub struct RevokeCompromisedPasswordAccess {
+    /// Realm of the account.
+    pub realm_id: RealmId,
+    /// Account whose password was found breached.
+    pub user_id: UserId,
+    /// Password revision that was looked up. Nothing ends when the account's
+    /// revision is another one: the access then belongs to a newer password.
+    pub revision: u64,
+    /// Revocation time.
+    pub now: DateTime<Utc>,
+    /// `SessionsRevoked` record, written only when a session was revoked.
+    pub audit: AuditRecord,
+}
+
+/// What [`SessionStore::revoke_compromised_password_access`] ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RevokedAccess {
+    /// Sessions revoked.
+    pub sessions: u64,
+    /// Pending second-factor sign-in challenges consumed.
+    pub challenges: u64,
 }
 
 /// Proof already cryptographically checked by the core.
@@ -1594,6 +1625,20 @@ pub trait SessionStore: Send + Sync {
         now: DateTime<Utc>,
         audit: AuditRecord,
     ) -> Result<u64, AuthError>;
+    /// Ends what a password found breached opened, in one transaction that
+    /// follows the lock order of `docs/adr/0019-lock-order.md`: locks the
+    /// account, and only while its password revision is still
+    /// `command.revision`, revokes every active session and consumes every
+    /// pending second-factor sign-in challenge of the account. `command.audit`
+    /// is written only when a session was revoked. A changed revision or a
+    /// missing account changes nothing and returns zeroes.
+    ///
+    /// There is no default: the revision check and both writes must share
+    /// one transaction, or a sign-in could slip between them.
+    async fn revoke_compromised_password_access(
+        &self,
+        command: RevokeCompromisedPasswordAccess,
+    ) -> Result<RevokedAccess, AuthError>;
     /// Lists sessions owned by a user.
     async fn list_sessions(
         &self,
@@ -1763,7 +1808,11 @@ pub const BREACH_LOOKUPS_IN_FLIGHT: usize = 32;
 pub const BREACH_LOOKUPS_PER_HOLDER: usize = 4;
 
 /// Breach lookups since the service was built, by outcome.
+///
+/// Built only by the service: a field may be added in a minor release. Start
+/// from [`Default`] to make one in a test.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BreachCheckCounts {
     /// The source answered and the password is not in it.
     pub clean: u64,
@@ -1772,9 +1821,14 @@ pub struct BreachCheckCounts {
     /// The source could not answer.
     pub unavailable: u64,
     /// Not looked up: [`BREACH_LOOKUPS_IN_FLIGHT`] were already running. A
-    /// holder past [`BREACH_LOOKUPS_PER_HOLDER`] is rate limited instead, and
-    /// not counted here.
+    /// holder past [`BREACH_LOOKUPS_PER_HOLDER`] is counted in `limited`
+    /// instead.
     pub busy: u64,
+    /// Not looked up: the request's holder (its network, or its account)
+    /// already ran [`BREACH_LOOKUPS_PER_HOLDER`] lookups, so the request was
+    /// rate limited. Only new passwords have a holder: this stays 0 for the
+    /// lookups after a sign-in. Nothing records which holder it was.
+    pub limited: u64,
 }
 
 /// What a breach lookup said about an account's password after a correct
@@ -2162,14 +2216,20 @@ pub trait MfaStore: Send + Sync {
         now: DateTime<Utc>,
         event: AuthEvent,
     ) -> Result<bool, AuthError>;
-    /// Returns factors encrypted with a non-active vault key.
+    /// Returns factors encrypted with a non-active vault key, in the order of
+    /// their identifiers, starting after `after`.
     async fn factors_needing_rewrap(
         &self,
         realm_id: RealmId,
         active_key_id: &str,
+        after: Option<MfaFactorId>,
         limit: u32,
     ) -> Result<Vec<StoredTotpFactor>, AuthError>;
     /// Replaces one factor ciphertext if its expected key still matches.
+    ///
+    /// Only the sealed seed and `updated_at` are written. The stored
+    /// `last_accepted_counter` stays: a sign-in may have moved it since the
+    /// factor was read, and taking it back would accept a used code again.
     async fn update_rewrapped_factor(
         &self,
         factor: StoredTotpFactor,

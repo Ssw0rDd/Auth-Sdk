@@ -1,5 +1,5 @@
 import { clearPending, hasOnlyKeys, installBrowserSession, isRecord, json, minimumDuration, parseFederatedLinkProof, problem, randomToken, rateLimited, readCookie, readJson, requestDevice, setPendingCookie, unavailable, validDate, validMutation, validateBackendSession, validateBearerExpiry, validatePublicList, withManagementSession } from './core.js'
-import { AuthenticationRejectedError, RateLimitedError } from './errors.js'
+import { AuthenticationRejectedError, InvalidInputError, RateLimitedError } from './errors.js'
 import { TOKEN_PATTERN } from './flow-binding.js'
 import type { BackendSession, PasskeyView, ResolvedConfig } from './core.js'
 
@@ -174,6 +174,8 @@ export async function passkeyLoginStart(config: ResolvedConfig, request: Request
   }
 
   const discoveryStartedAt = performance.now()
+  // Read before the lookup, so the deadline says nothing about its result.
+  const latest = Date.now() + Math.min(config.transactionTtlSeconds, 300) * 1_000
   let decoy = false
   try {
     const device = await requestDevice(config, request)
@@ -202,10 +204,7 @@ export async function passkeyLoginStart(config: ResolvedConfig, request: Request
     validateBearerExpiry(started.ceremonyToken, started.expiresAt)
     validatePasskeyOptions(started.publicKey, config.maxJsonBytes)
     const publicKey = privatePasskeyDiscoveryOptions(config, started.publicKey)
-    const expiresAt = Math.min(
-      Date.parse(started.expiresAt),
-      Date.now() + Math.min(config.transactionTtlSeconds, 300) * 1_000,
-    )
+    const expiresAt = Math.min(Date.parse(started.expiresAt), latest)
     const pendingId = randomToken()
     await config.pendingFlows.put(pendingId, {
       kind: 'passkey_login',
@@ -254,30 +253,35 @@ export async function passkeyLoginComplete(config: ResolvedConfig, request: Requ
   ) {
     return problem(400, 'invalid_request')
   }
+  const startedAt = performance.now()
   return config.pendingFlows.runExclusive(pendingId, async () => {
     const pending = await config.pendingFlows.get(pendingId)
     if (pending === null || pending.kind !== 'passkey_login') {
       return clearPending(config, problem(409, 'no_pending_challenge'))
     }
-    if (pending.decoy === true) {
-      await config.pendingFlows.delete(pendingId)
-      return clearPending(config, problem(401, 'authentication_failed'))
-    }
-
-    let session: BackendSession
-    try {
-      session = await passkeys.finishLogin({
-        ceremonyToken: pending.ceremonyToken,
-        responseJson,
-      })
-      validateBackendSession(session)
-    } catch (error) {
-      if (error instanceof RateLimitedError) return rateLimited(error)
-      return error instanceof AuthenticationRejectedError
-        ? problem(401, 'authentication_failed')
-        : unavailable(error)
+    let session: BackendSession | null = null
+    if (pending.decoy !== true) {
+      try {
+        session = await passkeys.finishLogin({
+          ceremonyToken: pending.ceremonyToken,
+          responseJson,
+        })
+        validateBackendSession(session)
+      } catch (error) {
+        if (error instanceof RateLimitedError) return rateLimited(error)
+        if (!(error instanceof AuthenticationRejectedError) && !(error instanceof InvalidInputError)) {
+          return unavailable(error)
+        }
+        session = null
+      }
     }
     await config.pendingFlows.delete(pendingId)
+    if (session === null) {
+      // One try, in the same time, with or without a passkey behind the
+      // address: anything else would tell which addresses have one.
+      await minimumDuration(startedAt, 75)
+      return clearPending(config, problem(401, 'authentication_failed'))
+    }
     const response = await installBrowserSession(
       config,
       request,

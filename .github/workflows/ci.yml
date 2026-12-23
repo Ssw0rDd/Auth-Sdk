@@ -154,7 +154,8 @@ jobs:
           if find packages/*/dist -type f -name '*.map' -print -quit | grep -q .; then
             exit 1
           fi
-          if grep -RIqE '(server-(access|refresh)-secret|verifier_012345|GOOGLE_CLIENT_SECRET)' packages/*/dist 2>/dev/null; then
+          # `SDK_AUTH_GOOGLE_CLIENT_SECRET` is the name of a documented variable.
+          if grep -RIqE '(server-(access|refresh)-secret|verifier_012345|(^|[^_])GOOGLE_CLIENT_SECRET)' packages/*/dist 2>/dev/null; then
             echo 'Published artifact contains a prohibited marker (value hidden).'
             exit 1
           else
@@ -196,6 +197,7 @@ jobs:
       - run: npm run bff:build
       - run: node crates/sdk-auth-node/test/delivery.cjs
       - run: node crates/sdk-auth-node/test/delivery-bff.mjs
+      - run: node crates/sdk-auth-node/test/keyring-bff.mjs
       - name: Pack and require the exact consumer tarballs
         shell: bash
         run: |
@@ -397,9 +399,7 @@ jobs:
           set -euo pipefail
           cd examples/production
           mkdir secrets
-          for f in SDK_AUTH_VAULT_KEY_B64 SDK_AUTH_BFF_KEY_B64 SDK_AUTH_BFF_INDEX_KEY_B64 \
-                   SDK_AUTH_NETWORK_HASH_KEY_B64 SDK_AUTH_REDIS_PRIVACY_KEY_B64 \
-                   SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_migrate_url \
+          for f in SDK_AUTH_ROOT_KEY_B64 SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_migrate_url \
                    postgres_password postgres_owner_password postgres_app_password \
                    postgres_roles.sh redis_url redis_users.acl webhook_url ca.pem postgres_cert.pem \
                    postgres_key.pem redis_cert.pem redis_key.pem proxy_cert.pem proxy_key.pem; do
@@ -434,9 +434,7 @@ jobs:
           set -euo pipefail
           cd examples/kubernetes
           mkdir secrets
-          for f in SDK_AUTH_VAULT_KEY_B64 SDK_AUTH_BFF_KEY_B64 SDK_AUTH_BFF_INDEX_KEY_B64 \
-                   SDK_AUTH_NETWORK_HASH_KEY_B64 SDK_AUTH_REDIS_PRIVACY_KEY_B64 \
-                   SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_migrate_url redis_url \
+          for f in SDK_AUTH_ROOT_KEY_B64 SDK_AUTH_DELIVERY_WEBHOOK_SECRET postgres_url postgres_migrate_url redis_url \
                    webhook_url ca.pem; do
             echo placeholder > "secrets/${f}"
           done
@@ -521,7 +519,7 @@ jobs:
       - run: rustup toolchain install 1.97.1 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Each PostgreSQL test creates and drops its own database on the service.
-      - run: cargo +1.97.1 test --locked -p sdk-auth-postgres -p sdk-auth-redis -p sdk-auth-migrate
+      - run: cargo +1.97.1 test --locked --no-fail-fast -p sdk-auth-postgres -p sdk-auth-redis -p sdk-auth-migrate
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24

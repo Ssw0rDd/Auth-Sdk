@@ -51,11 +51,7 @@ configMapGenerator:
 secretGenerator:
   - name: sdk-auth-secrets
     files:
-      - secrets/SDK_AUTH_VAULT_KEY_B64
-      - secrets/SDK_AUTH_BFF_KEY_B64
-      - secrets/SDK_AUTH_BFF_INDEX_KEY_B64
-      - secrets/SDK_AUTH_NETWORK_HASH_KEY_B64
-      - secrets/SDK_AUTH_REDIS_PRIVACY_KEY_B64
+      - secrets/SDK_AUTH_ROOT_KEY_B64
       - secrets/SDK_AUTH_DELIVERY_WEBHOOK_SECRET
       - secrets/postgres_url
       - secrets/postgres_migrate_url

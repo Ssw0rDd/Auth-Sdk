@@ -25,7 +25,7 @@ umask 077
 cd "$(dirname "$0")/.."
 image="${SDK_AUTH_IMAGE:-sdk-auth-server:production}"
 
-[ ! -e secrets/SDK_AUTH_VAULT_KEY_B64 ] || { echo "secrets/ already holds keys: refusing to overwrite them" >&2; exit 1; }
+[ ! -e secrets/SDK_AUTH_ROOT_KEY_B64 ] && [ ! -e secrets/SDK_AUTH_VAULT_KEY_B64 ] || { echo "secrets/ already holds keys: refusing to overwrite them" >&2; exit 1; }
 docker image inspect "$image" >/dev/null 2>&1 \
   || { echo "image $image not found: run 'docker compose build' first (or set SDK_AUTH_IMAGE)" >&2; exit 1; }
 

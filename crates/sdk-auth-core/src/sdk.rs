@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use sdk_auth_crypto::{
-    CryptoProvider, CryptoProviderMetadata, EmailOtpCodeEngine, PasswordEngine, SecretVault,
-    TokenGenerator,
+    CryptoProvider, CryptoProviderMetadata, DeviceTokenKey, EmailOtpCodeEngine, PasswordEngine,
+    SecretVault, TokenGenerator,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 
@@ -220,6 +220,7 @@ pub struct SdkAuthBuilder {
     password_engine: Option<Arc<dyn PasswordEngine>>,
     blocking: Option<Arc<dyn BlockingExecutor>>,
     token_generator: Option<Arc<dyn TokenGenerator>>,
+    device_tokens: Option<Arc<DeviceTokenKey>>,
     email_otp_engine: Option<Arc<dyn EmailOtpCodeEngine>>,
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
     secret_vault: Option<Arc<dyn SecretVault>>,
@@ -328,6 +329,14 @@ impl SdkAuthBuilder {
     #[must_use]
     pub fn token_generator(mut self, value: Arc<dyn TokenGenerator>) -> Self {
         self.token_generator = Some(value);
+        self
+    }
+
+    /// Supplies the key of [`AuthService::issue_device_token`], the same on
+    /// every instance. Required by [`AuthConfig::max_consecutive_failures`].
+    #[must_use]
+    pub fn device_token_key(mut self, value: Arc<DeviceTokenKey>) -> Self {
+        self.device_tokens = Some(value);
         self
     }
 
@@ -465,6 +474,9 @@ impl SdkAuthBuilder {
             .config(auth_config.clone());
         if let Some(executor) = self.blocking {
             authentication_builder = authentication_builder.blocking_executor(executor);
+        }
+        if let Some(key) = self.device_tokens {
+            authentication_builder = authentication_builder.device_token_key(key);
         }
         if let Some(engine) = self.email_otp_engine {
             authentication_builder = authentication_builder.email_otp_engine(engine);

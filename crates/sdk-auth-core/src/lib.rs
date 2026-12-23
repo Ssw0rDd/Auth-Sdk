@@ -9,6 +9,7 @@ mod breach;
 mod config;
 mod export;
 mod facades;
+mod failure_floor;
 mod federation;
 mod flow;
 mod iam;
@@ -26,7 +27,8 @@ pub use breach::{
     RevokePause,
 };
 pub use config::{
-    AuthConfig, EmailOtpMode, LoginAttemptPolicy, SessionOverrides, SessionPreset, SessionTimes,
+    AuthConfig, CONSECUTIVE_FAILURES, EmailOtpMode, LOGIN_FAILURE_FLOOR_MS, LoginAttemptPolicy,
+    SessionOverrides, SessionPreset, SessionTimes,
 };
 pub use export::{
     AccountDataExport, EXPORT_AUDIT_LIMIT, ExportedAccount, ExportedAuditRecord, ExportedDevice,
@@ -81,11 +83,11 @@ pub use ports::{
     MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge,
     OneTimeOutcome, PasswordBreachChecker, PasswordLoginCommit, PasswordLoginGrant,
     PasswordLoginGuard, PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore,
-    RefreshRotation, RehashPassword, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
-    SetInitialPassword, StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge,
-    StoredPasswordUser, StoredTotpFactor, StoredUser, SystemClock, TrustedLoginOutcome,
-    UnitOfWorkCapabilities, UnitOfWorkStore, VerifiedManagementProof, VerifiedMfaProof,
-    refreshed_last_seen_at, within_refresh_reuse_grace,
+    RefreshRotation, RehashPassword, RevokeCompromisedPasswordAccess, RevokedAccess, RotateRefresh,
+    RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword, StoredEmailOtpChallenge,
+    StoredFlowReceipt, StoredMfaLoginChallenge, StoredPasswordUser, StoredTotpFactor, StoredUser,
+    SystemClock, TrustedLoginOutcome, UnitOfWorkCapabilities, UnitOfWorkStore,
+    VerifiedManagementProof, VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
 };
 pub use sdk::{SdkAuth, SdkAuthBuilder, SdkStore};
 pub use sdk_auth_crypto::{BlockingExecutor, BlockingFuture, BlockingJob};

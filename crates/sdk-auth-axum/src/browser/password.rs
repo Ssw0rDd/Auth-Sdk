@@ -1,24 +1,28 @@
 //! `POST /password` and `POST /mfa/complete`.
 
+use std::sync::Arc;
+
 use axum::extract::{Request, State as Extract};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
 use sdk_auth::types::SecretString;
 use sdk_auth::{
-    AuthError, CompleteLoginRequest, ErrorCode, LoginOutcome, LoginRequest, SecondFactorMethod,
-    SecondFactorProof,
+    AuthError, ChallengeDispatch, CompleteLoginRequest, ErrorCode, LoginOutcome, LoginRequest,
+    SecondFactorMethod, SecondFactorProof,
 };
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::http::{SameSite, iso, js_len, js_trim, random_token, read_json, seconds_until_ceil};
+use super::http::{
+    JsonObject, SameSite, iso, js_len, js_trim, random_token, read_json, seconds_until_ceil,
+};
 use super::session::install;
 use super::{
     Failure, LEASE, Shared, State, failure, invalid_request, request_rejected, unavailable,
 };
-use crate::delivery::DeliveryKind;
+use crate::delivery::{Delivery, DeliveryKind};
 use crate::response::{busy, empty, json, problem, rate_limited};
 
 /// A password check that still needs a second factor.
@@ -51,8 +55,33 @@ impl StoredTrustedDevice {
     }
 }
 
+/// The body of a password sign-in.
+pub(super) struct PasswordForm {
+    pub(super) email: String,
+    pub(super) password: Zeroizing<String>,
+    pub(super) remember_me: bool,
+}
+
+impl PasswordForm {
+    pub(super) fn read(body: &JsonObject) -> Option<Self> {
+        if !body.only(&["email", "password", "rememberMe"]) {
+            return None;
+        }
+        let remember_me = body.flag("rememberMe")?;
+        let email = js_trim(body.text("email"));
+        let password = body.text("password");
+        ((3..=320).contains(&js_len(email)) && (1..=4_096).contains(&js_len(password))).then(|| {
+            Self {
+                email: email.to_owned(),
+                password: Zeroizing::new(password.to_owned()),
+                remember_me,
+            }
+        })
+    }
+}
+
 // A method a newer core may add is not offered until the routes know it.
-const fn method_name(method: SecondFactorMethod) -> Option<&'static str> {
+pub(super) const fn method_name(method: SecondFactorMethod) -> Option<&'static str> {
     match method {
         SecondFactorMethod::Totp => Some("totp"),
         SecondFactorMethod::RecoveryCode => Some("recovery_code"),
@@ -60,48 +89,79 @@ const fn method_name(method: SecondFactorMethod) -> Option<&'static str> {
     }
 }
 
-fn authentication_failed() -> Response {
+pub(super) fn authentication_failed() -> Response {
     problem(StatusCode::UNAUTHORIZED, "authentication_failed")
 }
 
 /// `403 password_change_required`, with no cookie: the password was right
 /// but is known to be breached. When the host delivers mail, a reset link
-/// goes out through the reset path, under its limits; a refusal there is
-/// logged (a throttled one at debug, once per sign-in of whoever knows the
-/// password) and does not change the answer.
-async fn password_change_required(state: &State, email: &str) -> Response {
+/// goes out through the reset path, under its limits.
+pub(super) async fn password_change_required(state: &State, email: &str) -> Response {
     if let Some(delivery) = &state.config.delivery {
-        match state
+        let issued = state
             .kit
             .recovery()
             .request_password_reset(state.config.realm_id, email.to_owned())
-            .await
-        {
-            Ok(Some(challenge)) => {
-                super::registration::send(delivery, DeliveryKind::PasswordReset, &challenge);
-            }
-            Ok(None) => {}
-            // Throttled: a link went out recently. Anything else is the
-            // store or the limiter failing.
-            Err(error) if error.code() == ErrorCode::RateLimited => tracing::debug!(
-                code = error.code().as_str(),
-                "no reset link for a password that must change: the reset path is throttled"
-            ),
-            Err(error) => tracing::warn!(
-                code = error.code().as_str(),
-                "no reset link for a password that must change: the reset path refused"
-            ),
-        }
+            .await;
+        send_reset_link(delivery, issued);
     }
-    problem(StatusCode::FORBIDDEN, "password_change_required")
+    super::password_change_required()
 }
 
-fn login_failure(error: &AuthError) -> Response {
+/// Sends the reset link the reset path `issued`, if any. A refusal there is
+/// logged (a throttled one at debug, once per attempt of whoever knows the
+/// password) and does not change the answer.
+fn send_reset_link(
+    delivery: &Arc<dyn Delivery>,
+    issued: Result<Option<ChallengeDispatch>, AuthError>,
+) {
+    match issued {
+        Ok(Some(challenge)) => {
+            super::registration::send(delivery, DeliveryKind::PasswordReset, &challenge);
+        }
+        Ok(None) => {}
+        // Throttled: a link went out recently. Anything else is the store or
+        // the limiter failing.
+        Err(error) if error.code() == ErrorCode::RateLimited => tracing::debug!(
+            code = error.code().as_str(),
+            "no reset link for a password that must change: the reset path is throttled"
+        ),
+        Err(error) => tracing::warn!(
+            code = error.code().as_str(),
+            "no reset link for a password that must change: the reset path refused"
+        ),
+    }
+}
+
+/// Sends the reset link for a sign-in that stopped at its second factor: the
+/// core knows the account from the challenge.
+pub(super) async fn send_reset_link_for_challenge(state: &State, challenge_token: &str) {
+    if let Some(delivery) = &state.config.delivery {
+        let issued = state
+            .kit
+            .recovery()
+            .request_password_reset_for_challenge(
+                state.config.realm_id,
+                &SecretString::new(challenge_token),
+            )
+            .await;
+        send_reset_link(delivery, issued);
+    }
+}
+
+pub(super) fn login_failure(error: &AuthError) -> Response {
     match failure(error) {
         Failure::RateLimited => rate_limited(1),
+        // No account has a malformed address, so it fails as an unknown one.
+        Failure::InvalidInput => {
+            tracing::debug!("a sign-in with a malformed address or an oversized device field");
+            authentication_failed()
+        }
         Failure::Rejected => authentication_failed(),
+        Failure::PasswordChangeRequired => super::password_change_required(),
+        Failure::PasswordResetRequired => super::password_reset_required(),
         Failure::Busy => busy(),
-        Failure::InvalidInput | Failure::Unavailable | Failure::SourceDown => unavailable(),
+        Failure::Unavailable | Failure::SourceDown => unavailable(),
     }
 }
 
@@ -194,17 +254,10 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
     let Some(body) = read_json(&parts.headers, body, state.config.max_json_bytes).await else {
         return invalid_request();
     };
-    if !body.only(&["email", "password", "rememberMe"]) {
-        return invalid_request();
-    }
-    let Some(remember_me) = body.flag("rememberMe") else {
+    let Some(form) = PasswordForm::read(&body) else {
         return invalid_request();
     };
-    let email = js_trim(body.text("email"));
-    let password = body.text("password");
-    if !(3..=320).contains(&js_len(email)) || !(1..=4_096).contains(&js_len(password)) {
-        return invalid_request();
-    }
+    let remember_me = form.remember_me;
 
     let trusted_id = state.cookie(&parts.headers, &state.cookies.trusted_device);
     let presented = match &trusted_id {
@@ -216,13 +269,16 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
     };
     let request = LoginRequest {
         realm_id: state.config.realm_id,
-        email: email.to_owned(),
-        password: SecretString::new(password),
+        email: form.email.clone(),
+        password: SecretString::new(form.password.as_str()),
         remember_me,
         device: state.device(&parts),
         trusted_device_token: presented
             .as_ref()
             .map(|token| SecretString::new(token.as_str())),
+        device_token: state
+            .cookie(&parts.headers, &state.cookies.device)
+            .map(SecretString::new),
     };
     let challenge = match state.kit.authentication().login(request).await {
         Ok(LoginOutcome::Authenticated(authentication)) => {
@@ -238,7 +294,7 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
         Ok(LoginOutcome::SecondFactorRequired(challenge)) => challenge,
         Ok(_) => return unavailable(),
         Err(error) if error.code() == ErrorCode::PasswordChangeRequired => {
-            return password_change_required(&state, email).await;
+            return password_change_required(&state, &form.email).await;
         }
         Err(error) => return login_failure(&error),
     };
@@ -296,14 +352,7 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
             expires_at: iso(expires_at),
         },
     );
-    state.set_cookie(
-        &mut response,
-        &state.cookies.pending,
-        &pending_id,
-        true,
-        Some(seconds_until_ceil(expires_at)),
-        SameSite::Strict,
-    );
+    set_pending_cookie(&state, &mut response, &pending_id, expires_at);
     if drop_trusted {
         state.clear_cookie(
             &mut response,
@@ -315,10 +364,48 @@ pub(super) async fn login(Extract(state): Extract<Shared>, request: Request) -> 
     response
 }
 
-fn no_pending_challenge(state: &State) -> Response {
+pub(super) fn no_pending_challenge(state: &State) -> Response {
     let mut response = problem(StatusCode::CONFLICT, "no_pending_challenge");
     state.clear_pending_cookie(&mut response);
     response
+}
+
+/// Points this browser at the sign-in step it has under way.
+pub(super) fn set_pending_cookie(
+    state: &State,
+    response: &mut Response,
+    id: &str,
+    expires_at: DateTime<Utc>,
+) {
+    state.set_cookie(
+        response,
+        &state.cookies.pending,
+        id,
+        true,
+        Some(seconds_until_ceil(expires_at)),
+        SameSite::Strict,
+    );
+}
+
+/// The core request that redeems a challenge; `method` was checked already.
+pub(super) fn second_factor_request(
+    state: &State,
+    challenge_token: &str,
+    method: &str,
+    proof: &str,
+    trust_device: bool,
+) -> CompleteLoginRequest {
+    let proof = SecretString::new(proof);
+    CompleteLoginRequest {
+        realm_id: state.config.realm_id,
+        challenge_token: SecretString::new(challenge_token),
+        proof: if method == "totp" {
+            SecondFactorProof::Totp(proof)
+        } else {
+            SecondFactorProof::RecoveryCode(proof)
+        },
+        trust_device,
+    }
 }
 
 /// `POST /mfa/complete`: runs under the pending record's lease, so a
@@ -358,19 +445,31 @@ pub(super) async fn complete_second_factor(
     {
         return invalid_request();
     }
-    let proof = SecretString::new(proof);
-    let request = CompleteLoginRequest {
-        realm_id: state.config.realm_id,
-        challenge_token: SecretString::new(pending.challenge_token.as_str()),
-        proof: if method == "totp" {
-            SecondFactorProof::Totp(proof)
-        } else {
-            SecondFactorProof::RecoveryCode(proof)
-        },
-        trust_device: body.is_true("trustDevice"),
-    };
+    let request = second_factor_request(
+        &state,
+        &pending.challenge_token,
+        method,
+        proof,
+        body.is_true("trustDevice"),
+    );
     let authentication = match state.kit.authentication().complete_login(request).await {
         Ok(authentication) => authentication,
+        // The password was found breached after it was typed. Still under
+        // the lease and before the record goes, since the challenge token is
+        // in it: the core issues the reset link to the account's address,
+        // which this record never holds. Then the sign-in ends, with no
+        // session.
+        Err(error) if error.code() == ErrorCode::PasswordChangeRequired => {
+            send_reset_link_for_challenge(&state, &pending.challenge_token).await;
+            if state.pending.delete(&pending_id).await.is_err() {
+                tracing::debug!("pending challenge record left to expire");
+            }
+            let mut response = super::password_change_required();
+            state.clear_pending_cookie(&mut response);
+            return response;
+        }
+        // Marks that cannot be read are a 503 that keeps the record and its
+        // cookie, so the same challenge can be tried again.
         Err(error) => return login_failure(&error),
     };
     // The core already consumed the challenge; the record only expires.

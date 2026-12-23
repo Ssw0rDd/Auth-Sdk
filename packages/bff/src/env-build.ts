@@ -25,6 +25,8 @@ import {
   type SdkAuthFromEnvOptions,
 } from './env.js'
 import { hibpBreachChecker } from './guards.js'
+import { deriveBffKeys, type BffKeys } from './keyring.js'
+import { deriveSubkey } from './subkeys.js'
 import {
   createNodeAuthBackend,
   createNodeEmailOtpBackend,
@@ -56,7 +58,11 @@ function plain(env: Env, name: Name): string | undefined {
 /** Most a `_FILE` secret may hold: far above any key or URL, far below a device file's endless stream. */
 const MAX_SECRET_FILE_BYTES = 64 * 1024
 
-function readSecretFile(path: string, fileName: string): string {
+/** The variables every other key comes from. */
+const ROOTS: readonly Name[] = ['SDK_AUTH_ROOT_KEY_B64', 'SDK_AUTH_KEYRING']
+
+function readSecretFile(path: string, fileName: string, root: boolean): string {
+  const buffer = Buffer.alloc(MAX_SECRET_FILE_BYTES + 1)
   let descriptor: number | undefined
   try {
     // O_NONBLOCK: opening a FIFO with no writer must not hang the start.
@@ -64,7 +70,10 @@ function readSecretFile(path: string, fileName: string): string {
     const info = fstatSync(descriptor)
     if (!info.isFile()) return fail(fileName, 'must be a regular file')
     if (info.size > MAX_SECRET_FILE_BYTES) return fail(fileName, 'is larger than 64 KiB')
-    const buffer = Buffer.alloc(MAX_SECRET_FILE_BYTES + 1)
+    // Windows reports no such mode; there the folder's ACL decides.
+    if (root && process.platform !== 'win32' && (info.mode & 0o007) !== 0) {
+      return fail(fileName, 'the key file is readable by other users; use mode 0400 (or defaultMode 0440)')
+    }
     const read = readSync(descriptor, buffer, 0, buffer.length, 0)
     if (read > MAX_SECRET_FILE_BYTES) return fail(fileName, 'is larger than 64 KiB')
     // ignoreBOM keeps a byte-order mark in the text, where the format check refuses it.
@@ -73,6 +82,7 @@ function readSecretFile(path: string, fileName: string): string {
     if (error instanceof MisconfiguredError) throw error
     return fail(fileName, 'the file cannot be read')
   } finally {
+    buffer.fill(0)
     if (descriptor !== undefined) closeSync(descriptor)
   }
 }
@@ -87,7 +97,7 @@ function secret(env: Env, name: Name): string | undefined {
   }
   if (direct !== undefined) return direct
   if (path === '') return undefined
-  const content = trimmed(readSecretFile(path, fileName))
+  const content = trimmed(readSecretFile(path, fileName, ROOTS.includes(name)))
   return content === '' ? fail(fileName, 'the file is empty') : content
 }
 
@@ -132,10 +142,74 @@ function key(env: Env, name: Name): Uint8Array | undefined {
         ? `${bytes.toString('base64url')}=`
         : bytes.toString('base64url')
   if (bytes === undefined || bytes.byteLength !== 32 || canonical !== value) {
+    bytes?.fill(0)
     return fail(name, 'must be base64 of 32 random bytes')
   }
-  return new Uint8Array(bytes)
+  const material = new Uint8Array(bytes)
+  bytes.fill(0)
+  return material
 }
+
+/** The root key of each generation. `active` is 0 on standby: the per-purpose keys stay in charge. */
+interface Roots {
+  active: number
+  lookup: number
+  keys: Array<{ generation: number; material: Uint8Array }>
+}
+
+/** Reads the root key once, with the rules of `keyring_from_env` in Rust. */
+async function rootKeys(env: Env, loadModule: () => Promise<NativeModule>, wipe: Uint8Array[]): Promise<Roots | undefined> {
+  const root = key(env, 'SDK_AUTH_ROOT_KEY_B64')
+  if (root !== undefined) wipe.push(root)
+  const document = secret(env, 'SDK_AUTH_KEYRING')
+  const generation = integer(env, 'SDK_AUTH_ROOT_KEY_GENERATION', 1, 32_767)
+  const state = plain(env, 'SDK_AUTH_ROOT_KEY_STATE')
+  if (root === undefined && (generation !== undefined || state !== undefined)) {
+    return fail(generation === undefined ? 'SDK_AUTH_ROOT_KEY_STATE' : 'SDK_AUTH_ROOT_KEY_GENERATION', 'needs SDK_AUTH_ROOT_KEY_B64')
+  }
+  if (root !== undefined && document !== undefined) return fail('SDK_AUTH_KEYRING', 'is set together with SDK_AUTH_ROOT_KEY_B64')
+  if (root === undefined && document === undefined) return undefined
+  if (root !== undefined && generation === undefined) {
+    return fail('SDK_AUTH_ROOT_KEY_GENERATION', 'is required with SDK_AUTH_ROOT_KEY_B64')
+  }
+  if (state !== undefined && state !== 'active' && state !== 'standby') {
+    return fail('SDK_AUTH_ROOT_KEY_STATE', 'must be active or standby')
+  }
+  // An older binding ignores the options it does not know, so on standby the
+  // root would be missing from it without a word.
+  const { parseKeyring } = await loadModule()
+  if (parseKeyring === undefined) return fail('@sdk-auth/node', 'has no root key support; install the version of @sdk-auth/bff')
+  if (root !== undefined) {
+    const active = state === 'standby' ? 0 : (generation as number)
+    return { active, lookup: active, keys: [{ generation: generation as number, material: root }] }
+  }
+  try {
+    const roots = parseKeyring(document as string)
+    wipe.push(...roots.keys.map(({ material }) => material))
+    return roots
+  } catch (error) {
+    // The binding's refusals are fixed texts that quote nothing of the document.
+    const text = /^MISCONFIGURED:([\x20-\x7e]{1,200})$/u.exec(error instanceof Error ? error.message : '')?.[1]
+    return fail('SDK_AUTH_KEYRING', text ?? 'is not a valid keyring document')
+  }
+}
+
+/** The key of one purpose. At module level, so no closure of a running host keeps `env` and its secrets reachable. */
+function purposeKey(env: Env, name: Name, roots: Roots | undefined): Uint8Array | undefined {
+  const material = key(env, name)
+  // It would undo the separation the root exists for.
+  if (material !== undefined && roots?.keys.some((root) => Buffer.compare(root.material, material) === 0)) {
+    material.fill(0)
+    fail(name, 'must differ from every root key')
+  }
+  return material
+}
+
+/** The refusal for a missing key. On standby it never hints at activating the root: that would leave behind what the lost key sealed. */
+const keyRequired = (name: Name, roots: Roots | undefined, why = ''): never =>
+  fail(name, roots === undefined
+    ? `is required unless a root key is active (SDK_AUTH_ROOT_KEY_B64)${why}`
+    : 'is required while the root key is on standby; restore the key in use')
 
 function url(env: Env, name: Name, schemes: readonly string[]): string | undefined {
   const value = secret(env, name)
@@ -324,6 +398,7 @@ function variableNamed(message: string): string {
   const variable = /\bSDK_AUTH_[A-Z0-9_]+\b/u.exec(message)?.[0]
   if (variable !== undefined) return variable
   if (/argon2/iu.test(message)) return 'SDK_AUTH_ARGON2_*'
+  if (/rootKeys|Generation/u.test(message)) return 'SDK_AUTH_ROOT_KEY_*'
   if (/compromisedPassword/u.test(message)) return 'SDK_AUTH_COMPROMISED_PASSWORD'
   if (/breachRecheckDays/u.test(message)) return 'SDK_AUTH_BREACH_RECHECK_DAYS'
   if (/sessionPreset/u.test(message)) return 'SDK_AUTH_SESSION_PRESET'
@@ -416,6 +491,16 @@ export async function buildSdkAuthFromEnv(
   env: Env = process.env,
   options: SdkAuthFromEnvOptions = {},
 ): Promise<SdkAuthFromEnv> {
+  // Every key given to the native side, which copies them: wiped also when the start is refused.
+  const wipe: Uint8Array[] = []
+  try {
+    return await build(env, options, wipe)
+  } finally {
+    for (const material of wipe) material.fill(0)
+  }
+}
+
+async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[]): Promise<SdkAuthFromEnv> {
   refuseUnknownVariables(env)
   for (const owned of OWNED_BY_ENV) {
     if (options.bff?.[owned] !== undefined) fail('options.bff', `${owned} comes from the environment and cannot be set here`)
@@ -433,25 +518,57 @@ export async function buildSdkAuthFromEnv(
     fail('SDK_AUTH_BASE_PATH', 'must be a lowercase absolute path without a trailing slash, like /auth')
   }
 
-  const vaultKey = key(env, 'SDK_AUTH_VAULT_KEY_B64') ?? fail('SDK_AUTH_VAULT_KEY_B64', 'is required')
+  let loaded: NativeModule | undefined
+  const loadModule = async (): Promise<NativeModule> => (loaded ??= options.native ?? (await loadNative()))
+  const roots = await rootKeys(env, loadModule, wipe)
+  const active = roots !== undefined && roots.active !== 0
+  const derived = new Map<number, BffKeys>()
+  if (roots !== undefined) {
+    const states: string[] = []
+    const checks: string[] = []
+    for (const { generation, material } of roots.keys) {
+      try {
+        derived.set(generation, await deriveBffKeys(material, generation))
+      } catch (error) {
+        // Fixed texts: a root of zeros, or a published one.
+        fail('SDK_AUTH_ROOT_KEY_B64', error instanceof Error ? error.message : 'is not usable')
+      }
+      states.push(`${generation}:${generation === roots.active ? 'active' : generation > roots.active ? 'standby' : 'retired'}`)
+      checks.push(`${generation}:${Buffer.from(await deriveSubkey(material, 'key-check')).toString('hex', 0, 4)}`)
+    }
+    // As the Rust server logs it: hosts that differ here do not open what the others seal.
+    console.info(`sdk-auth: keyring generations=[${states}] lookup=${active ? roots.lookup : 'none'} kcv=[${checks}]`)
+  }
+  // Of a derived key that finds data by value, on standby none.
+  const lookup = active ? derived.get(roots.lookup) : undefined
+
+  // With an active root the vault keys only open what they sealed.
+  const vaultKeys: Array<{ keyId: string; material: Uint8Array }> = []
+  const vaultKey = purposeKey(env, 'SDK_AUTH_VAULT_KEY_B64', roots)
+  if (vaultKey === undefined && !active) keyRequired('SDK_AUTH_VAULT_KEY_B64', roots)
   const vaultKeyId = keyId(env, 'SDK_AUTH_VAULT_KEY_ID', KEY_ID) ?? 'auth-v1'
-  const vaultKeys = [{ keyId: vaultKeyId, material: vaultKey }]
-  const retired = key(env, 'SDK_AUTH_RETIRED_VAULT_KEY_B64')
+  if (vaultKey !== undefined) {
+    wipe.push(vaultKey)
+    vaultKeys.push({ keyId: vaultKeyId, material: vaultKey })
+  }
+  const retired = purposeKey(env, 'SDK_AUTH_RETIRED_VAULT_KEY_B64', roots)
   if (retired !== undefined) {
+    wipe.push(retired)
     const retiredId = keyId(env, 'SDK_AUTH_RETIRED_VAULT_KEY_ID', KEY_ID)
     if (retiredId === undefined) fail('SDK_AUTH_RETIRED_VAULT_KEY_ID', 'is required with SDK_AUTH_RETIRED_VAULT_KEY_B64')
-    else if (retiredId === vaultKeyId) fail('SDK_AUTH_RETIRED_VAULT_KEY_ID', 'must differ from SDK_AUTH_VAULT_KEY_ID')
+    else if (vaultKey !== undefined && retiredId === vaultKeyId) fail('SDK_AUTH_RETIRED_VAULT_KEY_ID', 'must differ from SDK_AUTH_VAULT_KEY_ID')
     vaultKeys.push({ keyId: retiredId as string, material: retired })
   }
 
   const totpIssuer = text(env, 'SDK_AUTH_TOTP_ISSUER', 80)
   const appName = text(env, 'SDK_AUTH_APP_NAME', 256) ?? totpIssuer
-  const emailOtpKey = key(env, 'SDK_AUTH_EMAIL_OTP_KEY_B64')
+  const emailOtpKey = purposeKey(env, 'SDK_AUTH_EMAIL_OTP_KEY_B64', roots)
+  if (emailOtpKey !== undefined) wipe.push(emailOtpKey)
   if (emailOtpKey !== undefined && options.deliverEmailOtp === undefined) {
     fail('SDK_AUTH_EMAIL_OTP_KEY_B64', 'needs the deliverEmailOtp option: without it no code can be sent')
   }
-  if (emailOtpKey === undefined && options.deliverEmailOtp !== undefined) {
-    fail('SDK_AUTH_EMAIL_OTP_KEY_B64', 'is required with the deliverEmailOtp option')
+  if (emailOtpKey === undefined && options.deliverEmailOtp !== undefined && !active) {
+    keyRequired('SDK_AUTH_EMAIL_OTP_KEY_B64', roots, ' with the deliverEmailOtp option')
   }
   // All three or none: a cost judged from one or two of them would hide a typo.
   const memoryKib = integer(env, 'SDK_AUTH_ARGON2_MEMORY_KIB', 7_168, 1_048_576)
@@ -460,9 +577,28 @@ export async function buildSdkAuthFromEnv(
   const given = [memoryKib, iterations, parallelism].filter((value) => value !== undefined).length
   if (given > 0 && given < 3) fail('SDK_AUTH_ARGON2_*', 'needs all three SDK_AUTH_ARGON2_* or none')
   const argon2 = given === 3 ? { memoryKib, iterations, parallelism } : undefined
+  // As in sdk-auth-server: a limit only where the owner has a way around it, a
+  // signed device cookie, and a way out of it, a reset link.
+  const limited = active && options.deliverReset !== undefined
+  const LIMIT = 'SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES'
+  const failureLimit = integer(env, LIMIT, 0, 100)
+  if (failureLimit !== undefined && failureLimit > 0) {
+    if (failureLimit < 10) fail(LIMIT, 'must be 10 to 100, or 0 for no limit')
+    if (!limited) fail(LIMIT, 'needs an active root key (SDK_AUTH_ROOT_KEY_B64) and the deliverReset option')
+  }
+  if (failureLimit === undefined && !limited) {
+    (options.onWarn ?? console.warn)(`sdk-auth: wrong passwords in a row have no limit: it needs an active root key (SDK_AUTH_ROOT_KEY_B64) and the deliverReset option; ${LIMIT}=0 accepts that`)
+  }
   const nativeOptions: Record<string, unknown> = {
-    activeKeyId: vaultKeyId,
+    ...(active ? {} : { activeKeyId: vaultKeyId }),
     vaultKeys,
+    ...(roots === undefined
+      ? {}
+      : {
+        rootKeys: roots.keys.map(({ generation, material }) => ({ generation, material })),
+        activeGeneration: roots.active,
+        ...(active ? { lookupGeneration: roots.lookup } : {}),
+      }),
     sessionIssuedAfter: sessionFloor(env),
     sessionPreset: sessionPreset(env),
     compromisedPassword: compromisedPassword(env),
@@ -474,22 +610,26 @@ export async function buildSdkAuthFromEnv(
     touchIntervalSeconds: integer(env, 'SDK_AUTH_SESSION_TOUCH_INTERVAL_SECONDS', 1, 900),
     maxConcurrentHashes: integer(env, 'SDK_AUTH_MAX_CONCURRENT_HASHES', 1, 256),
     hashQueueTimeoutMs: integer(env, 'SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', 100, 30_000),
+    loginFailureFloorMs: integer(env, 'SDK_AUTH_LOGIN_FAILURE_FLOOR_MS', 0, 5_000),
+    loginMaxConsecutiveFailures: failureLimit ?? (limited ? 100 : 0),
     passwordMinLength: integer(env, 'SDK_AUTH_PASSWORD_MIN_LENGTH', 8, 64),
     passwordContextWords: contextWords(env),
     appName,
     ...(argon2 === undefined ? {} : { argon2 }),
-    ...(emailOtpKey === undefined ? {} : { emailOtp: { mode: 'existing_users_only', pepper: emailOtpKey } }),
+    ...(options.deliverEmailOtp === undefined
+      ? {}
+      : { emailOtp: { mode: 'existing_users_only', ...(emailOtpKey === undefined ? {} : { pepper: emailOtpKey }) } }),
   }
   const redisUrl = url(env, 'SDK_AUTH_REDIS_URL', ['redis', 'rediss'])
-  const redisKey = key(env, 'SDK_AUTH_REDIS_PRIVACY_KEY_B64')
-  if ((redisUrl === undefined) !== (redisKey === undefined)) {
-    fail('SDK_AUTH_REDIS_URL', 'goes together with SDK_AUTH_REDIS_PRIVACY_KEY_B64')
-  }
-  if (redisUrl !== undefined && redisKey !== undefined) {
+  const redisKey = purposeKey(env, 'SDK_AUTH_REDIS_PRIVACY_KEY_B64', roots)
+  if (redisKey !== undefined) wipe.push(redisKey)
+  if (redisUrl === undefined && redisKey !== undefined) fail('SDK_AUTH_REDIS_PRIVACY_KEY_B64', 'needs SDK_AUTH_REDIS_URL')
+  if (redisUrl !== undefined) {
+    if (redisKey === undefined && !active) keyRequired('SDK_AUTH_REDIS_PRIVACY_KEY_B64', roots, ' with SDK_AUTH_REDIS_URL')
     if (store !== 'postgres') fail('SDK_AUTH_REDIS_URL', 'the Node binding shares rate limits through Redis only with postgres')
     nativeOptions.redisRateLimit = {
       redisUrl,
-      privacyKey: redisKey,
+      ...(redisKey === undefined ? {} : { privacyKey: redisKey }),
       allowInsecureLocalhost: flag(env, 'SDK_AUTH_REDIS_ALLOW_INSECURE_LOCALHOST'),
     }
   }
@@ -500,27 +640,27 @@ export async function buildSdkAuthFromEnv(
   }
   const sqlitePath = plain(env, 'SDK_AUTH_SQLITE_PATH')
 
-  const networkKey = key(env, 'SDK_AUTH_NETWORK_HASH_KEY_B64')
+  const networkKey = purposeKey(env, 'SDK_AUTH_NETWORK_HASH_KEY_B64', roots) ?? lookup?.networkHashKey
   const hops = integer(env, 'SDK_AUTH_TRUSTED_PROXY_HOPS', 0, 8) ?? 0
   if (networkKey === undefined && hops > 0) {
     fail('SDK_AUTH_TRUSTED_PROXY_HOPS', 'needs SDK_AUTH_NETWORK_HASH_KEY_B64')
   }
   if (networkKey === undefined && !(publicOrigin.loopbackHttp && publicOrigin.insecure)) {
-    fail('SDK_AUTH_NETWORK_HASH_KEY_B64', 'is required: without it lockouts cannot tell networks apart')
+    keyRequired('SDK_AUTH_NETWORK_HASH_KEY_B64', roots, ': without it lockouts cannot tell networks apart')
   }
   if (networkKey === undefined) {
     (options.onWarn ?? console.warn)('sdk-auth: SDK_AUTH_NETWORK_HASH_KEY_B64 is not set, so the per-network limits are off and the lockout covers the whole account; set it before production')
   }
 
-  const bffKey = key(env, 'SDK_AUTH_BFF_KEY_B64')
+  const bffKey = purposeKey(env, 'SDK_AUTH_BFF_KEY_B64', roots)
   const bffKeyId = keyId(env, 'SDK_AUTH_BFF_KEY_ID', BFF_KEY_ID) ?? 'bff-v1'
-  const bffIndex = key(env, 'SDK_AUTH_BFF_INDEX_KEY_B64')
-  const retiredBff = key(env, 'SDK_AUTH_RETIRED_BFF_KEY_B64')
+  const bffIndex = purposeKey(env, 'SDK_AUTH_BFF_INDEX_KEY_B64', roots) ?? lookup?.indexKey
+  const retiredBff = purposeKey(env, 'SDK_AUTH_RETIRED_BFF_KEY_B64', roots)
   const retiredBffId = keyId(env, 'SDK_AUTH_RETIRED_BFF_KEY_ID', BFF_KEY_ID)
   if (retiredBff !== undefined && retiredBffId === undefined) {
     fail('SDK_AUTH_RETIRED_BFF_KEY_ID', 'is required with SDK_AUTH_RETIRED_BFF_KEY_B64')
   }
-  if (retiredBffId === bffKeyId && retiredBff !== undefined) {
+  if (retiredBffId === bffKeyId && retiredBff !== undefined && bffKey !== undefined) {
     fail('SDK_AUTH_RETIRED_BFF_KEY_ID', 'must differ from SDK_AUTH_BFF_KEY_ID')
   }
   const hstsMaxAge = integer(env, 'SDK_AUTH_HSTS_MAX_AGE_SECONDS', 0, 63_072_000)
@@ -537,15 +677,16 @@ export async function buildSdkAuthFromEnv(
       trustedDevices: new MemoryTrustedDeviceStore(),
     }
   } else {
-    if (bffKey === undefined) fail('SDK_AUTH_BFF_KEY_B64', 'is required with encrypted browser stores')
-    if (bffIndex === undefined) fail('SDK_AUTH_BFF_INDEX_KEY_B64', 'is required with encrypted browser stores')
-    const keys: Record<string, Uint8Array> = { [bffKeyId]: bffKey as Uint8Array }
+    if (bffKey === undefined && !active) keyRequired('SDK_AUTH_BFF_KEY_B64', roots, ' with encrypted browser stores')
+    if (bffIndex === undefined) keyRequired('SDK_AUTH_BFF_INDEX_KEY_B64', roots, ' with encrypted browser stores')
+    const keys: Record<string, Uint8Array> = Object.assign({}, ...[...derived.values()].map(({ recordKeys }) => recordKeys))
+    if (bffKey !== undefined) keys[bffKeyId] = bffKey
     if (retiredBff !== undefined) keys[retiredBffId as string] = retiredBff
     try {
       stores = createEncryptedBffStores({
         blobs: options.blobs,
         prefix: 'sdk-auth',
-        activeKeyId: bffKeyId,
+        activeKeyId: active ? `root:${roots.active}` : bffKeyId,
         keys,
         indexKey: bffIndex as Uint8Array,
       })
@@ -633,27 +774,19 @@ export async function buildSdkAuthFromEnv(
     throw misconfigured(error)
   }
 
-  let service: NodeAuthServiceLike & NativeService
-  try {
-    const module = options.native ?? (await loadNative())
-    if (options.migrate === true) {
-      await native(() => (store === 'postgres'
-        ? module.migratePostgres(postgresUrl as string, postgresInsecure)
-        : module.migrateSqlite(sqlitePath as string)))
-    }
-    service = await native(() => (store === 'postgres'
-      ? module.NodeAuthService.connectPostgres({
-        ...nativeOptions,
-        databaseUrl: postgresUrl,
-        allowInsecureLocalhost: postgresInsecure,
-      })
-      : new module.NodeAuthService({ ...nativeOptions, sqlitePath })))
-  } finally {
-    // The native side copied the key bytes; wipe ours, also when it refused them.
-    for (const { material } of vaultKeys) material.fill(0)
-    redisKey?.fill(0)
-    emailOtpKey?.fill(0)
+  const module = await loadModule()
+  if (options.migrate === true) {
+    await native(() => (store === 'postgres'
+      ? module.migratePostgres(postgresUrl as string, postgresInsecure)
+      : module.migrateSqlite(sqlitePath as string)))
   }
+  const service: NodeAuthServiceLike & NativeService = await native(() => (store === 'postgres'
+    ? module.NodeAuthService.connectPostgres({
+      ...nativeOptions,
+      databaseUrl: postgresUrl,
+      allowInsecureLocalhost: postgresInsecure,
+    })
+    : new module.NodeAuthService({ ...nativeOptions, sqlitePath })))
 
   let handler: (request: Request) => Promise<Response>
   try {
