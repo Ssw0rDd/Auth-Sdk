@@ -435,9 +435,10 @@ em [THREAT_MODEL](THREAT_MODEL.md)).
 mesma transação e antes de criar a sessão nova. `SetInitialPassword` e
 `DisableAccount` trazem agora `session_id`: com a conta travada, recuse
 (`invalid_credentials`) o que foi pedido por uma sessão que já acabou. Em
-`DisableAccount` ele é `None` quando a administração bloqueia a conta. O registro
-de passkey também trava a conta antes da cerimônia e confere a sessão que o
-começou. Os contratos são
+`DisableAccount` ele é `None` quando a administração bloqueia a conta. Se começar
+uma cerimônia de passkey não trava a conta no seu store, como no PostgreSQL, a
+conclusão do registro precisa travar a conta primeiro e conferir a sessão que o
+começou; os contratos não cobrem esse caso. Os contratos são
 `exercise_email_otp_ends_unproven_access` e
 `exercise_email_otp_ends_unproven_passkey`.
 

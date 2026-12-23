@@ -42,7 +42,8 @@ line when they close a gap; each one below has upgrade steps in
   that asked for the change and refuses it (`INVALID_CREDENTIALS`) when that
   session is no longer alive. So do the new `SetInitialPassword::session_id` and
   `DisableAccount::session_id` (`None` for an administrative block): a store
-  that ignores them compiles and stays open to a request already in flight.
+  that ignores them may still compile, and stays open to a request already in
+  flight.
 - The first sign-in with an email code on an address that was never verified
   removes the account's password. Its owner sets a new one with
   `/password/set`, or keeps using codes.
