@@ -577,6 +577,47 @@ a senha atual, que estava certa. Também vale para ids malformados (um
   `SDK_AUTH_TOTP_ISSUER`. É o nome que o app autenticador mostra; o padrão
   é o host da origem pública.
 
+### Correções da auditoria (2026-12-22)
+
+Sem mudança de esquema.
+
+**Chave de API de conta bloqueada.** A chave pessoal deixa de autorizar enquanto
+o dono estiver bloqueado ou com exclusão agendada, e volta quando o bloqueio
+acaba.
+
+**Senha nova fecha a troca de e-mail pendente.** Trocar ou redefinir a senha
+consome a confirmação que estiver pendente. Os links de desfazer continuam
+valendo. Quem tinha pedido a troca pede de novo.
+
+**Código por e-mail numa conta nunca verificada.** Entrar com um código prova que
+a caixa de entrada é sua, mas a conta pode ter sido criada por outra pessoa. Por
+isso esse primeiro login apaga a senha e encerra sessões, dispositivos
+confiáveis, passkeys e desafios pendentes. O link de redefinição de senha continua
+valendo, porque vai para a mesma caixa. Quem se cadastrou com senha, nunca abriu
+o link de verificação e entra por código define a senha outra vez em
+`/password/set` (`setPassword`). Redefinir a senha não verifica o endereço. Conta
+já verificada não muda. Conta com TOTP também não: o login por código continua
+recusado (limite descrito em [THREAT_MODEL](THREAT_MODEL.md)).
+
+**Store próprio.** Tudo na mesma transação e com a conta travada:
+
+- `replace_email_change` recebe o `session_id` de quem pediu, entre `realm_id` e
+  `challenge`. `SetInitialPassword` e `DisableAccount` também o trazem; em
+  `DisableAccount` ele é `None` quando a administração bloqueia a conta. Recuse
+  com `INVALID_CREDENTIALS` se a sessão foi revogada ou expirou.
+- `change_password` e `reset_password` consomem os desafios de confirmação
+  (`EmailChangeKind::Confirm`) da conta.
+- `EmailOtpStore::complete_email_otp` faz a limpeza da conta nunca verificada
+  antes de criar a sessão nova.
+- `authenticate_api_key` recusa a chave de uma conta desabilitada.
+- O registro de passkey trava a conta antes da cerimônia e confere a sessão que o
+  começou.
+
+Os contratos são `exercise_blocked_owner_key`,
+`exercise_new_password_closes_email_change`,
+`exercise_email_otp_ends_unproven_access` e
+`exercise_email_otp_ends_unproven_passkey`, em `sdk_auth_testing::contracts`.
+
 ### Checklist
 
 1. Gere duas chaves novas de 32 bytes no secret manager: `indexKey` do BFF e a
