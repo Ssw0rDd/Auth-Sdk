@@ -13,7 +13,8 @@ use sdk_auth_postgres::PostgresAuthStore;
 use sdk_auth_testing::contracts::{
     account as account_contract, auth as auth_contract, federation as federation_contract,
     flow as flow_contract, flow_clock_skew as flow_clock_skew_contract,
-    flow_password as flow_password_contract, iam as iam_contract, passkey as passkey_contract,
+    flow_password as flow_password_contract, iam as iam_contract, key_check as key_check_contract,
+    passkey as passkey_contract, password_seal as password_seal_contract,
     session as session_contract, throttle as throttle_contract, totp as totp_support,
 };
 use sdk_auth_types::SecretString;
@@ -84,6 +85,24 @@ contract_tests! {
     };
     a_stale_revision_revokes_nothing => |store, database| {
         auth_contract::exercise_compromised_access_with_a_stale_revision(shared(store))
+    };
+    root_keys_are_recognized => |store, database| {
+        key_check_contract::exercise_root_keys_are_recognized(store)
+    };
+    one_key_wins_a_generation => |store, database| {
+        key_check_contract::exercise_one_key_wins_a_generation(store)
+    };
+    key_backups_are_verified => |store, database| {
+        key_check_contract::exercise_backups_are_verified(store)
+    };
+    a_hash_belongs_to_its_account => |store, database| {
+        password_seal_contract::exercise_a_hash_belongs_to_its_account(store)
+    };
+    legacy_hashes_are_sealed_at_login => |store, database| {
+        password_seal_contract::exercise_legacy_hashes_are_sealed_at_login(store)
+    };
+    sealed_passwords_follow_the_key => |store, database| {
+        password_seal_contract::exercise_sealed_passwords_follow_the_key(store)
     };
     session_idle_timeout => |store, database| {
         session_contract::exercise_session_idle_timeout(shared(store))

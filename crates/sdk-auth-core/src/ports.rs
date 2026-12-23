@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use sdk_auth_crypto::{KeyedFingerprint, SealedSecret, TokenDigest};
+use sdk_auth_crypto::{Generation, KeyedFingerprint, SealedSecret, TokenDigest};
 use sdk_auth_error::AuthError;
 use sdk_auth_types::{
     AuditOutcome, AuditRecord, AuthEvent, AuthEventKind, AuthFlowId, AuthenticationMethod,
@@ -1348,11 +1348,12 @@ pub struct ChangePassword {
     pub user_id: UserId,
     /// Session that must still be active at commit.
     pub session_id: SessionId,
-    /// PHC string whose password was verified; compare-and-swap guard.
-    pub expected_password_hash: String,
+    /// Password revision that was verified; compare-and-swap guard. A new seal
+    /// or a rehash of the same password does not change it.
+    pub expected_revision: u64,
     /// MFA configuration whose proof was checked.
     pub expected_factor_id: Option<MfaFactorId>,
-    /// Replacement PHC string. Never log this command.
+    /// Replacement hash, as it is stored. Never log this command.
     pub new_password_hash: String,
     /// Trusted operation time.
     pub now: DateTime<Utc>,
@@ -1461,6 +1462,7 @@ pub trait IdentityStore: Send + Sync {
     ) -> Result<Option<StoredUser>, AuthError>;
     /// Legacy unconditional write, retained for adapter source compatibility.
     /// Never use for login rehash: it can overwrite a concurrent password change.
+    /// It stores what it is given, so a host that seals passwords must not call it.
     async fn update_password_hash(
         &self,
         realm_id: RealmId,
@@ -1552,6 +1554,18 @@ pub trait IdentityStore: Send + Sync {
     /// Sets the password only when the account has none, bumping the password
     /// revision. Returns false when it already has one or does not exist.
     async fn set_initial_password(&self, _command: SetInitialPassword) -> Result<bool, AuthError> {
+        Err(AuthError::storage_unavailable())
+    }
+
+    /// The next `limit` accounts of the realm that have a password, by id and
+    /// after `after`, each with its stored hash. The default is for stores
+    /// whose host uses no root key: `reseal_passwords` reads them with one.
+    async fn password_hashes(
+        &self,
+        _realm_id: RealmId,
+        _after: Option<UserId>,
+        _limit: u32,
+    ) -> Result<Vec<(UserId, String)>, AuthError> {
         Err(AuthError::storage_unavailable())
     }
 }
@@ -2081,6 +2095,49 @@ impl UnitOfWorkCapabilities {
 pub trait UnitOfWorkStore: Send + Sync {
     /// Declares the adapter's transaction guarantees for composition checks.
     fn unit_of_work_capabilities(&self) -> UnitOfWorkCapabilities;
+}
+
+/// Check value of one generation of the root key, as the store recorded it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCheck {
+    /// Generation of the root key.
+    pub generation: Generation,
+    /// Check value ([`sdk_auth_crypto::RootKeyring::kcv`]). It recognizes the
+    /// key and tells nothing about it.
+    pub kcv: [u8; 16],
+    /// When the operator last showed that a backup holds this generation.
+    pub backup_verified_at: Option<DateTime<Utc>>,
+}
+
+/// Check values of the root key generations that have served this database.
+///
+/// They tell at start-up that the keyring belongs to another deployment or
+/// that a generation number was used twice, before anything is sealed or
+/// refused under the wrong key. See [`crate::check_root_keys`].
+#[async_trait]
+pub trait RootKeyStore: Send + Sync {
+    /// Every recorded check value, by generation.
+    async fn key_checks(&self) -> Result<Vec<KeyCheck>, AuthError>;
+
+    /// Records the check value of a generation that starts to serve. One
+    /// already recorded must stay as it is, also under concurrent calls.
+    async fn record_key_check(
+        &self,
+        generation: Generation,
+        kcv: [u8; 16],
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError>;
+
+    /// Whether any account of any realm has a stored password hash that
+    /// starts with `prefix`.
+    async fn has_password_prefix(&self, prefix: &str) -> Result<bool, AuthError>;
+
+    /// Sets [`KeyCheck::backup_verified_at`] of a recorded generation.
+    async fn mark_key_backup(
+        &self,
+        generation: Generation,
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError>;
 }
 
 /// MFA enrollment, proof-consumption, and trusted-device operations.

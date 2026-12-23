@@ -50,6 +50,15 @@ Redis e códigos por e-mail. Isso trazia três problemas.
 9. **O `keygen` gera a raiz.** `keygen --legacy` mantém uma chave por
    finalidade.
 
+10. **Senha selada, opcional.** O hash de senha pode ser cifrado com a subchave
+    `password-seal` e guardado na mesma coluna, como
+    `sdk-seal/1:root:N:<nonce>:<texto cifrado>`. O realm e a conta entram nos
+    dados autenticados, e por isso o valor só abre na linha dela. O selo fica por
+    fora do Argon2: trocar a chave não exige a senha nem um hash novo. A
+    transição (`accept-legacy`) tem data de fim de até 90 dias, para que ela não
+    vire o estado permanente. Uma geração que ainda tem senha sob ela não pode
+    faltar no início.
+
 O TypeScript deriva as chaves do BFF com o mesmo HKDF, conferido pelos mesmos
 vetores (`crates/sdk-auth-crypto/tests`). O documento do keyring só é lido pelo
 Rust: o `@sdk-auth/node` entrega ao BFF as gerações já conferidas, e não existe
@@ -74,10 +83,10 @@ um segundo parser para divergir.
   banco.
 - Uma raiz perdida não tem volta: os segundos fatores não abrem e os
   navegadores entram de novo.
-- **Limite conhecido.** Trocar o valor da raiz sem trocar a geração não é
-  detectado no início. O log mostra um prefixo de conferência de cada geração
-  (`kcv`), para comparar instâncias. A conferência contra o banco vem com a
-  tabela de KCV.
+- O banco guarda um valor de conferência de cada geração que já esteve ativa
+  (`crypto_key_checks`), e outra chave com o mesmo número impede o início. Uma
+  geração em standby é conferida e nunca gravada, para que uma errada não tome o
+  número. O log mostra um prefixo desse valor (`kcv`), para comparar instâncias.
 - Voltar para uma versão sem a raiz pede uma ordem própria, descrita em
   [MIGRATION-0.11](../MIGRATION-0.11.md#uma-chave-raiz).
 - Uma raiz embrulhada por um KMS tem os campos `kek` e `wrapped` reservados no

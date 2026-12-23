@@ -18,7 +18,7 @@ use crate::{
     CompleteEmailOtpRequest, CompleteLoginRequest, ConfirmTotpEnrollmentRequest, IamAdminProof,
     IamService, ImportLegacyUserRequest, LeasedEventStore, LegacyUserImportOutcome, LoginOutcome,
     LoginRequest, ManageMfaRequest, RefreshRequest, RegisterRequest, Registration,
-    RequestEmailOtpOutcome, RequestEmailOtpRequest, ResetPasswordRequest,
+    RequestEmailOtpOutcome, RequestEmailOtpRequest, ResealedPasswords, ResetPasswordRequest,
     RevokeTrustedDeviceRequest, TotpActivation, TotpEnrollment,
 };
 
@@ -302,6 +302,15 @@ impl AuthenticatorService {
         limit: u32,
     ) -> Result<u32, AuthError> {
         self.service.rewrap_mfa_secrets(realm_id, limit).await
+    }
+
+    /// Seals every password hash of the realm with the active root key. See
+    /// [`AuthService::reseal_passwords`].
+    pub async fn reseal_passwords(
+        &self,
+        realm_id: RealmId,
+    ) -> Result<ResealedPasswords, AuthError> {
+        self.service.reseal_passwords(realm_id).await
     }
 
     /// Identifier of the vault key that seals now, such as `root:1`.

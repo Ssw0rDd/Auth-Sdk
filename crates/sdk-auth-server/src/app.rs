@@ -22,6 +22,8 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get};
 use sdk_auth::env::EnvSource;
+use sdk_auth::keys::{KeyState, RootKeyring, secret_from_base64};
+use sdk_auth::types::SecretString;
 use sdk_auth::{AuthError, AuthKit, AuthKitBuilder, ErrorCode};
 use sdk_auth_axum::response::{json, problem};
 use sdk_auth_axum::{AtomicBlobStore, BrowserConfig, DeliveryKind, MemoryBlobStore, browser};
@@ -298,28 +300,106 @@ pub async fn serve(
 }
 
 /// Seals again, with the key that seals now, every second factor of the
-/// realm still under an older key, and returns how many and under which key.
-/// After it the older key opens nothing that lasts. Safe next to running
+/// realm still under an older key, and every password when the server seals
+/// them, and returns how many of each and under which key. After it the
+/// older key opens nothing that lasts. Safe next to running
 /// servers, one run at a time.
 pub async fn reseal(
     env: &dyn EnvSource,
     config: &ServerConfig,
-) -> Result<(u64, String), AuthError> {
+) -> Result<(u64, u64, String), AuthError> {
     let kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone())
         .await?
         .build()
         .await?;
-    let mut total = 0;
-    loop {
-        let moved = kit
-            .mfa()
-            .rewrap_mfa_secrets(config.realm_id, RESEAL_BATCH)
-            .await?;
-        if moved == 0 {
-            return Ok((total, kit.mfa().active_vault_key_id().to_owned()));
+    let mfa = kit.mfa();
+    let factors = async {
+        let mut total = 0;
+        loop {
+            let moved = mfa
+                .rewrap_mfa_secrets(config.realm_id, RESEAL_BATCH)
+                .await?;
+            if moved == 0 {
+                return Ok::<_, AuthError>(total);
+            }
+            total += u64::from(moved);
         }
-        total += u64::from(moved);
     }
+    .await;
+    // A factor whose key is lost must not keep the passwords from their seal.
+    let passwords = mfa.reseal_passwords(config.realm_id).await;
+    // One message with all that is left: a lost factor says nothing about the
+    // passwords, and the operator acts on both.
+    let failed = factors.as_ref().err().or(passwords.as_ref().err());
+    let (code, retryable) = failed.map_or((ErrorCode::CryptoFailure, false), |error| {
+        (error.code(), error.retryable())
+    });
+    let mut left = Vec::new();
+    let factors = factors.unwrap_or_else(|error| {
+        left.push(error.message().to_owned());
+        0
+    });
+    let sealed = match passwords {
+        Ok(passwords) => {
+            for (count, why) in [
+                (
+                    passwords.unopened,
+                    "passwords do not open with the root keys in use (the log names the accounts)",
+                ),
+                (
+                    passwords.unsealed,
+                    "passwords have no seal, which SDK_AUTH_PASSWORD_SEAL=require refuses: seal them under accept-legacy, or have those accounts reset them",
+                ),
+            ] {
+                if count > 0 {
+                    left.push(format!("{count} {why}"));
+                }
+            }
+            if !left.is_empty() {
+                left.push(format!("{} passwords sealed now", passwords.moved));
+            }
+            passwords.moved
+        }
+        Err(error) => {
+            left.push(error.message().to_owned());
+            0
+        }
+    };
+    if !left.is_empty() {
+        return Err(AuthError::with_message(code, left.join("; "), retryable));
+    }
+    Ok((factors, sealed, mfa.active_vault_key_id().to_owned()))
+}
+
+/// Checks that `backup`, the text of a root key file or of a keyring
+/// document, holds the root key in use, and records it in the database.
+/// Returns that key's id.
+pub async fn verify_backup(
+    env: &dyn EnvSource,
+    config: &ServerConfig,
+    backup: &SecretString,
+) -> Result<String, AuthError> {
+    let active = config.keyring.as_ref().and_then(|keyring| keyring.active());
+    let active = active.ok_or_else(|| {
+        AuthError::new(
+            ErrorCode::Misconfigured,
+            "no root key is active, so there is no backup to verify",
+            false,
+        )
+    })?;
+    let text = backup.expose_secret().trim();
+    let keyring = if text.starts_with('{') {
+        RootKeyring::from_json(text)?
+    } else {
+        let root = secret_from_base64(text)?;
+        RootKeyring::from_root(root.expose_secret(), active, KeyState::Standby)?
+    };
+    let kit = AuthKitBuilder::from_env_source_with(env, config.keyring.clone())
+        .await?
+        .build()
+        .await?;
+    kit.verify_root_key_backup(&keyring, active).await?;
+    Ok(active.key_id())
 }
 
 /// Warnings about the Argon2 cost at startup; refuses nothing.

@@ -4,7 +4,7 @@
 //! the same atomic contract as persistent adapters and is suitable for tests.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -23,20 +23,21 @@ use sdk_auth_core::{
     EmailOtpLookup, EmailOtpStore, EnableAccount, EventStore, FederatedIdentity,
     FederatedIdentityKey, FederatedLinkResolution, FederatedRegistrationResolution,
     FederatedResolution, FederationStore, FlowBoundMfaCompletion, FlowBoundPasswordChallenge,
-    FlowBoundPasswordLogin, FlowReceiptOperation, IamStore, IdentityStore, LeasedEventStore,
-    LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome, MfaEnrollmentOutcome, MfaStore,
-    MutateAuthFlow, OneTimeChallenge, OneTimeOutcome, PasskeyAuthenticationOutcome,
-    PasskeyCeremonyKind, PasskeyCeremonyLookup, PasskeyRegistrationOutcome, PasskeyStore,
-    PendingFederatedLink, PendingPasskeyCeremony, PendingTotpEnrollment, PurgeExpired, PurgeReport,
-    RateLimitStore, RefreshRotation, RegisterFederatedUser, RevokeCompromisedPasswordAccess,
-    RevokedAccess, RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
+    FlowBoundPasswordLogin, FlowReceiptOperation, IamStore, IdentityStore, KeyCheck,
+    LeasedEventStore, LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome,
+    MfaEnrollmentOutcome, MfaStore, MutateAuthFlow, OneTimeChallenge, OneTimeOutcome,
+    PasskeyAuthenticationOutcome, PasskeyCeremonyKind, PasskeyCeremonyLookup,
+    PasskeyRegistrationOutcome, PasskeyStore, PendingFederatedLink, PendingPasskeyCeremony,
+    PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
+    RegisterFederatedUser, RevokeCompromisedPasswordAccess, RevokedAccess, RootKeyStore,
+    RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
     SetInitialPassword, StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt,
     StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
     UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
     UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
     refreshed_last_seen_at, within_refresh_reuse_grace,
 };
-use sdk_auth_crypto::TokenDigest;
+use sdk_auth_crypto::{Generation, TokenDigest};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{
     ApiKeyId, AuditActor, AuditRecord, AuthEvent, AuthFlowId, AuthenticationMethod, EventId,
@@ -65,8 +66,61 @@ impl UnitOfWorkStore for MemoryAuthStore {
     }
 }
 
+#[async_trait]
+impl RootKeyStore for MemoryAuthStore {
+    async fn key_checks(&self) -> Result<Vec<KeyCheck>, AuthError> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .key_checks
+            .values()
+            .copied()
+            .collect())
+    }
+
+    async fn record_key_check(
+        &self,
+        generation: Generation,
+        kcv: [u8; 16],
+        _now: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        state.key_checks.entry(generation).or_insert(KeyCheck {
+            generation,
+            kcv,
+            backup_verified_at: None,
+        });
+        Ok(())
+    }
+
+    async fn has_password_prefix(&self, prefix: &str) -> Result<bool, AuthError> {
+        let state = self.state.lock().await;
+        Ok(state
+            .users
+            .values()
+            .filter_map(|stored| stored.password_hash.as_deref())
+            .any(|hash| hash.starts_with(prefix)))
+    }
+
+    async fn mark_key_backup(
+        &self,
+        generation: Generation,
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        let check = state
+            .key_checks
+            .get_mut(&generation)
+            .ok_or_else(AuthError::invalid_input)?;
+        check.backup_verified_at = Some(now);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct State {
+    key_checks: BTreeMap<Generation, KeyCheck>,
     password_revisions: HashMap<(RealmId, UserId), u64>,
     auth_flows: HashMap<(RealmId, AuthFlowId), AuthFlow>,
     flow_receipts: HashMap<(RealmId, AuthFlowId, FlowReceiptOperation), StoredFlowReceipt>,
@@ -522,10 +576,11 @@ impl IdentityStore for MemoryAuthStore {
         let Some(email) = state.user_emails.get(&(c.realm_id, c.user_id)).cloned() else {
             return Ok(false);
         };
-        let hash_matches = state
+        let has_password = state
             .users
             .get(&(c.realm_id, email.clone()))
-            .is_some_and(|u| u.password_hash.as_deref() == Some(c.expected_password_hash.as_str()));
+            .is_some_and(|user| user.password_hash.is_some());
+        let verified = password_revision(&state, c.realm_id, c.user_id) == c.expected_revision;
         let session_active = state
             .sessions
             .get(&(c.realm_id, c.session_id))
@@ -538,7 +593,7 @@ impl IdentityStore for MemoryAuthStore {
             .totp_factors
             .get(&(c.realm_id, c.user_id))
             .map(|f| f.id);
-        if !hash_matches || !session_active || factor != c.expected_factor_id {
+        if !has_password || !verified || !session_active || factor != c.expected_factor_id {
             return Ok(false);
         }
         let revision = next_password_revision(&state, c.realm_id, c.user_id)?;
@@ -1099,6 +1154,27 @@ impl IdentityStore for MemoryAuthStore {
         stored.password_hash = Some(c.new_password_hash);
         stored.user.updated_at = c.now;
         Ok(true)
+    }
+
+    async fn password_hashes(
+        &self,
+        realm_id: RealmId,
+        after: Option<UserId>,
+        limit: u32,
+    ) -> Result<Vec<(UserId, String)>, AuthError> {
+        let state = self.state.lock().await;
+        let mut found: Vec<_> = state
+            .users
+            .iter()
+            .filter(|((realm, _), stored)| {
+                *realm == realm_id
+                    && after.is_none_or(|after| stored.user.id.as_uuid() > after.as_uuid())
+            })
+            .filter_map(|(_, stored)| Some((stored.user.id, stored.password_hash.clone()?)))
+            .collect();
+        found.sort_unstable_by_key(|(id, _)| id.as_uuid());
+        found.truncate(limit as usize);
+        Ok(found)
     }
 }
 

@@ -123,6 +123,22 @@ echo "SDK_AUTH_ROOT_KEY_GENERATION=1"
 [MIGRATION-0.11](MIGRATION-0.11.md#uma-chave-raiz). Keep the old keys and go
 through `standby` first.
 
+**The database knows its keys.** The first start with an active generation
+records a check value of its key (it tells nothing about the key). From then
+on, another key under the same number stops the start with `MISCONFIGURED`,
+before anything is sealed under it: bring the right key back, or give a new key
+a new number. A generation on standby is compared and never recorded. The numbers
+belong to the database, not to a realm: every process that uses it, for any
+realm, takes the same root keys.
+
+**Backup.** Losing the root key loses what it seals. Keep a copy outside the
+database and outside the host, and check it with
+`sdk-auth-server verify-backup <file>`, with the variables of `serve`. The file
+is a copy of the root key file or of the keyring document. Until that is done
+for the key in use, every start logs a warning. In a Rust host the check is
+`AuthKit::verify_root_key_backup`; the Node binding neither has it nor writes
+these log lines.
+
 **Rotating it.** Never replace the value of `SDK_AUTH_ROOT_KEY_B64`: what the
 previous one sealed would stop opening. Move to the document, with both keys:
 
@@ -149,12 +165,64 @@ previous one sealed would stop opening. Move to the document, with both keys:
    people sign in with a recovery code and enroll again. It prints the key it sealed with (`root:2`), and its log has
    the `keyring` line: the `kcv` must be the servers' own. In a host of your
    own, call `rewrap_mfa_secrets` (`rewrapMfaSecrets` in Node) for every realm
-   until it returns 0.
+   until it returns 0, and `reseal_passwords` (`resealPasswords`) if you use
+   [sealed passwords](#sealed-passwords).
 4. After 30 days, or the longest remember-me and trusted-device time you set,
    run `reseal` again, see it move 0, and drop `lookup` and generation 1.
+   Keep the old key itself for as long as you keep a database backup made with
+   it: restoring that backup needs it.
    Dropping `lookup` signs every browser out once, forgets trusted devices,
    voids pending email codes, restarts the counters and voids the device
    cookies of [Too many wrong passwords](#too-many-wrong-passwords).
+
+### Sealed passwords
+
+Off by default. With an active root key, the SDK can seal each stored password
+hash to its account. Someone who can write to the database, and does not have
+the key, then cannot sign in by copying the hash of their own account over
+another, or by planting one computed at home. It covers only the password hash:
+the [threat model](THREAT_MODEL.md) lists what write access to the database still
+allows.
+
+| Variable | Purpose |
+|----------|---------|
+| `SDK_AUTH_PASSWORD_SEAL` | `accept-legacy`: seals every password that is written or signs in, and still accepts a hash without a seal. `require`: refuses a hash without a seal. |
+| `SDK_AUTH_PASSWORD_SEAL_UNTIL` | End of `accept-legacy`, an RFC 3339 time at most 90 days ahead, required with it. From then on a start in that mode is refused. |
+
+Every process that uses the database needs the same root keys and the same mode.
+One that starts without the variable still accepts a hash without a seal, and
+stores a new password without one, which `require` then refuses. A Rust process
+with a root key logs its mode at each start (`password seal`); the Node binding
+does not, so check the variable there.
+
+1. Have every instance on 0.11 with the root key active. **There is no way back
+   to an earlier version after this**: it cannot read a sealed password.
+2. Set `accept-legacy` and the date on every instance. Between the first and the
+   last one, all of them open sealed passwords, so nobody is refused.
+3. Run `sdk-auth-server reseal`, once per realm, until it moves 0 passwords
+   (`reseal_passwords`, `resealPasswords` in Node, in a host of your own). It
+   costs no password hashing.
+4. Set `require` and remove the date. An account still without a seal, or whose
+   seal does not open, needs a password reset. If `reseal` then reports passwords
+   without a seal, go back to `accept-legacy` with a new date and repeat step 3.
+
+Do step 4 before the date. A process already running goes on past it, but the
+next start is refused until the date moves or the mode changes.
+
+The seal vouches for what was stored when it was made: `reseal` also seals a
+hash someone planted before it. After a break-in, reset passwords instead.
+
+A sealed password opens only with its generation of the root key, so a start
+without a generation that still has passwords under it is refused. Each refused
+hash counts in `sdk_auth_integrity_failures_total`: it should stay at zero.
+
+**If that key is lost for good**, first tell the database to forget it, `N` below,
+then start with a new key under a new number. Every account whose password was
+under the lost one needs a password reset, and its second factors a recovery code:
+
+```sql
+DELETE FROM crypto_key_checks WHERE generation = N;
+```
 
 ### Per-purpose keys
 
@@ -486,10 +554,11 @@ no account are the same signal, the same line and the same answer.
 | `sdk_auth_rate_limited_total` | `scope`: `account` (sign-in and email-code attempts), `second_factor` | a request refused by a limit of the core (`kind=rate_limited`) |
 | `sdk_auth_refresh_token_reuse_total` | none | a used refresh token came back (`kind=refresh_token_reuse`) |
 | `sdk_auth_trusted_device_replay_total` | none | a used trusted-device token came back (`kind=trusted_device_replay`) |
+| `sdk_auth_integrity_failures_total` | `table`: `users.password_hash` | a stored password hash that does not belong to the account, or has no seal under `require` (`kind=password_hash_rejected`); the answer is a wrong password |
 | `sdk_auth_password_compromised_total` | `stage`: `set`, `login` | a new password refused as breached; a sign-in password marked compromised |
 | `sdk_auth_breach_check_total` | `stage`: `set`, `login`; `outcome`: `clean`, `breached`, `unavailable` | the breach lookups |
 
-The set is fixed, 17 series: the labels are closed words, so nothing a user
+The set is fixed, 18 series: the labels are closed words, so nothing a user
 sent can become a label. Scopes for sign-up and delivery limits, the
 `account_locked` event and the human-verification counters arrive in later
 releases. Counters start at zero with the process and are per replica.

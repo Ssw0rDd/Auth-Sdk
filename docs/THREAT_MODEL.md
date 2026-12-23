@@ -18,16 +18,34 @@ Vale para o Rust, o `sdk-auth-server`, o `@sdk-auth/node` e o
     em standby nunca sela, nem pelo nome.
   - Raiz igual a uma chave de finalidade, raiz de zeros e raiz de teste
     publicada impedem o início. A comparação é em tempo constante no Rust.
+  - O banco guarda 16 bytes de conferência de cada geração que já esteve ativa.
+    Outra chave com o mesmo número impede o início, antes de selar algo. Uma raiz
+    em standby é conferida e nunca gravada: uma errada não toma o número.
+  - Com `SDK_AUTH_PASSWORD_SEAL`, cada hash de senha é cifrado e preso ao realm
+    e à conta. Quem escreve no banco sem ter a raiz não entra copiando o hash da
+    própria conta para outra, nem gravando um calculado fora. Um selo que não
+    abre responde como senha errada, gasta o mesmo tempo e soma em
+    `sdk_auth_integrity_failures_total`.
   - No Unix, o arquivo da raiz legível por outros usuários é recusado.
   - Um binding antigo, que ignoraria a raiz sem avisar, é recusado pelo BFF.
   - As cópias em memória são zeradas depois do uso, também quando o início é
     recusado. A variável de ambiente é do sistema: prefira a forma `_FILE`.
 - **O que não cobre.**
+  - O selo cobre só o hash de senha, e vem desligado. Quem escreve no banco
+    ainda pode inserir o digest de um token de acesso, uma sessão ou um código de
+    recuperação que ele mesmo gerou, ou trocar o e-mail de uma conta e pedir a
+    redefinição. Fechar isso exige uma etiqueta por linha, que não existe ainda.
+  - O selo não tem data: um hash antigo da mesma conta, guardado de um backup,
+    ainda abre se for posto de volta.
+  - Em `accept-legacy`, um hash sem selo ainda entra, e o `reseal` sela o que
+    encontrar, também o que já foi plantado.
   - Quem lê a memória do processo ou o arquivo da raiz tem todas as chaves. A
     raiz concentra o que antes eram seis segredos, que quase sempre moravam no
     mesmo lugar.
-  - Trocar o valor da raiz sem trocar a geração não é detectado no início. O
-    `kcv` do log serve para comparar instâncias.
+  - A conferência da raiz com o banco pega engano de operação, não um invasor
+    que escreve no banco: ele pode apagar a linha de `crypto_key_checks`. Um BFF
+    TypeScript sem o `@sdk-auth/node` não tem banco, e só o `kcv` do log serve
+    para comparar as instâncias.
   - No Windows, o arquivo herda a ACL do diretório, e o modo não é conferido.
 
 ## Atualização 2026-12-15 — 0.11 (senha vazada não serve de prova)

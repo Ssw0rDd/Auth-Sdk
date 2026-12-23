@@ -4,8 +4,8 @@ use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use sdk_auth_crypto::{
-    DeviceTokenKey, EmailOtpCodeEngine, KeyedFingerprint, PasswordEngine, SecretVault, TokenDigest,
-    TokenGenerator, digest_token, digest_token_text,
+    DeviceTokenKey, EmailOtpCodeEngine, KeyedFingerprint, OpenedPassword, PasswordEngine,
+    PasswordSealer, SecretVault, TokenDigest, TokenGenerator, digest_token, digest_token_text,
 };
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_mfa::{
@@ -37,8 +37,8 @@ use crate::{
     IdentityResolution, IdentityResolver, ImportLegacyUserRequest, LegacyUserImportOutcome,
     LoginAttemptPolicy, LoginOutcome, LoginRequest, ManageMfaRequest, MfaLoginChallenge,
     MfaManagementProof, RefreshRequest, RegisterRequest, Registration, RequestEmailOtpOutcome,
-    RequestEmailOtpRequest, ResetPasswordRequest, RevokeTrustedDeviceRequest, SecondFactorMethod,
-    SecondFactorProof, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
+    RequestEmailOtpRequest, ResealedPasswords, ResetPasswordRequest, RevokeTrustedDeviceRequest,
+    SecondFactorMethod, SecondFactorProof, TotpActivation, TotpEnrollment, TrustedDeviceGrant,
     ports::{
         AccountStatus, ActivateTotp, AttemptDecision, AttemptKey, AuthFlowMutation, AuthStore,
         BreachCheckCounts, BreachCheckMode, BreachMarkKey, Clock, CompleteEmailChange,
@@ -102,6 +102,7 @@ pub struct AuthService {
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
     secret_vault: Arc<dyn SecretVault>,
     device_tokens: Option<Arc<DeviceTokenKey>>,
+    password_sealer: Option<Arc<PasswordSealer>>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
     failure_floor: FailureFloor,
@@ -170,6 +171,40 @@ impl AuthService {
         let engine = Arc::clone(&self.password_engine);
         let password = SecretString::new(password.expose_secret());
         crate::blocking::run(self.blocking.as_ref(), move || engine.hash(&password)).await
+    }
+
+    /// The value to store for a new hash of the account's password.
+    fn seal_password(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+        phc: String,
+    ) -> Result<String, AuthError> {
+        match &self.password_sealer {
+            Some(sealer) => sealer.seal(realm_id, user_id, phc),
+            None => Ok(phc),
+        }
+    }
+
+    /// The hash behind a stored value. `None`, counted as an integrity
+    /// failure, when it is not one this service would write for the account.
+    fn open_password(
+        &self,
+        realm_id: RealmId,
+        user_id: UserId,
+        stored: &str,
+    ) -> Option<OpenedPassword> {
+        let opened = match &self.password_sealer {
+            Some(sealer) => sealer.open(realm_id, user_id, stored),
+            None => (!PasswordSealer::is_sealed(stored)).then(|| OpenedPassword {
+                phc: SecretString::new(stored),
+                outdated: false,
+            }),
+        };
+        if opened.is_none() {
+            self.raise(SecuritySignal::PasswordHashRejected);
+        }
+        opened
     }
 
     async fn verify_password(
@@ -372,6 +407,8 @@ impl AuthService {
             user_id: UserId::new(),
             expires_at: now + self.config.email_verification_ttl,
         };
+        let password_hash =
+            self.seal_password(request.realm_id, challenge.user_id, password_hash)?;
         let user = User {
             realm_id: request.realm_id,
             id: challenge.user_id,
@@ -438,6 +475,7 @@ impl AuthService {
         let password_hash = self
             .hash_password(&SecretString::new(unknown_password.expose_secret()))
             .await?;
+        let password_hash = self.seal_password(request.realm_id, request.user_id, password_hash)?;
         let verification_token = self.token_generator.generate()?;
         let challenge = OneTimeChallenge {
             digest: digest_token(&verification_token),
@@ -1148,13 +1186,17 @@ impl AuthService {
         // Reading a newer revision here would authorize an obsolete password.
         let revision = stored.revision;
         let stored = stored.stored;
-        let Some(password_hash) = stored.password_hash.as_deref() else {
+        let password_hash = stored.password_hash.as_deref();
+        let opened = password_hash
+            .and_then(|hash| self.open_password(request.realm_id, stored.user.id, hash));
+        let (Some(password_hash), Some(opened)) = (password_hash, opened) else {
             let checked = self.fake_verify_password(&request.password).await;
             self.unless_hashing_busy(request.realm_id, &keys, now, checked)
                 .await?;
             return Err(AuthError::invalid_credentials());
         };
-        let checked = self.verify_password(&request.password, password_hash).await;
+        let phc = opened.phc.expose_secret();
+        let checked = self.verify_password(&request.password, phc).await;
         if !self
             .unless_hashing_busy(request.realm_id, &keys, now, checked)
             .await?
@@ -1208,21 +1250,38 @@ impl AuthService {
                 }
             }
         }
-        if self.password_engine.needs_rehash(password_hash) {
-            let replacement = self.hash_password(&request.password).await?;
-            let updated = self
-                .store
+        // A service that does not seal leaves a sealed hash alone: one without
+        // its seal is refused where `require` is set.
+        let keeps_seal = PasswordSealer::is_sealed(password_hash)
+            && !self
+                .password_sealer
+                .as_deref()
+                .is_some_and(PasswordSealer::seals);
+        // The same hash under a new seal costs no second Argon2 run.
+        let replacement = if keeps_seal {
+            None
+        } else if self.password_engine.needs_rehash(phc) {
+            Some(self.hash_password(&request.password).await?)
+        } else {
+            opened.outdated.then(|| phc.to_owned())
+        };
+        if let Some(replacement) = replacement {
+            // It is no failure when another sign-in or `reseal_passwords`
+            // stored the same password first, and `guard` refuses the session
+            // of a password replaced meanwhile.
+            self.store
                 .rehash_password(crate::RehashPassword {
                     realm_id: request.realm_id,
                     user_id: stored.user.id,
                     expected_password_hash: password_hash.to_owned(),
-                    new_password_hash: replacement,
+                    new_password_hash: self.seal_password(
+                        request.realm_id,
+                        stored.user.id,
+                        replacement,
+                    )?,
                     now,
                 })
                 .await?;
-            if !updated {
-                return Err(AuthError::invalid_credentials());
-            }
         }
         let factor = self
             .store
@@ -2268,6 +2327,79 @@ impl AuthService {
         Ok(updated)
     }
 
+    /// Seals every password hash of the realm with the active root key: those
+    /// without a seal, unless this service requires one, and those under an
+    /// older generation. A service that does not seal moves none, and fails
+    /// with `Misconfigured` if one is under a generation that is not active:
+    /// that key cannot be removed.
+    ///
+    /// It hashes no password, is safe next to running servers, and can be
+    /// called again after a failure. It vouches for what is stored: a hash
+    /// someone planted before it is sealed like the others.
+    #[tracing::instrument(name = "sdk_auth.reseal_passwords", skip_all)]
+    pub async fn reseal_passwords(
+        &self,
+        realm_id: RealmId,
+    ) -> Result<ResealedPasswords, AuthError> {
+        let mut done = ResealedPasswords::default();
+        let Some(sealer) = self.password_sealer.as_deref() else {
+            return Ok(done);
+        };
+        let prefix = sealer.active_prefix();
+        let mut after = None;
+        loop {
+            let page = self
+                .store
+                .password_hashes(realm_id, after, RESEAL_PAGE)
+                .await?;
+            let Some((last, _)) = page.last() else {
+                return Ok(done);
+            };
+            after = Some(*last);
+            for (user_id, stored) in page {
+                if prefix
+                    .as_ref()
+                    .is_some_and(|prefix| stored.starts_with(prefix))
+                {
+                    continue;
+                }
+                let sealed = PasswordSealer::is_sealed(&stored);
+                if !sealer.seals() {
+                    if sealed {
+                        return Err(AuthError::new(
+                            ErrorCode::Misconfigured,
+                            "passwords are sealed under a root key that is not active, and this service does not seal: activate the root key and set SDK_AUTH_PASSWORD_SEAL",
+                            false,
+                        ));
+                    }
+                    continue;
+                }
+                let Some(opened) = sealer.open(realm_id, user_id, &stored) else {
+                    if sealed || stored.is_empty() {
+                        tracing::warn!(%user_id, "no root key in use opens the password of this account");
+                        done.unopened += 1;
+                    } else {
+                        done.unsealed += 1;
+                    }
+                    continue;
+                };
+                let phc = opened.phc.expose_secret().to_owned();
+                // A password changed meanwhile was sealed by who changed it.
+                let moved = self
+                    .store
+                    .rehash_password(crate::RehashPassword {
+                        realm_id,
+                        user_id,
+                        expected_password_hash: stored,
+                        new_password_hash: sealer.seal(realm_id, user_id, phc)?,
+                        now: self.clock.now(),
+                    })
+                    .await?;
+                done.moved += u64::from(moved);
+            }
+        }
+    }
+
     /// Identifier of the vault key that seals now.
     #[must_use]
     pub fn active_vault_key_id(&self) -> &str {
@@ -2925,12 +3057,17 @@ impl AuthService {
         self.check_breach(&request.new_password, Some(&holder))
             .await?;
         let now = self.clock.now();
+        let password_hash = self.hash_password(&request.new_password).await?;
         let set = self
             .store
             .set_initial_password(SetInitialPassword {
                 realm_id: request.realm_id,
                 user_id: validated.user.id,
-                password_hash: self.hash_password(&request.new_password).await?,
+                password_hash: self.seal_password(
+                    request.realm_id,
+                    validated.user.id,
+                    password_hash,
+                )?,
                 at: now,
                 event: event(
                     request.realm_id,
@@ -3194,7 +3331,7 @@ impl AuthService {
         self.check_new_password(Some(validated.user.email.as_str()), &request.new_password)?;
         // The source is asked only after the current password and the second
         // factor are proven: `reauth:{user}` limits the wrong guesses first.
-        let expected = self
+        let expected_revision = self
             .verify_current_password(&validated, &request.current_password)
             .await?;
         let factor = self
@@ -3214,15 +3351,20 @@ impl AuthService {
         self.check_breach(&request.new_password, Some(&holder))
             .await?;
         let now = self.clock.now();
+        let new_password_hash = self.hash_password(&request.new_password).await?;
         let changed = self
             .store
             .change_password(crate::ChangePassword {
                 realm_id: request.realm_id,
                 user_id: validated.user.id,
                 session_id: validated.session.id,
-                expected_password_hash: expected,
+                expected_revision,
                 expected_factor_id: factor.map(|factor| factor.id),
-                new_password_hash: self.hash_password(&request.new_password).await?,
+                new_password_hash: self.seal_password(
+                    request.realm_id,
+                    validated.user.id,
+                    new_password_hash,
+                )?,
                 now,
                 event: event(
                     request.realm_id,
@@ -3311,6 +3453,13 @@ impl AuthService {
         let hash = self
             .unless_hashing_busy(request.realm_id, &keys, now, hashed)
             .await?;
+        // Without an owner the token is not live, so the reset refuses it. A
+        // seal for nobody keeps it that way: no account could open it.
+        let hash = self.seal_password(
+            request.realm_id,
+            owner.unwrap_or_else(|| UserId::from_uuid(uuid_nil())),
+            hash,
+        )?;
         let outcome = self
             .store
             .reset_password(
@@ -3385,11 +3534,12 @@ impl AuthService {
         })
     }
 
+    /// Returns the revision of the password that was proven.
     async fn verify_current_password(
         &self,
         validated: &AccessValidation,
         password: &SecretString,
-    ) -> Result<String, AuthError> {
+    ) -> Result<u64, AuthError> {
         let realm_id = validated.user.realm_id;
         let subject = format!("reauth:{}", validated.user.id);
         // One session's wrong passwords in a row. A stolen session runs out
@@ -3421,13 +3571,18 @@ impl AuthService {
             .filter(|stored| stored.stored.user.id == validated.user.id)
             .ok_or_else(AuthError::invalid_credentials)?;
         let revision = stored.revision;
-        let Some(password_hash) = stored.stored.password_hash else {
+        let opened = stored
+            .stored
+            .password_hash
+            .and_then(|hash| self.open_password(realm_id, validated.user.id, &hash));
+        let Some(opened) = opened else {
             let checked = self.fake_verify_password(password).await;
             self.unless_hashing_busy(realm_id, &keys, now, checked)
                 .await?;
             return Err(AuthError::invalid_credentials());
         };
-        let checked = self.verify_password(password, &password_hash).await;
+        let phc = opened.phc.expose_secret();
+        let checked = self.verify_password(password, phc).await;
         if !self
             .unless_hashing_busy(realm_id, &keys, now, checked)
             .await?
@@ -3456,7 +3611,7 @@ impl AuthService {
                 return Err(AuthError::password_change_required());
             }
         }
-        Ok(password_hash)
+        Ok(revision)
     }
 
     /// Under `require_change`: refuses a session opened with the account's
@@ -4373,6 +4528,7 @@ pub struct AuthServiceBuilder {
     email_otp_engine: Option<Arc<dyn EmailOtpCodeEngine>>,
     email_otp_store: Option<Arc<dyn EmailOtpStore>>,
     device_tokens: Option<Arc<DeviceTokenKey>>,
+    password_sealer: Option<Arc<PasswordSealer>>,
     secret_vault: Option<Arc<dyn SecretVault>>,
     clock: Option<Arc<dyn Clock>>,
     config: Option<AuthConfig>,
@@ -4449,6 +4605,13 @@ impl AuthServiceBuilder {
     #[must_use]
     pub fn token_generator(mut self, generator: Arc<dyn TokenGenerator>) -> Self {
         self.token_generator = Some(generator);
+        self
+    }
+
+    /// Opens, and by its mode writes, password hashes sealed to their account.
+    #[must_use]
+    pub fn password_sealer(mut self, sealer: Arc<PasswordSealer>) -> Self {
+        self.password_sealer = Some(sealer);
         self
     }
 
@@ -4536,6 +4699,7 @@ impl AuthServiceBuilder {
             email_otp_store: self.email_otp_store,
             secret_vault: self.secret_vault.ok_or_else(misconfigured)?,
             device_tokens: self.device_tokens,
+            password_sealer: self.password_sealer,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             failure_floor: FailureFloor::new(
                 config
@@ -4804,6 +4968,8 @@ const DEVICE_ATTEMPTS: LoginAttemptPolicy = LoginAttemptPolicy {
 
 /// How long a wrong password counts towards `max_consecutive_failures`.
 const STREAK_WINDOW: Duration = Duration::days(30);
+/// Accounts `reseal_passwords` reads at a time.
+const RESEAL_PAGE: u32 = 500;
 
 fn streak_policy(limit: u32) -> LoginAttemptPolicy {
     LoginAttemptPolicy {

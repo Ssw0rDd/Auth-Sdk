@@ -6,7 +6,7 @@ async function main() {
   const databaseUrl = process.env.TEST_DATABASE_URL;
   if (!databaseUrl) throw new Error("TEST_DATABASE_URL is required");
   const migration = await migratePostgres(databaseUrl, true);
-  assert.equal(migration.to, 14);
+  assert.equal(migration.to, 15);
   const service = await NodeAuthService.connectPostgres({
     databaseUrl,
     allowInsecureLocalhost: true,

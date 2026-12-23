@@ -43,7 +43,9 @@ de navegador que não consegue abrir.
 3. Confira no log de cada uma a linha `keyring ... generations=[1:standby]` com o
    mesmo `kcv`. Num kit Rust próprio, ela exige um subscriber do `tracing`.
 4. Remova `SDK_AUTH_ROOT_KEY_STATE` e implante de novo. A raiz passa a selar.
-   Ninguém sai, e nenhum contador zera.
+   Ninguém sai, e nenhum contador zera. O banco passa a reconhecer essa chave: outra
+   chave com o mesmo número impede o início. Guarde uma cópia fora do banco e do
+   host e confira com `sdk-auth-server verify-backup <arquivo>`.
 5. As chaves antigas podem ficar. Para remover cada uma, espere **todas** as
    instâncias passarem do passo 4 e então:
 
@@ -56,14 +58,30 @@ de navegador que não consegue abrir.
    | `SDK_AUTH_REDIS_PRIVACY_KEY_B64` | nada | as contagens e bloqueios no Redis zeram, e as marcas de senha vazada são refeitas no login seguinte |
    | `SDK_AUTH_EMAIL_OTP_KEY_B64` | nada | os códigos pendentes deixam de valer |
 
+**Esquema v15.** Só acrescenta a tabela `crypto_key_checks`. Rode a migração antes
+de implantar. A 0.10 continua lendo e gravando no mesmo banco. Loja própria em
+Rust: implemente `RootKeyStore` e, para selar senhas,
+`IdentityStore::password_hashes`. `ChangePassword::expected_password_hash` virou
+`expected_revision`: compare a revisão da senha, não o texto guardado.
+Para importar de SQLite para PostgreSQL, importe **antes** do primeiro início com
+a raiz ativa: ele grava uma linha, e o importador só aceita um banco vazio.
+
+**Senha selada (opcional).** Com a raiz ativa em todas as instâncias,
+`SDK_AUTH_PASSWORD_SEAL` prende cada hash de senha à sua conta. Os passos estão
+em [CONFIGURATION](CONFIGURATION.md#sealed-passwords). Só ligue depois de decidir
+ficar na 0.11, e em **todos** os processos que usam o banco: **uma versão anterior não lê uma senha selada**, e não há comando
+que tire o selo.
+
 **Para voltar atrás.**
 
+- Com `SDK_AUTH_PASSWORD_SEAL` já usado, não há volta para uma versão anterior.
 - Com a raiz em standby, é só remover as três variáveis.
 - Depois de ativa, uma versão anterior não abre `root:N`. Antes de trocar a
   versão:
   1. volte para `SDK_AUTH_ROOT_KEY_STATE=standby` com as chaves antigas (com o
      documento, `"active": 0` e sem `lookup`) em todas as instâncias;
-  2. rode `sdk-auth-server reseal` e confira que a linha cita a chave antiga;
+  2. rode `sdk-auth-server reseal` e confira que a linha cita a chave antiga (se
+     ele falhar por haver senha selada, pare: não há volta);
   3. espere o prazo da tabela para os registros de navegador, ou apague no Redis
      as chaves do BFF: todos entram de novo. No BFF TypeScript da 0.10, um
      registro de dispositivo confiável que não abre responde `503` ao login

@@ -143,6 +143,35 @@ async function exercise(database) {
   const found = await using({ ...active, emailOtp: { mode } }, (service) =>
     service.completeEmailOtp(realm, email, again.code, false));
   assert.ok(found.accessToken);
+
+  // Passwords sealed to their account: every stored one first, then nothing else counts.
+  const days = (count) => new Date(Date.now() + count * 86_400_000).toISOString();
+  const transition = { ...rotating, passwordSeal: 'accept-legacy', passwordSealUntil: days(30) };
+  const sealing = { ...rotating, passwordSeal: 'require' };
+  for (const options of [
+    { ...transition, passwordSealUntil: undefined },
+    { ...transition, passwordSealUntil: days(-1) },
+    { ...transition, passwordSealUntil: days(91) },
+    { ...sealing, passwordSealUntil: days(30) },
+    { ...sealing, passwordSeal: 'on' },
+    { ...standby, passwordSeal: 'require' },
+    { ...legacy, passwordSeal: 'require' },
+  ]) {
+    assert.throws(() => new NodeAuthService(options), /^Error: MISCONFIGURED:.*seal/i);
+  }
+  const enter = (options) => using(options, async (service) => (await service.login(realm, email, password, false)).kind);
+  await assert.rejects(enter(sealing), /INVALID_CREDENTIALS/);
+  const reseal = (options) => using(options, (service) => service.resealPasswords(realm));
+  assert.deepEqual(await reseal(rotating), { moved: 0, unopened: 0, unsealed: 0 });
+  const stored = (await reseal(sealing)).unsealed;
+  assert.ok(stored >= 4);
+  assert.deepEqual(await reseal(transition), { moved: stored, unopened: 0, unsealed: 0 });
+  assert.deepEqual(await reseal(transition), { moved: 0, unopened: 0, unsealed: 0 });
+  assert.equal(await enter(sealing), 'authenticated');
+  assert.equal(await enter(rotating), 'authenticated');
+  // The generation they are sealed under cannot be left out.
+  assert.throws(() => new NodeAuthService(active), /MISCONFIGURED:root key generation 2 is missing/);
+  assert.throws(() => new NodeAuthService(legacy), /MISCONFIGURED:root key generation 2 is missing/);
 }
 
 test('a keyring document comes back as numbers, states and bytes', () => {

@@ -41,6 +41,12 @@ line when they close a gap; each one below has upgrade steps in
 - `PurgeExpired`, the command of a custom store, has a new field,
   `attempts_before`: the cutoff of the attempt counters, now older than the one
   of the other rows.
+- Schema v15 (PostgreSQL and SQLite): run the migrations before deploying. It
+  adds one table, and 0.10 can still read and write the database. A custom
+  store implements the new `RootKeyStore`.
+- Custom stores: `ChangePassword` carries `expected_revision`, the password
+  revision that was proven, instead of `expected_password_hash`. A login that
+  upgrades the stored hash, or `reseal`, no longer makes a password change fail.
 - `AuthError::message()` returns `&str` borrowed from the error instead of
   `&'static str`: the error now owns its message. Borrow the error
   (`result.as_ref().err().map(AuthError::message)`) or copy the text
@@ -57,14 +63,28 @@ line when they close a gap; each one below has upgrade steps in
 
 ### Added
 
+- The database recognizes its root keys: a different key under a known
+  generation number stops the start with `MISCONFIGURED`, in the server, the
+  Rust kit and the Node binding. `sdk-auth-server verify-backup <file>` checks a
+  copy of the key in use; until it has run, every start logs a warning.
+- Sealed passwords, off by default: with an active root key,
+  `SDK_AUTH_PASSWORD_SEAL` (`accept-legacy` until a date, then `require`) binds
+  each stored password hash to its account, so a hash copied from another
+  account or written without the key signs nobody in.
+  `sdk-auth-server reseal` seals the existing ones without hashing them again,
+  and a start without a root key that passwords are still sealed under is
+  refused. In the kit `AuthKitBuilder::password_seal`, in Node `passwordSeal`,
+  `passwordSealUntil` and `resealPasswords`; new counter
+  `sdk_auth_integrity_failures_total`. An earlier version cannot read a sealed
+  password.
 - One root key for the server, the Rust kit and the Node binding:
   `SDK_AUTH_ROOT_KEY_B64` with `SDK_AUTH_ROOT_KEY_GENERATION`, or a JSON
   document with several generations for rotation. The vault, BFF record, index,
   network, Redis and email-code keys are derived from it
   ([ADR 0021](docs/adr/0021-root-key-and-derived-keys.md)). A key of its own
   still wins or keeps opening what it sealed, so adoption is gradual.
-- `sdk-auth-server reseal`: seals every second factor again with the key in
-  use, before an older key is removed, and prints that key.
+- `sdk-auth-server reseal`: seals every second factor (and sealed password)
+  again with the key in use, before an older key is removed, and prints that key.
 - `createSdkAuthFromEnv` logs the state and check value of each root key at
   start (`console.info`), as the Rust server does, to compare instances.
 - `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` (`loginFailureFloorMs` in Node, 0 to 5000,

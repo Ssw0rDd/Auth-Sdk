@@ -2,6 +2,7 @@
 //! before the root key can be removed, and the person still signs in.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::{Command, Output};
 
 use base64::Engine as _;
@@ -11,6 +12,7 @@ use sdk_auth::{
     AuthKitBuilder, BeginTotpEnrollmentRequest, ConfirmTotpEnrollmentRequest, LoginOutcome,
 };
 use sdk_auth_server::config::ServerConfig;
+use serde_json::json;
 
 // The name the shared helper below imports the error type from.
 extern crate sdk_auth as sdk_auth_error;
@@ -29,14 +31,14 @@ fn key(byte: u8) -> String {
     STANDARD.encode([byte; 32])
 }
 
-fn reseal(env: &Env) -> TestResult<Output> {
+fn server(env: &Env, args: &[&str]) -> TestResult<Output> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-auth-server"));
     for (name, _) in std::env::vars() {
         if name.starts_with("SDK_AUTH_") {
             command.env_remove(name);
         }
     }
-    Ok(command.arg("reseal").envs(env).output()?)
+    Ok(command.args(args).envs(env).output()?)
 }
 
 async fn kit(env: &Env) -> Result<AuthKit, AuthError> {
@@ -148,11 +150,33 @@ async fn adopt(database: &str) -> TestResult {
         "the factor opened without the key it is under"
     );
 
+    let until = chrono::Utc::now() + chrono::Duration::days(30);
+    env.insert(
+        "SDK_AUTH_PASSWORD_SEAL".to_owned(),
+        "accept-legacy".to_owned(),
+    );
+    env.insert(
+        "SDK_AUTH_PASSWORD_SEAL_UNTIL".to_owned(),
+        until.to_rfc3339(),
+    );
+    // A factor whose key is gone is reported, and the passwords still move.
+    let mut lost = root_only.clone();
+    for name in ["SDK_AUTH_PASSWORD_SEAL", "SDK_AUTH_PASSWORD_SEAL_UNTIL"] {
+        lost.insert(name.to_owned(), env[name].clone());
+    }
+    let output = server(&lost, &["reseal"])?;
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success()
+            && error.contains("1 second factors do not open")
+            && error.contains("; 1 passwords sealed now"),
+        "{error}"
+    );
     for expected in [
-        "resealed 1 second factors under root:1",
-        "resealed 0 second factors under root:1",
+        "resealed 1 second factors and 0 passwords under root:1",
+        "resealed 0 second factors and 0 passwords under root:1",
     ] {
-        let output = reseal(&env)?;
+        let output = server(&env, &["reseal"])?;
         assert!(
             output.status.success(),
             "{}",
@@ -160,6 +184,8 @@ async fn adopt(database: &str) -> TestResult {
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
     }
+    let mut root_only = root_only;
+    root_only.insert("SDK_AUTH_PASSWORD_SEAL".to_owned(), "require".to_owned());
     second_factor(&kit(&root_only).await?, realm_id, &seed).await
 }
 
@@ -168,6 +194,61 @@ async fn an_older_key_can_go_after_a_reseal() -> TestResult {
     let directory = std::env::temp_dir().join(format!("sdk-auth-reseal-{}", RealmId::new()));
     std::fs::create_dir_all(&directory)?;
     let outcome = adopt(&directory.join("auth.db").to_string_lossy()).await;
+    let _ = std::fs::remove_dir_all(&directory);
+    outcome
+}
+
+async fn compare_backups(directory: &Path) -> TestResult {
+    let path = |name: &str| directory.join(name).display().to_string();
+    let mut env: Env = [
+        ("SDK_AUTH_SQLITE_PATH", path("auth.sqlite3")),
+        ("SDK_AUTH_ROOT_KEY_B64", key(0x42)),
+        ("SDK_AUTH_ROOT_KEY_GENERATION", "1".to_owned()),
+        ("SDK_AUTH_PUBLIC_ORIGIN", "https://app.example".to_owned()),
+        ("SDK_AUTH_REALM_ID", REALM.to_owned()),
+        ("SDK_AUTH_BREACH_CHECK", "off".to_owned()),
+        ("SDK_AUTH_LOG", "off".to_owned()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect();
+    sdk_auth::env::migrate(&env).await?;
+
+    let document = |byte| {
+        json!({ "format": 1, "active": 1, "keys": [{ "generation": 1, "material": key(byte) }] })
+            .to_string()
+    };
+    for (name, text, good) in [
+        ("root", key(0x42), true),
+        ("keyring.json", document(0x42), true),
+        ("other-root", key(0x43), false),
+        ("other.json", document(0x43), false),
+    ] {
+        std::fs::write(directory.join(name), text)?;
+        let output = server(&env, &["verify-backup", &path(name)])?;
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.success(), good, "{name}: {error}");
+        assert!(!error.contains(&key(0x43)), "{name}: {error}");
+        if good {
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "the backup holds root:1, the key in use"
+            );
+        }
+    }
+
+    // Another key under the same number stops the server before it serves.
+    env.insert("SDK_AUTH_ROOT_KEY_B64".to_owned(), key(0x43));
+    let error = kit(&env).await.err().ok_or("the wrong key was accepted")?;
+    assert_eq!(error.code(), sdk_auth::ErrorCode::Misconfigured);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_is_compared_with_the_key_in_use() -> TestResult {
+    let directory = std::env::temp_dir().join(format!("sdk-auth-backup-{}", RealmId::new()));
+    std::fs::create_dir_all(&directory)?;
+    let outcome = compare_backups(&directory).await;
     let _ = std::fs::remove_dir_all(&directory);
     outcome
 }

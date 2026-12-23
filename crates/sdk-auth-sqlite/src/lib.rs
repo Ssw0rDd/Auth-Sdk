@@ -27,19 +27,20 @@ use sdk_auth_core::{
     EmailOtpLookup, EmailOtpStore, EnableAccount, EventStore, FederatedIdentity,
     FederatedIdentityKey, FederatedLinkResolution, FederatedRegistrationResolution,
     FederatedResolution, FederationStore, FlowReceiptGrant, FlowReceiptOperation, IamStore,
-    IdentityStore, LeasedEventStore, LoginAttemptPolicy, MfaChallengeLookup, MfaCompletionOutcome,
-    MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow, OneTimeChallenge,
-    OneTimeOutcome, PasskeyAuthenticationOutcome, PasskeyCeremonyKind, PasskeyCeremonyLookup,
-    PasskeyRegistrationOutcome, PasskeyStore, PendingFederatedLink, PendingPasskeyCeremony,
-    PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore, RefreshRotation,
-    RegisterFederatedUser, RevokeCompromisedPasswordAccess, RevokedAccess, RotateApiKey,
-    RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore, SetInitialPassword,
-    StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt, StoredMfaLoginChallenge,
-    StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome, UnitOfWorkCapabilities,
-    UnitOfWorkStore, UnlinkFederatedIdentity, UnlinkFederatedIdentityResolution,
-    VerifiedManagementProof, VerifiedMfaProof, refreshed_last_seen_at, within_refresh_reuse_grace,
+    IdentityStore, KeyCheck, LeasedEventStore, LoginAttemptPolicy, MfaChallengeLookup,
+    MfaCompletionOutcome, MfaEnrollmentOutcome, MfaFlowBinding, MfaStore, MutateAuthFlow,
+    OneTimeChallenge, OneTimeOutcome, PasskeyAuthenticationOutcome, PasskeyCeremonyKind,
+    PasskeyCeremonyLookup, PasskeyRegistrationOutcome, PasskeyStore, PendingFederatedLink,
+    PendingPasskeyCeremony, PendingTotpEnrollment, PurgeExpired, PurgeReport, RateLimitStore,
+    RefreshRotation, RegisterFederatedUser, RevokeCompromisedPasswordAccess, RevokedAccess,
+    RootKeyStore, RotateApiKey, RotateRefresh, RotateTrustedLogin, SessionCheck, SessionStore,
+    SetInitialPassword, StoredApiKey, StoredEmailOtpChallenge, StoredFlowReceipt,
+    StoredMfaLoginChallenge, StoredPasskey, StoredTotpFactor, StoredUser, TrustedLoginOutcome,
+    UnitOfWorkCapabilities, UnitOfWorkStore, UnlinkFederatedIdentity,
+    UnlinkFederatedIdentityResolution, VerifiedManagementProof, VerifiedMfaProof,
+    refreshed_last_seen_at, within_refresh_reuse_grace,
 };
-use sdk_auth_crypto::{AeadAlgorithm, KeyedFingerprint, SealedSecret, TokenDigest};
+use sdk_auth_crypto::{AeadAlgorithm, Generation, KeyedFingerprint, SealedSecret, TokenDigest};
 use sdk_auth_error::{AuthError, ErrorCode};
 use sdk_auth_types::{
     ApiKeyId, AuditActor, AuditId, AuditOutcome, AuditRecord, AuthEvent, AuthEventKind, AuthFlowId,
@@ -49,7 +50,7 @@ use sdk_auth_types::{
 };
 
 /// Current persistent schema understood by this adapter.
-pub const LATEST_SCHEMA_VERSION: u32 = 14;
+pub const LATEST_SCHEMA_VERSION: u32 = 15;
 
 const MIGRATION_1: &str = r#"
 PRAGMA foreign_keys=ON;
@@ -439,6 +440,19 @@ ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
  min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
 "#;
 
+// v15: check values of the root key generations (ADR 0021). An older SDK
+// ignores the table, so it can still read and write this database.
+const MIGRATION_15: &str = r#"
+CREATE TABLE crypto_key_checks(
+ generation INTEGER PRIMARY KEY CHECK(generation BETWEEN 1 AND 32767),
+ kcv BLOB NOT NULL CHECK(length(kcv)=16),
+ activated_at TEXT NOT NULL,backup_verified_at TEXT);
+INSERT INTO sdk_schema_compatibility(singleton,schema_version,min_reader_version,min_writer_version)
+VALUES(1,15,14,14)
+ON CONFLICT(singleton) DO UPDATE SET schema_version=excluded.schema_version,
+ min_reader_version=excluded.min_reader_version,min_writer_version=excluded.min_writer_version;
+"#;
+
 /// Result returned by an explicit schema migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationReport {
@@ -699,6 +713,92 @@ fn commit_batch(connection: &mut Connection, batch: Vec<WriteJob>) {
 impl UnitOfWorkStore for SqliteAuthStore {
     fn unit_of_work_capabilities(&self) -> UnitOfWorkCapabilities {
         UnitOfWorkCapabilities::REQUIRED
+    }
+}
+
+#[async_trait]
+impl RootKeyStore for SqliteAuthStore {
+    async fn key_checks(&self) -> Result<Vec<KeyCheck>, AuthError> {
+        self.run(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT generation,kcv,backup_verified_at FROM crypto_key_checks ORDER BY generation",
+                )
+                .map_err(storage)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, u16>(0)?,
+                        row.get::<_, [u8; 16]>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(storage)?;
+            rows.map(|row| {
+                let (generation, kcv, verified) = row.map_err(storage)?;
+                Ok(KeyCheck {
+                    generation: Generation::new(generation)
+                        .ok_or_else(AuthError::storage_unavailable)?,
+                    kcv,
+                    backup_verified_at: verified.as_deref().map(parse_ts).transpose()?,
+                })
+            })
+            .collect()
+        })
+        .await
+    }
+
+    async fn record_key_check(
+        &self,
+        generation: Generation,
+        kcv: [u8; 16],
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        self.run(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO crypto_key_checks(generation,kcv,activated_at) VALUES(?1,?2,?3) ON CONFLICT(generation) DO NOTHING",
+                    params![generation.get(), kcv, ts(now)],
+                )
+                .map_err(storage)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn has_password_prefix(&self, prefix: &str) -> Result<bool, AuthError> {
+        let prefix = prefix.to_owned();
+        self.run(move |connection| {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE substr(password_hash,1,length(?1))=?1)",
+                    params![prefix],
+                    |row| row.get(0),
+                )
+                .map_err(storage)
+        })
+        .await
+    }
+
+    async fn mark_key_backup(
+        &self,
+        generation: Generation,
+        now: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        self.run(move |connection| {
+            let marked = connection
+                .execute(
+                    "UPDATE crypto_key_checks SET backup_verified_at=?1 WHERE generation=?2",
+                    params![ts(now), generation.get()],
+                )
+                .map_err(storage)?;
+            if marked == 1 {
+                Ok(())
+            } else {
+                Err(AuthError::invalid_input())
+            }
+        })
+        .await
     }
 }
 
@@ -1029,14 +1129,16 @@ impl IdentityStore for SqliteAuthStore {
     }
 
     async fn change_password(&self, c: sdk_auth_core::ChangePassword) -> Result<bool, AuthError> {
+        let revision =
+            i64::try_from(c.expected_revision).map_err(|_| AuthError::storage_unavailable())?;
         self.run(move |connection| {
             let tx = immediate(connection)?;
             let changed = tx.execute(
-                "UPDATE users SET password_hash=?1,updated_at=?2,password_revision=password_revision+1 WHERE realm_id=?3 AND id=?4 AND password_hash=?5
+                "UPDATE users SET password_hash=?1,updated_at=?2,password_revision=password_revision+1 WHERE realm_id=?3 AND id=?4 AND password_hash IS NOT NULL AND password_revision=?5
                  AND EXISTS(SELECT 1 FROM sessions WHERE realm_id=?3 AND user_id=?4 AND id=?6 AND revoked_at IS NULL AND expires_at>?2)
                  AND (SELECT id FROM mfa_totp_factors WHERE realm_id=?3 AND user_id=?4) IS ?7",
                 params![c.new_password_hash, ts(c.now), c.realm_id.to_string(), c.user_id.to_string(),
-                    c.expected_password_hash, c.session_id.to_string(), c.expected_factor_id.map(|id| id.to_string())],
+                    revision, c.session_id.to_string(), c.expected_factor_id.map(|id| id.to_string())],
             ).map_err(storage)?;
             if changed != 1 { return Ok(false); }
             tx.execute("UPDATE mfa_login_challenges SET consumed_at=?1 WHERE realm_id=?2 AND user_id=?3 AND consumed_at IS NULL",
@@ -1457,6 +1559,35 @@ impl IdentityStore for SqliteAuthStore {
             ).map_err(storage)?;
             Ok(changed == 1)
         }).await
+    }
+
+    async fn password_hashes(
+        &self,
+        realm_id: RealmId,
+        after: Option<UserId>,
+        limit: u32,
+    ) -> Result<Vec<(UserId, String)>, AuthError> {
+        // Every identifier sorts after the empty text.
+        let after = after.map_or_else(String::new, |id| id.to_string());
+        self.run(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id,password_hash FROM users WHERE realm_id=?1 AND id>?2 AND password_hash IS NOT NULL ORDER BY id LIMIT ?3",
+                )
+                .map_err(storage)?;
+            let rows = statement
+                .query_map(
+                    params![realm_id.to_string(), after, i64::from(limit)],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(storage)?;
+            rows.map(|row| {
+                let (id, hash) = row.map_err(storage)?;
+                Ok((UserId::parse(&id)?, hash))
+            })
+            .collect()
+        })
+        .await
     }
 }
 
@@ -5125,6 +5256,15 @@ fn migrate_connection(connection: &mut Connection) -> Result<MigrationReport, Au
         transaction.commit().map_err(storage)?;
         applied.push(14);
     }
+    if from < 15 {
+        let transaction = begin_immediate(connection)?;
+        transaction.execute_batch(MIGRATION_15).map_err(storage)?;
+        transaction
+            .pragma_update(None, "user_version", 15_u32)
+            .map_err(storage)?;
+        transaction.commit().map_err(storage)?;
+        applied.push(15);
+    }
     Ok(MigrationReport {
         from,
         to: LATEST_SCHEMA_VERSION,
@@ -6850,7 +6990,7 @@ mod tests {
         version_nine(&mut connection)?;
         let report = migrate_connection(&mut connection)?;
         assert_eq!(report.from, 9);
-        assert_eq!(report.applied, vec![10, 11, 12, 13, 14]);
+        assert_eq!(report.applied, vec![10, 11, 12, 13, 14, 15]);
         let user: (String, i64) = connection
             .query_row(
                 "SELECT password_hash,password_revision FROM users",
@@ -6924,7 +7064,7 @@ mod tests {
             .map_err(storage)?;
         assert_eq!(
             migrate_connection(&mut connection)?.applied,
-            vec![10, 11, 12, 13, 14]
+            vec![10, 11, 12, 13, 14, 15]
         );
         Ok(())
     }
@@ -6943,7 +7083,7 @@ mod tests {
         ).map_err(storage)?;
         assert_eq!(
             migrate_connection(&mut connection)?.applied,
-            vec![11, 12, 13, 14]
+            vec![11, 12, 13, 14, 15]
         );
         let row: (i64, Option<String>, Option<i64>) = connection.query_row(
             "SELECT consumed_at IS NULL,flow_id,flow_revision FROM mfa_login_challenges WHERE digest=?1",
@@ -7014,7 +7154,7 @@ mod tests {
         ).map_err(storage)?;
         let report = migrate_connection(&mut connection)?;
         assert_eq!(report.from, 12);
-        assert_eq!(report.applied, vec![13, 14]);
+        assert_eq!(report.applied, vec![13, 14, 15]);
         let stored: Vec<u8> = connection.query_row(
             "SELECT sealed_ciphertext FROM auth_flow_receipts WHERE realm_id='realm' AND flow_id='flow'",
             [],
@@ -7065,7 +7205,7 @@ mod tests {
         assert_eq!(first.to, LATEST_SCHEMA_VERSION);
         assert_eq!(
             first.applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         let _store = SqliteAuthStore::open(&path)?;
         let second = SqliteMigrator::migrate(&path)?;
@@ -7238,7 +7378,10 @@ mod tests {
         drop(connection);
 
         let report = SqliteMigrator::migrate(&path)?;
-        assert_eq!(report.applied, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            report.applied,
+            vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
         let store = SqliteAuthStore::open(&path)?;
         let runtime =
             tokio::runtime::Runtime::new().map_err(|_| AuthError::storage_unavailable())?;

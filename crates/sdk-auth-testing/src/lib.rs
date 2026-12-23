@@ -45,12 +45,16 @@ pub mod contracts {
     pub mod flow_password;
     #[path = "iam_contract.rs"]
     pub mod iam;
+    #[path = "key_check_contract.rs"]
+    pub mod key_check;
     #[path = "model_contract.rs"]
     pub mod model;
     #[path = "passkey_contract.rs"]
     pub mod passkey;
     #[path = "password_rehash_race.rs"]
     pub mod password_rehash;
+    #[path = "password_seal_contract.rs"]
+    pub mod password_seal;
     #[path = "session_contract.rs"]
     pub mod session;
     #[path = "throttle_contract.rs"]

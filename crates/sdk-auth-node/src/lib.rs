@@ -35,7 +35,7 @@ use sdk_auth_core::{
 };
 use sdk_auth_crypto::{
     Argon2PasswordEngine, Blake3EmailOtpEngine, DeviceTokenKey, Generation, OsTokenGenerator,
-    Purpose, RootKeyring, VaultKey, XChaCha20Vault,
+    PasswordSealer, Purpose, RootKeyring, VaultKey, XChaCha20Vault,
 };
 use sdk_auth_error::AuthError;
 use sdk_auth_postgres::{PostgresAuthStore, PostgresConfig, PostgresMigrator};
@@ -91,6 +91,19 @@ pub struct NodeKeyring {
     pub lookup: u32,
     /// In ascending order of generation.
     pub keys: Vec<NodeKeyringKey>,
+}
+
+/// What `resealPasswords` did with the password hashes of a realm.
+#[napi(object)]
+pub struct NodeResealedPasswords {
+    /// Hashes sealed now with the active root key.
+    pub moved: i64,
+    /// Hashes that no root key in use opens for their account: those accounts
+    /// need a password reset, or the missing key.
+    pub unopened: i64,
+    /// Hashes without a seal, left alone under `require`: `accept-legacy` seals
+    /// them, or those accounts reset their password.
+    pub unsealed: i64,
 }
 
 /// Reads a keyring document in format 1 (`SDK_AUTH_KEYRING`). A refusal
@@ -150,6 +163,19 @@ struct NodeKeyOptions {
 }
 
 impl NodeKeys {
+    /// Opens, and with `passwordSeal` writes, sealed password hashes.
+    fn password_sealer(
+        &self,
+        seal: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<Option<Arc<PasswordSealer>>> {
+        sdk_auth_core::PasswordSeal::parse(seal, until)
+            .and_then(|seal| {
+                sdk_auth_core::password_sealer(self.keyring.as_ref(), seal, chrono::Utc::now())
+            })
+            .map_err(node_error)
+    }
+
     /// An active root seals and every vault key only opens. Without one,
     /// `activeKeyId` names the vault key that seals and the roots only open.
     fn new(options: NodeKeyOptions) -> Result<Self> {
@@ -238,6 +264,17 @@ impl NodeKeys {
             .and_then(|key| key.map(|key| DeviceTokenKey::new(&key)).transpose())
             .map_err(node_error)
     }
+}
+
+/// Whether the database knows these root keys; see `check_root_keys`. Called
+/// last: options refused before it must not leave their key recorded.
+async fn check_keys(
+    keyring: Option<&RootKeyring>,
+    store: &impl sdk_auth_core::RootKeyStore,
+) -> Result<()> {
+    sdk_auth_core::check_root_keys(store, keyring, chrono::Utc::now())
+        .await
+        .map_err(node_error)
 }
 
 fn distinct(keyring: Option<&RootKeyring>, key: &SecretBytes, option: &str) -> Result<()> {
@@ -429,6 +466,14 @@ pub struct NodeAuthOptions {
     /// on only if you deliver reset links and hand each `deviceToken` back at
     /// sign-in, or strangers can stop the owner.
     pub login_max_consecutive_failures: Option<u32>,
+    /// Seals each password hash to its account, so a hash copied from another
+    /// account signs nobody in: `accept-legacy`, which also takes a hash
+    /// without a seal until `passwordSealUntil`, then `require`. Needs an
+    /// active root key. Absent, sealed hashes open and none is sealed.
+    pub password_seal: Option<String>,
+    /// End of `accept-legacy`, an RFC 3339 time at most 90 days ahead. From
+    /// then on the service does not start in that mode.
+    pub password_seal_until: Option<String>,
     /// Fewest characters a new password may have, 8 to 64 (default 12).
     pub password_min_length: Option<u32>,
     /// Words a new password must not be, such as product, company or brand
@@ -510,6 +555,14 @@ pub struct NodePostgresAuthOptions {
     /// on only if you deliver reset links and hand each `deviceToken` back at
     /// sign-in, or strangers can stop the owner.
     pub login_max_consecutive_failures: Option<u32>,
+    /// Seals each password hash to its account, so a hash copied from another
+    /// account signs nobody in: `accept-legacy`, which also takes a hash
+    /// without a seal until `passwordSealUntil`, then `require`. Needs an
+    /// active root key. Absent, sealed hashes open and none is sealed.
+    pub password_seal: Option<String>,
+    /// End of `accept-legacy`, an RFC 3339 time at most 90 days ahead. From
+    /// then on the service does not start in that mode.
+    pub password_seal_until: Option<String>,
     /// Fewest characters a new password may have, 8 to 64 (default 12).
     pub password_min_length: Option<u32>,
     /// Words a new password must not be, such as product, company or brand
@@ -1458,12 +1511,16 @@ impl NodeAuthService {
             lookup_generation: options.lookup_generation,
         })?;
         let store = Arc::new(SqliteAuthStore::open(options.sqlite_path).map_err(node_error)?);
-        build_node_service(
-            store,
+        let service = build_node_service(
+            Arc::clone(&store),
             None,
             NodeServiceInputs {
                 email_otp: own_email_otp(options.email_otp, &keys)?,
                 device_token_key: keys.device_token_key()?,
+                password_sealer: keys.password_sealer(
+                    options.password_seal.as_deref(),
+                    options.password_seal_until.as_deref(),
+                )?,
                 vault: keys.vault,
                 webauthn_realms: options.webauthn_realms,
                 rate_limit_store: None,
@@ -1491,7 +1548,9 @@ impl NodeAuthService {
                     options.login_max_consecutive_failures,
                 )?,
             },
-        )
+        )?;
+        napi::bindgen_prelude::block_on(check_keys(keys.keyring.as_ref(), store.as_ref()))?;
+        Ok(service)
     }
 
     /// Connects asynchronously to an explicitly migrated PostgreSQL database.
@@ -1511,6 +1570,10 @@ impl NodeAuthService {
         })?;
         let email_otp = own_email_otp(options.email_otp, &keys)?;
         let device_token_key = keys.device_token_key()?;
+        let password_sealer = keys.password_sealer(
+            options.password_seal.as_deref(),
+            options.password_seal_until.as_deref(),
+        )?;
         let session_issued_after = parse_session_floor(options.session_issued_after)?;
         let hashing = hash_executor(options.max_concurrent_hashes, options.hash_queue_timeout_ms)?;
         let password_policy = password_policy(
@@ -1552,13 +1615,13 @@ impl NodeAuthService {
                 Ok::<_, Error>(config)
             })
             .transpose()?;
-        let vault = keys.vault;
         env.spawn_future(async move {
             let postgres_store = Arc::new(
                 PostgresAuthStore::connect(postgres_config)
                     .await
                     .map_err(node_error)?,
             );
+            let vault = keys.vault;
             let rate_limit_store = if let Some(config) = redis_config {
                 Some(Arc::new(
                     RedisRateLimitStore::connect(config)
@@ -1568,11 +1631,12 @@ impl NodeAuthService {
             } else {
                 None
             };
-            build_node_service(
+            let service = build_node_service(
                 Arc::clone(&postgres_store),
-                Some(postgres_store),
+                Some(Arc::clone(&postgres_store)),
                 NodeServiceInputs {
                     device_token_key,
+                    password_sealer,
                     vault,
                     webauthn_realms: options.webauthn_realms,
                     rate_limit_store,
@@ -1583,7 +1647,9 @@ impl NodeAuthService {
                     password_engine,
                     auth_config,
                 },
-            )
+            )?;
+            check_keys(keys.keyring.as_ref(), postgres_store.as_ref()).await?;
+            Ok(service)
         })
     }
 
@@ -2497,6 +2563,24 @@ impl NodeAuthService {
             })
             .await
             .map_err(node_error)
+    }
+
+    /// Seals every password hash of the realm with the active root key: call it
+    /// before `require`, and before removing a root key. Moves none without
+    /// `passwordSeal`.
+    #[napi]
+    pub async fn reseal_passwords(&self, realm_id: String) -> Result<NodeResealedPasswords> {
+        let done = self
+            .auth()
+            .reseal_passwords(parse_realm(&realm_id)?)
+            .await
+            .map_err(node_error)?;
+        let number = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
+        Ok(NodeResealedPasswords {
+            moved: number(done.moved),
+            unopened: number(done.unopened),
+            unsealed: number(done.unsealed),
+        })
     }
 
     /// Re-encrypts a bounded batch of TOTP factors with the active vault key.
@@ -3582,6 +3666,7 @@ impl NodeAuthService {
 /// Host-owned material already copied off JavaScript memory.
 struct NodeServiceInputs {
     device_token_key: Option<DeviceTokenKey>,
+    password_sealer: Option<Arc<PasswordSealer>>,
     vault: XChaCha20Vault,
     webauthn_realms: Option<Vec<NodeWebAuthnRealmOptions>>,
     rate_limit_store: Option<Arc<dyn RateLimitStore>>,
@@ -3696,6 +3781,7 @@ where
 {
     let NodeServiceInputs {
         device_token_key,
+        password_sealer,
         vault,
         webauthn_realms,
         rate_limit_store,
@@ -3729,6 +3815,9 @@ where
         .token_generator(Arc::new(OsTokenGenerator))
         .secret_vault(Arc::new(vault))
         .auth_config(auth_config);
+    if let Some(sealer) = password_sealer {
+        builder = builder.password_sealer(sealer);
+    }
     if let Some(key) = device_token_key {
         builder = builder.device_token_key(Arc::new(key));
     }

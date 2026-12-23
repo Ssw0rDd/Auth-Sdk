@@ -121,6 +121,12 @@ export declare class NodeAuthService {
   listTrustedDevices(realmId: string, accessToken: string): Promise<Array<NodeTrustedDevice>>
   /** Revokes one trusted-device grant owned by the authenticated account. */
   revokeTrustedDevice(realmId: string, accessToken: string, trustedDeviceId: string): Promise<boolean>
+  /**
+   * Seals every password hash of the realm with the active root key: call it
+   * before `require`, and before removing a root key. Moves none without
+   * `passwordSeal`.
+   */
+  resealPasswords(realmId: string): Promise<NodeResealedPasswords>
   /** Re-encrypts a bounded batch of TOTP factors with the active vault key. */
   rewrapMfaSecrets(realmId: string, limit: number): Promise<number>
   /**
@@ -626,6 +632,18 @@ export interface NodeAuthOptions {
    * sign-in, or strangers can stop the owner.
    */
   loginMaxConsecutiveFailures?: number
+  /**
+   * Seals each password hash to its account, so a hash copied from another
+   * account signs nobody in: `accept-legacy`, which also takes a hash
+   * without a seal until `passwordSealUntil`, then `require`. Needs an
+   * active root key. Absent, sealed hashes open and none is sealed.
+   */
+  passwordSeal?: string
+  /**
+   * End of `accept-legacy`, an RFC 3339 time at most 90 days ahead. From
+   * then on the service does not start in that mode.
+   */
+  passwordSealUntil?: string
   /** Fewest characters a new password may have, 8 to 64 (default 12). */
   passwordMinLength?: number
   /**
@@ -1050,6 +1068,18 @@ export interface NodePostgresAuthOptions {
    * sign-in, or strangers can stop the owner.
    */
   loginMaxConsecutiveFailures?: number
+  /**
+   * Seals each password hash to its account, so a hash copied from another
+   * account signs nobody in: `accept-legacy`, which also takes a hash
+   * without a seal until `passwordSealUntil`, then `require`. Needs an
+   * active root key. Absent, sealed hashes open and none is sealed.
+   */
+  passwordSeal?: string
+  /**
+   * End of `accept-legacy`, an RFC 3339 time at most 90 days ahead. From
+   * then on the service does not start in that mode.
+   */
+  passwordSealUntil?: string
   /** Fewest characters a new password may have, 8 to 64 (default 12). */
   passwordMinLength?: number
   /**
@@ -1168,6 +1198,22 @@ export interface NodeRegistration {
   verificationToken: string
   /** Verification expiration in RFC 3339 format. */
   verificationExpiresAt: string
+}
+
+/** What `resealPasswords` did with the password hashes of a realm. */
+export interface NodeResealedPasswords {
+  /** Hashes sealed now with the active root key. */
+  moved: number
+  /**
+   * Hashes that no root key in use opens for their account: those accounts
+   * need a password reset, or the missing key.
+   */
+  unopened: number
+  /**
+   * Hashes without a seal, left alone under `require`: `accept-legacy` seals
+   * them, or those accounts reset their password.
+   */
+  unsealed: number
 }
 
 /** Non-hierarchical role metadata. */

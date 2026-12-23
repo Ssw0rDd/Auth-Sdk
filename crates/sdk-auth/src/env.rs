@@ -27,6 +27,7 @@
 //! | `SDK_AUTH_HASH_QUEUE_TIMEOUT_MS` | wait for a hashing slot, 100 to 30000, default 2000 (feature `tokio`) |
 //! | `SDK_AUTH_LOGIN_FAILURE_FLOOR_MS` | least time a failed password sign-in takes, 0 to 5000, default 250 (feature `tokio`) |
 //! | `SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES` | wrong passwords in a row before the account's password stops until a reset, 10 to 100, or 0 for no limit (the default); needs an active root key |
+//! | `SDK_AUTH_PASSWORD_SEAL`, `SDK_AUTH_PASSWORD_SEAL_UNTIL` | `accept-legacy` until an RFC 3339 instant at most 90 days ahead, or `require`: seal password hashes to their account; needs an active root key |
 //! | `SDK_AUTH_ARGON2_MEMORY_KIB`, `SDK_AUTH_ARGON2_ITERATIONS`, `SDK_AUTH_ARGON2_PARALLELISM` | Argon2id cost: all three or none, default 19456, 2, 1; must sit on the OWASP equivalence table, at most 1 GiB, 10 passes and 8 lanes |
 //! | `SDK_AUTH_PASSWORD_MIN_LENGTH` | fewest characters a new password may have, 8 to 64, default 12 |
 //! | `SDK_AUTH_PASSWORD_CONTEXT_WORDS` | comma-separated words a new password must not be (product, company, brand): at most 100, each of 3 to 64 characters |
@@ -96,6 +97,10 @@ pub const HASH_QUEUE_TIMEOUT_MS_ENV: &str = "SDK_AUTH_HASH_QUEUE_TIMEOUT_MS";
 pub const LOGIN_FAILURE_FLOOR_MS_ENV: &str = "SDK_AUTH_LOGIN_FAILURE_FLOOR_MS";
 /// Wrong passwords in a row before the account's password stops.
 pub const LOGIN_MAX_CONSECUTIVE_FAILURES_ENV: &str = "SDK_AUTH_LOGIN_MAX_CONSECUTIVE_FAILURES";
+/// `accept-legacy` or `require`: seals password hashes to their account.
+pub const PASSWORD_SEAL_ENV: &str = "SDK_AUTH_PASSWORD_SEAL";
+/// The RFC 3339 instant at which `accept-legacy` ends.
+pub const PASSWORD_SEAL_UNTIL_ENV: &str = "SDK_AUTH_PASSWORD_SEAL_UNTIL";
 /// Argon2id memory in KiB; set with the two variables below, or none of the three.
 pub const ARGON2_MEMORY_KIB_ENV: &str = "SDK_AUTH_ARGON2_MEMORY_KIB";
 /// Argon2id iterations.
@@ -436,6 +441,11 @@ impl AuthKitBuilder {
                 ));
             }
             builder = builder.configure(|config| config.max_consecutive_failures = Some(limit));
+        }
+        let seal = plain(env, PASSWORD_SEAL_ENV);
+        let until = plain(env, PASSWORD_SEAL_UNTIL_ENV);
+        if let Some(seal) = sdk_auth_core::PasswordSeal::parse(seal.as_deref(), until.as_deref())? {
+            builder = builder.password_seal(seal);
         }
         builder = with_password_policy(builder, env)?;
         builder = with_breach_check(builder, env)?;

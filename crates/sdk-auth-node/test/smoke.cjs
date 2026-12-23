@@ -9,7 +9,7 @@ async function main() {
   const database = join(tmpdir(), `sdk-auth-node-${randomUUID()}.db`);
   const realmId = randomUUID();
   const migration = migrateSqlite(database);
-  assert.equal(migration.to, 14);
+  assert.equal(migration.to, 15);
   const service = new NodeAuthService({
     sqlitePath: database,
     activeKeyId: "smoke-v1",

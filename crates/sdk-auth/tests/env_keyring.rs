@@ -179,8 +179,8 @@ fn a_keyring_file_lists_generations_and_the_log_compares_instances() -> TestResu
     let checks: Vec<String> = keyring
         .generations()
         .map(|(generation, _)| {
-            let kcv = keyring.kcv(generation)?.unwrap_or_default();
-            Ok(format!("{generation}:{:08x}", u32::from_be_bytes(kcv)))
+            let [a, b, c, d, ..] = keyring.kcv(generation)?.unwrap_or_default();
+            Ok(format!("{generation}:{a:02x}{b:02x}{c:02x}{d:02x}"))
         })
         .collect::<Result<_, AuthError>>()?;
     assert_eq!(

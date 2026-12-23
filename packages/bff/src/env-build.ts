@@ -336,6 +336,26 @@ function compromisedPassword(env: Env): string | undefined {
     : fail(name, 'must be require_change, flag or off')
 }
 
+/** The native service checks the same; it is said here because its refusal carries no reason. */
+function passwordSeal(env: Env, active: boolean, warn: (message: string) => void): { passwordSeal?: string; passwordSealUntil?: string } {
+  const MODE = 'SDK_AUTH_PASSWORD_SEAL'
+  const UNTIL = 'SDK_AUTH_PASSWORD_SEAL_UNTIL'
+  const mode = plain(env, MODE)
+  const until = plain(env, UNTIL)
+  if (mode !== undefined && mode !== 'accept-legacy' && mode !== 'require') fail(MODE, 'must be accept-legacy or require')
+  if (until !== undefined && mode !== 'accept-legacy') fail(UNTIL, `goes only with ${MODE}=accept-legacy`)
+  if (mode === undefined) return {}
+  if (!active) fail(MODE, 'needs an active root key (SDK_AUTH_ROOT_KEY_B64)')
+  if (mode === 'require') return { passwordSeal: mode }
+  if (until === undefined) return fail(UNTIL, `is required with ${MODE}=accept-legacy`)
+  const left = rfc3339Time(until) - Date.now()
+  if (Number.isNaN(left)) fail(UNTIL, 'must be an RFC 3339 time with an offset (Z or +hh:mm)')
+  if (left <= 0) fail(UNTIL, `is over: move the date, seal the remaining passwords, then set ${MODE}=require`)
+  if (left > 90 * 86_400_000) fail(UNTIL, 'can be at most 90 days from now')
+  warn(`sdk-auth: passwords without a seal are accepted until ${until}; from then on the service does not start with ${MODE}=accept-legacy`)
+  return { passwordSeal: mode, passwordSealUntil: until }
+}
+
 /** `aal1` (the default), `aal2`, `aal3` or `custom`; the limits per preset are the native service's. */
 function sessionPreset(env: Env): string | undefined {
   const value = plain(env, 'SDK_AUTH_SESSION_PRESET')
@@ -612,6 +632,7 @@ async function build(env: Env, options: SdkAuthFromEnvOptions, wipe: Uint8Array[
     hashQueueTimeoutMs: integer(env, 'SDK_AUTH_HASH_QUEUE_TIMEOUT_MS', 100, 30_000),
     loginFailureFloorMs: integer(env, 'SDK_AUTH_LOGIN_FAILURE_FLOOR_MS', 0, 5_000),
     loginMaxConsecutiveFailures: failureLimit ?? (limited ? 100 : 0),
+    ...passwordSeal(env, active, options.onWarn ?? console.warn),
     passwordMinLength: integer(env, 'SDK_AUTH_PASSWORD_MIN_LENGTH', 8, 64),
     passwordContextWords: contextWords(env),
     appName,
