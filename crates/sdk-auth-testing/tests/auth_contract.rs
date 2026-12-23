@@ -848,7 +848,7 @@ pub async fn exercise_email_otp_of_a_blocked_account(
         .await;
     assert_eq!(error_code(refused), Some(ErrorCode::AccountDisabled));
     assert!(service.enable_account(realm_id, user_id).await?);
-    authenticated(
+    let login = authenticated(
         service
             .login(LoginRequest {
                 realm_id,
@@ -860,6 +860,7 @@ pub async fn exercise_email_otp_of_a_blocked_account(
             })
             .await?,
     )?;
+    assert!(!login.user.email_verified);
     Ok(())
 }
 

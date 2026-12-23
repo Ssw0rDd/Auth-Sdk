@@ -257,8 +257,10 @@
   (`disable_account`). Outro limite da mesma configuração: se esse cadastro
   trocou o e-mail para outro endereço, o link de desfazer vai para a caixa alheia.
   Quem o abre recebe a conta de volta já verificada e ainda com a senha de quem a
-  criou, e o login por código não limpa mais nada. O dono deve redefinir a senha e
-  revogar as passkeys.
+  criou, e o login por código não limpa mais nada. Sem TOTP, o dono deve, nesta
+  ordem: redefinir a senha, entrar, revogar as passkeys, desvincular os logins
+  sociais que não reconhece e encerrar as outras sessões. Com um TOTP de quem
+  criou a conta, vale o limite anterior.
 - **Token velho de reset ou verificação.** Mudar o e-mail consome os desafios
   pendentes. Um link enviado ao endereço antigo deixa de valer.
 - **Senha em conta só social.** Definir senha exige login recente e falha se a
